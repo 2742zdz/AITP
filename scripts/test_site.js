@@ -36,45 +36,38 @@ test('bash command', () => {
         "--base-url 'https://gateway.example.com' --api-key 'k' --codex --no-start");
 });
 
-test('PowerShell command', () => {
-    const result = site.buildCommand('powershell', URL_OK, "k'ey", {codex: true});
+test('Windows command: one line for CMD and PowerShell', () => {
+    const result = site.buildCommand('windows', URL_OK, "k'ey", {codex: true});
     assert.equal(result.command,
-        "& ([scriptblock]::Create((irm https://aitp.lol/setup.ps1))) -BaseUrl 'https://gateway.example.com' -ApiKey 'k''ey' -Codex");
-    const github = site.buildCommand('powershell', URL_OK, 'k', {noStart: true, github: true});
+        'powershell -c "irm https://aitp.lol/setup.ps1 | iex; Install-Aitp ' +
+        "-BaseUrl 'https://gateway.example.com' -ApiKey 'k''ey' -Codex" + '"');
+    const github = site.buildCommand('windows', URL_OK, 'k', {noStart: true, github: true});
     assert.equal(github.command,
-        "& ([scriptblock]::Create((irm https://github.com/2742zdz/AITP/releases/latest/download/setup.ps1))) " +
-        "-BaseUrl 'https://gateway.example.com' -ApiKey 'k' -NoStart");
-});
-
-test('cmd wraps the PowerShell line; & ^ | < > are literal inside its double quotes', () => {
-    const key = "a&b^c|d<e>f'g";
-    const result = site.buildCommand('cmd', URL_OK, key, {});
-    assert.equal(result.command,
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "' +
-        "& ([scriptblock]::Create((irm https://aitp.lol/setup.ps1))) -BaseUrl 'https://gateway.example.com' -ApiKey 'a&b^c|d<e>f''g'" +
-        '"');
+        'powershell -c "irm https://github.com/2742zdz/AITP/releases/latest/download/setup.ps1 | iex; Install-Aitp ' +
+        "-BaseUrl 'https://gateway.example.com' -ApiKey 'k' -NoStart" + '"');
+    // & ^ | < > and typographic single quotes are literal inside the double quotes.
+    const literal = site.buildCommand('windows', URL_OK, "a&b^c|d<e>f'g\u2018h", {});
+    assert.ok(literal.command.includes("-ApiKey 'a&b^c|d<e>f''g\u2018\u2018h'"));
     // Exactly the two wrapping double quotes.
-    assert.equal(result.command.split('"').length - 1, 2);
+    assert.equal(literal.command.split('"').length - 1, 2);
 });
 
-test('cmd refuses a key with a double quote, a percent or an exclamation sign', () => {
-    for (const key of ['a"b', 'a%PATH%b', '%', '"', 'a!PATH!b', '!']) {
-        assert.deepEqual(site.buildCommand('cmd', URL_OK, key, {}), {error: 'key-cmd'}, key);
-        // The other shells take it.
+test('Windows refuses a key that CMD or PowerShell would change inside the double quotes', () => {
+    for (const key of ['a"b', 'a%PATH%b', '%', '"', 'a!PATH!b', '!', 'a$HOME', '$(calc)', 'a`b',
+        'a\u201cb', 'a\u201db', 'a\u201eb']) {
+        assert.deepEqual(site.buildCommand('windows', URL_OK, key, {}), {error: 'key-windows'}, key);
+        // macOS / Linux takes it.
         assert.ok(site.buildCommand('bash', URL_OK, key, {}).command, key);
-        assert.ok(site.buildCommand('powershell', URL_OK, key, {}).command, key);
     }
-    assert.equal(site.buildCommand('powershell', URL_OK, 'a"b%c', {}).command,
-        "& ([scriptblock]::Create((irm https://aitp.lol/setup.ps1))) -BaseUrl 'https://gateway.example.com' -ApiKey 'a\"b%c'");
+    assert.equal(site.windowsSafe("sk-aaa_BBB-000'x"), true);
 });
 
 test('an empty key leaves the key option out (the installer asks for it)', () => {
     for (const key of ['', '   ']) {
         assert.equal(site.buildCommand('bash', URL_OK, key, {}).command,
             "curl -fsSL https://aitp.lol/setup.sh | bash -s -- --base-url 'https://gateway.example.com'");
-        assert.equal(site.buildCommand('powershell', URL_OK, key, {codex: true}).command,
-            "& ([scriptblock]::Create((irm https://aitp.lol/setup.ps1))) -BaseUrl 'https://gateway.example.com' -Codex");
-        assert.ok(!site.buildCommand('cmd', URL_OK, key, {}).command.includes('ApiKey'));
+        assert.equal(site.buildCommand('windows', URL_OK, key, {codex: true}).command,
+            'powershell -c "irm https://aitp.lol/setup.ps1 | iex; Install-Aitp -BaseUrl \'https://gateway.example.com\' -Codex"');
     }
 });
 
@@ -134,11 +127,11 @@ test('base URLs: plain http to another machine and a /v1 suffix are warnings', (
     assert.deepEqual(result.warnings, ['http']);
 });
 
-test('a URL that cmd cannot carry is refused for cmd only', () => {
-    for (const raw of ['https://g.example/a%25b', 'https://g.example/a!PATH!b']) {
+test('a URL that CMD or PowerShell would change is refused for Windows only', () => {
+    for (const raw of ['https://g.example/a%25b', 'https://g.example/a!PATH!b', 'https://g.example/a$HOME']) {
         assert.equal(site.parseBaseUrl(raw).url, raw);
-        assert.deepEqual(site.buildCommand('cmd', raw, 'k', {}), {error: 'url-cmd'});
-        assert.ok(site.buildCommand('powershell', raw, 'k', {}).command);
+        assert.deepEqual(site.buildCommand('windows', raw, 'k', {}), {error: 'url-windows'});
+        assert.ok(site.buildCommand('bash', raw, 'k', {}).command);
     }
 });
 

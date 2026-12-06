@@ -9,7 +9,7 @@ it installs, and `aitp uninstall` removes them again.
 ## Install
 
 [aitp.lol](https://aitp.lol) generates the command below for your Gateway
-and key (bash, PowerShell or cmd), in the browser: it sends nothing and
+and key (macOS / Linux, or Windows: one line for CMD and PowerShell), in the browser: it sends nothing and
 stores no key (it remembers the Gateway URL and the language). Its `https://aitp.lol/setup.sh` and `https://aitp.lol/setup.ps1`
 are copies of the installers of the release that was the latest when the
 site was last built (each successful publish run deploys it again), taken
