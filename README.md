@@ -35,7 +35,10 @@ Piped into `iex`, `setup.ps1` only defines the function `Install-Aitp`
 (nothing else lands in the session); `Install-Aitp` takes the options in the
 table below. Run with arguments it installs at once, so the older form
 `& ([scriptblock]::Create((irm <url>/setup.ps1))) -BaseUrl '...' -ApiKey '...'`
-keeps working (pass `-Name value`, not `-Name:value`).
+keeps working (pass `-Name value`, not `-Name:value`). Inside the double
+quotes CMD expands `%NAME%` (and `!NAME!`) and a calling PowerShell expands
+`$` and the backtick: for a key containing any of ``" % ! $ ` `` leave out
+`-ApiKey` and type the key when the installer asks.
 
 The installer reads `aitp-manifest.json` of the latest release, downloads
 the program for your platform from that same release, checks its size and

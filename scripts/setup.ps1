@@ -13,6 +13,10 @@
 #       -BaseUrl 'https://gateway.example.com' -ApiKey '<api_key>'
 #
 # (arguments are passed on with @args: use `-Name value`, not `-Name:value`).
+# Inside the double quotes of `powershell -c "..."`, CMD expands %NAME% (and
+# !NAME! with delayed expansion) and a calling PowerShell expands $ and the
+# backtick: for a key with any of " % ! $ ` leave out -ApiKey and type the
+# key when asked.
 #
 # Downloads aitp-manifest.json of the latest GitHub release, checks it,
 # downloads the program for this machine from that same release (by its
@@ -578,7 +582,10 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     }
 }
 
-if ($args.Count -gt 0) {
+# Run with arguments, or as a file ($PSCommandPath is empty inside iex, even
+# when iex runs in a script file): install now (no arguments: the usage and
+# a failure, as before). Piped into iex: only Install-Aitp is defined.
+if ($args.Count -gt 0 -or $PSCommandPath) {
     Install-Aitp @args
 }
 else {

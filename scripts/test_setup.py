@@ -597,6 +597,27 @@ class PowerShellSetupTests(SetupTests):
                                                 f"/releases/download/v{VERSION}/setup.ps1"])
         self.assertEqual(self.calls(), [])
 
+    def test_iex_in_a_function_or_script_with_arguments_only_defines(self):
+        # The caller's own arguments ($args of a function, a script file
+        # run by path) never start an install.
+        wrapper = self.top / "wrapper.ps1"
+        wrapper.write_text(f"irm {self.setup_url()} | iex\n"
+                           "if (-not (Get-Command -Name Install-Aitp -CommandType Function)) { throw 'Install-Aitp is missing' }\n",
+                           encoding="utf-8")
+        result = self.powershell(
+            f"function Wrap {{ irm {self.setup_url()} | iex; if ($args.Count -ne 2) {{ throw 'args changed' }} }}; "
+            f"Wrap '-BaseUrl' '{BASE_URL}'; & {self.quote(str(wrapper))} -BaseUrl '{BASE_URL}'")
+        self.assert_ok(result)
+        self.assertFalse(self.installed().exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_the_script_file_without_arguments_fails_with_the_usage(self):
+        result = self.powershell(f"& {self.quote(str(HERE / 'setup.ps1'))}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("-BaseUrl is required", result.stderr)
+        self.assertIn("Usage: Install-Aitp", result.stdout + result.stderr)
+        self.assertFalse(self.installed().exists())
+
     def test_install_aitp_help(self):
         result = self.powershell(f"irm {self.setup_url()} | iex; Install-Aitp -Help")
         self.assert_ok(result)
