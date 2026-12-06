@@ -588,8 +588,10 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         }
         $key = $null
 
-        # AITP_SKIP_START=1 skips the start as -NoStart does.
-        $started = $skipStart -ne "1"
+        # AITP_SKIP_START=1 skips the start as -NoStart does; a Claude proxy
+        # this run stopped to replace the program is started again anyway
+        # (Restore-Proxies, after this summary).
+        $started = ($skipStart -ne "1") -or ($State.Stopped -contains "claude")
         if ($started) { Write-Note "Done: Claude Code now goes through the AITP local proxy." }
         else { Write-Note "Done: Claude Code is set up for the AITP local proxy; setup did not start it." }
         if (-not $defaultDirectory -and -not $onPath) {

@@ -730,6 +730,16 @@ class PowerShellSetupTests(SetupTests):
         self.assertEqual(self.actions()[3:], ["--environment codex start"])
         self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["active-claude", "active-codex"])
 
+    def test_no_start_with_a_running_proxy_reports_it_running(self):
+        # The proxy stopped to replace the program is started again, so the
+        # summary does not tell the user to start it.
+        self.install_old_with_running_proxies()
+        result = self.run_setup(no_start=True)
+        self.assert_ok(result)
+        self.assertIn("Done: Claude Code now goes through the AITP local proxy.", result.stderr)
+        self.assertNotIn("setup did not start it", result.stderr)
+        self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["active-claude", "active-codex"])
+
     def test_a_failed_setup_starts_the_stopped_proxies_again(self):
         self.install_old_with_running_proxies()
         environment = self.environment()
