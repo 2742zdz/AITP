@@ -565,6 +565,65 @@ class PowerShellSetupTests(SetupTests):
             f"& ([scriptblock]::Create((irm {self.mirror.releases}/latest/download/setup.ps1))) "
             f"-BaseUrl '{BASE_URL}' -ApiKey $env:TEST_KEY -InstallDir {self.quote(str(self.install))}")
 
+    def setup_url(self) -> str:
+        return f"{self.mirror.releases}/latest/download/setup.ps1"
+
+    def test_iex_one_line_contract(self):
+        # The documented `irm … | iex; Install-Aitp …` line (plus the test install directory).
+        result = self.powershell(
+            f"irm {self.setup_url()} | iex; Install-Aitp -BaseUrl '{BASE_URL}' -ApiKey $env:TEST_KEY "
+            f"-InstallDir {self.quote(str(self.install))}")
+        self.assert_ok(result)
+        self.assertEqual(self.installed().read_bytes(), self.current)
+        self.assertEqual(self.calls(), [self.init_call("1", "")])
+
+    def test_iex_alone_only_defines_install_aitp(self):
+        # Nothing is installed, and nothing but the function lands in the
+        # caller's session: same-named variables and the preference survive.
+        result = self.powershell(
+            "$BaseUrl = 'mine'; $Help = 'mine'; $ErrorActionPreference = 'Continue'; "
+            f"irm {self.setup_url()} | iex; "
+            "if ($BaseUrl -cne 'mine' -or $Help -cne 'mine') { throw 'caller variables were changed' }; "
+            "if ($ErrorActionPreference -ne 'Continue') { throw 'ErrorActionPreference was changed' }; "
+            "foreach ($name in @('ManifestName', 'GitHubReleases', 'State', 'OnWindows')) { "
+            "if (Get-Variable -Name $name -ErrorAction SilentlyContinue) { throw \"variable $name leaked\" } }; "
+            "foreach ($name in @('Write-Setup', 'Invoke-AitpSetup', 'Move-Replace')) { "
+            "if (Get-Command -Name $name -ErrorAction SilentlyContinue) { throw \"function $name leaked\" } }; "
+            "if (-not (Get-Command -Name Install-Aitp -CommandType Function)) { throw 'Install-Aitp is missing' }")
+        self.assert_ok(result)
+        self.assertIn("Install-Aitp -BaseUrl URL -ApiKey KEY", result.stderr)
+        self.assertFalse(self.installed().exists())
+        self.assertEqual(self.mirror.requests, ["/releases/latest/download/setup.ps1",
+                                                f"/releases/download/v{VERSION}/setup.ps1"])
+        self.assertEqual(self.calls(), [])
+
+    def test_iex_in_a_function_or_script_with_arguments_only_defines(self):
+        # The caller's own arguments ($args of a function, a script file
+        # run by path) never start an install.
+        wrapper = self.top / "wrapper.ps1"
+        wrapper.write_text(f"irm {self.setup_url()} | iex\n"
+                           "if (-not (Get-Command -Name Install-Aitp -CommandType Function)) { throw 'Install-Aitp is missing' }\n",
+                           encoding="utf-8")
+        result = self.powershell(
+            f"function Wrap {{ irm {self.setup_url()} | iex; if ($args.Count -ne 2) {{ throw 'args changed' }} }}; "
+            f"Wrap '-BaseUrl' '{BASE_URL}'; & {self.quote(str(wrapper))} -BaseUrl '{BASE_URL}'")
+        self.assert_ok(result)
+        self.assertFalse(self.installed().exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_the_script_file_without_arguments_fails_with_the_usage(self):
+        result = self.powershell(f"& {self.quote(str(HERE / 'setup.ps1'))}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("-BaseUrl is required", result.stderr)
+        self.assertIn("Usage: Install-Aitp", result.stdout + result.stderr)
+        self.assertFalse(self.installed().exists())
+
+    def test_install_aitp_help(self):
+        result = self.powershell(f"irm {self.setup_url()} | iex; Install-Aitp -Help")
+        self.assert_ok(result)
+        self.assertIn("Usage: Install-Aitp -BaseUrl URL -ApiKey KEY", result.stdout + result.stderr)
+        self.assertFalse(self.installed().exists())
+
     def powershell(self, command: str, environment=None):
         environment = dict(environment or self.environment())
         environment["TEST_KEY"] = KEY
