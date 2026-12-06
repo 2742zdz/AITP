@@ -128,6 +128,7 @@ Usage:
   {brand_binary} init-codex --base-url <base_url> --api-key <api_key> [--websockets]
 Initialization uses provider-specific CA files and preserves VSCode editor settings.
 Use --configure-vscode-editor with init/init-codex to opt into the editor-wide proxy.
+Use --brief with init/init-codex to print only warnings and errors.
 On Windows, --trust-vscode-ca also opts into CurrentUser Root trust and editor setup;
 use it only after consenting to this user-wide trust.",
         brand_binary = BRAND.binary_name,
@@ -485,7 +486,33 @@ struct InitArgs {
     configure_vscode_editor: bool,
     /// Explicit consent for optional Windows current-user CA trust and editor setup.
     trust_vscode_ca: bool,
+    /// `--brief`: on success print only warnings (the setup scripts print
+    /// their own short summary); errors are unchanged.
+    brief: bool,
 }
+
+/// Set by `init`/`init-codex --brief` for the rest of the process: the
+/// informational lines of initialization and of the proxy start it triggers
+/// are not printed. Warnings and errors always are.
+static BRIEF_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn brief_output() -> bool {
+    BRIEF_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_brief_output(brief: bool) {
+    BRIEF_OUTPUT.store(brief, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// println! unless `--brief` is in effect (informational lines only).
+macro_rules! say {
+    ($($arg:tt)*) => {
+        if !crate::brief_output() {
+            println!($($arg)*);
+        }
+    };
+}
+pub(crate) use say;
 
 fn parse_command(args: &[String]) -> Result<Command> {
     if args.is_empty() {
@@ -628,6 +655,7 @@ fn parse_named_args(command: &str, args: &[String]) -> Result<InitArgs> {
     let mut websockets = false;
     let mut configure_vscode_editor = false;
     let mut trust_vscode_ca = false;
+    let mut brief = false;
     let mut positionals = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -657,6 +685,9 @@ fn parse_named_args(command: &str, args: &[String]) -> Result<InitArgs> {
             }
             "--configure-vscode-editor" => {
                 configure_vscode_editor = true;
+            }
+            "--brief" => {
+                brief = true;
             }
             "-h" | "--help" => {
                 bail!(USAGE);
@@ -701,6 +732,7 @@ fn parse_named_args(command: &str, args: &[String]) -> Result<InitArgs> {
         websockets,
         configure_vscode_editor,
         trust_vscode_ca,
+        brief,
     })
 }
 
@@ -840,6 +872,7 @@ fn open_initialization_lock() -> Result<fs::File> {
 }
 
 fn init_claude(args: InitArgs) -> Result<()> {
+    set_brief_output(args.brief);
     let _initialization_lock = lock_initialization()?;
     warn_process_env_conflicts();
     let paths = resolve_claude_config_paths().context("failed to resolve Claude config paths")?;
@@ -902,18 +935,18 @@ fn init_claude(args: InitArgs) -> Result<()> {
     state.insert("hasCompletedOnboarding".to_string(), Value::Bool(true));
     write_json_object(state_path, Value::Object(state))?;
 
-    println!(
+    say!(
         "{brand_product} configured Claude Code for local proxy mode.",
         brand_product = BRAND.product_name
     );
-    println!("Updated:");
-    println!("  {}", settings_path.display());
-    println!("  {}", state_path.display());
-    println!("  {}", ca_path.display());
-    println!("  {}", ca_key_path.display());
-    println!("  {}", app_config_path()?.display());
-    println!("Removed stale Claude OAuth credentials if present:");
-    println!("  {}", credentials_path.display());
+    say!("Updated:");
+    say!("  {}", settings_path.display());
+    say!("  {}", state_path.display());
+    say!("  {}", ca_path.display());
+    say!("  {}", ca_key_path.display());
+    say!("  {}", app_config_path()?.display());
+    say!("Removed stale Claude OAuth credentials if present:");
+    say!("  {}", credentials_path.display());
     if let Some(reason) = previous_owner {
         // Standard output: Windows PowerShell 5.1 turns redirected standard
         // error into a terminating error.
@@ -1062,6 +1095,7 @@ fn refuse_foreign_ca_file(path: &Path) -> Result<()> {
 }
 
 fn init_codex(args: InitArgs) -> Result<()> {
+    set_brief_output(args.brief);
     let _initialization_lock = lock_initialization()?;
     let codex_dir = codex_config_dir().context("failed to resolve Codex config directory")?;
     fs::create_dir_all(&codex_dir)
@@ -1090,29 +1124,29 @@ fn init_codex(args: InitArgs) -> Result<()> {
         args.trust_vscode_ca,
     );
 
-    println!(
+    say!(
         "{brand_product} configured Codex for local-proxy OAuth mode.",
         brand_product = BRAND.product_name
     );
-    println!("Updated:");
-    println!("  {}", config_path.display());
-    println!("  {}", oauth_init.auth_path.display());
-    println!("  {}", oauth_init.env_path.display());
-    println!("  {}", codex_dir.join(".codex-global-state.json").display());
-    println!("  {}", proxy_init.config_path.display());
-    println!("  {}", proxy_init.ca_cert_path.display());
-    println!("  {}", proxy_init.ca_key_path.display());
-    println!("  proxy=http://{}", proxy_init.listen);
-    println!(
+    say!("Updated:");
+    say!("  {}", config_path.display());
+    say!("  {}", oauth_init.auth_path.display());
+    say!("  {}", oauth_init.env_path.display());
+    say!("  {}", codex_dir.join(".codex-global-state.json").display());
+    say!("  {}", proxy_init.config_path.display());
+    say!("  {}", proxy_init.ca_cert_path.display());
+    say!("  {}", proxy_init.ca_key_path.display());
+    say!("  proxy=http://{}", proxy_init.listen);
+    say!(
         "Migrated {} Codex config file(s) to the built-in OpenAI provider with backups.",
         oauth_init.files.len()
     );
     if args.websockets {
-        println!(
+        say!(
             "`--websockets` is no longer needed: the local proxy supports Responses HTTP and WebSocket traffic."
         );
     }
-    println!(
+    say!(
         "{brand_product} local-proxy OAuth configuration is ready; run `{brand_binary} codex`. Fully quit and reopen VSCode after its editor setup succeeds.",
         brand_binary = BRAND.binary_name,
         brand_product = BRAND.product_name
@@ -1512,7 +1546,7 @@ fn configure_vscode_editor_after_initialization(
     trust_vscode_ca: bool,
 ) {
     if !configure_editor && !trust_vscode_ca {
-        println!(
+        say!(
             "{provider} uses its CA file. VSCode editor settings and OS certificate stores were preserved; editor-wide proxy setup is optional (--configure-vscode-editor)."
         );
         return;
@@ -4943,32 +4977,32 @@ fn run_service_start() -> Result<()> {
             } else {
                 run_systemctl(&["start", &environment_scope::service_name()])?;
             }
-            println!(
+            say!(
                 "{brand_product} user service started or refreshed.",
                 brand_product = BRAND.product_name
             );
-            println!("Service: {}", service_path.display());
+            say!("Service: {}", service_path.display());
         }
         Err(systemd_error) => {
             eprintln!(
                 "WARN systemd --user unavailable; using a managed background process: {systemd_error}"
             );
             let pid = start_linux_background_proxy(&cfg)?;
-            println!(
+            say!(
                 "{brand_product} background proxy started or refreshed.",
                 brand_product = BRAND.product_name
             );
-            println!("Service manager: background process");
-            println!("PID: {pid}");
+            say!("Service manager: background process");
+            say!("PID: {pid}");
         }
     }
-    println!("Listening: http://{}", cfg.listen);
-    println!(
+    say!("Listening: http://{}", cfg.listen);
+    say!(
         "Status: {brand_binary}{selector} status",
         brand_binary = BRAND.binary_name,
         selector = environment_scope::selector_suffix()
     );
-    println!(
+    say!(
         "Logs: {brand_binary}{selector} logs",
         brand_binary = BRAND.binary_name,
         selector = environment_scope::selector_suffix()
@@ -5011,18 +5045,18 @@ fn run_service_start() -> Result<()> {
             brand_product = BRAND.product_name
         );
     }
-    println!(
+    say!(
         "{brand_product} LaunchAgent started.",
         brand_product = BRAND.product_name
     );
-    println!("Service: {}", plist_path.display());
-    println!("Listening: http://{}", cfg.listen);
-    println!(
+    say!("Service: {}", plist_path.display());
+    say!("Listening: http://{}", cfg.listen);
+    say!(
         "Status: {brand_binary}{selector} status",
         brand_binary = BRAND.binary_name,
         selector = environment_scope::selector_suffix()
     );
-    println!(
+    say!(
         "Logs: {brand_binary}{selector} logs",
         brand_binary = BRAND.binary_name,
         selector = environment_scope::selector_suffix()
@@ -5063,18 +5097,18 @@ fn run_service_start() -> Result<()> {
     }
     ensure_listen_available(&cfg.listen)?;
     let pid = start_windows_background_proxy()?;
-    println!(
+    say!(
         "{brand_product} background proxy started or refreshed.",
         brand_product = BRAND.product_name
     );
-    println!("PID: {pid}");
-    println!("Listening: http://{}", cfg.listen);
-    println!(
+    say!("PID: {pid}");
+    say!("Listening: http://{}", cfg.listen);
+    say!(
         "Status: {brand_binary}{selector} status",
         brand_binary = BRAND.binary_name,
         selector = environment_scope::selector_suffix()
     );
-    println!(
+    say!(
         "Logs: {brand_binary}{selector} logs",
         brand_binary = BRAND.binary_name,
         selector = environment_scope::selector_suffix()
@@ -5479,7 +5513,7 @@ fn update_refresh_failure_is_recoverable(proxy_reachable: bool) -> bool {
 
 fn start_managed_service_after_initialization(config_changed: bool) -> Result<()> {
     if should_skip_initialization_proxy_start(env::var(BRAND.env.skip_start).ok().as_deref()) {
-        println!(
+        say!(
             "{brand_product} local proxy start skipped ({brand_skip_start_env}=1).",
             brand_product = BRAND.product_name,
             brand_skip_start_env = BRAND.env.skip_start
@@ -5496,7 +5530,7 @@ fn start_managed_service_after_initialization(config_changed: bool) -> Result<()
         managed_service_active,
         proxy_reachable,
     ) {
-        println!(
+        say!(
             "{brand_product} local proxy left running; binary and runtime configuration are unchanged.",
             brand_product = BRAND.product_name
         );
@@ -5508,7 +5542,7 @@ fn start_managed_service_after_initialization(config_changed: bool) -> Result<()
             brand_product = BRAND.product_name
         )
     })?;
-    println!(
+    say!(
         "{brand_product} local proxy started or refreshed after configuration update.",
         brand_product = BRAND.product_name
     );
@@ -12052,6 +12086,7 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             websockets: false,
             configure_vscode_editor: false,
             trust_vscode_ca: false,
+            brief: false,
         };
 
         let initialized =
@@ -12106,6 +12141,7 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             websockets: false,
             configure_vscode_editor: false,
             trust_vscode_ca: false,
+            brief: false,
         };
         let first = initialize_codex_local_proxy_at(temporary.path(), &args, "test-first").unwrap();
         let mut config: AppConfig =
@@ -12132,6 +12168,7 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             websockets: false,
             configure_vscode_editor: false,
             trust_vscode_ca: false,
+            brief: false,
         };
         let first =
             initialize_codex_local_proxy_at(temporary.path(), &first_args, "test-first").unwrap();
@@ -12154,6 +12191,7 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             websockets: true,
             configure_vscode_editor: false,
             trust_vscode_ca: false,
+            brief: false,
         };
         let second =
             initialize_codex_local_proxy_at(temporary.path(), &second_args, "test-second").unwrap();
@@ -13297,6 +13335,33 @@ HTTPS_PROXY="http://127.0.0.1:1111"
                 assert!(!init.trust_vscode_ca);
             }
         }
+    }
+
+    #[test]
+    fn brief_output_is_an_initialization_option() {
+        for verb in ["init", "init-codex"] {
+            for requested in [false, true] {
+                let mut args = vec![
+                    verb,
+                    "--base-url",
+                    "https://gateway.example",
+                    "--api-key",
+                    "TEST_ONLY_KEY",
+                ];
+                if requested {
+                    args.push("--brief");
+                }
+                let init =
+                    match parse_command(&args.into_iter().map(String::from).collect::<Vec<_>>())
+                        .unwrap()
+                    {
+                        Command::Init(init) | Command::InitCodex(init) => init,
+                        _ => panic!("expected initialization"),
+                    };
+                assert_eq!(init.brief, requested);
+            }
+        }
+        assert!(parse_command(&["start", "--brief"].map(String::from)).is_err());
     }
 
     #[test]

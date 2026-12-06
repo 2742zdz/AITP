@@ -59,6 +59,7 @@ Gateway again.
 | `--no-start` | `-NoStart` | configure, but do not start the local proxy (`aitp start` later) |
 | `--codex` | `-Codex` | also configure Codex (`aitp init-codex`) |
 | `--install-only` | `-InstallOnly` | only install or update the program |
+| `--verbose` | `-Verbose` | show every step and the full `aitp init` output (default: a short summary; warnings and errors always show) |
 
 On Windows a running `aitp.exe` cannot be replaced: the installer stops the
 local proxies that run, replaces the program and starts them again (also

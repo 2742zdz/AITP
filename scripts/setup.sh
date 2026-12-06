@@ -36,6 +36,8 @@ Usage: setup.sh --base-url URL --api-key KEY [options]
   --codex              Also configure Codex (`aitp init-codex`).
   --install-only       Only install or update the program; configure nothing
                        (--base-url and --api-key are then optional).
+  --verbose            Show every step (default: a short summary; warnings
+                       and errors are always shown).
   -h, --help           Show this help.
 
 AITP is downloaded from the latest release of https://github.com/2742zdz/AITP.
@@ -45,6 +47,16 @@ EOF
 
 say() {
   printf 'aitp-setup: %s\n' "$*" >&2
+}
+
+# A step shown only with --verbose (main's local `verbose`).
+detail() {
+  [ "${verbose:-0}" = 0 ] || say "$@"
+}
+
+# A line of the short summary, without the prefix.
+note() {
+  printf '%s\n' "$*" >&2
 }
 
 die() {
@@ -204,7 +216,7 @@ main() {
   local base_url="" api_key="" have_key=0
   local download_base="${AITP_SETUP_DOWNLOAD_BASE:-}" install_dir="${AITP_INSTALL_DIR:-}"
   local releases="${AITP_SETUP_RELEASES_URL:-${GITHUB_RELEASES}}"
-  local no_start=0 codex=0 install_only=0
+  local no_start=0 codex=0 install_only=0 verbose=0
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -225,6 +237,7 @@ main() {
       --no-start) no_start=1; shift ;;
       --codex) codex=1; shift ;;
       --install-only) install_only=1; shift ;;
+      --verbose) verbose=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) usage >&2; die "unknown argument: $1" ;;
     esac
@@ -295,12 +308,12 @@ main() {
   trap cleanup EXIT
   candidate="${work}/${asset}"
 
-  say "release manifest: ${manifest_url}"
+  detail "release manifest: ${manifest_url}"
   download "${manifest_url}" "${work}/${MANIFEST_NAME}" "${MANIFEST_LIMIT}"
   release_version="" expected_sha256="" expected_size=""
   read_manifest "${work}/${MANIFEST_NAME}" "${asset}"
   [ -n "${asset_base}" ] || asset_base="${releases}/download/v${release_version}"
-  say "latest release: aitp ${release_version} (${asset})"
+  detail "latest release: aitp ${release_version} (${asset})"
 
   mkdir -p -- "${install_dir}"
   [ ! -L "${install_path}" ] || die "refusing to install over a symbolic link: ${install_path}"
@@ -308,18 +321,20 @@ main() {
     die "not a regular file: ${install_path}"
   fi
 
-  local updated=0 installed_version=""
+  local updated=0 installed_version="" final_version="${release_version}"
   if [ -f "${install_path}" ] && [ "$(sha256_file "${install_path}")" = "${expected_sha256}" ]; then
-    say "aitp ${release_version} is already installed at ${install_path}; download skipped"
+    detail "aitp ${release_version} is already installed at ${install_path}; download skipped"
     [ -x "${install_path}" ] || chmod 0755 "${install_path}"
   else
     if [ -f "${install_path}" ] && [ -x "${install_path}" ]; then
       installed_version="$(program_version "${install_path}")"
     fi
     if [ -n "${installed_version}" ] && [ "$(compare_versions "${installed_version}" "${release_version}")" = 1 ]; then
-      say "aitp ${installed_version} at ${install_path} is newer than ${release_version}; keeping it"
+      detail "aitp ${installed_version} at ${install_path} is newer than ${release_version}; keeping it"
+      final_version="${installed_version}"
     else
-      say "downloading ${asset_base}/${asset} (${expected_size} bytes)"
+      detail "downloading ${asset_base}/${asset} (${expected_size} bytes)"
+      [ "${verbose}" = 1 ] || note "Installing AITP ${release_version} ..."
       download "${asset_base}/${asset}" "${candidate}" "${expected_size}"
       [ "$(file_size "${candidate}")" = "${expected_size}" ] ||
         die "${asset} has $(file_size "${candidate}") bytes, the manifest says ${expected_size}; nothing installed"
@@ -346,9 +361,9 @@ main() {
       staged=""
       updated=1
       if [ -n "${installed_version}" ]; then
-        say "updated ${install_path} from aitp ${installed_version} to ${release_version} (previous program: ${backup_path})"
+        detail "updated ${install_path} from aitp ${installed_version} to ${release_version} (previous program: ${backup_path})"
       else
-        say "installed aitp ${release_version} at ${install_path}"
+        detail "installed aitp ${release_version} at ${install_path}"
       fi
     fi
   fi
@@ -358,19 +373,26 @@ main() {
     *":${install_dir}:"*|*":${install_dir}/:"*) on_path=1 ;;
   esac
 
+  # AITP_SKIP_START=1 skips the start as --no-start does.
+  local started=1
+  if [ "${no_start}" = 1 ] || [ "${AITP_SKIP_START:-}" = 1 ]; then started=0; fi
+
   if [ "${install_only}" = 1 ]; then
-    say "done (--install-only: nothing configured)"
+    detail "done (--install-only: nothing configured)"
   else
     local skip_start="${AITP_SKIP_START:-}"
+    # aitp prints only warnings; the summary below says the rest.
+    local brief=--brief
+    [ "${verbose}" = 0 ] || brief=""
     [ "${no_start}" = 0 ] || skip_start=1
-    say "configuring Claude Code (aitp init)"
+    detail "configuring Claude Code (aitp init)"
     AITP_BINARY_UPDATED="${updated}" AITP_SKIP_START="${skip_start}" \
-      "${install_path}" init --base-url "${base_url}" --api-key "${api_key}" </dev/null ||
+      "${install_path}" init --base-url "${base_url}" --api-key "${api_key}" ${brief:+"${brief}"} </dev/null ||
       die "aitp init failed"
     if [ "${codex}" = 1 ]; then
-      say "configuring Codex (aitp init-codex)"
+      detail "configuring Codex (aitp init-codex)"
       AITP_BINARY_UPDATED=0 AITP_SKIP_START="${skip_start}" \
-        "${install_path}" init-codex --base-url "${base_url}" --api-key "${api_key}" </dev/null ||
+        "${install_path}" init-codex --base-url "${base_url}" --api-key "${api_key}" ${brief:+"${brief}"} </dev/null ||
         die "aitp init-codex failed"
     fi
   fi
@@ -378,28 +400,34 @@ main() {
 
   local aitp_command=aitp
   [ "${on_path}" = 1 ] || aitp_command="${install_path}"
-  printf '\n' >&2
+  if [ "${install_only}" = 1 ]; then
+    note "Done: AITP ${final_version} is installed (nothing configured)."
+  elif [ "${started}" = 0 ]; then
+    note "Done: Claude Code is set up for the AITP local proxy; setup did not start it."
+  else
+    note "Done: Claude Code now goes through the AITP local proxy."
+  fi
   if [ "${on_path}" = 0 ]; then
     say "${install_dir} is not on your PATH; to run aitp by name, add this line to your shell profile"
     say "and open a new terminal (or run it now in this one):"
     say "  export PATH=\"${install_dir}:\$PATH\""
   fi
   if [ "${install_only}" = 0 ]; then
-    if [ "${no_start}" = 1 ]; then
+    if [ "${started}" = 0 ]; then
       # Only what was configured: a bare `start` also refreshes a separately
       # selected Codex environment's running proxy.
       if [ "${codex}" = 1 ]; then
-        say "next: start the local proxy with: ${aitp_command} start"
+        note "Next: ${aitp_command} start, then run claude"
       else
-        say "next: start the local proxy with: ${aitp_command} --environment claude start"
+        note "Next: ${aitp_command} --environment claude start, then run claude"
       fi
+    else
+      note "Next: run claude"
     fi
-    say "next: run Claude Code as usual (claude); it now goes through the AITP local proxy."
-    say "      (${aitp_command} claude also works, and starts the proxy if it is not running.)"
     if [ "${codex}" = 1 ]; then
-      say "      For Codex run: ${aitp_command} codex"
+      note "Codex: run ${aitp_command} codex"
     fi
-    say "check: ${aitp_command} doctor    remove: ${aitp_command} uninstall"
+    note "Check: ${aitp_command} doctor    Remove: ${aitp_command} uninstall"
   fi
 }
 
