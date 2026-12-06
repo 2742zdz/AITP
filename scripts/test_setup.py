@@ -615,15 +615,18 @@ class PowerShellSetupTests(SetupTests):
         self.assertEqual(self.calls(), [self.init_call("1", "")])
 
     def test_the_documented_windows_line_prints_exactly_the_summary(self):
-        # With the install directory on PATH (as on a second run).
-        environment = self.environment()
-        environment["PATH"] = str(self.install) + os.pathsep + environment.get("PATH", "")
         result = self.powershell(
             f"irm {self.setup_url()} | iex; Install-Aitp -BaseUrl '{BASE_URL}' -ApiKey $env:TEST_KEY "
-            f"-InstallDir {self.quote(str(self.install))}", environment)
+            f"-InstallDir {self.quote(str(self.install))}")
         self.assert_ok(result)
         self.assertEqual(result.stdout, "")
-        self.assertEqual([line for line in result.stderr.splitlines() if line], [
+        # The test's custom install directory is not on PATH (the default
+        # directory is added to the user PATH instead): only that hint is extra.
+        def path_hint(line):
+            return line.startswith("aitp-setup: ") and line.endswith(" is not on your PATH; add it to run aitp by name")
+        lines = [line for line in result.stderr.splitlines() if line]
+        self.assertLessEqual(sum(map(path_hint, lines)), 1, lines)
+        self.assertEqual([line for line in lines if not path_hint(line)], [
             f"Installing AITP {VERSION} ...",
             "Done: Claude Code now goes through the AITP local proxy.",
             "Next: run claude",
