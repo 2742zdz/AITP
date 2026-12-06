@@ -390,9 +390,12 @@
     var shown = current;
     if (key !== '' && !state.showKey) {
       // Built again with a mask in place of the key (same quoting rules).
-      // An ASCII placeholder passes every shell's checks; dots are shown.
+      // An ASCII placeholder passes every shell's checks; only the key
+      // argument is replaced by dots (the URL may contain the same text).
+      var dots = "'\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022'";
       shown = buildCommand(state.shell, rawUrl, 'AITPMASKEDKEY', options()).command
-        .replace('AITPMASKEDKEY', '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022');
+        .replace(" --api-key 'AITPMASKEDKEY'", ' --api-key ' + dots)
+        .replace(" -ApiKey 'AITPMASKEDKEY'", ' -ApiKey ' + dots);
     }
     output.textContent = shown;
     output.parentNode.hidden = false;
