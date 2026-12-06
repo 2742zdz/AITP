@@ -45,16 +45,16 @@ test('Windows command: one line for CMD and PowerShell', () => {
     assert.equal(github.command,
         'powershell -c "irm https://github.com/2742zdz/AITP/releases/latest/download/setup.ps1 | iex; Install-Aitp ' +
         "-BaseUrl 'https://gateway.example.com' -ApiKey 'k' -NoStart" + '"');
-    // & ^ | < > and typographic single quotes are literal inside the double quotes.
-    const literal = site.buildCommand('windows', URL_OK, "a&b^c|d<e>f'g\u2018h", {});
-    assert.ok(literal.command.includes("-ApiKey 'a&b^c|d<e>f''g\u2018\u2018h'"));
+    // & ^ | < > are literal inside the double quotes.
+    const literal = site.buildCommand('windows', URL_OK, "a&b^c|d<e>f'g", {});
+    assert.ok(literal.command.includes("-ApiKey 'a&b^c|d<e>f''g'"));
     // Exactly the two wrapping double quotes.
     assert.equal(literal.command.split('"').length - 1, 2);
 });
 
 test('Windows refuses a key that CMD or PowerShell would change inside the double quotes', () => {
     for (const key of ['a"b', 'a%PATH%b', '%', '"', 'a!PATH!b', '!', 'a$HOME', '$(calc)', 'a`b',
-        'a\u201cb', 'a\u201db', 'a\u201eb']) {
+        'a\u201cb', 'a\u201db', 'a\u201eb', 'sk\u2013x', 'sk\u2014x', 'a\u00a0b', 'a\u202fb', 'a\u2018b', 'k\u00e9y']) {
         assert.deepEqual(site.buildCommand('windows', URL_OK, key, {}), {error: 'key-windows'}, key);
         // macOS / Linux takes it.
         assert.ok(site.buildCommand('bash', URL_OK, key, {}).command, key);

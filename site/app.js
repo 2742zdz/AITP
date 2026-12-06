@@ -27,12 +27,14 @@
   }
 
   // The Windows line, powershell -c "...", is pasted into CMD or PowerShell.
-  // Inside its double quotes: no double quote may close it early (PowerShell
-  // also takes the typographic ones U+201C, U+201D, U+201E), CMD must not
-  // expand %VAR% or !VAR! (delayed expansion on), and a calling PowerShell
-  // must not expand $ or the backtick. CMD's & | < > ^ are literal there.
+  // Printable ASCII only: the classic console turns pasted dashes and
+  // no-break spaces into - and space, and PowerShell takes typographic double
+  // quotes as ". Inside the double quotes no " may close it early, CMD must
+  // not expand %VAR% or !VAR! (delayed expansion on), and a calling
+  // PowerShell must not expand $ or the backtick. CMD's & | < > ^ are
+  // literal there.
   function windowsSafe(value) {
-    return !/["\u201c\u201d\u201e%!$`\r\n]/.test(value);
+    return /^[\x20-\x7e]*$/.test(value) && !/["%!$`]/.test(value);
   }
 
   // --- validation -----------------------------------------------------------
@@ -195,7 +197,7 @@
       'url-query': 'The URL must not contain ? or #.',
       'url-windows': 'This URL contains %, ! or $, which Command Prompt or PowerShell would change inside the Windows command.',
       'key-control': 'The key contains a line break or control character; paste it again.',
-      'key-windows': 'This key contains " % ! $ or `, which Command Prompt or PowerShell would change inside the Windows command. Leave the key empty and type it when the installer asks.',
+      'key-windows': 'This key contains " % ! $ ` or a non-ASCII character, which Command Prompt or PowerShell would change inside the Windows command. Leave the key empty and type it when the installer asks.',
       'warn-http': 'Plain http: the API key would travel unencrypted. Use https unless the Gateway runs on this machine.',
       'warn-v1': 'The URL ends in /v1. Usually the Gateway root without /v1 is meant; check your Gateway\'s instructions.',
       'from-link': 'This address was filled in by the link you opened ({host}); AITP does not check it. Continue only if this is your Gateway: your key and requests will go there.',
@@ -248,7 +250,7 @@
       'url-query': '地址中不能包含 ? 或 #。',
       'url-windows': '此地址含有 %、! 或 $，在“命令提示符”或 PowerShell 中会被改写，无法用于 Windows 命令。',
       'key-control': 'Key 中有换行或控制字符，请重新粘贴。',
-      'key-windows': '此 Key 含有 "、%、!、$ 或 `，在“命令提示符”或 PowerShell 中会被改写。请将 Key 留空，等安装程序询问时再输入。',
+      'key-windows': '此 Key 含有 "、%、!、$、` 或非 ASCII 字符，在“命令提示符”或 PowerShell 中会被改写。请将 Key 留空，等安装程序询问时再输入。',
       'warn-http': '这是明文 http：API Key 将不加密传输。除非 Gateway 就在本机，请使用 https。',
       'warn-v1': '地址以 /v1 结尾。通常应填不带 /v1 的 Gateway 根地址，请核对 Gateway 的说明。',
       'from-link': '此地址由你打开的链接预填（{host}），AITP 不对它做任何核实。确认这是你自己的 Gateway 再继续：你的 Key 和请求都会发往它。',
@@ -348,7 +350,7 @@
     var output = $('command');
     var copy = $('copy');
     var base = parseBaseUrl(rawUrl);
-    $('base-url').setAttribute('aria-invalid', base.error && base.error !== 'empty' ? 'true' : 'false');
+    $('base-url').setAttribute('aria-invalid', (base.error && base.error !== 'empty') || result.error === 'url-windows' ? 'true' : 'false');
     var keyCheck = parseApiKey(rawKey);
     $('api-key').setAttribute('aria-invalid', keyCheck.error || result.error === 'key-windows' ? 'true' : 'false');
 
@@ -388,7 +390,9 @@
     var shown = current;
     if (key !== '' && !state.showKey) {
       // Built again with a mask in place of the key (same quoting rules).
-      shown = buildCommand(state.shell, rawUrl, '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022', options()).command;
+      // An ASCII placeholder passes every shell's checks; dots are shown.
+      shown = buildCommand(state.shell, rawUrl, 'AITPMASKEDKEY', options()).command
+        .replace('AITPMASKEDKEY', '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022');
     }
     output.textContent = shown;
     output.parentNode.hidden = false;
