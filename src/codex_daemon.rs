@@ -58,14 +58,14 @@ pub(crate) fn after_initialization(home: &Path) {
             .ok()
             .as_deref(),
     ) {
-        println!(
+        crate::say!(
             "Codex daemon refresh skipped ({brand_skip_start_env}=1).",
             brand_skip_start_env = BRAND.env.skip_start
         );
         return;
     }
     match refresh(&OfficialDaemon { home }) {
-        Ok(Refresh::Absent) => println!("Codex daemon is not running; no restart needed."),
+        Ok(Refresh::Absent) => crate::say!("Codex daemon is not running; no restart needed."),
         Ok(Refresh::Deferred { stale }) => println!(
             "WARNING: Codex daemon has loaded sessions; left running to preserve work. {}.",
             if stale { MANUAL_UPDATE } else { MANUAL_RESTART }
@@ -75,10 +75,10 @@ pub(crate) fn after_initialization(home: &Path) {
             brand_binary = BRAND.binary_name,
             brand_product = BRAND.product_name
         ),
-        Ok(Refresh::Restarted) => println!(
+        Ok(Refresh::Restarted) => crate::say!(
             "Codex daemon restarted and recognizes ChatGPT authentication; direct `codex` startup is ready."
         ),
-        Ok(Refresh::Updated { from, to }) => println!(
+        Ok(Refresh::Updated { from, to }) => crate::say!(
             "Codex daemon updated from {from} to the CLI package {to} and recognizes ChatGPT authentication; direct `codex` startup is ready. Note: {PINNED_NOTE}."
         ),
         Err(Failure {

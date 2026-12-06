@@ -272,9 +272,10 @@ class SetupTests:
         self.assertEqual(self.leftovers(), [])
         self.assertEqual(self.calls(), [])
 
-    def init_call(self, updated: str, skip: str, base: str | None = None) -> list[str]:
+    def init_call(self, updated: str, skip: str, base: str | None = None, brief: bool = True) -> list[str]:
         return [f"AITP_BINARY_UPDATED={updated}", f"AITP_SKIP_START={skip}",
-                "arg=init", "arg=--base-url", f"arg={base or BASE_URL}", "arg=--api-key", f"arg={KEY}"]
+                "arg=init", "arg=--base-url", f"arg={base or BASE_URL}", "arg=--api-key", f"arg={KEY}"] + \
+            ["arg=--brief"] * brief
 
     # -- cases --
 
@@ -293,10 +294,32 @@ class SetupTests:
         self.mirror.requests.clear()
         result = self.run_setup()
         self.assert_ok(result)
-        self.assertIn("download skipped", result.stderr)
+        self.assertIn(f"Installing AITP {VERSION} ...", result.stderr)
         self.assertEqual(self.mirror.requests, ["/releases/latest/download/aitp-manifest.json",
                                                 f"/releases/download/v{VERSION}/aitp-manifest.json"])
         self.assertEqual(self.calls()[-1], self.init_call("0", ""))
+
+    def test_the_default_output_is_a_short_summary(self):
+        result = self.run_setup()
+        self.assert_ok(result)
+        lines = [line for line in result.stderr.splitlines() if line]
+        self.assertEqual(lines[0], f"Installing AITP {VERSION} ...")
+        self.assertIn("Done: Claude Code now goes through the AITP local proxy.", lines)
+        self.assertIn("Next: run claude", lines)
+        self.assertTrue(any(line.startswith("Check: ") and "doctor" in line and "uninstall" in line for line in lines),
+                        lines)
+        for step in ("release manifest", "latest release", "downloading", "configuring Claude Code", "installed aitp"):
+            self.assertNotIn(step, result.stderr)
+        self.assertLessEqual(len(lines), 7, lines)
+
+    def test_verbose_shows_every_step_and_the_full_init_output(self):
+        result = self.run_setup(verbose=True)
+        self.assert_ok(result)
+        for step in ("release manifest", "latest release", "downloading", "configuring Claude Code",
+                     f"installed aitp {VERSION}", "Done: Claude Code now goes through the AITP local proxy."):
+            self.assertIn(step, result.stderr)
+        self.assertNotIn(f"Installing AITP {VERSION} ...", result.stderr)
+        self.assertEqual(self.calls(), [self.init_call("1", "", brief=False)])
 
     def test_one_line_contract(self):
         result = self.run_contract()
@@ -308,16 +331,16 @@ class SetupTests:
         result = self.run_setup(no_start=True, codex=True)
         self.assert_ok(result)
         codex = [f"AITP_BINARY_UPDATED=0", "AITP_SKIP_START=1", "arg=init-codex", "arg=--base-url",
-                 f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}"]
+                 f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}", "arg=--brief"]
         self.assertEqual(self.calls(), [self.init_call("1", "1"), codex])
-        self.assertRegex(result.stdout + result.stderr, r"next: start the local proxy with: .*aitp(\.exe)? start\n")
+        self.assertRegex(result.stdout + result.stderr, r"Next: .*aitp(\.exe)? start, then run claude\n")
 
     def test_no_start_names_the_claude_environment(self):
         # A bare `start` would also refresh a separately selected Codex proxy.
         result = self.run_setup(no_start=True)
         self.assert_ok(result)
         self.assertRegex(result.stdout + result.stderr,
-                         r"next: start the local proxy with: .*aitp(\.exe)? --environment claude start\n")
+                         r"Next: .*aitp(\.exe)? --environment claude start, then run claude\n")
 
     def test_install_only(self):
         result = self.run_setup(base=None, key=None, install_only=True,
@@ -353,7 +376,7 @@ class SetupTests:
         environment.update(https_proxy="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", NO_PROXY="", no_proxy="")
         del environment["AITP_SETUP_RELEASES_URL"]
         result = self.run_setup(environment=environment)
-        self.assert_failed(result, "release manifest: https://github.com/2742zdz/AITP/releases/latest/download/aitp-manifest.json")
+        self.assert_failed(result, "https://github.com/2742zdz/AITP/releases/latest/download/aitp-manifest.json")
         self.assertEqual(self.mirror.requests, [])
 
     def test_wrong_sha256(self):
@@ -386,7 +409,9 @@ class SetupTests:
             canonical(good).replace(b'"assets":{', b'"assets":{"' + self.asset.encode() + b'":' + json.dumps(entry(b"x")).replace(" ", "").encode() + b","),
         ]:
             self.mirror.publish(self.files, manifest)
-            self.assert_failed(self.run_setup(), "aitp-setup:")
+            result = self.run_setup()
+            self.assert_failed(result, "")
+            self.assertRegex(result.stdout + result.stderr, r"(?i)the manifest")
         self.mirror.publish(self.files, canonical(small))
         self.assert_failed(self.run_setup(), "not between")
         # Another asset listed twice (the program's own asset only once).
@@ -425,12 +450,12 @@ class SetupTests:
         self.install.mkdir()
         self.installed().write_bytes(old)
         self.installed().chmod(0o755)
-        result = self.run_setup()
+        result = self.run_setup(verbose=True)
         self.assert_ok(result)
         self.assertIn("from aitp 1.2.2 to 1.2.3", result.stderr)
         self.assertEqual(self.installed().read_bytes(), self.current)
         self.assertEqual((self.install / self.previous).read_bytes(), old)
-        self.assertEqual(self.calls()[-1], self.init_call("1", ""))
+        self.assertEqual(self.calls()[-1], self.init_call("1", "", brief=False))
         self.assertEqual(self.leftovers(), [])
 
     def test_a_newer_program_is_kept(self):
@@ -438,12 +463,12 @@ class SetupTests:
         self.install.mkdir()
         self.installed().write_bytes(newer)
         self.installed().chmod(0o755)
-        result = self.run_setup()
+        result = self.run_setup(verbose=True)
         self.assert_ok(result)
         self.assertIn("newer than 1.2.3; keeping it", result.stderr)
         self.assertEqual(self.installed().read_bytes(), newer)
         self.assertNotIn(f"/aitp/{self.asset}", self.mirror.requests)
-        self.assertEqual(self.calls(), [self.init_call("0", "")])
+        self.assertEqual(self.calls(), [self.init_call("0", "", brief=False)])
 
     def test_plain_http_elsewhere_is_refused(self):
         environment = self.environment()
@@ -475,7 +500,7 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         cls.asset = f"aitp-{system}-{architecture}"
 
     def run_setup(self, base=BASE_URL, key=KEY, download_base=None, no_start=False,
-                  codex=False, install_only=False, environment=None):
+                  codex=False, install_only=False, environment=None, verbose=False):
         arguments = [self.bash, str(HERE / "setup.sh"), "--install-dir", str(self.install)]
         if base is not None:
             arguments += ["--base-url", base]
@@ -484,6 +509,7 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         if download_base:
             arguments += ["--download-base", download_base]
         arguments += ["--no-start"] * no_start + ["--codex"] * codex + ["--install-only"] * install_only
+        arguments += ["--verbose"] * verbose
         return subprocess.run(arguments, env=environment or self.environment(), capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=120)
 
@@ -546,7 +572,7 @@ class PowerShellSetupTests(SetupTests):
         return "'" + value.replace("'", "''") + "'"
 
     def run_setup(self, base=BASE_URL, key=KEY, download_base=None, no_start=False,
-                  codex=False, install_only=False, environment=None):
+                  codex=False, install_only=False, environment=None, verbose=False):
         # Through -Command with every value quoted, so the key arrives intact
         # in both PowerShells (-File re-parses quotes in Windows PowerShell).
         parts = [f"& {self.quote(str(HERE / 'setup.ps1'))}", "-InstallDir", self.quote(str(self.install))]
@@ -557,6 +583,7 @@ class PowerShellSetupTests(SetupTests):
         if download_base:
             parts += ["-DownloadBase", self.quote(download_base)]
         parts += ["-NoStart"] * no_start + ["-Codex"] * codex + ["-InstallOnly"] * install_only
+        parts += ["-Verbose"] * verbose
         return self.powershell(" ".join(parts), environment)
 
     def run_contract(self):
@@ -647,7 +674,7 @@ class PowerShellSetupTests(SetupTests):
             "[Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy('http://127.0.0.1:9'); "
             f"& {self.quote(str(HERE / 'setup.ps1'))} -InstallDir {self.quote(str(self.install))} "
             f"-BaseUrl {self.quote(BASE_URL)} -ApiKey $env:TEST_KEY", environment)
-        self.assert_failed(result, "release manifest: https://github.com/2742zdz/AITP/releases/latest/download/aitp-manifest.json")
+        self.assert_failed(result, "https://github.com/2742zdz/AITP/releases/latest/download/aitp-manifest.json")
         self.assertIn("Download failed: https://github.com/2742zdz/AITP/releases/latest/download/aitp-manifest.json",
                       result.stderr)
         self.assertEqual(self.mirror.requests, [])
