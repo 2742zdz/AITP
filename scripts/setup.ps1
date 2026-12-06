@@ -589,10 +589,11 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         $key = $null
 
         # AITP_SKIP_START=1 skips the start as -NoStart does; a proxy this run
-        # stopped to replace the program is started again first (the finally
-        # of Install-Aitp then has nothing left to do), so the summary
-        # describes what really runs.
+        # stopped to replace the program is started again first, once (the
+        # list is cleared, so the finally of Install-Aitp does not retry), so
+        # the summary describes what really runs.
         Restore-Proxies
+        $State.Stopped.Clear()
         $started = ($skipStart -ne "1") -or (Test-ProxyActive $installPath "claude")
         if ($started) { Write-Note "Done: Claude Code now goes through the AITP local proxy." }
         else { Write-Note "Done: Claude Code is set up for the AITP local proxy; setup did not start it." }

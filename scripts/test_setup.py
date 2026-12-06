@@ -746,7 +746,7 @@ class PowerShellSetupTests(SetupTests):
         environment["AITP_STUB_FAIL"] = "start"
         result = self.run_setup(no_start=True, environment=environment)
         self.assert_ok(result)
-        self.assertIn("warning: aitp --environment claude start exited with 3", result.stderr)
+        self.assertEqual(result.stderr.count("warning: aitp --environment claude start exited with 3"), 1)
         self.assertIn("setup did not start it", result.stderr)
         self.assertIn("Next: aitp --environment claude start, then run claude", result.stderr)
 
