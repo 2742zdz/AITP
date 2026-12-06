@@ -24,11 +24,18 @@ curl -fsSL https://github.com/2742zdz/AITP/releases/latest/download/setup.sh | b
     --base-url https://gateway.example.com --api-key '<api_key>'
 ```
 
-Windows (Windows PowerShell 5.1 or PowerShell 7; x64 and arm64):
+Windows (Windows PowerShell 5.1 or PowerShell 7; x64 and arm64), the same
+line from CMD or PowerShell:
 
 ```powershell
-& ([scriptblock]::Create((irm https://github.com/2742zdz/AITP/releases/latest/download/setup.ps1))) -BaseUrl 'https://gateway.example.com' -ApiKey '<api_key>'
+powershell -c "irm https://github.com/2742zdz/AITP/releases/latest/download/setup.ps1 | iex; Install-Aitp -BaseUrl 'https://gateway.example.com' -ApiKey '<api_key>'"
 ```
+
+Piped into `iex`, `setup.ps1` only defines the function `Install-Aitp`
+(nothing else lands in the session); `Install-Aitp` takes the options in the
+table below. Run with arguments it installs at once, so the older form
+`& ([scriptblock]::Create((irm <url>/setup.ps1))) -BaseUrl '...' -ApiKey '...'`
+keeps working (pass `-Name value`, not `-Name:value`).
 
 The installer reads `aitp-manifest.json` of the latest release, downloads
 the program for your platform from that same release, checks its size and
