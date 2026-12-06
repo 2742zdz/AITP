@@ -223,7 +223,7 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 /* tabs */
 .tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 4px;
   padding: 4px;
   background: var(--surface-2);

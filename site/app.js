@@ -26,12 +26,15 @@
     return "'" + value.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&') + "'";
   }
 
-  // cmd.exe hands the PowerShell line to powershell.exe inside "...": no
-  // double quote may close it early, no %VAR% may expand, and no !VAR!
-  // either (a cmd with delayed expansion on). Inside the quotes,
-  // & | < > ^ are literal.
-  function cmdSafe(value) {
-    return !/["%!\r\n]/.test(value);
+  // The Windows line, powershell -c "...", is pasted into CMD or PowerShell.
+  // Printable ASCII only: the classic console turns pasted dashes and
+  // no-break spaces into - and space, and PowerShell takes typographic double
+  // quotes as ". Inside the double quotes no " may close it early, CMD must
+  // not expand %VAR% or !VAR! (delayed expansion on), and a calling
+  // PowerShell must not expand $ or the backtick. CMD's & | < > ^ are
+  // literal there.
+  function windowsSafe(value) {
+    return /^[\x20-\x7e]*$/.test(value) && !/["%!$`]/.test(value);
   }
 
   // --- validation -----------------------------------------------------------
@@ -88,23 +91,20 @@
     return parts.join(' ');
   }
 
-  function powershellCommand(url, key, options) {
-    var parts = ['& ([scriptblock]::Create((irm ' + installerBase(options.github) + '/setup.ps1)))',
+  // setup.ps1 piped into iex only defines Install-Aitp (AITP 0.1.6+).
+  function windowsCommand(url, key, options) {
+    var parts = ['irm ' + installerBase(options.github) + '/setup.ps1 | iex; Install-Aitp',
       '-BaseUrl ' + psQuote(url)];
     if (key !== '') parts.push('-ApiKey ' + psQuote(key));
     if (options.codex) parts.push('-Codex');
     if (options.noStart) parts.push('-NoStart');
-    return parts.join(' ');
+    return 'powershell -c "' + parts.join(' ') + '"';
   }
 
-  function cmdCommand(url, key, options) {
-    return 'powershell -NoProfile -ExecutionPolicy Bypass -Command "' + powershellCommand(url, key, options) + '"';
-  }
+  var BUILDERS = { bash: bashCommand, windows: windowsCommand };
 
-  var BUILDERS = { bash: bashCommand, powershell: powershellCommand, cmd: cmdCommand };
-
-  // { command } or { error }: the one-line command for `shell` ('bash',
-  // 'powershell' or 'cmd'). options: { codex, noStart, github }.
+  // { command } or { error }: the one-line command for `shell` ('bash' for
+  // macOS / Linux, 'windows'). options: { codex, noStart, github }.
   function buildCommand(shell, rawUrl, rawKey, options) {
     var builder = BUILDERS[shell];
     if (!builder) return { error: 'shell' };
@@ -112,8 +112,8 @@
     if (base.error) return { error: 'url-' + base.error };
     var api = parseApiKey(rawKey);
     if (api.error) return { error: 'key-' + api.error };
-    if (shell === 'cmd' && !cmdSafe(api.key)) return { error: 'key-cmd' };
-    if (shell === 'cmd' && !cmdSafe(base.url)) return { error: 'url-cmd' };
+    if (shell === 'windows' && !windowsSafe(api.key)) return { error: 'key-windows' };
+    if (shell === 'windows' && !windowsSafe(base.url)) return { error: 'url-windows' };
     return { command: builder(base.url, api.key, options || {}), url: base.url, warnings: base.warnings };
   }
 
@@ -143,7 +143,7 @@
   var api = {
     shellQuote: shellQuote,
     psQuote: psQuote,
-    cmdSafe: cmdSafe,
+    windowsSafe: windowsSafe,
     parseBaseUrl: parseBaseUrl,
     parseApiKey: parseApiKey,
     buildCommand: buildCommand,
@@ -180,11 +180,9 @@
       github: 'Download the installer from GitHub instead of aitp.lol',
       shellLabel: 'Your system',
       bash: 'macOS / Linux',
-      powershell: 'Windows PowerShell',
-      cmd: 'Windows cmd',
+      windows: 'Windows',
       bashWhere: 'Paste into Terminal.',
-      powershellWhere: 'Paste into PowerShell (Windows PowerShell 5.1 or PowerShell 7).',
-      cmdWhere: 'Paste into Command Prompt (cmd.exe).',
+      windowsWhere: 'Paste into Command Prompt or PowerShell.',
       copy: 'Copy',
       copied: 'Copied',
       copyFailed: 'Copy failed. Press Show first (the key is masked), then select the command and copy it.',
@@ -197,9 +195,9 @@
       'url-scheme': 'The URL must start with https:// (or http:// for this machine).',
       'url-credentials': 'The URL must not contain a user name or password.',
       'url-query': 'The URL must not contain ? or #.',
-      'url-cmd': 'This URL cannot be used in cmd; use the PowerShell tab.',
+      'url-windows': 'This URL contains %, ! or $, which Command Prompt or PowerShell would change inside the Windows command.',
       'key-control': 'The key contains a line break or control character; paste it again.',
-      'key-cmd': 'This key contains ", % or !, which cmd cannot pass on safely. Use the PowerShell tab, or leave the key empty and type it when the installer asks.',
+      'key-windows': 'This key contains " % ! $ ` or a non-ASCII character, which Command Prompt or PowerShell would change inside the Windows command. Leave the key empty and type it when the installer asks.',
       'warn-http': 'Plain http: the API key would travel unencrypted. Use https unless the Gateway runs on this machine.',
       'warn-v1': 'The URL ends in /v1. Usually the Gateway root without /v1 is meant; check your Gateway\'s instructions.',
       'from-link': 'This address was filled in by the link you opened ({host}); AITP does not check it. Continue only if this is your Gateway: your key and requests will go there.',
@@ -235,11 +233,9 @@
       github: '从 GitHub 而不是 aitp.lol 下载安装程序',
       shellLabel: '你的系统',
       bash: 'macOS / Linux',
-      powershell: 'Windows PowerShell',
-      cmd: 'Windows cmd',
+      windows: 'Windows',
       bashWhere: '粘贴到“终端”中运行。',
-      powershellWhere: '粘贴到 PowerShell 中运行（Windows PowerShell 5.1 或 PowerShell 7）。',
-      cmdWhere: '粘贴到“命令提示符”（cmd.exe）中运行。',
+      windowsWhere: '粘贴到“命令提示符”或 PowerShell 中运行。',
       copy: '复制',
       copied: '已复制',
       copyFailed: '复制失败。请先点“显示”（Key 被遮住了），再手动选中命令复制。',
@@ -252,9 +248,9 @@
       'url-scheme': '地址须以 https:// 开头（本机可用 http://）。',
       'url-credentials': '地址中不能包含用户名或密码。',
       'url-query': '地址中不能包含 ? 或 #。',
-      'url-cmd': '此地址无法用于 cmd，请改用 PowerShell 标签页。',
+      'url-windows': '此地址含有 %、! 或 $，在“命令提示符”或 PowerShell 中会被改写，无法用于 Windows 命令。',
       'key-control': 'Key 中有换行或控制字符，请重新粘贴。',
-      'key-cmd': '此 Key 含有 "、% 或 !，cmd 无法安全传递。请改用 PowerShell 标签页，或将 Key 留空，等安装程序询问时再输入。',
+      'key-windows': '此 Key 含有 "、%、!、$、` 或非 ASCII 字符，在“命令提示符”或 PowerShell 中会被改写。请将 Key 留空，等安装程序询问时再输入。',
       'warn-http': '这是明文 http：API Key 将不加密传输。除非 Gateway 就在本机，请使用 https。',
       'warn-v1': '地址以 /v1 结尾。通常应填不带 /v1 的 Gateway 根地址，请核对 Gateway 的说明。',
       'from-link': '此地址由你打开的链接预填（{host}），AITP 不对它做任何核实。确认这是你自己的 Gateway 再继续：你的 Key 和请求都会发往它。',
@@ -273,7 +269,7 @@
     }
   };
 
-  var SHELLS = ['bash', 'powershell', 'cmd'];
+  var SHELLS = ['bash', 'windows'];
   var STORE_URL = 'aitp.base_url';
   var STORE_LANG = 'aitp.lang';
 
@@ -354,9 +350,9 @@
     var output = $('command');
     var copy = $('copy');
     var base = parseBaseUrl(rawUrl);
-    $('base-url').setAttribute('aria-invalid', base.error && base.error !== 'empty' ? 'true' : 'false');
+    $('base-url').setAttribute('aria-invalid', (base.error && base.error !== 'empty') || result.error === 'url-windows' ? 'true' : 'false');
     var keyCheck = parseApiKey(rawKey);
-    $('api-key').setAttribute('aria-invalid', keyCheck.error || result.error === 'key-cmd' ? 'true' : 'false');
+    $('api-key').setAttribute('aria-invalid', keyCheck.error || result.error === 'key-windows' ? 'true' : 'false');
 
     setMessage($('url-error'), base.error && base.error !== 'empty' ? 'url-' + base.error : null);
     setMessage($('key-error'), keyCheck.error ? 'key-' + keyCheck.error : null);
@@ -380,9 +376,9 @@
       output.textContent = '';
       output.parentNode.hidden = true;
       copy.disabled = true;
-      // A field error is shown at its field; cmd's limits only here.
+      // A field error is shown at its field; the Windows limits only here.
       var reason = result.error === 'url-empty' ? 'waiting'
-        : result.error === 'key-cmd' || result.error === 'url-cmd' ? result.error
+        : result.error === 'key-windows' || result.error === 'url-windows' ? result.error
         : 'fixAbove';
       setMessage($('command-status'), reason);
       $('command-status').className = result.error === 'url-empty' ? 'status' : 'status error';
@@ -394,7 +390,12 @@
     var shown = current;
     if (key !== '' && !state.showKey) {
       // Built again with a mask in place of the key (same quoting rules).
-      shown = buildCommand(state.shell, rawUrl, '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022', options()).command;
+      // An ASCII placeholder passes every shell's checks; only the key
+      // argument is replaced by dots (the URL may contain the same text).
+      var dots = "'\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022'";
+      shown = buildCommand(state.shell, rawUrl, 'AITPMASKEDKEY', options()).command
+        .replace(" --api-key 'AITPMASKEDKEY'", ' --api-key ' + dots)
+        .replace(" -ApiKey 'AITPMASKEDKEY'", ' -ApiKey ' + dots);
     }
     output.textContent = shown;
     output.parentNode.hidden = false;
@@ -441,7 +442,7 @@
 
   function defaultShell() {
     var platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '';
-    return /win/i.test(platform) && !/darwin/i.test(platform) ? 'powershell' : 'bash';
+    return /win/i.test(platform) && !/darwin/i.test(platform) ? 'windows' : 'bash';
   }
 
   function init() {
