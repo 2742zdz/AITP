@@ -208,20 +208,27 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     }
 
     # Runs the program with its output on this console (not in a pipeline that
-    # a detached proxy could keep open) and returns its exit code.
+    # a detached proxy could keep open) and returns its exit code. -Quiet reads
+    # standard output and shows it only on failure: only for commands that
+    # start no proxy (`stop`, run by the program being replaced, which may
+    # predate --brief); standard error always reaches the console.
     function Invoke-Program {
-        param([string]$Path, [string[]]$Arguments, [hashtable]$Environment = @{})
+        param([string]$Path, [string[]]$Arguments, [hashtable]$Environment = @{}, [switch]$Quiet)
         $startInfo = New-Object Diagnostics.ProcessStartInfo
         $startInfo.FileName = $Path
         $startInfo.UseShellExecute = $false
+        $startInfo.RedirectStandardOutput = [bool]$Quiet
         $startInfo.Arguments = [string]::Join(" ", [string[]]@($Arguments | ForEach-Object { ConvertTo-Argument $_ }))
         foreach ($name in $Environment.Keys) {
             $startInfo.EnvironmentVariables[$name] = [string]$Environment[$name]
         }
         $process = [Diagnostics.Process]::Start($startInfo)
         try {
+            $output = if ($Quiet) { $process.StandardOutput.ReadToEnd() } else { "" }
             $process.WaitForExit()
-            return [int]$process.ExitCode
+            $code = [int]$process.ExitCode
+            if ($code -ne 0 -and $output) { [Console]::Error.Write($output) }
+            return $code
         }
         finally {
             $process.Dispose()
@@ -472,7 +479,6 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             $release = Read-Manifest $manifestPath $asset
             if (-not $assetBase) { $assetBase = "$releases/download/v$($release.Version)" }
             Write-Detail "latest release: aitp $($release.Version) ($asset)"
-            if (-not $Verbose) { Write-Note "Installing AITP $($release.Version) ..." }
 
             $null = New-Item -ItemType Directory -Path $directory -Force
             if (Test-Path -LiteralPath $installPath -PathType Container) { throw "Not a file: $installPath" }
@@ -482,6 +488,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             }
 
             $updated = $false
+            $finalVersion = $release.Version
             if ($installed -and (Get-Sha256 $installPath) -ceq $release.Sha256) {
                 Write-Detail "aitp $($release.Version) is already installed at $installPath; download skipped"
             }
@@ -489,10 +496,12 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
                 $installedVersion = if ($installed) { Get-ProgramVersion $installPath } else { "" }
                 if ($installedVersion -and (Compare-Version $installedVersion $release.Version) -gt 0) {
                     Write-Detail "aitp $installedVersion at $installPath is newer than $($release.Version); keeping it"
+                    $finalVersion = $installedVersion
                 }
                 else {
                     $candidate = Join-Path $work $asset
                     Write-Detail "downloading $assetBase/$asset ($($release.Size) bytes)"
+                    if (-not $Verbose) { Write-Note "Installing AITP $($release.Version) ..." }
                     Save-Url "$assetBase/$asset" $candidate $release.Size
                     $size = (Get-Item -LiteralPath $candidate).Length
                     if ($size -ne $release.Size) {
@@ -522,7 +531,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
                             if (-not (Test-ProxyActive $installPath $product)) { continue }
                             Write-Detail "stopping the AITP local proxy ($product) to replace the program"
                             $null = $State.Stopped.Add($product)
-                            $code = Invoke-Program $installPath @("--environment", $product, "stop")
+                            $code = Invoke-Program $installPath @("--environment", $product, "stop") -Quiet:(-not $Verbose)
                             if ($code -ne 0) { Write-Setup "warning: aitp stop exited with $code" }
                         }
                     }
@@ -558,7 +567,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         # The current console does not see a user PATH added just now.
         $newTerminal = if ($defaultDirectory -and -not $onPath) { "  (in a new terminal)" } else { "" }
         if ($InstallOnly) {
-            Write-Note "Done: AITP $($release.Version) is installed (nothing configured)."
+            Write-Note "Done: AITP $finalVersion is installed (nothing configured)."
             if (-not $defaultDirectory -and -not $onPath) {
                 Write-Setup "$directory is not on your PATH; add it to run aitp by name"
             }
@@ -579,15 +588,17 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         }
         $key = $null
 
-        if ($NoStart) { Write-Note "Done: Claude Code is set up for the AITP local proxy (not started yet)." }
-        else { Write-Note "Done: Claude Code now goes through the AITP local proxy." }
+        # AITP_SKIP_START=1 skips the start as -NoStart does.
+        $started = $skipStart -ne "1"
+        if ($started) { Write-Note "Done: Claude Code now goes through the AITP local proxy." }
+        else { Write-Note "Done: Claude Code is set up for the AITP local proxy; setup did not start it." }
         if (-not $defaultDirectory -and -not $onPath) {
             Write-Setup "$directory is not on your PATH; add it to run aitp by name"
         }
         # Only what was configured: a bare `start` also refreshes a separately
         # selected Codex environment's running proxy.
-        if ($NoStart -and $Codex) { Write-Note "Next: aitp start, then run claude$newTerminal" }
-        elseif ($NoStart) { Write-Note "Next: aitp --environment claude start, then run claude$newTerminal" }
+        if (-not $started -and $Codex) { Write-Note "Next: aitp start, then run claude$newTerminal" }
+        elseif (-not $started) { Write-Note "Next: aitp --environment claude start, then run claude$newTerminal" }
         else { Write-Note "Next: run claude" }
         if ($Codex) { Write-Note "Codex: run aitp codex$newTerminal" }
         Write-Note "Check: aitp doctor    Remove: aitp uninstall$newTerminal"
@@ -611,6 +622,5 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
 if ($args.Count -gt 0 -or $PSCommandPath) {
     Install-Aitp @args
 }
-else {
-    [Console]::Error.WriteLine("aitp-setup: loaded; install and configure with: Install-Aitp -BaseUrl URL -ApiKey KEY (Install-Aitp -Help for options)")
-}
+# Piped into iex: Install-Aitp is defined, silently (the documented line
+# calls it right away; Install-Aitp -Help shows the options).

@@ -78,7 +78,8 @@ pub(crate) fn after_initialization(home: &Path) {
         Ok(Refresh::Restarted) => crate::say!(
             "Codex daemon restarted and recognizes ChatGPT authentication; direct `codex` startup is ready."
         ),
-        Ok(Refresh::Updated { from, to }) => crate::say!(
+        // Shown even with --brief: the daemon now follows this CLI package.
+        Ok(Refresh::Updated { from, to }) => println!(
             "Codex daemon updated from {from} to the CLI package {to} and recognizes ChatGPT authentication; direct `codex` startup is ready. Note: {PINNED_NOTE}."
         ),
         Err(Failure {

@@ -110,7 +110,7 @@ public static class Stub {{
         File.AppendAllText(Environment.GetEnvironmentVariable("AITP_STUB_LOG"), log.ToString(), new UTF8Encoding(false));
         if (Environment.GetEnvironmentVariable("AITP_STUB_FAIL") == command) return 3;
         if (active.Length > 0) {{
-            if (command == "stop") File.Delete(active);
+            if (command == "stop") {{ File.Delete(active); Console.WriteLine("STUB proxy stopped " + environment); }}
             else if (command == "start") File.WriteAllText(active, "");
             else if ((command == "init" || command == "init-codex") && Environment.GetEnvironmentVariable("AITP_SKIP_START") != "1") File.WriteAllText(active, "");
         }}
@@ -294,7 +294,9 @@ class SetupTests:
         self.mirror.requests.clear()
         result = self.run_setup()
         self.assert_ok(result)
-        self.assertIn(f"Installing AITP {VERSION} ...", result.stderr)
+        # Up to date: nothing to install, only the summary.
+        self.assertNotIn("Installing AITP", result.stderr)
+        self.assertIn("Done: Claude Code now goes through the AITP local proxy.", result.stderr)
         self.assertEqual(self.mirror.requests, ["/releases/latest/download/aitp-manifest.json",
                                                 f"/releases/download/v{VERSION}/aitp-manifest.json"])
         self.assertEqual(self.calls()[-1], self.init_call("0", ""))
@@ -311,6 +313,14 @@ class SetupTests:
         for step in ("release manifest", "latest release", "downloading", "configuring Claude Code", "installed aitp"):
             self.assertNotIn(step, result.stderr)
         self.assertLessEqual(len(lines), 7, lines)
+
+    def test_skip_start_from_the_environment_is_reported(self):
+        environment = self.environment()
+        environment["AITP_SKIP_START"] = "1"
+        result = self.run_setup(environment=environment)
+        self.assert_ok(result)
+        self.assertIn("setup did not start it", result.stderr)
+        self.assertNotIn("Next: run claude\n", result.stderr)
 
     def test_verbose_shows_every_step_and_the_full_init_output(self):
         result = self.run_setup(verbose=True)
@@ -604,6 +614,22 @@ class PowerShellSetupTests(SetupTests):
         self.assertEqual(self.installed().read_bytes(), self.current)
         self.assertEqual(self.calls(), [self.init_call("1", "")])
 
+    def test_the_documented_windows_line_prints_exactly_the_summary(self):
+        # With the install directory on PATH (as on a second run).
+        environment = self.environment()
+        environment["PATH"] = str(self.install) + os.pathsep + environment.get("PATH", "")
+        result = self.powershell(
+            f"irm {self.setup_url()} | iex; Install-Aitp -BaseUrl '{BASE_URL}' -ApiKey $env:TEST_KEY "
+            f"-InstallDir {self.quote(str(self.install))}", environment)
+        self.assert_ok(result)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual([line for line in result.stderr.splitlines() if line], [
+            f"Installing AITP {VERSION} ...",
+            "Done: Claude Code now goes through the AITP local proxy.",
+            "Next: run claude",
+            "Check: aitp doctor    Remove: aitp uninstall",
+        ])
+
     def test_iex_alone_only_defines_install_aitp(self):
         # Nothing is installed, and nothing but the function lands in the
         # caller's session: same-named variables and the preference survive.
@@ -618,7 +644,7 @@ class PowerShellSetupTests(SetupTests):
             "if (Get-Command -Name $name -ErrorAction SilentlyContinue) { throw \"function $name leaked\" } }; "
             "if (-not (Get-Command -Name Install-Aitp -CommandType Function)) { throw 'Install-Aitp is missing' }")
         self.assert_ok(result)
-        self.assertIn("Install-Aitp -BaseUrl URL -ApiKey KEY", result.stderr)
+        self.assertEqual(result.stdout + result.stderr, "")
         self.assertFalse(self.installed().exists())
         self.assertEqual(self.mirror.requests, ["/releases/latest/download/setup.ps1",
                                                 f"/releases/download/v{VERSION}/setup.ps1"])
@@ -693,7 +719,10 @@ class PowerShellSetupTests(SetupTests):
 
     def test_running_proxies_are_stopped_and_started_again(self):
         self.install_old_with_running_proxies()
-        self.assert_ok(self.run_setup())
+        result = self.run_setup()
+        self.assert_ok(result)
+        # The replaced program's own `stop` output is not shown on success.
+        self.assertNotIn("STUB proxy stopped", result.stdout + result.stderr)
         self.assertEqual(self.installed().read_bytes(), self.current)
         self.assertEqual(self.actions()[:2], ["--environment claude stop", "--environment codex stop"])
         self.assertTrue(self.actions()[2].startswith("init "))
