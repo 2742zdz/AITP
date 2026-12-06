@@ -740,6 +740,16 @@ class PowerShellSetupTests(SetupTests):
         self.assertNotIn("setup did not start it", result.stderr)
         self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["active-claude", "active-codex"])
 
+    def test_no_start_with_a_failed_restart_tells_to_start_it(self):
+        self.install_old_with_running_proxies()
+        environment = self.environment()
+        environment["AITP_STUB_FAIL"] = "start"
+        result = self.run_setup(no_start=True, environment=environment)
+        self.assert_ok(result)
+        self.assertIn("warning: aitp --environment claude start exited with 3", result.stderr)
+        self.assertIn("setup did not start it", result.stderr)
+        self.assertIn("Next: aitp --environment claude start, then run claude", result.stderr)
+
     def test_a_failed_setup_starts_the_stopped_proxies_again(self):
         self.install_old_with_running_proxies()
         environment = self.environment()
