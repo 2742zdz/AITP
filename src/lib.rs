@@ -1956,7 +1956,9 @@ fn write_codex_local_proxy_auth_at(
         )
     })?;
     let verb = if existed { "Updated" } else { "Created" };
-    println!(
+    // Informational: `init-codex --brief` hides it (the setup scripts print
+    // their own summary). The restore hint below is actionable and stays.
+    say!(
         "{verb} local-proxy OAuth auth placeholder at {} (no provider login required).",
         path.display()
     );
