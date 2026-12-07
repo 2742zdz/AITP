@@ -546,6 +546,39 @@ fn initialization_writes_only_aitp_names() {
     sandbox.assert_only_aitp_names();
 }
 
+/// `init-codex --brief` (what the setup scripts run) prints none of the
+/// informational lines, the new auth placeholder included; without it the
+/// same first run reports the placeholder.
+#[test]
+fn brief_codex_initialization_hides_the_placeholder_note() {
+    let gateway = "http://127.0.0.1:9";
+    let codex = |brief: bool| {
+        let sandbox = Sandbox::new();
+        let mut args = vec![
+            "init-codex",
+            "--base-url",
+            gateway,
+            "--api-key",
+            "TEST_ONLY_AITP",
+        ];
+        if brief {
+            args.push("--brief");
+        }
+        let (success, stdout, stderr) = sandbox.output_split(&mut sandbox.command(&args));
+        assert!(success, "{stdout}{stderr}");
+        assert!(sandbox.home.join(".codex/auth.json").exists());
+        stdout
+    };
+    let brief = codex(true);
+    assert!(!brief.contains("auth placeholder"), "{brief}");
+    assert!(!brief.contains("Updated:"), "{brief}");
+    let full = codex(false);
+    assert!(
+        full.contains("Created local-proxy OAuth auth placeholder at "),
+        "{full}"
+    );
+}
+
 /// `update` needs no initialization: it asks the AITP release channel
 /// (through the configured upstream proxy, which refuses here), and fails
 /// without downloading or naming anything else.
