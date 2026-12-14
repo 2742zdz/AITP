@@ -39,12 +39,16 @@ mod claude_desktop;
 #[cfg(test)]
 #[path = "local_proxy_ingress_tests.rs"]
 mod ingress_tests;
+#[cfg(test)]
+#[path = "provider_ingress_tests.rs"]
+mod provider_ingress_tests;
 
 use crate::brand::{BRAND, Brand};
 use crate::gateway::{
     self, ConfiguredRoute, GatewayExtension, GatewayHttp, GatewaySession, GatewayStart,
     NativeChatProtocol, SignInput, Transport,
 };
+use crate::provider_profiles::MainDecision;
 use crate::upstream_proxy::{HttpClients, Snapshot, UpstreamProxy};
 use crate::upstream_tls;
 use auth::*;
@@ -236,6 +240,8 @@ struct State {
     gateway: &'static dyn GatewayExtension,
     // Started with the listener; until then requests are sent unsigned.
     gateway_session: std::sync::OnceLock<Arc<dyn GatewaySession>>,
+    /// Provider profiles (`None` unless the distribution turned them on).
+    profiles: Option<Arc<crate::provider_profiles::ProfileRuntime>>,
 }
 
 struct UpstreamRoute {
@@ -371,8 +377,18 @@ pub(crate) type AccountSidecarResponse = (
     &'static [(&'static str, &'static str)],
 );
 
-pub async fn run(cfg: Config) -> Result<()> {
-    let state = Arc::new(State::new(cfg)?);
+#[cfg(test)]
+pub(crate) async fn run(cfg: Config) -> Result<()> {
+    run_with_profiles(cfg, None).await
+}
+
+pub(crate) async fn run_with_profiles(
+    cfg: Config,
+    profiles: Option<crate::provider_profiles::ProfileRuntime>,
+) -> Result<()> {
+    let mut state = State::new(cfg)?;
+    state.profiles = profiles.map(Arc::new);
+    let state = Arc::new(state);
     eprintln!(
         "upstream proxy: {}",
         state.http.upstream().snapshot().description()
@@ -504,11 +520,14 @@ impl State {
             Some((url.host_str()?.to_string(), url.port_or_known_default()?))
         })
         .collect();
-        let upstream = Arc::new(UpstreamProxy::new(
-            cfg.upstream_proxy.as_deref(),
-            Some(listen_addr),
-            gateways,
-        ));
+        let upstream =
+            UpstreamProxy::new(cfg.upstream_proxy.as_deref(), Some(listen_addr), gateways);
+        // Providers whose egress is `system` need the system policy too.
+        let upstream = Arc::new(if crate::provider_profiles::enabled() {
+            upstream.track_system()
+        } else {
+            upstream
+        });
         let installation_ca = cfg.ca_cert_pem.clone();
         let http = Arc::new(HttpClients::new(upstream, move || {
             upstream_tls::upstream_http_client_builder(&installation_ca)
@@ -553,6 +572,7 @@ impl State {
             desktop_config_root: cfg.desktop_config_root,
             gateway: crate::runtime::gateway(),
             gateway_session: std::sync::OnceLock::new(),
+            profiles: None,
         })
     }
 
@@ -1253,6 +1273,59 @@ async fn serve_managed_tls_on(
                     )
                     .await?;
                 } else {
+                    let provider = match (&state.profiles, entry) {
+                        (Some(profiles), EntryPoint::Main) => {
+                            match profiles.decide(&request.headers) {
+                                MainDecision::Preserve => None,
+                                MainDecision::Forward(route) => Some(route),
+                                MainDecision::Reply { status, body, kind } => {
+                                    if state.verbose {
+                                        eprintln!(
+                                            "inbound credential rejected path={path} kind={kind} status={status}"
+                                        );
+                                    }
+                                    write_static_response(
+                                        reader.get_mut(),
+                                        StatusCode::from_u16(status)?,
+                                        "application/json",
+                                        &body,
+                                        close_after,
+                                    )
+                                    .await?;
+                                    if close_after {
+                                        return Ok(());
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        (Some(profiles), EntryPoint::ClaudeDesktop) => {
+                            if let Some(reason) = &profiles.desktop_block {
+                                write_static_response(
+                                    reader.get_mut(),
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "application/json",
+                                    &serde_json::to_vec(&json!({"error":{"type":"desktop_route_unsupported","message":reason}}))?,
+                                    close_after,
+                                )
+                                .await?;
+                                if close_after {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(route) = provider {
+                        forward_to_provider(&state, reader.get_mut(), request, close_after, route)
+                            .await?;
+                        if close_after {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     let policy = if entry == EntryPoint::Main {
                         CredentialPolicy::Preserve
                     } else {
@@ -2180,6 +2253,125 @@ where
         );
     }
     Ok(())
+}
+
+/// Forwards a Claude request to the provider the profile check selected
+/// (provider profiles). The route is fixed until the response ends; the
+/// caller's credential headers and cookies never leave: exactly one
+/// credential header for the provider is added, and the body is unchanged.
+async fn forward_to_provider<W>(
+    state: &State,
+    writer: &mut W,
+    request: IncomingRequest,
+    close_after: bool,
+    route: Arc<crate::provider_profiles::ProviderRoute>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let path_query = path_query_from_target(&request.target)?;
+    let upstream_url = format!("{}{}", route.base_url, path_query);
+    let method = Method::from_bytes(request.method.as_bytes())
+        .with_context(|| format!("unsupported HTTP method {}", request.method))?;
+    let client = state
+        .http
+        .for_url_with(&upstream_url, &route.egress)
+        .await?;
+    let mut builder = client.request(method, &upstream_url);
+    for (name, value) in provider_request_headers(&request.headers, route.auth_style, state.gateway)
+    {
+        builder = builder.header(name, value);
+    }
+    let (name, value) = provider_credential_header(route.auth_style, &route.credential)?;
+    builder = builder.header(name, value);
+    let request_method = request.method.clone();
+    let request_target = request.target.clone();
+    if state.verbose {
+        eprintln!(
+            "forward request method={} target={} provider={} upstream={} bytes={} close_after={}",
+            request_method,
+            request_target,
+            route.provider_id,
+            upstream_url,
+            request.body.len(),
+            close_after
+        );
+    }
+    let started = Instant::now();
+    let response = builder.body(request.body).send().await.with_context(|| {
+        format!(
+            "request phase failed forwarding {request_method} {request_target} to {upstream_url}"
+        )
+    })?;
+    let outcome = write_upstream_response(writer, response, close_after)
+        .await
+        .with_context(|| {
+            format!("response phase failed forwarding {request_method} {request_target}")
+        })?;
+    if state.verbose {
+        eprintln!(
+            "forward response method={} target={} status={} elapsed_ms={} response_bytes={} chunks={}",
+            request_method,
+            request_target,
+            outcome.status,
+            started.elapsed().as_millis(),
+            outcome.response_bytes,
+            outcome.chunks
+        );
+    }
+    drop(route);
+    Ok(())
+}
+
+/// The one credential header a provider receives.
+fn provider_credential_header(
+    auth_style: crate::provider_store::AuthStyle,
+    credential: &str,
+) -> Result<(&'static str, reqwest::header::HeaderValue)> {
+    let (name, text) = match auth_style {
+        crate::provider_store::AuthStyle::XApiKey => ("x-api-key", credential.to_string()),
+        crate::provider_store::AuthStyle::Bearer | crate::provider_store::AuthStyle::SetupToken => {
+            ("authorization", format!("Bearer {credential}"))
+        }
+    };
+    let mut value =
+        reqwest::header::HeaderValue::from_str(&text).context("invalid provider credential")?;
+    value.set_sensitive(true);
+    Ok((name, value))
+}
+
+/// Caller headers a provider receives: the forwarding rules, without any
+/// credential or cookie; `anthropic-beta` loses only the OAuth token for an
+/// `x-api-key` provider (dropped when nothing remains).
+fn provider_request_headers(
+    headers: &[(String, String)],
+    auth_style: crate::provider_store::AuthStyle,
+    extension: &dyn GatewayExtension,
+) -> Vec<(String, String)> {
+    let nominated = connection_nominated_headers(headers);
+    let mut forwarded = Vec::new();
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if nominated.contains(&lower)
+            || !should_forward_request_header(name, extension)
+            || matches!(lower.as_str(), "authorization" | "x-api-key" | "cookie")
+        {
+            continue;
+        }
+        if lower == "anthropic-beta" && auth_style == crate::provider_store::AuthStyle::XApiKey {
+            let kept: Vec<&str> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|token| !token.is_empty() && *token != crate::provider_profiles::OAUTH_BETA)
+                .collect();
+            if !kept.is_empty() {
+                forwarded.push((name.clone(), kept.join(",")));
+            }
+            continue;
+        }
+        forwarded.push((name.clone(), value.clone()));
+    }
+    forwarded
 }
 
 fn is_fresh_chat_init(request: &IncomingRequest) -> bool {

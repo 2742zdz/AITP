@@ -354,6 +354,14 @@ pub(super) async fn models(state: &State, id: &Identity) -> Result<Vec<Value>> {
     {
         return Ok(models.clone());
     }
+    // Provider profiles: Desktop's startup route may not be usable here.
+    if let Some(reason) = state
+        .profiles
+        .as_ref()
+        .and_then(|profiles| profiles.desktop_block.as_ref())
+    {
+        bail!("{reason}");
+    }
     let route = state.route_for_host(ANTHROPIC_HOST);
     let mut target = "/v1/models".to_string();
     let mut result = Vec::new();
