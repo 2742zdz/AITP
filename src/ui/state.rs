@@ -800,7 +800,7 @@ fn settings_status_of(
     config: &AppConfig,
     settings: &serde_json::Map<String, Value>,
 ) -> Settings {
-    if crate::coexistence::claude_settings_evidence(&settings).is_some() {
+    if crate::coexistence::claude_settings_evidence(settings).is_some() {
         return Settings::TakenOver;
     }
     let empty = serde_json::Map::new();
