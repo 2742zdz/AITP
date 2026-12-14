@@ -10,6 +10,7 @@ use crate::provider_cli::{Probe, SavedStatus};
 use crate::provider_store::{Store, Template};
 use crate::redact;
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 #[derive(Serialize)]
 pub(crate) struct RepairDto {
@@ -101,10 +102,11 @@ pub(crate) struct PreviewDto {
 
 /// A model variable of the Claude settings under the active mapping
 /// profile (only a hint; the settings are never changed).
+/// Only the variable's name and how it is handled: never its value (a
+/// settings variable may hold anything, a key included).
 #[derive(Serialize)]
 pub(crate) struct HintDto {
     pub(crate) variable: &'static str,
-    pub(crate) value: String,
     /// The tier whose target it is; `null`: handled as "other".
     pub(crate) tier: Option<&'static str>,
 }
@@ -315,21 +317,20 @@ pub(crate) fn profiles(store: &Store) -> Vec<ProfileDto> {
 }
 
 /// The settings model variables under the active profile, when it maps.
-fn model_hints(classified: &Classified, store: &Store) -> Vec<HintDto> {
+fn model_hints(env: Option<&Map<String, Value>>, store: &Store) -> Vec<HintDto> {
     let Some(profile) = store
         .active_profile()
         .filter(|profile| !profile.is_trivial())
     else {
         return Vec::new();
     };
-    let Some(env) = super::state::settings_env(classified) else {
+    let Some(env) = env else {
         return Vec::new();
     };
-    crate::provider_cli::model_hint_rows(&env, &profile.mapping())
+    crate::provider_cli::model_hint_rows(env, &profile.mapping())
         .into_iter()
         .map(|hint| HintDto {
             variable: hint.variable,
-            value: hint.value,
             tier: hint.tier.map(MapTier::key),
         })
         .collect()
@@ -392,6 +393,7 @@ pub(crate) fn proxy(
 pub(crate) fn snapshot(
     classified: &Classified,
     settings: Settings,
+    env: Option<&Map<String, Value>>,
     proxy: ProxyDto,
 ) -> SnapshotDto {
     let receipt = match &classified.receipt {
@@ -428,7 +430,7 @@ pub(crate) fn snapshot(
                 ),
                 _ => None,
             },
-            self::model_hints(classified, store),
+            self::model_hints(env, store),
         ),
         _ => (None, None, Vec::new()),
     };

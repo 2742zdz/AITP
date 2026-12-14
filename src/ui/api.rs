@@ -10,7 +10,7 @@ use super::http::{self, Head, Response};
 use super::net;
 use super::state::{self, Classified, Settings, StoreView};
 use super::{Ui, dto};
-use crate::provider_cli::{self, Probe, Target, Waited};
+use crate::provider_cli::{self, Target, Waited};
 use crate::provider_store::{self as store, Op, Secret, SettingsStep};
 use crate::provider_tx::{self as tx, TxError};
 use crate::upstream_proxy::{HttpClients, UpstreamProxy};
@@ -317,9 +317,18 @@ fn now_text() -> String {
 }
 
 /// One inspect-only read, the settings status and the proxy observation.
-fn observe(paths: &store::StorePaths) -> (Classified, Settings, dto::ProxyDto, Option<Probe>) {
+/// What one observation read: the classified state, the settings status
+/// and the settings `env` (one read of the settings file), the proxy.
+type Observed = (
+    Classified,
+    Settings,
+    Option<serde_json::Map<String, serde_json::Value>>,
+    dto::ProxyDto,
+);
+
+fn observe(paths: &store::StorePaths) -> Observed {
     let classified = state::classify(paths);
-    let settings = state::settings_status(&classified);
+    let (settings, env) = state::settings_read(&classified);
     // Only an address that passes the loopback rule is ever connected to
     // (an invalid listen address is a repair state, never probed).
     let probe = classified
@@ -330,14 +339,14 @@ fn observe(paths: &store::StorePaths) -> (Classified, Settings, dto::ProxyDto, O
             provider_cli::probe_state_until(config, Instant::now() + Duration::from_secs(3))
         });
     let proxy = dto::proxy(probe.as_ref(), &classified, now_text());
-    (classified, settings, proxy, probe)
+    (classified, settings, env, proxy)
 }
 
 async fn snapshot(ui: &Arc<Ui>) -> Response {
     let paths = ui.paths();
     let Some(value) = blocking(move || {
-        let (classified, settings, proxy, _) = observe(&paths);
-        serde_json::to_value(dto::snapshot(&classified, settings, proxy))
+        let (classified, settings, env, proxy) = observe(&paths);
+        serde_json::to_value(dto::snapshot(&classified, settings, env.as_ref(), proxy))
     })
     .await
     else {
@@ -368,7 +377,7 @@ async fn diagnostics(ui: &Arc<Ui>) -> Response {
         .session()
         .map(|session| session.header_value().to_string());
     let Some(text) = blocking(move || {
-        let (classified, settings, proxy, _) = observe(&paths);
+        let (classified, settings, env, proxy) = observe(&paths);
         let mut scrubber = crate::redact::Scrubber::default();
         scrubber.add(&code);
         scrubber.add(&code.replace('-', ""));
@@ -395,7 +404,7 @@ async fn diagnostics(ui: &Arc<Ui>) -> Response {
                 }
             }
         }
-        let snapshot = dto::snapshot(&classified, settings, proxy);
+        let snapshot = dto::snapshot(&classified, settings, env.as_ref(), proxy);
         scrubber.scrub(&diagnostics_text(&snapshot, failure))
     })
     .await
@@ -738,6 +747,53 @@ fn route_confirmation(
     }
     let before = current.and_then(route_rows);
     let after = route_rows(next);
+    // Per tier: the egress setting changed (also its credentials, which the
+    // redacted rows cannot show); never the credentials themselves.
+    let egress_of = |store: &store::Store, tier: crate::model_map::Tier| {
+        store
+            .active_profile()
+            .and_then(|profile| store.provider(profile.mapping().effective(tier).provider))
+            .map(|provider| provider.egress.clone())
+    };
+    let mut egress_changed = Vec::new();
+    let mut egress_credentials_changed = Vec::new();
+    if let Some(current) = current {
+        for tier in crate::model_map::Tier::ALL {
+            let (old, new) = (egress_of(current, tier), egress_of(next, tier));
+            if old != new {
+                egress_changed.push(tier.key());
+                let shown = |egress: &Option<store::EgressSetting>| {
+                    egress.as_ref().map(crate::redact::egress)
+                };
+                if shown(&old) == shown(&new) {
+                    egress_credentials_changed.push(tier.key());
+                }
+            }
+        }
+    }
+    // Names some tier sends whose destination changes (a request already
+    // carrying that name goes elsewhere, or is refused locally).
+    let provider_name = |store: &store::Store, id: &Option<String>| {
+        id.as_deref().map(|id| {
+            store
+                .provider(id)
+                .map_or(id.to_string(), |p| p.name.clone())
+        })
+    };
+    let names: Vec<serde_json::Value> = current
+        .map(|current| {
+            store::changed_name_destinations(current, next)
+                .into_iter()
+                .map(|(name, before, after)| {
+                    json!({
+                        "name": name,
+                        "before": provider_name(current, &before),
+                        "after": provider_name(next, &after),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     // The token binds the whole change, not its redacted rows: the request
     // (path), the baseline and every byte of the store the commit would
     // write, without the time stamps a resubmission changes (another
@@ -754,7 +810,14 @@ fn route_confirmation(
     let digest = store::sha256_hex(&written.to_bytes().unwrap_or_default());
     let material = format!("aitp-route-confirm\n{action}\n{baseline}\n{digest}");
     let token = store::sha256_hex(material.as_bytes())[..32].to_string();
-    Some(json!({"token": token, "before": before, "after": after}))
+    Some(json!({
+        "token": token,
+        "before": before,
+        "after": after,
+        "names": names,
+        "egress_changed": egress_changed,
+        "egress_credentials_changed": egress_credentials_changed,
+    }))
 }
 
 enum Failed {

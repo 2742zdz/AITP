@@ -2007,6 +2007,28 @@ fn cross_provider_changes_need_the_page_confirmation() {
     let stored = sandbox.store();
     assert_eq!(stored["providers"][2]["base_url"], format!("{}/c2", gw.url));
     assert_eq!(stored["providers"][2]["egress"]["mode"], "direct");
+    assert_eq!(one["egress_changed"], json!(["haiku"]));
+    assert_eq!(one["egress_credentials_changed"], json!([]));
+    // Committed with the first proxy; then only its password changes: the
+    // rows read the same, the confirmation says the credentials changed
+    // (and never shows them).
+    let mut committed = first.clone();
+    committed["confirm"] = one["token"].clone();
+    let reply = ui.post(&edit, &committed);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let third = proxy_body("SENTINELPWTHREE3");
+    let reply = ui.post(&edit, &third);
+    let three = route_confirmation(&reply);
+    assert_eq!(three["egress_changed"], json!(["haiku"]));
+    assert_eq!(three["egress_credentials_changed"], json!(["haiku"]));
+    assert_eq!(three["before"][2]["egress"], three["after"][2]["egress"]);
+    for secret in ["SENTINELPWONE1", "SENTINELPWTHREE3"] {
+        assert!(
+            !reply.text().contains(secret),
+            "{secret} in {}",
+            reply.text()
+        );
+    }
     // A rename changes no destination: no confirmation.
     let reply = ui.post(
         &edit,
@@ -2229,6 +2251,28 @@ fn mapping_writes_through_the_page() {
     let profile = &snapshot["profiles"][0];
     assert_eq!(profile["tiers"][1]["forwards"], false);
     assert_eq!(profile["preview"][1]["refused"], "mapping_not_mapped");
+    // Settings model hints carry the variable and its handling only: a
+    // variable holding a stored key never reaches the page.
+    let settings_path = sandbox.home.join(".claude/settings.json");
+    let mut settings: Value =
+        serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+    settings["env"]["ANTHROPIC_MODEL"] = STORED_KEY.into();
+    settings["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = "glm-5".into();
+    std::fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    let reply = ui.get("/api/snapshot");
+    assert!(!reply.text().contains(STORED_KEY), "{}", reply.text());
+    let hints = reply.json()["model_hints"].clone();
+    assert_eq!(
+        hints,
+        json!([
+            {"variable": "ANTHROPIC_MODEL", "tier": null},
+            {"variable": "ANTHROPIC_DEFAULT_HAIKU_MODEL", "tier": "opus"},
+        ])
+    );
     // A stale baseline: refused, nothing written.
     let bytes = std::fs::read(&path).unwrap();
     let reply = ui.post(
@@ -2261,6 +2305,15 @@ fn mapping_writes_through_the_page() {
     let body =
         json!({"baseline": ui.baseline(), "tiers": {"haiku": {"op": "set", "model": "kimi-y"}}});
     let confirm = route_confirmation(&ui.post(&endpoint, &body));
+    // The tiers read the same; the names say where each moves (strict
+    // mode: a name no tier sends is refused locally).
+    assert_eq!(
+        confirm["names"],
+        json!([
+            {"name": "kimi-x", "before": "B", "after": null},
+            {"name": "kimi-y", "before": null, "after": "B"},
+        ])
+    );
     let mut confirmed = body.clone();
     confirmed["confirm"] = confirm["token"].clone();
     let reply = ui.post(&endpoint, &confirmed);

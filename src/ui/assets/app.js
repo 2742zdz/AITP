@@ -532,7 +532,7 @@
     if (!Array.isArray(data.providers) || !Array.isArray(data.profiles)) return false;
     if (!numOrNull(data.store_schema) || !(data.saved_status === null || SAVED_STATUS.includes(data.saved_status))) return false;
     if (!Array.isArray(data.model_hints)) return false;
-    for (const h of data.model_hints) if (!h || !isStr(h.variable) || !isStr(h.value) || !(h.tier === null || TIERS.includes(h.tier))) return false;
+    for (const h of data.model_hints) if (!h || !isStr(h.variable) || has(h, "value") || !(h.tier === null || TIERS.includes(h.tier))) return false;
     for (const p of data.providers) {
       if (!p || !isStr(p.id) || !isStr(p.name) || !isStr(p.template) || !isStr(p.base_url) || !isStr(p.auth)) return false;
       if (!isStr(p.credential) || !isStr(p.source) || !isBool(p.active) || !has(p, "plain_http_remote")) return false;
@@ -1108,7 +1108,8 @@
   function hintsSection() {
     const list = el("ul", { class: "consequences", id: "model-hints" });
     for (const hint of S.snap.model_hints) {
-      const text = hint.tier === null ? `${hint.variable}=${hint.value} 不是 Claude 模型名，会按「其他」档处理` : `${hint.variable}=${hint.value} 是「${TIER_LABEL[hint.tier]}」档的目标名，会原样发往那一档的服务商`;
+      // 只显示变量名和处理方式，从不显示它的值（设置里的变量可能是任何内容）。
+      const text = hint.tier === null ? `${hint.variable} 的值不是 Claude 模型名，会按「其他」档处理` : `${hint.variable} 的值是「${TIER_LABEL[hint.tier]}」档的目标名，会原样发往那一档的服务商`;
       list.append(el("li", {}, icon("alert", "sm"), el("span", { text })));
     }
     return el("div", { class: "banner info mt" }, el("div", { class: "grow" }, el("div", { text: "Claude Code 设置里的模型变量（只提示，AITP 不会修改）：" }), list));
@@ -1250,6 +1251,9 @@
       r && r.tier === TIERS[index] && isStr(r.provider_id) && strOrNull(r.provider_name) && strOrNull(r.base_url) && strOrNull(r.egress) && strOrNull(r.model) && isBool(r.forwards);
     const rows = (value) => Array.isArray(value) && value.length === TIERS.length && value.every(row);
     if (!c || !isStr(c.token) || !/^[0-9a-f]{32}$/.test(c.token) || !(c.before === null || rows(c.before)) || !rows(c.after)) return null;
+    const tierList = (value) => Array.isArray(value) && value.every((tier) => TIERS.includes(tier));
+    if (!tierList(c.egress_changed) || !tierList(c.egress_credentials_changed) || !c.egress_credentials_changed.every((tier) => c.egress_changed.includes(tier))) return null;
+    if (!Array.isArray(c.names) || !c.names.every((n) => n && isStr(n.name) && strOrNull(n.before) && strOrNull(n.after))) return null;
     return c;
   }
 
@@ -1277,12 +1281,24 @@
       const staleBox = el("div", { class: "form-error", role: "status", hidden: true }, icon("alert", "sm"), el("span", { text: "数据已被其他操作改变；这次确认已失效。关闭后核对页面，再重新提交。" }));
       const diff = el("div", { class: "diff", id: "route-diff" });
       for (let index = 0; index < TIERS.length; index++) {
+        const tier = TIERS[index];
         const before = confirm.before === null ? null : confirm.before[index];
         const after = confirm.after[index];
         const from = confirm.before === null ? "（没有选中的配置）" : routeText(before);
         const to = routeText(after);
-        diff.append(el("span", { class: "k", text: TIER_LABEL[TIERS[index]] }), el("span", {}, from === to ? el("span", { text: to }) : [el("span", { class: "from", text: from }), el("br"), el("span", { class: "to", text: to })]));
+        // 出口认证信息（代理账号密码）变了，脱敏后的文字可能完全相同：明确写出来，从不显示凭证。
+        const authNote = confirm.egress_credentials_changed.includes(tier) ? el("span", { class: "chip warn", text: "出口认证信息已修改" }) : null;
+        diff.append(el("span", { class: "k", text: TIER_LABEL[tier] }), el("span", {}, from === to ? [el("span", { text: to }), authNote ? " " : null, authNote] : [el("span", { class: "from", text: from }), el("br"), el("span", { class: "to", text: to }), authNote ? " " : null, authNote]));
       }
+      // 已在请求里带着某个目标名的请求，去向变了（发往别的服务商或在本机拒绝）。
+      const names = confirm.names.length
+        ? el(
+            "div",
+            { class: "field", id: "route-names" },
+            el("span", { class: "label", text: "按模型名的去向变化（请求已带着这些名字时）" }),
+            el("ul", { class: "consequences" }, ...confirm.names.map((n) => el("li", {}, el("span", { class: "mono", text: `${n.name}：${n.before === null ? "本机拒绝" : n.before} → ${n.after === null ? "本机拒绝" : n.after}` })))),
+          )
+        : null;
       node.append(
         el(
           "form",
@@ -1292,6 +1308,7 @@
             "div",
             { class: "dlg-body" },
             diff,
+            names,
             el(
               "ul",
               { class: "consequences" },
