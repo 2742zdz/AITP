@@ -1,0 +1,89 @@
+name: Downstream contract
+
+# A distribution builds this kernel as a git submodule inside its own Cargo
+# workspace and freezes some of the kernel's behavior in its tests (its
+# brand text, render contracts, kernel consumer API). This job runs that
+# distribution's workspace tests against the kernel of the pull request (or
+# of main, weekly), so a break shows up here before the distribution moves
+# its submodule.
+#
+# Informational, not a required check: a kernel change may be intended to
+# change what a distribution freezes (new user-facing text changes its text
+# golden), and the distribution follows when it moves its submodule.
+#
+# The kernel names no distribution, so the distribution comes from
+# repository variables (Settings > Secrets and variables > Actions >
+# Variables); the job is skipped while they are unset:
+#   DOWNSTREAM_REPOSITORY     owner/name of the public distribution repository
+#   DOWNSTREAM_FOREIGN_NAMES  its names, for AITP_TEST_FOREIGN_NAMES
+# The distribution is cloned anonymously at its default branch head; its
+# commit is printed, not pinned.
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: downstream-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  downstream:
+    name: Downstream distribution tests (informational)
+    if: vars.DOWNSTREAM_REPOSITORY != '' && vars.DOWNSTREAM_FOREIGN_NAMES != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AITP_TEST_FOREIGN_NAMES: ${{ vars.DOWNSTREAM_FOREIGN_NAMES }}
+      DOWNSTREAM_OUT: ${{ github.workspace }}/downstream-out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: kernel
+          persist-credentials: false
+
+      - name: Clone the distribution
+        id: clone
+        env:
+          DOWNSTREAM_REPOSITORY: ${{ vars.DOWNSTREAM_REPOSITORY }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git clone --depth 1 --no-tags "https://github.com/${DOWNSTREAM_REPOSITORY}.git" downstream
+          git -C downstream log -1 --format='distribution commit %H (%cI) %s'
+          echo "workspace=$(bash kernel/scripts/downstream-contract.sh locate downstream)" >> "$GITHUB_OUTPUT"
+
+      # The distribution's scripts (lock and name checks) run on it.
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
+        with:
+          toolchain: '1.97.0'
+
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          workspaces: downstream/${{ steps.clone.outputs.workspace }} -> target
+          shared-key: downstream
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and test the distribution against this kernel
+        run: bash kernel/scripts/downstream-contract.sh run kernel downstream
+
+      - name: Upload the regenerated text golden
+        if: failure() && hashFiles('downstream-out/**') != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: downstream-golden
+          path: downstream-out/
+          retention-days: 14
