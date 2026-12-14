@@ -1585,3 +1585,84 @@ async fn state_path_checks_the_inner_authority_and_is_narrow() {
     assert!(response.starts_with("HTTP/1.1 204"), "{response}");
     assert!(default.requests().is_empty());
 }
+
+/// Review B2 (should): over the real TLS state path, a refusal of the
+/// waited-for store is reported after it held a moment when no write is in
+/// progress, and waited out to the deadline while one is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_is_final_only_without_a_write_in_progress() {
+    let default = mock("D").await;
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        "http://127.0.0.1:9",
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca();
+    let ca_path = dir.path().join("ca.crt");
+    std::fs::write(&ca_path, &ca.0).unwrap();
+    let mut state = State::new(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
+    let refused = crate::provider_store::RefusedBlock {
+        store_id: Some(store.store_id.clone()),
+        revision: Some(2),
+        store_sha256: Some("d2".to_string()),
+        reason: "store_replaced".to_string(),
+    };
+    state.profiles = Some(Arc::new(ProfileRuntime::started(
+        crate::provider_profiles::StartupState {
+            routes: ActiveRoutes::from_store(&store, false).unwrap(),
+            trusted: None,
+            last_refused: Some(refused),
+            pending_journal: false,
+        },
+        None,
+        None,
+    )));
+    let address = serve(Arc::new(state)).await;
+    let target = crate::provider_cli::Target {
+        store_id: store.store_id.clone(),
+        revision: 2,
+        digest: "d2".to_string(),
+        profile: None,
+    };
+    for (transient, at_least, at_most) in [
+        (
+            false,
+            Duration::from_millis(900),
+            Duration::from_millis(2500),
+        ),
+        (
+            true,
+            Duration::from_millis(2900),
+            Duration::from_millis(3600),
+        ),
+    ] {
+        let config = probe_config(&address, &ca_path);
+        let target = target.clone();
+        let started = std::time::Instant::now();
+        let waited = tokio::task::spawn_blocking(move || {
+            crate::provider_cli::wait_applied_until(
+                Ok(Some(config)),
+                &target,
+                std::time::Instant::now() + Duration::from_secs(3),
+                &move || transient,
+            )
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            waited,
+            crate::provider_cli::Waited::Refused("store_replaced".to_string())
+        );
+        assert!(
+            elapsed >= at_least && elapsed <= at_most,
+            "{transient}: {elapsed:?}"
+        );
+    }
+}

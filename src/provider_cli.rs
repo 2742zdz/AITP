@@ -1251,7 +1251,22 @@ const REFUSAL_SETTLE: Duration = Duration::from_secs(1);
 pub(crate) fn wait_applied(target: &Target) -> Waited {
     let deadline = std::time::Instant::now() + WAIT_BUDGET;
     let config = StorePaths::current().and_then(|paths| store::read_config(&paths));
-    wait_applied_until(config, target, deadline)
+    wait_applied_until(config, target, deadline, &write_in_progress)
+}
+
+/// A refusal seen while a write may still be completing is not final: a
+/// journal is pending, or the Claude settings changed within the last
+/// seconds (an adopted store is refused until its new secret is there).
+fn write_in_progress() -> bool {
+    let recent = |path: &Path| {
+        fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(3))
+    };
+    StorePaths::current().is_ok_and(|paths| paths.journal.exists())
+        || store::claude_paths().is_ok_and(|paths| recent(&paths.settings_path))
 }
 
 /// [`wait_applied`] against one absolute deadline shared by the config
@@ -1262,6 +1277,7 @@ pub(crate) fn wait_applied_until(
     config: Result<Option<AppConfig>>,
     target: &Target,
     deadline: std::time::Instant,
+    transient: &dyn Fn() -> bool,
 ) -> Waited {
     let config = match config {
         Ok(Some(config)) => config,
@@ -1294,12 +1310,17 @@ pub(crate) fn wait_applied_until(
             Some(Waited::Refused(reason)) => {
                 let since = refused_since
                     .get_or_insert_with(|| (std::time::Instant::now(), reason.clone()));
-                if since.0.elapsed() >= REFUSAL_SETTLE {
+                // Final once it held for a moment and no write is still
+                // completing; while one is, waited out within the budget.
+                if since.0.elapsed() >= REFUSAL_SETTLE && !transient() {
                     return Waited::Refused(reason);
                 }
             }
             Some(waited) => return waited,
-            None => refused_since = None,
+            // A state that no longer refuses the target ends the refusal; a
+            // probe that failed (for example at the deadline) says nothing.
+            None if matches!(probe, Probe::State(_)) => refused_since = None,
+            None => {}
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -2171,11 +2192,13 @@ mod tests {
     fn unreadable_config_or_address_is_unconfirmed() {
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         assert!(matches!(
-            wait_applied_until(Err(anyhow::anyhow!("denied")), &target(), deadline),
+            wait_applied_until(Err(anyhow::anyhow!("denied")), &target(), deadline, &|| {
+                false
+            }),
             Waited::Unconfirmed(_)
         ));
         assert!(matches!(
-            wait_applied_until(Ok(None), &target(), deadline),
+            wait_applied_until(Ok(None), &target(), deadline, &|| false),
             Waited::Unconfirmed(_)
         ));
         let config: AppConfig = serde_json::from_value(serde_json::json!({
@@ -2183,7 +2206,7 @@ mod tests {
             "api_key": "k", "listen": "not-an-address", "ca_cert_path": "/x", "ca_key_path": "/y"
         }))
         .unwrap();
-        let waited = wait_applied_until(Ok(Some(config)), &target(), deadline);
+        let waited = wait_applied_until(Ok(Some(config)), &target(), deadline, &|| false);
         assert!(matches!(waited, Waited::Unconfirmed(_)), "{waited:?}");
         assert_eq!(result_line("A", &target(), &waited).code, 3);
     }

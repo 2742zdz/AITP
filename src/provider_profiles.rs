@@ -557,6 +557,9 @@ impl ProfileRuntime {
             ledger.recheck
                 || changed
                 || self.snapshot().status == StoreStatus::Inactive
+                // Refused against the settings token (no floor yet): that
+                // file can change without providers.json changing.
+                || (ledger.trusted.is_none() && ledger.last_refused.is_some())
                 || ledger
                     .last_full
                     .is_none_or(|last| last.elapsed() >= FORCED_RECHECK)

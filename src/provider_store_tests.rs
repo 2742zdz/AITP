@@ -2204,3 +2204,37 @@ fn a_removed_store_keeps_the_routes_and_is_recorded_missing() {
     assert_eq!(runtime.snapshot().revision, 1);
     assert_eq!(receipt(&env).last_refused.unwrap().reason, "missing");
 }
+
+/// Review B2 (should): without a floor, a store refused against the
+/// settings token is applied on the next tick once the settings hold its
+/// secret, although providers.json itself did not change.
+#[test]
+fn a_settings_refusal_is_rechecked_every_tick() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(new_local_secret().expose());
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::with_status(StoreStatus::Unknown),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    runtime.poll_once();
+    assert_eq!(
+        runtime.snapshot().status,
+        StoreStatus::Broken("store_restored".to_string())
+    );
+    runtime.poll_once();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+}
