@@ -325,6 +325,9 @@ struct Discovery {
     products: Vec<ProductDir>,
     install_dirs: Vec<PathBuf>,
     default_install_dir: Option<PathBuf>,
+    /// The running program, left alone with its directory (see
+    /// `removes_exe_dir`).
+    outside_exe: Option<PathBuf>,
     #[cfg(windows)]
     worker_executables: Vec<PathBuf>,
 }
@@ -514,15 +517,26 @@ fn discover_layout(args: &Args) -> Result<Discovery> {
             .flatten()
     });
     let default_install_dir = default_install_dir();
+    let install_override = crate::env_dir_override(BRAND.env.install_dir);
     let mut install_dirs = Vec::new();
-    match crate::env_dir_override(BRAND.env.install_dir) {
-        Some(dir) => install_dirs.push(dir),
+    match &install_override {
+        Some(dir) => install_dirs.push(dir.clone()),
         None => install_dirs.extend(default_install_dir.clone()),
     }
+    let mut outside_exe = None;
     if let Some(dir) = exe_dir
         && !install_dirs.iter().any(|known| same_directory(known, &dir))
     {
-        install_dirs.push(dir);
+        if removes_exe_dir(
+            &dir,
+            &home,
+            account_home().as_deref(),
+            install_override.is_some(),
+        ) {
+            install_dirs.push(dir);
+        } else {
+            outside_exe = exe.clone();
+        }
     }
     // Legacy bare-PID workers are recognized by their exact executable, which
     // is the installed program even when this process runs from a copy.
@@ -547,9 +561,112 @@ fn discover_layout(args: &Args) -> Result<Discovery> {
         products,
         install_dirs,
         default_install_dir,
+        outside_exe,
         #[cfg(windows)]
         worker_executables,
     })
+}
+
+/// Whether uninstall also removes the programs in `exe_dir`, the directory
+/// of the running (on Windows: relaunching) executable, which is none of the
+/// installation directories.
+///
+/// - Normal run (`home` is the account's home, no installation directory
+///   given): yes, wherever it is (e.g. a manual install elsewhere).
+/// - Isolated run, another HOME/USERPROFILE: only inside that home, and never
+///   when that home contains the account's home (`HOME=/`, `HOME=/home`).
+/// - Isolated run, installation directory given with the account's home: no.
+/// - Account's home unknown (e.g. no passwd entry): only inside `home`, and
+///   only without an installation directory.
+///
+/// So a test or sandbox that runs the installed program never removes the
+/// real installation.
+fn removes_exe_dir(
+    exe_dir: &Path,
+    home: &Path,
+    account_home: Option<&Path>,
+    install_override: bool,
+) -> bool {
+    match account_home {
+        Some(account) if same_directory(account, home) => !install_override,
+        Some(account) => is_within(exe_dir, home) && !is_within(account, home),
+        None => !install_override && is_within(exe_dir, home),
+    }
+}
+
+/// `path` is `dir` or below it; false when either cannot be resolved.
+fn is_within(path: &Path, dir: &Path) -> bool {
+    let comparable = |path: &Path| {
+        let path = fs::canonicalize(path).ok()?;
+        Some(if cfg!(windows) {
+            PathBuf::from(path.to_string_lossy().to_lowercase())
+        } else {
+            path
+        })
+    };
+    comparable(path)
+        .zip(comparable(dir))
+        .is_some_and(|(path, dir)| path.starts_with(dir))
+}
+
+/// The account's own home directory, whatever HOME says.
+#[cfg(unix)]
+fn account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer: Vec<libc::c_char> = vec![0; 4096];
+    loop {
+        // SAFETY: `entry`, `buffer` and `found` outlive the call, and the
+        // strings it sets point into `buffer`.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found = std::ptr::null_mut();
+        let status = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                &mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 1 << 20 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 || found.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated string inside `buffer`.
+        let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) }.to_bytes();
+        return (!dir.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(dir)));
+    }
+}
+
+/// The account's own profile directory, whatever USERPROFILE says.
+#[cfg(windows)]
+fn account_home() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Profile, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: `raw` receives a buffer this function frees, also on failure.
+    let status = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Profile,
+            KF_FLAG_DEFAULT as u32,
+            std::ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    let path = (status >= 0 && !raw.is_null()).then(|| {
+        // SAFETY: a NUL-terminated wide string.
+        let length = (0..)
+            .take_while(|&index| unsafe { *raw.add(index) } != 0)
+            .count();
+        let wide = unsafe { std::slice::from_raw_parts(raw, length) };
+        PathBuf::from(std::ffi::OsString::from_wide(wide))
+    });
+    unsafe { CoTaskMemFree(raw.cast()) };
+    path.filter(|path| !path.as_os_str().is_empty())
 }
 
 fn read_instance(
@@ -1816,6 +1933,16 @@ fn plan_program(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
         files.into_iter().partition(|path| is_main_program(path));
     for path in auxiliary.into_iter().chain(main).chain(lock_files) {
         plan.remove_file(Area::Program, path);
+    }
+    if let Some(exe) = &discovery.outside_exe {
+        plan.note(
+            Area::Program,
+            exe.display().to_string(),
+            Outcome::Kept(
+                "this run uses another home or install directory; remove it yourself if you meant to"
+                    .into(),
+            ),
+        );
     }
     for dir in &discovery.install_dirs {
         let windows_default = cfg!(windows)
@@ -3246,6 +3373,59 @@ fn open_terminal() -> std::io::Result<fs::File> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A normal run removes the running program wherever it is; an isolated
+    /// run (another home, or the installation directory given) only inside
+    /// its own home, never inside the account's.
+    #[test]
+    fn isolated_runs_remove_the_running_program_only_inside_their_home() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let dir = temporary.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let (users, manual) = (dir("users"), dir("manual"));
+        let (account, other) = (dir("users/account"), dir("users/other"));
+        let (installed, inside) = (dir("users/account/bin"), dir("users/other/bin"));
+        let sibling = dir("users/other-bin");
+        let removes = removes_exe_dir;
+        assert!(removes(&manual, &account, Some(&account), false));
+        assert!(removes(&installed, &account, Some(&account), false));
+        assert!(!removes(&manual, &account, Some(&account), true));
+        assert!(!removes(&installed, &account, Some(&account), true));
+        for install_override in [false, true] {
+            assert!(removes(&inside, &other, Some(&account), install_override));
+            assert!(!removes(&manual, &other, Some(&account), install_override));
+            assert!(!removes(&sibling, &other, Some(&account), install_override));
+            assert!(!removes(
+                &installed,
+                &other,
+                Some(&account),
+                install_override
+            ));
+            // A home that contains the account's home.
+            assert!(!removes(
+                &installed,
+                &users,
+                Some(&account),
+                install_override
+            ));
+            assert!(!removes(&inside, &users, Some(&account), install_override));
+        }
+        // An unknown account home: only inside HOME, and only without an
+        // installation directory.
+        assert!(removes(&installed, &account, None, false));
+        assert!(!removes(&installed, &account, None, true));
+        assert!(!removes(&manual, &account, None, false));
+        // A path that does not resolve is never inside.
+        assert!(!removes(
+            &other.join("missing"),
+            &other,
+            Some(&account),
+            false
+        ));
+    }
 
     /// A plan with a private settings edit is refused on Windows before
     /// 1709 (before anything runs); other plans and builds are not.

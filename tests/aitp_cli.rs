@@ -146,7 +146,12 @@ impl Sandbox {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(&self.program);
+        self.command_with(&self.program, args)
+    }
+
+    /// `command`, running another copy of the program.
+    fn command_with(&self, program: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(program);
         for (name, _) in std::env::vars_os() {
             if name.to_str().is_some_and(foreign_variable) {
                 command.env_remove(&name);
@@ -1148,6 +1153,13 @@ fn update_and_uninstall_wait_for_a_held_installation() {
     let config = sandbox.home.join(".aitp").join("config.json");
     let config_before = snapshot(&config);
     let program_before = snapshot(&sandbox.program);
+    // The program's directory is outside the sandbox home: it is this
+    // run's installation directory only when named so.
+    let uninstall = || {
+        let mut command = sandbox.command(&["uninstall", "--yes"]);
+        command.env("AITP_INSTALL_DIR", &bin);
+        command
+    };
     let mut held = vec![(
         ".aitp-update-lock",
         "another aitp update or uninstall is running",
@@ -1170,7 +1182,7 @@ fn update_and_uninstall_wait_for_a_held_installation() {
         assert!(text.contains(expected), "{file}: {text}");
         assert!(seen.lock().unwrap().is_empty(), "{file}: {text}");
 
-        let (success, text) = sandbox.output(&mut sandbox.command(&["uninstall", "--yes"]));
+        let (success, text) = sandbox.output(&mut uninstall());
         assert!(!success, "{text}");
         assert!(text.contains(expected), "{file}: {text}");
         assert!(
@@ -1185,13 +1197,69 @@ fn update_and_uninstall_wait_for_a_held_installation() {
     }
     // Released: uninstall removes the program and (Windows) the lock files
     // it held meanwhile.
-    let text = sandbox.run(&["uninstall", "--yes"]);
+    let (success, text) = sandbox.output(&mut uninstall());
+    assert!(success, "{text}");
     let left: Vec<_> = std::fs::read_dir(&bin)
         .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
         .unwrap_or_default();
     assert!(left.is_empty(), "{left:?}\n{text}");
     assert!(!config.exists(), "{text}");
     sandbox.assert_only_aitp_names();
+}
+
+/// An isolated run (its own HOME, with or without its own installation
+/// directory) of a program that lives outside both removes the program in
+/// that installation directory but not the running one, and says so, in the
+/// dry run too.
+#[test]
+fn isolated_uninstall_keeps_the_running_program_outside_its_home() {
+    for install_override in [true, false] {
+        let sandbox = Sandbox::new();
+        let name = sandbox.program.file_name().unwrap();
+        let outside = sandbox.root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let running = outside.join(name);
+        std::fs::copy(&sandbox.program, &running).unwrap();
+        let install = if install_override {
+            sandbox.home.join("bin")
+        } else if cfg!(windows) {
+            sandbox.home.join("AppData/Local/AITP/bin")
+        } else {
+            sandbox.home.join(".local/bin")
+        };
+        std::fs::create_dir_all(&install).unwrap();
+        let installed = install.join(name);
+        std::fs::copy(&sandbox.program, &installed).unwrap();
+        let uninstall = |args: &[&str]| {
+            let mut command = sandbox.command_with(&running, args);
+            if install_override {
+                command.env("AITP_INSTALL_DIR", &install);
+            }
+            sandbox.output(&mut command)
+        };
+        let note = format!(
+            "keep {}: this run uses another home or install directory",
+            running.display()
+        );
+
+        let (success, text) = uninstall(&["uninstall", "--dry-run"]);
+        assert!(success, "{text}");
+        assert!(text.contains(&note), "{text}");
+        assert!(
+            !text.contains(&format!("remove {}", running.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("remove {}", installed.display())),
+            "{text}"
+        );
+
+        let (success, text) = uninstall(&["uninstall", "--yes"]);
+        assert!(success, "{text}");
+        assert!(text.contains(&note), "{text}");
+        assert!(running.exists(), "{text}");
+        assert!(!installed.exists(), "{text}");
+    }
 }
 
 // ------------------------------------------------- Full update, no GitHub
