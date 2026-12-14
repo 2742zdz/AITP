@@ -1047,3 +1047,28 @@ async fn normalized_paths_outside_the_allowlist_never_carry_the_credential() {
     assert_eq!(status(&response), 400, "{response}");
     assert!(a.requests().is_empty() && default.requests().is_empty());
 }
+
+#[tokio::test]
+async fn a_proxy_without_profiles_never_forwards_a_local_secret() {
+    // Review B1: settings may publish the secret before the proxy that was
+    // started without a store restarts.
+    let default = mock("D").await;
+    let state = with_routes(
+        base_state(&default.url, None),
+        ActiveRoutes::with_status(StoreStatus::Inactive),
+        None,
+    );
+    for headers in [
+        vec![("Authorization", "Bearer ktest-local-abc")],
+        vec![("x-api-key", "ktest-local-abc")],
+    ] {
+        let response = send(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            messages(&headers, "{}"),
+        )
+        .await;
+        assert_eq!(status(&response), 503, "{response}");
+    }
+    assert!(default.requests().is_empty());
+}

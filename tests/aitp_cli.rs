@@ -2983,6 +2983,34 @@ mod profiles {
         }
     }
 
+    /// Review B1: a proxy started before any local secret existed is
+    /// stopped before init publishes one in the settings.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn first_init_stops_the_running_proxy_before_publishing_the_secret() {
+        let (g, codex) = (gateway("G"), gateway("C"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init-codex",
+            "--base-url",
+            &codex.url,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        let text =
+            sandbox.run_managed(&["init", "--base-url", &g.url, "--api-key", "TEST_ONLY_KEY_1"]);
+        let stopped = text.find("background proxy stopped").expect(&text);
+        let configured = text.find("configured Claude Code").expect(&text);
+        assert!(stopped < configured, "{text}");
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"G"}"#), "{response}");
+    }
+
     /// B1: every Claude init change restarts the proxy, so Codex's next
     /// request on the default route goes where 0.1.7 sends it.
     #[cfg(target_os = "linux")]

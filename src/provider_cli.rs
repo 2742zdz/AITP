@@ -301,6 +301,17 @@ pub(crate) struct InitSession {
     pub(crate) rebuilt: bool,
 }
 
+impl InitSession {
+    /// This init publishes a local secret for the first time: a proxy
+    /// started before it (or an older program) may still forward the
+    /// settings token unchanged.
+    pub(crate) fn first_secret(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_none_or(|(store, _)| store.local_secret.is_none())
+    }
+}
+
 pub(crate) struct InitCommitted {
     name: String,
     revision: u64,

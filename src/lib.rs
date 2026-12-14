@@ -989,6 +989,16 @@ fn init_claude(args: InitArgs) -> Result<()> {
             ca_paths,
             &|_, _| Ok(()),
         )?;
+        // Before the settings publish a local secret, stop a running proxy
+        // that may still forward it unchanged (one started before profiles,
+        // or the previous program during an update).
+        if session.first_secret()
+            || binary_changed_during_initialization(
+                env::var(BRAND.env.binary_updated).ok().as_deref(),
+            )
+        {
+            stop_proxy_before_secret();
+        }
         committed = Some(session.commit(&update.config)?);
         update.changed |= rebuilt;
         update
@@ -4573,6 +4583,29 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
         },
         profiles,
     ))
+}
+
+/// Stops the managed proxy (it is started again after init); warns about a
+/// listener this program does not manage.
+fn stop_proxy_before_secret() {
+    if should_skip_initialization_proxy_start(env::var(BRAND.env.skip_start).ok().as_deref()) {
+        if configured_local_proxy_reachable() {
+            println!(
+                "warning: a proxy is running and the start is skipped; restart it (`{} restart`) before using Claude Code",
+                BRAND.binary_name
+            );
+        }
+        return;
+    }
+    if managed_service_is_active() {
+        if let Err(error) = run_service_stop() {
+            println!("warning: could not stop the running proxy before the switch: {error:#}");
+        }
+    } else if configured_local_proxy_reachable() {
+        println!(
+            "warning: a proxy that is not the managed service is listening; stop it before using Claude Code",
+        );
+    }
 }
 
 /// B1 switching: restarts the managed proxy so it loads the saved store,

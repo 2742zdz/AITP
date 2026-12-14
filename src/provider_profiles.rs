@@ -276,7 +276,25 @@ impl ProfileRuntime {
         let bin = bin();
         let routes = &self.routes;
         match &routes.status {
-            StoreStatus::Inactive => return MainDecision::Preserve,
+            StoreStatus::Inactive => {
+                // A proxy started before the store existed must not forward a
+                // local secret that settings published meanwhile.
+                let prefix = format!("{bin}-local-");
+                let carries_secret = header_values(headers, "authorization")
+                    .iter()
+                    .filter_map(|value| bearer(value))
+                    .chain(header_values(headers, "x-api-key"))
+                    .any(|token| token.trim().starts_with(&prefix));
+                if carries_secret {
+                    return unavailable(
+                        format!(
+                            "{bin} is switching to provider profiles; retry after the proxy restarts (`{bin} restart`)"
+                        ),
+                        "restart_pending",
+                    );
+                }
+                return MainDecision::Preserve;
+            }
             StoreStatus::Unknown => {
                 return unavailable(
                     format!(
