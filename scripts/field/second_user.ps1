@@ -145,11 +145,13 @@ try {
         "  New-Item -ItemType File '$(Join-Path $H '.aitp\field-probe')'      # expected: access denied"
         "  curl.exe -s -k -o NUL -w '%{http_code}' -x http://$listen https://api.anthropic.com/v1/models      # expected: 401"
         "  curl.exe -s -k -o NUL -w '%{http_code}' -x http://$listen -H 'authorization: Bearer aitp-local-wrong' https://api.anthropic.com/v1/models      # expected: 401"
-        $before = (Get-Content $GwLog -ErrorAction SilentlyContinue | Measure-Object).Count
+        # A missing or unreadable log is a failure, never "no requests".
+        function LogLines { try { @(Get-Content -LiteralPath $GwLog -ErrorAction Stop).Count } catch { -1 } }
+        $before = LogLines
         $null = Read-Host "Press Enter here when done"
-        $after = (Get-Content $GwLog -ErrorAction SilentlyContinue | Measure-Object).Count
-        if ($after -eq $before) { Pass "nothing reached the Gateway while the other account probed ($before -> $after log lines)" }
-        else { Fail "the Gateway received requests while the other account probed ($before -> $after log lines)" }
+        $after = LogLines
+        if ($before -ge 1 -and $after -eq $before) { Pass "nothing reached the Gateway while the other account probed ($before -> $after log lines)" }
+        else { Fail "the Gateway log changed or cannot be read while the other account probed ($before -> $after log lines)" }
     } else {
         "[SKIP] other user: needs a second Windows account (-Hold; see docs/field-acceptance.md, gate 1)"
     }

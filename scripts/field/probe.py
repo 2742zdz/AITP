@@ -37,10 +37,11 @@ import run_acceptance as e2e  # noqa: E402
 FAILED = False
 
 
-def report(ok: bool, text: str) -> None:
+def report(ok: bool, text: str) -> bool:
     global FAILED
     FAILED |= not ok
     print(f"[{'PASS' if ok else 'FAIL'}] {text}", flush=True)
+    return ok
 
 
 def load(path: str):
@@ -58,10 +59,15 @@ def token(settings: str) -> str:
 
 
 def gateway_requests(log: str) -> list[dict]:
-    if not os.path.exists(log):
-        return []
-    with open(log, encoding="utf-8") as handle:
-        return [r for r in map(json.loads, filter(None, handle.read().splitlines())) if r["event"] == "request"]
+    """The mock Gateway's request records. A missing, unreadable or broken
+    log is a failure (never "no requests")."""
+    try:
+        with open(log, encoding="utf-8") as handle:
+            rows = [json.loads(line) for line in handle.read().splitlines() if line]
+        return [r for r in rows if r["event"] == "request"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        report(False, f"the Gateway log {log} cannot be read ({type(error).__name__})")
+        sys.exit(1)
 
 
 def secrets_in(paths: list[str]) -> set[str]:
@@ -105,7 +111,17 @@ def cmd_request(args) -> None:
 def cmd_refusals(args) -> None:
     listen, ca = proxy(args.config)
     secret = token(args.settings)
-    before = len(gateway_requests(args.gateway_log))
+    # Control first: with the local secret the proxy and the Gateway work
+    # (otherwise a refusal below proves nothing).
+    control = e2e.proxy_request(listen, ca, "GET", "/v1/models", None, e2e.bearer(secret), 30)
+    logged = len(gateway_requests(args.gateway_log))
+    if not report(
+        control.status == 200 and control.complete and logged >= 1,
+        f"control: with the local secret the request succeeds and reaches the Gateway "
+        f"(status {control.status}, Gateway requests {logged})",
+    ):
+        return
+    before = logged
     body = b'{"model":"claude-field","max_tokens":8,"messages":[{"role":"user","content":"field"}]}'
     cases = [
         ("no credential", {}),
