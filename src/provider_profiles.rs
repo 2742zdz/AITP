@@ -794,6 +794,14 @@ impl ProfileRuntime {
                                 current.describe()
                             );
                             ledger.recheck = true;
+                            // A valid store with a local secret exists:
+                            // "never enabled" no longer holds, so never
+                            // Preserve while it cannot be applied.
+                            if current.status == StoreStatus::Inactive
+                                && store.local_secret.is_some()
+                            {
+                                self.swap(ActiveRoutes::with_status(StoreStatus::Unknown));
+                            }
                             return;
                         }
                         eprintln!("provider store: applied {}", routes.describe());

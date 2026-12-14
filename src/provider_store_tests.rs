@@ -2363,3 +2363,34 @@ fn an_interrupted_adopt_is_finished_before_classification() {
     let (disk, disk_digest) = env.loaded();
     assert_eq!(restored_kind(&env.paths, &disk, &disk_digest), None);
 }
+
+/// Review B2 round 2 (F): a proxy that started with profiles never
+/// enabled (Inactive) sees a valid profiles store whose floor it cannot
+/// write: never Preserve again (Unknown, 503) until it can apply it.
+#[test]
+fn a_store_that_cannot_be_applied_ends_preserve() {
+    let env = Env::new();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::with_status(StoreStatus::Inactive),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    assert_eq!(runtime.snapshot().status, StoreStatus::Inactive);
+    fs::create_dir(receipt_path(&env.paths)).unwrap();
+    env.migrated();
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Unknown);
+    fs::remove_dir(receipt_path(&env.paths)).unwrap();
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+}
