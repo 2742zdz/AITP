@@ -35,6 +35,8 @@ sys.path.insert(0, str(HERE.parent / "e2e"))
 import run_acceptance as e2e  # noqa: E402
 
 FAILED = False
+# Files the credential scan may find unreadable (held lock files).
+UNREADABLE_OK = (".lock",)
 
 
 def report(ok: bool, text: str) -> bool:
@@ -162,8 +164,13 @@ def cmd_cred_files(args) -> None:
                     continue
                 try:
                     data = path.read_bytes()
-                except OSError as error:  # e.g. a lock file held by the running proxy (Windows)
-                    print(f"unreadable for the owner, skipped: {path} ({type(error).__name__})", file=sys.stderr)
+                except OSError as error:
+                    # Only lock files (empty, held by the running proxy on
+                    # Windows) may be unreadable; anything else fails the scan.
+                    if name.endswith(UNREADABLE_OK):
+                        print(f"[INFO] skipped a held lock file: {path}", file=sys.stderr)
+                        continue
+                    report(False, f"the owner cannot read {path} ({type(error).__name__}); scan incomplete")
                     continue
                 if any(s in data for s in secrets) or b"PRIVATE KEY" in data:
                     print(path)

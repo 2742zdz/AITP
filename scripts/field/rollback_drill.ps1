@@ -22,7 +22,8 @@
 # otherwise hang). Another proxy program that runs on this machine is never
 # touched: only processes started from the new directory are stopped.
 #
-# Exit status: 0 every check passed; 1 a check failed; 2 setup error.
+# Exit status: 0 every check passed and the cleanup succeeded; 1 a check
+# failed; 2 setup error (STOP); 3 checks passed but the cleanup failed.
 param(
     [Parameter(Mandatory = $true)][string]$New,
     [Parameter(Mandatory = $true)][string]$Old,
@@ -37,10 +38,10 @@ param(
     [switch]$Keep
 )
 $ErrorActionPreference = "Continue"
-$Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$New = (Resolve-Path $New).Path; $Old = (Resolve-Path $Old).Path
-$OldReleaseDir = (Resolve-Path $OldReleaseDir).Path; $Python = (Resolve-Path $Python).Path
-if ($Claude) { $Claude = (Resolve-Path $Claude).Path }
+$Repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
+$New = (Resolve-Path -LiteralPath $New).Path; $Old = (Resolve-Path -LiteralPath $Old).Path
+$OldReleaseDir = (Resolve-Path -LiteralPath $OldReleaseDir).Path; $Python = (Resolve-Path -LiteralPath $Python).Path
+if ($Claude) { $Claude = (Resolve-Path -LiteralPath $Claude).Path }
 $script:Pass = 0; $script:Fail = 0
 function Pass([string]$t) { $script:Pass++; "[PASS] $t" }
 function Fail([string]$t) { $script:Fail++; "[FAIL] $t" }
@@ -52,10 +53,10 @@ function Check([string]$t, [bool]$ok) { if ($ok) { Pass $t } else { Fail $t } }
 $W = Join-Path $env:USERPROFILE ("aitp-field-rollback-" + [guid]::NewGuid().ToString("N").Substring(0, 10))
 $H = Join-Path $W "home"
 $Ev = Join-Path $W "evidence"
-$null = New-Item -ItemType Directory -Force $H, (Join-Path $H "AppData\Local"), (Join-Path $H "AppData\Roaming"), `
-    (Join-Path $W "tmp"), $Ev
 $BinDir = Join-Path $H "AppData\Local\AITP\bin"
-$null = New-Item -ItemType Directory -Force $BinDir
+foreach ($d in $H, (Join-Path $H "AppData\Local"), (Join-Path $H "AppData\Roaming"), (Join-Path $W "tmp"), $Ev, $BinDir) {
+    $null = [IO.Directory]::CreateDirectory($d)
+}
 $Installed = Join-Path $BinDir "aitp.exe"
 
 $env:USERPROFILE = $H; $env:HOME = $H
@@ -67,13 +68,36 @@ foreach ($n in "http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY
     Remove-Item "Env:$n" -ErrorAction SilentlyContinue
 }
 $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
-if (Get-Command aitp -ErrorAction SilentlyContinue) { "STOP: an aitp is on PATH"; exit 2 }
+if (Get-Command aitp -ErrorAction SilentlyContinue) { Remove-Item -LiteralPath $W -Recurse -Force; "STOP: an aitp is on PATH"; exit 2 }
 
 $script:Started = @()
+# Windows command-line quoting (CommandLineToArgvW rules): a path with
+# spaces, quotes or brackets reaches the program as one argument.
+function Quote-Arg([string]$a) {
+    if ($a -ne "" -and $a -notmatch '[\s"]') { return $a }
+    $out = '"'; $bs = 0
+    foreach ($ch in $a.ToCharArray()) {
+        if ($ch -eq [char]'\') { $bs++; continue }
+        if ($ch -eq [char]'"') { $out += ('\' * (2 * $bs + 1)) + '"' } else { $out += ('\' * $bs) + $ch }
+        $bs = 0
+    }
+    return $out + ('\' * (2 * $bs)) + '"'
+}
+$script:CleanupFail = 0
+# Stops a process tree started here; a tree that survives taskkill is a
+# cleanup failure (exit 3), not ignored.
+function Stop-Tree($p, [string]$Label) {
+    if ($p.HasExited) { return }
+    & taskkill.exe /T /F /PID $p.Id *> $null
+    $rc = $LASTEXITCODE
+    if (-not $p.WaitForExit(10000)) {
+        "CLEANUP FAILED: $Label (pid $($p.Id)) still runs after taskkill (exit $rc)"; $script:CleanupFail++
+    }
+}
 function Start-Hidden([string]$Exe, [string[]]$Arguments, [string]$Tag) {
     $a = @{ FilePath = $Exe; WindowStyle = "Hidden"; PassThru = $true
         RedirectStandardOutput = (Join-Path $Ev "$Tag.out.txt"); RedirectStandardError = (Join-Path $Ev "$Tag.err.txt") }
-    if ($Arguments -and $Arguments.Count) { $a.ArgumentList = $Arguments }
+    if ($Arguments -and $Arguments.Count) { $a.ArgumentList = (($Arguments | ForEach-Object { Quote-Arg $_ }) -join " ") }
     $p = Start-Process @a
     $null = $p.Handle  # keeps ExitCode readable
     $script:Started += $p
@@ -83,12 +107,12 @@ function Invoke-Hidden([string]$Exe, [string[]]$Arguments, [string]$Tag, [hashta
     foreach ($k in $Extra.Keys) { Set-Item "Env:$k" $Extra[$k] }
     try {
         $p = Start-Hidden $Exe $Arguments $Tag
-        if (-not $p.WaitForExit(180000)) { & taskkill.exe /T /F /PID $p.Id *> $null; return -1 }
+        if (-not $p.WaitForExit(180000)) { Stop-Tree $p "timed out: $Tag" | Out-Host; return -1 }
         $p.WaitForExit()
         return $p.ExitCode
     } finally { foreach ($k in $Extra.Keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } }
 }
-function Out-Text([string]$Tag) { (Get-Content -Raw (Join-Path $Ev "$Tag.out.txt") -ErrorAction SilentlyContinue) + (Get-Content -Raw (Join-Path $Ev "$Tag.err.txt") -ErrorAction SilentlyContinue) }
+function Out-Text([string]$Tag) { (Get-Content -LiteralPath (Join-Path $Ev "$Tag.out.txt") -Raw -ErrorAction SilentlyContinue) + (Get-Content -LiteralPath (Join-Path $Ev "$Tag.err.txt") -Raw -ErrorAction SilentlyContinue) }
 function Probe([string[]]$Arguments) {
     $out = & $Python -I -B (Join-Path $Repo "scripts\field\probe.py") @Arguments 2>&1
     $code = $LASTEXITCODE
@@ -101,14 +125,14 @@ function Probe([string[]]$Arguments) {
     # A probe that crashed (traceback, no [FAIL] line) must not count as passed.
     if ($code -ne 0 -and -not $failed) { Fail "probe $($Arguments[0]) failed (exit $code)" }
 }
-function Get-Json([string]$Path) { Get-Content -Raw -Encoding UTF8 $Path | ConvertFrom-Json }
+function Get-Json([string]$Path) { Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json }
 $Config = Join-Path $H ".aitp\config.json"
 $Settings = Join-Path $H ".claude\settings.json"
 $Store = Join-Path $H ".aitp\providers.json"
 function Listen { (Get-Json $Config).listen }
 function CaPath { (Get-Json $Config).ca_cert_path }
 function Token { (Get-Json $Settings).env.CLAUDE_CODE_OAUTH_TOKEN }
-function Sha([string]$Path) { (Get-FileHash -Algorithm SHA256 $Path).Hash.ToLower() }
+function Sha([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLower() }
 function Wait-Listening([string]$Listen) {
     $lh, $lport = $Listen.Split(":")
     for ($i = 0; $i -lt 150; $i++) {
@@ -118,8 +142,8 @@ function Wait-Listening([string]$Listen) {
 }
 function Get-CodexDigest {
     $dir = Join-Path $H ".codex"
-    if (-not (Test-Path $dir)) { return "none" }
-    $lines = Get-ChildItem -Recurse -File -Force $dir | Where-Object { $_.Name -notlike "*.log" -and $_.Name -notlike "*.lock" } |
+    if (-not (Test-Path -LiteralPath $dir)) { return "" }  # empty: no capture, compared as a failure
+    $lines = Get-ChildItem -LiteralPath $dir -Recurse -File -Force | Where-Object { $_.Name -notlike "*.log" -and $_.Name -notlike "*.lock" } |
         Sort-Object FullName | ForEach-Object { $_.FullName.Substring($H.Length) + " " + (Sha $_.FullName) }
     $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -132,16 +156,16 @@ function Sha-Text([string]$Text) {
 }
 function CodexRoute {
     $c = (Get-Json $Config).providers.codex
-    if (-not $c) { return "none" }
+    if (-not $c) { return "" }  # empty: no Codex route, compared as a failure
     return (Sha-Text ($c | ConvertTo-Json -Compress -Depth 10)).Substring(0, 16)
 }
 function Install-Program([string]$Src) {
-    Copy-Item $Src $Installed -Force
-    if (-not (Test-Path $Installed) -or (Sha $Installed) -ne (Sha $Src)) { throw "STOP: could not install $Src as $Installed" }
+    Copy-Item -LiteralPath $Src -Destination $Installed -Force
+    if (-not (Test-Path -LiteralPath $Installed) -or (Sha $Installed) -ne (Sha $Src)) { throw "STOP: could not install $Src as $Installed" }
 }
 function ActiveKeyTail {
     $null = Invoke-Hidden $Installed @("provider", "list", "--json") "provider-list-json"
-    $j = Get-Content -Raw -Encoding UTF8 (Join-Path $Ev "provider-list-json.out.txt") | ConvertFrom-Json
+    $j = Get-Json (Join-Path $Ev "provider-list-json.out.txt")
     ($j.providers | Where-Object { $_.active } | ForEach-Object { $_.key }) -join ","
 }
 function Verify-Old {
@@ -165,15 +189,16 @@ function Start-Fg([string]$Tag) {
     if (-not (Wait-Listening (Listen))) { Fail "$Tag`: foreground proxy listens on $(Listen)" }
 }
 function Stop-Fg {
-    if ($script:Fg) { & taskkill.exe /T /F /PID $script:Fg.Id *> $null; $null = $script:Fg.WaitForExit(10000); $script:Fg = $null }
+    if ($script:Fg) { Stop-Tree $script:Fg "foreground proxy" | Out-Host; $script:Fg = $null }
 }
 function Init-Installed([string]$Key, [string]$Tag, [hashtable]$Extra = @{}) {
     Invoke-Hidden $Installed @("--environment", "claude", "init", "--base-url", $script:Gw, "--api-key", $Key) "init-$Tag" $Extra
 }
 $script:Rec = @{}
 function Record([string]$Label) {
-    $r = @{ listen = (Listen); ca = (CaPath); casha = (Sha (CaPath)); codex = "$(Get-CodexDigest) route=$(CodexRoute)"
-        store = $(if (Test-Path $Store) { Sha $Store } else { "none" }) }
+    $r = @{ listen = (Listen); ca = (CaPath); casha = (Sha (CaPath)); codexfiles = (Get-CodexDigest); codexroute = (CodexRoute)
+        store = $(if (Test-Path -LiteralPath $Store) { Sha $Store } else { "none" }) }
+    $r.codex = "$($r.codexfiles) route=$($r.codexroute)"
     $script:Rec[$Label] = $r
     Info "$Label`: listen=$($r.listen) ca=$($r.ca) ca_sha=$($r.casha.Substring(0,16)) codex=$($r.codex) providers=[$(StoreIds)]"
 }
@@ -181,7 +206,8 @@ function Same-AsFirst([string]$Label) {
     $f = $script:Rec["s1"]; $r = $script:Rec[$Label]
     Check "$Label`: CA path and sha256 unchanged since step 1" ($r.ca -eq $f.ca -and $r.casha -eq $f.casha)
     Check "$Label`: listen port unchanged since step 1 ($($f.listen) -> $($r.listen))" ($r.listen -eq $f.listen)
-    Check "$Label`: Codex files unchanged since step 1" ($r.codex -eq $f.codex)
+    Check "$Label`: Codex files and route captured and unchanged since step 1" `
+        ($f.codexfiles -and $f.codexroute -and $r.codexfiles -eq $f.codexfiles -and $r.codexroute -eq $f.codexroute)
 }
 function Request([string]$Key, [string]$Label) {
     Probe @("request", "--config", $Config, "--settings", $Settings, "--gateway-log", $script:GwLog, "--expect-key", $Key, "--label", $Label)
@@ -196,14 +222,17 @@ function Doctor([string]$Label) {
 }
 function Cleanup {
     Stop-Fg
-    foreach ($p in $script:Started) { if (-not $p.HasExited) { & taskkill.exe /T /F /PID $p.Id *> $null } }
+    foreach ($proc in $script:Started) { Stop-Tree $proc "process $($proc.Id)" }
     # Anything still running from the new directory (never another program's process).
-    Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($W + "\", [StringComparison]::OrdinalIgnoreCase) } |
-        ForEach-Object { "cleanup: stopping leftover $($_.ProcessId) $($_.Name)"; & taskkill.exe /T /F /PID $_.ProcessId *> $null }
+    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($W + "\", [StringComparison]::OrdinalIgnoreCase) })
+    foreach ($l in $left) { "cleanup: stopping leftover $($l.ProcessId) $($l.Name)"; & taskkill.exe /T /F /PID $l.ProcessId *> $null }
     Start-Sleep -Milliseconds 500
+    if (@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($W + "\", [StringComparison]::OrdinalIgnoreCase) }).Count) {
+        "CLEANUP FAILED: processes from $W still run"; $script:CleanupFail++
+    }
     if ($Keep) { "kept: $W" } else {
-        Remove-Item -Recurse -Force $W -ErrorAction SilentlyContinue
-        if (Test-Path $W) { "CLEANUP FAILED: could not remove $W"; $script:Fail++ }
+        Remove-Item -LiteralPath $W -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $W) { "CLEANUP FAILED: could not remove $W"; $script:CleanupFail++ }
     }
 }
 
@@ -215,7 +244,7 @@ try {
         "--accept-key", $KA, "--accept-key", $KA2, "--accept-key", $KC, "--accept-key", $KM, "--health") "gateway"
     $port = $null
     for ($i = 0; $i -lt 100 -and -not $port; $i++) {
-        $m = Select-String -Path (Join-Path $Ev "gateway.out.txt") -Pattern "^READY port=(\d+)" -ErrorAction SilentlyContinue
+        $m = Select-String -LiteralPath (Join-Path $Ev "gateway.out.txt") -Pattern "^READY port=(\d+)" -ErrorAction SilentlyContinue
         if ($m) { $port = $m.Matches[0].Groups[1].Value } else { Start-Sleep -Milliseconds 100 }
     }
     if (-not $port) { "STOP: gateway did not start"; exit 2 }
@@ -237,12 +266,13 @@ try {
     Start-Fg "s1"
     Request $KA "s1-old"
     Check "s1: Codex is configured (config.toml present, AITP keeps a Codex route)" `
-        ((Test-Path (Join-Path $H ".codex\config.toml")) -and (CodexRoute) -ne "none")
+        ((Test-Path -LiteralPath (Join-Path $H ".codex\config.toml")) -and (CodexRoute) -and (Get-CodexDigest))
     Record "s1"
 
     # step 2: upgrade as setup.ps1 does (previous kept, AITP_BINARY_UPDATED=1)
     Stop-Fg
-    Copy-Item $Installed (Join-Path $BinDir "aitp-previous.exe") -Force
+    Copy-Item -LiteralPath $Installed -Destination (Join-Path $BinDir "aitp-previous.exe") -Force
+    Check "s2: the previous program is kept as aitp-previous.exe" ((Sha (Join-Path $BinDir "aitp-previous.exe")) -eq (Sha $Old))
     Install-Program $New
     Check "s2 (new): init exit 0" ((Init-Installed $KA "s2" @{ AITP_BINARY_UPDATED = "1" }) -eq 0)
     Start-Fg "s2"
@@ -296,12 +326,16 @@ try {
     Claude-Turn "s4b (new)" $KA2
 
     foreach ($k in $KA, $KA2, $KC, $KM) {
-        $hit = Get-ChildItem $Ev -File | Where-Object { (Get-Content -Raw $_.FullName) -like "*$k*" }
+        $hit = Get-ChildItem -LiteralPath $Ev -File | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -like "*$k*" }
         if ($hit) { Fail "a key appears in command output: $($hit.Name -join ', ')" }
     }
-    ""
-    "summary: PASS=$script:Pass FAIL=$script:Fail"
 } finally {
     Cleanup
 }
-if ($script:Fail -eq 0 -and $script:Pass -gt 0) { exit 0 } else { exit 1 }
+# The summary comes after the cleanup. Exit: 0 every check passed and the
+# cleanup succeeded; 1 a check failed; 3 checks passed, cleanup failed.
+""
+"summary: PASS=$script:Pass FAIL=$script:Fail CLEANUP_FAILED=$script:CleanupFail"
+if ($script:Fail -gt 0 -or $script:Pass -eq 0) { exit 1 }
+if ($script:CleanupFail -gt 0) { exit 3 }
+exit 0
