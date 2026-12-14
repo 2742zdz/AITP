@@ -2,28 +2,35 @@
 """End-to-end acceptance run of an ``aitp`` binary against two mock Gateways.
 
 Standard library only; run with ``python3 -I``. Builds nothing: pass the
-binary under test with ``--aitp``. Everything happens in a temporary HOME
-(``HOME``, ``AITP_HOME=$HOME/.aitp``, ``CLAUDE_CONFIG_DIR=$HOME/.claude``);
-the real ``~/.claude`` / ``~/.aitp`` are never read or written, no system
-service is installed (a ``systemctl``/``launchctl`` shim that always fails is
-first on ``PATH``), and every process and directory is removed on exit,
-failure or Ctrl-C (``--keep`` keeps the directory for inspection).
+binary under test with ``--aitp``. Every subprocess (aitp, the mock
+Gateways, Claude Code) gets one sanitized environment that points HOME,
+USERPROFILE, APPDATA, LOCALAPPDATA, TMPDIR/TEMP/TMP, AITP_HOME,
+CLAUDE_CONFIG_DIR and CODEX_HOME into a temporary workspace, clears proxy
+variables and sets ``AITP_UPSTREAM_PROXY=direct``. On Linux, a
+``systemctl`` that always fails is first on PATH and is verified to resolve
+and execute before aitp runs. Every process and directory is removed on
+exit, failure, Ctrl-C or SIGTERM; a cleanup that cannot be confirmed makes
+the exit status non-zero (``--keep`` keeps the directory).
 
 Scenarios (see README.md):
 
 1. baseline: requests through the proxy reach Gateway A with A's key and the
    exact request bytes;
 2. switch while a stream is in flight (``--switch reinit|profile-use|all``);
-3. rollback drill old -> new -> old (new key) -> new (needs ``--old-aitp``);
+3. rollback drill old -> new -> old (new key) -> new (needs ``--old-aitp``).
 
 ``--claude <path>`` adds the real Claude Code binary as a second driver for
-scenarios 1 and 2. Exit status: 1 if any check FAILs (with ``--strict`` also
-when a known gap of the current release, XFAIL, remains).
+scenarios 1 and 2.
+
+Exit status: 0 all checks PASS/XFAIL/XPASS/SKIP/INFO; 1 a check FAILed (with
+``--strict`` also an XFAIL); 2 bad arguments or an unsafe environment;
+3 cleanup could not be confirmed; 130 interrupted.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import http.client
 import json
@@ -32,6 +39,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -44,6 +52,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ANTHROPIC_HOST = "api.anthropic.com"
 IS_LINUX = sys.platform.startswith("linux")
+IS_WINDOWS = os.name == "nt"
+POSIX = os.name == "posix"
+SCENARIOS = ("1", "2", "3")
+SHIM_MARKER = "E2E-SERVICE-MANAGER-SHIM"
 PROXY_ENV = (
     "http_proxy",
     "https_proxy",
@@ -55,9 +67,10 @@ PROXY_ENV = (
     "NO_PROXY",
 )
 
-# A body that a re-serializing proxy would change: odd spacing, key order,
-# escaped and raw non-ASCII text.
+
 def message_body(stream: bool, text: str = "e2e") -> bytes:
+    """A body a re-serializing proxy would change: odd spacing, key order,
+    escaped and raw non-ASCII text."""
     return (
         '{"model":"claude-e2e-model",  "max_tokens":32,"stream":%s,'
         '"messages":[{"role":"user","content":"%s h\\u00e9llo  ünïcode"}],'
@@ -65,10 +78,20 @@ def message_body(stream: bool, text: str = "e2e") -> bytes:
     ).encode()
 
 
+def expected_text(gateway: str, chunks: int) -> str:
+    """The text mock_gateway.py answers with."""
+    return "".join(f"[gateway {gateway} chunk {i + 1}/{chunks}] " for i in range(chunks))
+
+
 def sha256(data: bytes | str) -> str:
     if isinstance(data, str):
         data = data.encode()
     return hashlib.sha256(data).hexdigest()
+
+
+def file_sha256(path: str) -> str:
+    with open(path, "rb") as handle:
+        return sha256(handle.read())
 
 
 def key_hash(key: str) -> str:
@@ -94,12 +117,6 @@ def redact(value):
     return value
 
 
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def wait_listening(listen: str, timeout: float) -> bool:
     host, port = listen.rsplit(":", 1)
     deadline = time.monotonic() + timeout
@@ -110,6 +127,113 @@ def wait_listening(listen: str, timeout: float) -> bool:
         except OSError:
             time.sleep(0.1)
     return False
+
+
+def write_private(path: Path, text: str) -> None:
+    """Create a new file (never follow or overwrite anything) with mode 0600."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+class HarnessError(RuntimeError):
+    """A precondition of the harness itself failed (exit status 2)."""
+
+
+# ------------------------------------------------------------- environment
+
+
+def sanitized_env(profile: Path, **extra) -> dict:
+    """The one environment every subprocess gets; `profile` is a directory
+    in the workspace with home/, tmp/ and shim/ below it."""
+    home = profile / "home"
+    tmp = profile / "tmp"
+    shim = profile / "shim"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in ("LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
+    }
+    if IS_WINDOWS:
+        system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+        path = [str(shim), os.path.join(system_root, "System32"), system_root]
+    else:
+        path = [str(shim), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    env.update(
+        PATH=os.pathsep.join(path),
+        HOME=str(home),
+        USERPROFILE=str(home),
+        APPDATA=str(home / "AppData" / "Roaming"),
+        LOCALAPPDATA=str(home / "AppData" / "Local"),
+        TMPDIR=str(tmp),
+        TEMP=str(tmp),
+        TMP=str(tmp),
+        XDG_CONFIG_HOME=str(home / ".config"),
+        XDG_DATA_HOME=str(home / ".local" / "share"),
+        XDG_CACHE_HOME=str(home / ".cache"),
+        XDG_STATE_HOME=str(home / ".local" / "state"),
+        AITP_HOME=str(home / ".aitp"),
+        CLAUDE_CONFIG_DIR=str(home / ".claude"),
+        CODEX_HOME=str(home / ".codex"),
+        AITP_UPSTREAM_PROXY="direct",
+    )
+    for name in PROXY_ENV:
+        env.pop(name, None)
+    env.update({k: v for k, v in extra.items() if v is not None})
+    return env
+
+
+def make_profile(profile: Path) -> None:
+    """Create home/, tmp/ and shim/ (fake service managers) for `profile` and
+    verify the shims are what PATH resolves and that they execute."""
+    for sub in ("home", "tmp", "shim", "work"):
+        (profile / sub).mkdir(parents=True, mode=0o700)
+    for sub in ("AppData/Roaming", "AppData/Local"):
+        (profile / "home" / sub).mkdir(parents=True, mode=0o700)
+    if not POSIX:
+        return
+    log = profile / "service-manager-shim.log"
+    for tool in ("systemctl", "launchctl"):
+        script = profile / "shim" / tool
+        write_private(
+            script,
+            "#!/bin/sh\n"
+            f"echo \"$0 $*\" >> '{log}'\n"
+            f"echo '{SHIM_MARKER}: service managers are disabled' >&2\n"
+            "exit 1\n",
+        )
+        script.chmod(0o700)
+    env = sanitized_env(profile)
+    tools = ("systemctl", "launchctl") if not sys.platform == "darwin" else ("systemctl",)
+    for tool in tools:
+        expected = str(profile / "shim" / tool)
+        resolved = shutil.which(tool, path=env["PATH"])
+        if resolved != expected:
+            raise HarnessError(
+                f"`{tool}` resolves to {resolved}, not the shim {expected}; "
+                "use --tmp-root on an exec-capable filesystem"
+            )
+        try:
+            probe = subprocess.run(
+                [tool, "--e2e-probe"],
+                env=env,
+                cwd=profile / "work",
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except OSError as error:
+            raise HarnessError(
+                f"the {tool} shim does not execute ({error}); the temp filesystem may be "
+                "mounted noexec: use --tmp-root on an exec-capable filesystem"
+            ) from error
+        if SHIM_MARKER not in probe.stderr or probe.returncode != 1:
+            raise HarnessError(
+                f"`{tool}` did not run the shim (exit {probe.returncode}, stderr "
+                f"{probe.stderr.strip()[:200]!r}); refusing to run aitp"
+            )
+    log.unlink(missing_ok=True)
 
 
 # ----------------------------------------------------------------- results
@@ -128,12 +252,24 @@ class Results:
         for line in evidence.strip().splitlines():
             print(f"        {line}", flush=True)
 
-    def check(self, scenario: str, name: str, ok: bool, evidence: str, known_gap: bool = False):
-        """known_gap: a requirement the current release is known to miss."""
-        if known_gap:
-            self.add(scenario, name, "XPASS" if ok else "XFAIL", evidence)
+    def check(
+        self,
+        scenario: str,
+        name: str,
+        ok: bool,
+        evidence: str,
+        gap: bool = False,
+        known_failure: bool = False,
+    ) -> bool:
+        """gap: a requirement the current release is known to miss. A failure
+        is XFAIL only when `known_failure` says this run reproduced exactly
+        that known failure; any other failure is FAIL."""
+        if ok:
+            self.add(scenario, name, "XPASS" if gap else "PASS", evidence)
+        elif gap and known_failure:
+            self.add(scenario, name, "XFAIL", evidence)
         else:
-            self.add(scenario, name, "PASS" if ok else "FAIL", evidence)
+            self.add(scenario, name, "FAIL", evidence)
         return ok
 
     def summary(self) -> dict:
@@ -146,43 +282,233 @@ class Results:
 # --------------------------------------------------------------- processes
 
 
-class Cleanup:
-    """Undo stack run on exit, failure, Ctrl-C and SIGTERM."""
+class Signals:
+    """SIGINT/SIGTERM raise KeyboardInterrupt, except inside `critical()`,
+    where they are held until the section ends (spawn + registration)."""
 
-    def __init__(self) -> None:
-        self.actions: list[tuple[str, callable]] = []
+    depth = 0
+    pending: int | None = None
 
-    def push(self, label: str, action) -> None:
-        self.actions.append((label, action))
+    @classmethod
+    def install(cls) -> None:
+        signal.signal(signal.SIGINT, cls.handler)
+        signal.signal(signal.SIGTERM, cls.handler)
 
-    def run(self) -> None:
-        # A second Ctrl-C must not abandon processes half way.
+    @classmethod
+    def handler(cls, signum, _frame):
+        if cls.depth:
+            cls.pending = signum
+            return
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    @classmethod
+    def ignore(cls) -> None:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+    class critical:
+        def __enter__(self):
+            Signals.depth += 1
+
+        def __exit__(self, *exc):
+            Signals.depth -= 1
+            if Signals.depth == 0 and Signals.pending is not None and exc[0] is None:
+                signum, Signals.pending = Signals.pending, None
+                raise KeyboardInterrupt(f"signal {signum}")
+
+
+def linux_group_members(pgid: int) -> list[int]:
+    members = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            data = Path(f"/proc/{entry}/stat").read_text()
+        except OSError:
+            continue
+        fields = data.rsplit(")", 1)[1].split()
+        if int(fields[2]) == pgid and fields[0] != "Z":
+            members.append(int(entry))
+    return members
+
+
+def leader_exited(proc: subprocess.Popen) -> bool:
+    """Whether the group leader exited, without reaping it (a zombie leader
+    keeps its process group id reserved, so killpg cannot hit a stranger)."""
+    if proc.returncode is not None:
+        return True
+    try:
+        info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return True
+    return info is not None
+
+
+class Cleanup:
+    """Owns every spawned process group and the undo stack; any failure to
+    confirm a cleanup step is recorded and changes the exit status."""
+
+    def __init__(self) -> None:
+        self.actions: list[tuple[str, callable, object]] = []
+        self.failures: list[str] = []
+
+    def push(self, label: str, action, owner=None) -> None:
+        self.actions.append((label, action, owner))
+
+    def forget(self, owner) -> None:
+        """Drop the undo action of a process that has been stopped and reaped
+        (its group id may be reused later and must never be signalled)."""
+        self.actions = [entry for entry in self.actions if entry[2] is not owner]
+
+    def fail(self, message: str) -> None:
+        self.failures.append(message)
+        print(f"CLEANUP FAILED: {message}", file=sys.stderr, flush=True)
+
+    def spawn(self, label: str, argv: list[str], **kwargs) -> subprocess.Popen:
+        """Popen in its own process group, registered before any signal can
+        interrupt between creation and registration."""
+        if POSIX:
+            kwargs["start_new_session"] = True
+        elif IS_WINDOWS:
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        with Signals.critical():
+            proc = subprocess.Popen(argv, **kwargs)
+            self.push(label, lambda: self.stop_group(label, proc), proc)
+        return proc
+
+    def run(self, label: str, argv: list[str], timeout: float, **kwargs):
+        """subprocess.run for a short command; on timeout or interrupt the
+        whole group is stopped. Children it leaves in its group are killed."""
+        proc = self.spawn(
+            label,
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **kwargs,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            self.stop_group(label, proc)
+            raise
+        lingering = linux_group_members(proc.pid) if IS_LINUX else []
+        if lingering:
+            self.stop_group(label, proc, members=lingering)
+        else:
+            self.forget(proc)
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+    def stop_group(self, label: str, proc: subprocess.Popen, members=None) -> None:
+        self.forget(proc)
+        if not POSIX:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.fail(f"{label}: pid {proc.pid} still running")
+            return
+        pgid = proc.pid
+        if proc.returncode is None:
+            # Leader not reaped: the group id is still ours.
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            if hasattr(os, "waitid"):
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not leader_exited(proc):
+                    time.sleep(0.05)
+            else:  # no way to look without reaping: give it a moment
+                time.sleep(1)
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.fail(f"{label}: group leader {pgid} did not exit")
+                return
+        elif members:
+            # The leader was reaped but members keep the group id allocated.
+            for pid in members:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        if IS_LINUX:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and linux_group_members(pgid):
+                time.sleep(0.05)
+            left = linux_group_members(pgid)
+            if left:
+                self.fail(f"{label}: process group {pgid} still has {left}")
+
+    def run_all(self) -> None:
+        # A second Ctrl-C must not abandon processes half way.
+        Signals.ignore()
         while self.actions:
-            label, action = self.actions.pop()
+            label, action, _owner = self.actions.pop()
             try:
                 action()
-            except Exception as error:  # keep cleaning
-                print(f"cleanup: {label}: {error}", file=sys.stderr)
+            except Exception as error:
+                self.fail(f"{label}: {type(error).__name__}: {error}")
 
 
-def stop_process(proc: subprocess.Popen, timeout: float = 5) -> None:
-    if proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=timeout)
+def remove_tree(cleanup: Cleanup, path: Path) -> None:
+    errors = []
+    shutil.rmtree(path, onerror=lambda _f, p, e: errors.append(f"{p}: {e[1]}"))
+    if errors or path.exists():
+        cleanup.fail(f"could not remove {path}: {errors[:3]}")
+
+
+# ------------------------------------------------------------- identities
+
+
+class ProcessIdentity:
+    """A Linux process pinned by pid + start time + executable + AITP_HOME."""
+
+    def __init__(self, pid: int, start: str, exe: str, aitp_home: str | None) -> None:
+        self.pid, self.start, self.exe, self.aitp_home = pid, start, exe, aitp_home
+
+    @classmethod
+    def read(cls, pid: int) -> "ProcessIdentity | None":
+        if not IS_LINUX:
+            return None
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            exe = os.readlink(f"/proc/{pid}/exe")
+            environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except (OSError, IndexError):
+            return None
+        home = None
+        for item in environ:
+            if item.startswith(b"AITP_HOME="):
+                home = item[len(b"AITP_HOME=") :].decode(errors="replace")
+        # Field 22 of /proc/<pid>/stat (index 19 after the comm field).
+        return cls(pid, fields[19], exe, home)
+
+    def same(self, other: "ProcessIdentity | None") -> bool:
+        return other is not None and (self.pid, self.start, self.exe, self.aitp_home) == (
+            other.pid,
+            other.start,
+            other.exe,
+            other.aitp_home,
+        )
+
+    def __str__(self) -> str:
+        return f"pid={self.pid} start={self.start} exe={self.exe} AITP_HOME={self.aitp_home}"
 
 
 class Gateway:
-    def __init__(self, gateway_id: str, root: Path, cleanup: Cleanup, accept_keys) -> None:
+    def __init__(self, gateway_id: str, base: Path, cleanup: Cleanup, accept_keys) -> None:
         self.id = gateway_id
-        self.log_path = root / f"gateway-{gateway_id}.jsonl"
-        self.stderr_path = root / f"gateway-{gateway_id}.stderr"
+        self.log_path = base / f"gateway-{gateway_id}.jsonl"
+        profile = base / f"gateway-{gateway_id}"
+        make_profile(profile)
         command = [
             sys.executable,
             "-I",
@@ -196,17 +522,25 @@ class Gateway:
         ]
         for key in accept_keys:
             command += ["--accept-key", key]
-        self.proc = subprocess.Popen(
+        stderr = open(profile / "stderr.log", "wb")
+        self.proc = cleanup.spawn(
+            f"gateway {gateway_id}",
             command,
+            env=sanitized_env(profile),
+            cwd=profile / "work",
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=open(self.stderr_path, "wb"),
+            stderr=stderr,
             text=True,
-            start_new_session=True,
         )
-        cleanup.push(f"gateway {gateway_id}", lambda: stop_process(self.proc))
-        line = self.proc.stdout.readline()
+        stderr.close()
+        box: list[str] = []
+        reader = threading.Thread(target=lambda: box.append(self.proc.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(15)
+        line = box[0] if box else ""
         if not line.startswith("READY port="):
-            raise RuntimeError(f"gateway {gateway_id} did not start: {line!r}")
+            raise HarnessError(f"gateway {gateway_id} did not start: {line!r}")
         self.port = int(line.strip().split("=", 1)[1])
         self.url = f"http://127.0.0.1:{self.port}"
 
@@ -224,10 +558,12 @@ class Gateway:
     def tagged(self, tag: str, event: str = "request") -> list[dict]:
         return [r for r in self.records() if r.get("tag") == tag and r["event"] == event]
 
-    def count(self, path: str) -> int:
-        return sum(
-            1 for r in self.records() if r["event"] == "request" and r["path"].startswith(path)
-        )
+    def by_id(self, request_id: int, event: str) -> list[dict]:
+        return [r for r in self.records() if r.get("id") == request_id and r["event"] == event]
+
+    def messages(self) -> list[dict]:
+        """Requests to exactly /v1/messages (not count_tokens)."""
+        return [r for r in self.records() if r["event"] == "request" and r["path"] == "/v1/messages"]
 
 
 class Workspace:
@@ -237,47 +573,20 @@ class Workspace:
         self.cleanup = cleanup
         self.mode = mode
         self.root = base / name
+        make_profile(self.root)
         self.home = self.root / "home"
         self.aitp_home = self.home / ".aitp"
         self.claude_dir = self.home / ".claude"
-        self.shim = self.root / "shim"
         self.work = self.root / "work"
-        for path in (self.home, self.shim, self.work):
-            path.mkdir(parents=True)
         self.shim_log = self.root / "service-manager-shim.log"
-        for tool in ("systemctl", "launchctl"):
-            script = self.shim / tool
-            script.write_text(
-                "#!/bin/sh\n"
-                f"echo \"$0 $*\" >> '{self.shim_log}'\n"
-                "echo 'e2e harness: service managers are disabled' >&2\n"
-                "exit 1\n"
-            )
-            script.chmod(0o755)
         self.foreground: subprocess.Popen | None = None
+        self.foreground_binary: str | None = None
         self.last_binary: str | None = None
+        self.background: list[ProcessIdentity] = []
         cleanup.push(f"proxy in {self.root}", self.stop_proxy)
 
     def env(self, **extra) -> dict:
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key in ("LANG", "LC_ALL", "TERM", "TMPDIR", "SYSTEMROOT")
-        }
-        env.update(
-            PATH=os.pathsep.join([str(self.shim), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]),
-            HOME=str(self.home),
-            USERPROFILE=str(self.home),
-            AITP_HOME=str(self.aitp_home),
-            CLAUDE_CONFIG_DIR=str(self.claude_dir),
-            XDG_CONFIG_HOME=str(self.home / ".config"),
-            XDG_DATA_HOME=str(self.home / ".local" / "share"),
-            XDG_CACHE_HOME=str(self.home / ".cache"),
-        )
-        for name in PROXY_ENV:
-            env.pop(name, None)
-        env.update({k: v for k, v in extra.items() if v is not None})
-        return env
+        return sanitized_env(self.root, **extra)
 
     # -- files
 
@@ -300,14 +609,12 @@ class Workspace:
     # -- aitp commands
 
     def aitp(self, binary: str, *args: str, timeout: float = 60, **env) -> subprocess.CompletedProcess:
-        result = subprocess.run(
+        result = self.cleanup.run(
+            f"aitp {' '.join(args[:1])}",
             [binary, *args],
+            timeout,
             env=self.env(**env),
             cwd=self.work,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
         )
         self.last_binary = binary
         return result
@@ -329,89 +636,150 @@ class Workspace:
         )
         if result.returncode != 0:
             raise RuntimeError(f"aitp init failed ({result.returncode}):\n{result.stdout}\n{result.stderr}")
-        if self.mode == "background" and not wait_listening(self.listen(), 15):
-            raise RuntimeError(f"proxy not listening on {self.listen()} after init")
+        if self.mode == "background":
+            if not wait_listening(self.listen(), 15):
+                raise RuntimeError(f"proxy not listening on {self.listen()} after init")
+            self.record_background()
         return result
+
+    def record_background(self) -> None:
+        """Pin the background proxy aitp started (cleanup fallback only
+        signals exactly this process)."""
+        pid = self.pidfile_pid()
+        identity = ProcessIdentity.read(pid) if pid else None
+        if identity and identity.aitp_home == str(self.aitp_home):
+            if not any(identity.same(known) for known in self.background):
+                self.background.append(identity)
+
+    def pidfile_pid(self) -> int | None:
+        try:
+            return int(json.loads((self.aitp_home / "aitp.pid").read_text())["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
 
     def start_foreground(self, binary: str) -> None:
         log = open(self.root / "foreground-proxy.log", "ab")
-        self.foreground = subprocess.Popen(
+        self.foreground = self.cleanup.spawn(
+            f"foreground proxy in {self.root}",
             [binary],
             env=self.env(),
             cwd=self.work,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
         )
+        log.close()
+        self.foreground_binary = binary
         self.last_binary = binary
         if not wait_listening(self.listen(), 15):
             raise RuntimeError(f"foreground proxy not listening on {self.listen()}")
 
-    def proxy_pid(self) -> int | None:
+    def running_proxy(self) -> tuple[str | None, str]:
+        """(realpath of the running proxy's executable, evidence)."""
         if self.foreground is not None and self.foreground.poll() is None:
-            return self.foreground.pid
-        try:
-            return int(json.loads((self.aitp_home / "aitp.pid").read_text())["pid"])
-        except (OSError, ValueError, KeyError):
-            return None
+            exe = None
+            if IS_LINUX:
+                identity = ProcessIdentity.read(self.foreground.pid)
+                exe = identity.exe if identity else None
+            if exe is None:
+                exe = os.path.realpath(self.foreground_binary)
+                return exe, f"harness started {exe} as pid {self.foreground.pid}"
+            return exe, f"/proc/{self.foreground.pid}/exe={exe}"
+        pid = self.pidfile_pid()
+        identity = ProcessIdentity.read(pid) if pid else None
+        if identity is None:
+            return None, f"no readable process for pid file pid={pid}"
+        if identity.aitp_home != str(self.aitp_home):
+            return None, f"pid {pid} belongs to AITP_HOME={identity.aitp_home}"
+        return identity.exe, f"/proc/{pid}/exe={identity.exe}"
 
-    def proxy_binary(self) -> str | None:
-        pid = self.proxy_pid()
-        if pid is None:
-            return None
-        try:
-            return os.readlink(f"/proc/{pid}/exe")
-        except OSError:
-            return None
-
-    def restart_proxy(self, binary: str) -> None:
+    def restart_foreground(self, binary: str) -> None:
         """Foreground mode: what a user does after `init` (stop, start again)."""
-        if self.foreground is not None:
-            stop_process(self.foreground)
+        self.stop_foreground()
         self.start_foreground(binary)
 
-    def stop_proxy(self) -> None:
+    def stop_foreground(self) -> None:
         if self.foreground is not None:
-            stop_process(self.foreground)
+            self.cleanup.stop_group("foreground proxy", self.foreground)
             self.foreground = None
+
+    def stop_proxy(self) -> None:
+        self.stop_foreground()
         if self.mode != "background" or not (self.aitp_home / "config.json").exists():
             return
         if self.last_binary and os.path.exists(self.last_binary):
-            try:
-                self.aitp(self.last_binary, "stop", timeout=30)
-            except subprocess.TimeoutExpired:
-                pass
-        # Fallback: only a process whose environment names this workspace.
-        pid = self.proxy_pid()
-        if pid is None or not IS_LINUX:
+            result = self.aitp(self.last_binary, "stop", timeout=30)
+            if result.returncode != 0:
+                print(f"aitp stop exited {result.returncode}: {result.stderr.strip()[:200]}", file=sys.stderr)
+        self.kill_background_fallback()
+
+    def kill_background_fallback(self) -> None:
+        pid = self.pidfile_pid()
+        live = ProcessIdentity.read(pid) if pid is not None else None
+        if live is not None and not any(live.same(known) for known in self.background):
+            self.cleanup.fail(f"pid file names live process {live}, never pinned to this workspace; not killed")
+        for pinned in self.background:
+            self.kill_pinned(pinned)
+
+    def kill_pinned(self, pinned: ProcessIdentity) -> None:
+        current = ProcessIdentity.read(pinned.pid)
+        if current is None or current.start != pinned.start:
+            return  # gone (or the pid now belongs to another process)
+        if not pinned.same(current) or pinned.aitp_home != str(self.aitp_home):
+            self.cleanup.fail(f"pid {pinned.pid} no longer matches {pinned}; not killed")
             return
+        pidfd = None
         try:
-            environ = Path(f"/proc/{pid}/environ").read_bytes()
-        except OSError:
+            if hasattr(os, "pidfd_open"):
+                pidfd = os.pidfd_open(pinned.pid)
+                # Re-check through the pidfd's pid: it cannot be recycled now.
+                if not pinned.same(ProcessIdentity.read(pinned.pid)):
+                    self.cleanup.fail(f"pid {pinned.pid} changed identity; not killed")
+                    return
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            else:
+                os.kill(pinned.pid, signal.SIGKILL)
+        except ProcessLookupError:
             return
-        if str(self.aitp_home).encode() in environ:
-            os.kill(pid, signal.SIGKILL)
+        finally:
+            if pidfd is not None:
+                os.close(pidfd)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            current = ProcessIdentity.read(pinned.pid)
+            if current is None or current.start != pinned.start:
+                print(f"cleanup: killed leftover background proxy {pinned}", file=sys.stderr)
+                return
+            time.sleep(0.05)
+        self.cleanup.fail(f"background proxy {pinned} survived SIGKILL")
 
     def snapshot(self) -> dict:
-        """Every file under HOME: mode, size, sha256; JSON files redacted."""
+        """Every entry under HOME without following symlinks: mode, size,
+        sha256 for files, the target for links; JSON files redacted."""
         files = {}
-        for path in sorted(self.home.rglob("*")):
-            if not path.is_file() or path.name.endswith(".lock") or path.suffix == ".log":
-                continue
-            data = path.read_bytes()
-            entry = {
-                "mode": oct(path.stat().st_mode & 0o777),
-                "size": len(data),
-                "sha256": sha256(data),
-            }
-            if path.suffix == ".json" and path.name != "aitp.pid":
-                try:
-                    entry["json"] = redact(json.loads(data))
-                except ValueError:
-                    pass
-            files[str(path.relative_to(self.home))] = entry
-        return files
+        for directory, dirnames, filenames in os.walk(self.home, followlinks=False):
+            for name in sorted(dirnames + filenames):
+                path = Path(directory) / name
+                info = os.lstat(path)
+                rel = str(path.relative_to(self.home))
+                if stat.S_ISLNK(info.st_mode):
+                    files[rel] = {"symlink": os.readlink(path)}
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if name.endswith(".lock") or name.endswith(".log"):
+                    continue
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, "rb") as handle:
+                    data = handle.read()
+                entry = {"mode": oct(info.st_mode & 0o777), "size": len(data), "sha256": sha256(data)}
+                if name.endswith(".json") and name != "aitp.pid":
+                    try:
+                        entry["json"] = redact(json.loads(data))
+                    except ValueError:
+                        pass
+                files[rel] = entry
+        return dict(sorted(files.items()))
 
 
 # ------------------------------------------------------------------ driver
@@ -424,15 +792,25 @@ class Response:
         self.body = b""
         self.events: list[tuple[float, str]] = []  # (time, event name)
         self.error: str | None = None
-        self.first_byte = threading.Event()
+        self.complete = False  # read to the end without an error
 
     @property
     def gateway(self) -> str | None:
         return self.headers.get("x-e2e-gateway")
 
     @property
+    def deltas(self) -> int:
+        return sum(1 for _, name in list(self.events) if name == "content_block_delta")
+
+    @property
     def completed_stream(self) -> bool:
-        return any(name == "message_stop" for _, name in self.events) and self.error is None
+        return self.complete and any(name == "message_stop" for _, name in self.events)
+
+    def json(self):
+        try:
+            return json.loads(self.body)
+        except ValueError:
+            return None
 
     @property
     def text(self) -> str:
@@ -449,9 +827,9 @@ class Response:
         return "".join(out)
 
     def describe(self) -> str:
-        chunks = sum(1 for _, name in self.events if name == "content_block_delta")
         return (
-            f"status={self.status} gateway={self.gateway} deltas={chunks} "
+            f"status={self.status} gateway={self.gateway} deltas={self.deltas} "
+            f"complete={'yes' if self.complete else 'no'} "
             f"message_stop={'yes' if self.completed_stream else 'no'} error={self.error}"
         )
 
@@ -464,10 +842,12 @@ def proxy_request(
     body: bytes | None,
     headers: dict,
     timeout: float = 30,
+    response: Response | None = None,
 ) -> Response:
     """One request to https://api.anthropic.com through the AITP proxy
-    (HTTP CONNECT), trusting only the AITP installation CA."""
-    response = Response()
+    (HTTP CONNECT), trusting only the AITP installation CA. `response` is
+    filled while the body streams in."""
+    response = response or Response()
     host, port = listen.rsplit(":", 1)
     context = ssl.create_default_context(cafile=ca_path)
     conn = http.client.HTTPSConnection(host, int(port), context=context, timeout=timeout)
@@ -480,7 +860,6 @@ def proxy_request(
         resp = conn.getresponse()
         response.status = resp.status
         response.headers = {k.lower(): v for k, v in resp.getheaders()}
-        response.first_byte.set()
         pending = b""
         while True:
             chunk = resp.read1(65536)
@@ -493,11 +872,10 @@ def proxy_request(
                 for line in block.split(b"\n"):
                     if line.startswith(b"event: "):
                         response.events.append((time.monotonic(), line[7:].decode()))
-                        response.first_byte.set()
+        response.complete = True
     except Exception as error:  # evidence, not a crash
         response.error = f"{type(error).__name__}: {error}"
     finally:
-        response.first_byte.set()
         conn.close()
     return response
 
@@ -516,7 +894,9 @@ def gateway_evidence(record: dict | None) -> str:
     )
 
 
-def auth_hash_of(record: dict) -> str | None:
+def auth_hash_of(record: dict | None) -> str | None:
+    if not record:
+        return None
     auth = record["headers"].get("authorization") or ""
     marker = "sha256="
     if marker not in auth:
@@ -524,35 +904,40 @@ def auth_hash_of(record: dict) -> str | None:
     return auth.split(marker, 1)[1].rstrip(")")
 
 
+def stream_cut(response: Response, end: dict) -> bool:
+    """The known failure of a restart: the client's stream breaks before
+    message_stop and the Gateway sees the peer go away."""
+    return (
+        response.status == 200
+        and response.gateway == "A"
+        and not response.completed_stream
+        and response.error is not None
+        and end.get("completed") is False
+        and end.get("error") in ("BrokenPipeError", "ConnectionResetError")
+    )
+
+
 # ------------------------------------------------------------ Claude Code
 
 
 class ClaudeSession:
-    """`claude -p --input-format stream-json` in the workspace profile; the
-    session reads its proxy, CA and token from settings.json at start."""
+    """`claude -p --input-format stream-json` in the workspace profile."""
 
     def __init__(self, ws: Workspace, binary: str, cleanup: Cleanup) -> None:
+        self.cleanup = cleanup
         self.lines: list[dict] = []
         self.log = open(ws.root / "claude-session.jsonl", "a")
-        self.proc = subprocess.Popen(
-            [
-                binary,
-                "-p",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ],
+        self.proc = cleanup.spawn(
+            "claude session",
+            [binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],
             env=ws.env(DISABLE_AUTOUPDATER="1", DISABLE_TELEMETRY="1"),
             cwd=ws.work,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            start_new_session=True,
         )
-        cleanup.push("claude session", lambda: stop_process(self.proc))
+        self.killed = False
         self.lock = threading.Lock()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -577,32 +962,56 @@ class ClaudeSession:
         with self.lock:
             return [item for item in self.lines if item.get("type") == "result"]
 
-    def wait_results(self, count: int, timeout: float) -> list[dict]:
+    def wait_result(self, number: int, timeout: float) -> dict | None:
+        """The `number`-th result (1-based) if it arrives before the deadline."""
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and len(self.results()) < count:
+        while time.monotonic() < deadline:
+            results = self.results()
+            if len(results) >= number:
+                return results[number - 1]
             if self.proc.poll() is not None:
                 self.reader.join(2)
-                break
+                results = self.results()
+                return results[number - 1] if len(results) >= number else None
             time.sleep(0.2)
-        return self.results()
+        return None
 
-    def close(self) -> None:
+    def close(self) -> str:
+        """End the session; returns its exit evidence ('exit 0' is clean)."""
         try:
             self.proc.stdin.close()
         except OSError:
             pass
         try:
             self.proc.wait(timeout=20)
+            # Leader reaped: stop what it left in its group, then forget it.
+            self.cleanup.stop_group("claude session", self.proc, members=linux_group_members(self.proc.pid) if IS_LINUX else None)
         except subprocess.TimeoutExpired:
-            stop_process(self.proc)
+            self.killed = True
+            self.cleanup.stop_group("claude session", self.proc)
         self.reader.join(2)
+        self.log.close()
+        return f"exit {self.proc.returncode}" + (" (killed after 20 s)" if self.killed else "")
+
+    @property
+    def clean_exit(self) -> bool:
+        return not self.killed and self.proc.returncode == 0
 
 
 def short_result(result: dict | None) -> str:
     if not result:
-        return "no result"
+        return "no result before the deadline"
     text = str(result.get("result", ""))[:160].replace("\n", " ")
     return f"subtype={result.get('subtype')} is_error={result.get('is_error')} result={text!r}"
+
+
+def answered_with(result: dict | None, text: str) -> bool:
+    return (
+        bool(result)
+        and result.get("subtype") == "success"
+        and not result.get("is_error")
+        and str(result.get("result", "")).strip() == text.strip()
+    )
 
 
 # --------------------------------------------------------------- scenarios
@@ -613,33 +1022,53 @@ class Run:
         self.args = args
         self.results = Results()
         self.cleanup = cleanup
-        self.base = Path(tempfile.mkdtemp(prefix="aitp-e2e-"))
+        with Signals.critical():
+            self.base = Path(tempfile.mkdtemp(prefix="aitp-e2e-", dir=args.tmp_root))
+            if args.keep:
+                cleanup.push("kept workspace", lambda: print(f"kept: {self.base}"))
+            else:
+                cleanup.push("temp dir", lambda: remove_tree(cleanup, self.base))
         self.base.chmod(0o700)
-        if args.keep:
-            cleanup.push("kept workspace", lambda: print(f"kept: {self.base}"))
-        else:
-            self.cleanup.push("temp dir", lambda: shutil.rmtree(self.base, ignore_errors=True))
+        print(f"workspace: {self.base}")
+        # The harness's own profile: `--version` probes run in it too.
+        self.profile = self.base / "harness"
+        make_profile(self.profile)
+        self.evidence_dir = self.make_evidence_dir()
         self.keys = {
             "A": f"sk-e2e-A-{uuid.uuid4().hex}",
             "B": f"sk-e2e-B-{uuid.uuid4().hex}",
             "A2": f"sk-e2e-A2-{uuid.uuid4().hex}",
         }
-        self.gateway_a = Gateway("A", self.base, self.cleanup, [self.keys["A"], self.keys["A2"]])
-        self.gateway_b = Gateway("B", self.base, self.cleanup, [self.keys["B"]])
-        self.evidence_dir = Path(args.evidence_dir) if args.evidence_dir else self.base / "evidence"
-        self.evidence_dir.mkdir(parents=True, exist_ok=True)
-        print(f"workspace: {self.base}")
+        self.gateway_a = Gateway("A", self.base, cleanup, [self.keys["A"], self.keys["A2"]])
+        self.gateway_b = Gateway("B", self.base, cleanup, [self.keys["B"]])
         print(f"aitp under test: {args.aitp} ({self.version(args.aitp)})")
         print(f"gateway A: {self.gateway_a.url}  gateway B: {self.gateway_b.url}")
         print(f"proxy mode: {args.mode}")
 
-    @staticmethod
-    def version(binary: str) -> str:
+    def make_evidence_dir(self) -> Path:
+        if not self.args.evidence_dir:
+            path = self.base / "evidence"
+        else:
+            path = Path(self.args.evidence_dir)
         try:
-            return subprocess.run(
-                [binary, "--version"], capture_output=True, text=True, timeout=10
-            ).stdout.strip()
-        except OSError as error:
+            path.mkdir(mode=0o700)  # new, private; never an existing directory
+        except FileExistsError as error:
+            raise HarnessError(f"--evidence-dir {path} already exists; give a new path") from error
+        except FileNotFoundError as error:
+            raise HarnessError(f"--evidence-dir {path}: parent directory missing") from error
+        return path
+
+    def version(self, binary: str) -> str:
+        try:
+            result = self.cleanup.run(
+                "version",
+                [binary, "--version"],
+                10,
+                env=sanitized_env(self.profile),
+                cwd=self.profile / "work",
+            )
+            return result.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired) as error:
             return f"unavailable: {error}"
 
     def workspace(self, name: str) -> Workspace:
@@ -664,11 +1093,23 @@ class Run:
         self.results.check(
             name,
             "settings.json gives Claude Code A's key and the local proxy",
-            key == self.keys["A"]
-            and ws.settings_env().get("https_proxy") == f"http://{ws.listen()}",
+            key == self.keys["A"] and ws.settings_env().get("https_proxy") == f"http://{ws.listen()}",
             f"https_proxy={ws.settings_env().get('https_proxy')} listen={ws.listen()} "
             f"token sha256={key_hash(key)} expected={key_hash(self.keys['A'])}",
         )
+
+        def body_ok(path: str, body: bytes | None, response: Response) -> bool:
+            if path == "/v1/messages" and body is not None and b'"stream":true' in body:
+                return response.completed_stream and response.text == expected_text("A", 4)
+            data = response.json() if response.complete else None
+            if not isinstance(data, dict):
+                return False
+            if path == "/v1/messages":
+                return data.get("content", [{}])[0].get("text") == expected_text("A", 4)
+            if path == "/v1/messages/count_tokens":
+                return isinstance(data.get("input_tokens"), int)
+            return bool(data.get("data"))
+
         cases = [
             ("POST /v1/messages stream", "POST", "/v1/messages", message_body(True)),
             ("POST /v1/messages non-stream", "POST", "/v1/messages", message_body(False)),
@@ -684,21 +1125,19 @@ class Run:
             ok = (
                 response.status == 200
                 and response.gateway == "A"
+                and body_ok(path, body, response)
                 and record is not None
                 and record["body_sha256"] == expected_sha
                 and auth_hash_of(record) == key_hash(self.keys["A"])
                 and not self.gateway_b.tagged(tag)
-                and (path != "/v1/messages" or body is None or b'"stream":false' in body or response.completed_stream)
             )
             self.results.check(
                 name,
-                f"{label} reaches A with A's key and identical bytes",
+                f"{label} reaches A with A's key and identical bytes, full response read",
                 ok,
-                f"client: {response.describe()} sent_sha256={expected_sha[:16]}\n"
-                f"{gateway_evidence(record)}",
+                f"client: {response.describe()} sent_sha256={expected_sha[:16]}\n{gateway_evidence(record)}",
             )
-        # Claude Code without a client credential (e.g. a client that relies
-        # on the proxy): the proxy adds the configured key.
+        # A client without a credential: the proxy adds the configured key.
         tag = f"baseline-noauth-{uuid.uuid4().hex[:8]}"
         response = self.send(ws, tag, "POST", "/v1/messages", message_body(False), None)
         records = self.gateway_a.tagged(tag)
@@ -707,6 +1146,8 @@ class Run:
             name,
             "request without Authorization gets A's configured key",
             response.status == 200
+            and response.complete
+            and isinstance(response.json(), dict)
             and record is not None
             and auth_hash_of(record) == key_hash(self.keys["A"]),
             f"client: {response.describe()}\n{gateway_evidence(record)}",
@@ -723,96 +1164,91 @@ class Run:
 
     def claude_baseline(self, ws: Workspace) -> None:
         name = "1 baseline (Claude Code)"
-        before = self.gateway_a.count("/v1/messages")
-        before_b = self.gateway_b.count("/v1")
+        before = len(self.gateway_a.messages())
+        before_b = len(self.gateway_b.records())
         session = ClaudeSession(ws, self.args.claude, self.cleanup)
         session.send("Reply with the word ok.")
-        results = session.wait_results(1, 120)
-        session.close()
-        result = results[0] if results else None
-        records = [
-            r
-            for r in self.gateway_a.records()
-            if r["event"] == "request" and r["path"].startswith("/v1/messages")
-        ][before:]
+        result = session.wait_result(1, 120)
+        exit_evidence = session.close()
+        records = self.gateway_a.messages()[before:]
         auth_ok = bool(records) and all(auth_hash_of(r) == key_hash(self.keys["A"]) for r in records)
         self.results.check(
             name,
-            "claude -p turn is answered by A with A's key",
-            bool(result)
-            and not result.get("is_error")
-            and "gateway A" in str(result.get("result"))
+            "claude -p turn is answered by A with A's key, session exits 0",
+            answered_with(result, expected_text("A", 4))
             and auth_ok
-            and self.gateway_b.count("/v1") == before_b,
-            f"claude: {short_result(result)}\n"
-            f"A received {len(records)} /v1/messages* request(s); "
+            and len(self.gateway_b.records()) == before_b
+            and session.clean_exit,
+            f"claude: {short_result(result)}; {exit_evidence}\n"
+            f"A received {len(records)} /v1/messages request(s); "
             f"user-agents={sorted({r['headers'].get('user-agent', '') for r in records})}\n"
             + "\n".join(gateway_evidence(r) for r in records[:4]),
         )
 
     # ---------------------------------------------------------- scenario 2
 
-    def switch(self, strategy: str, ws: Workspace) -> tuple[bool, str]:
-        """Point Claude Code at B. Returns (performed, evidence)."""
+    def profile_support(self, ws: Workspace) -> tuple[str, str]:
+        """('yes'|'unknown-command'|'error', evidence) for `aitp profile list`."""
+        probe = ws.aitp(self.args.aitp, "profile", "list")
+        output = (probe.stderr + probe.stdout).strip()
+        if probe.returncode == 0:
+            return "yes", output[:200]
+        if "Unknown command: profile" in output:
+            return "unknown-command", output.splitlines()[0]
+        return "error", f"exit {probe.returncode}: {output[:300]}"
+
+    def switch(self, strategy: str, ws: Workspace) -> str:
+        """Point Claude Code at B; returns evidence (raises on failure)."""
         if strategy == "reinit":
             before = ws.listen()
             result = ws.init(self.args.aitp, self.gateway_b.url, self.keys["B"])
             if ws.mode == "foreground":
-                ws.restart_proxy(self.args.aitp)
+                ws.restart_foreground(self.args.aitp)
             lines = [l for l in (result.stdout + result.stderr).splitlines() if "proxy" in l.lower()]
-            return True, f"aitp init (B); listen {before} -> {ws.listen()}; " + " | ".join(lines)
-        if strategy == "profile-use":
-            probe = ws.aitp(self.args.aitp, "profile", "list")
-            if probe.returncode != 0:
-                first = (probe.stderr or probe.stdout).strip().splitlines()[:1]
-                return False, f"`aitp profile list` unavailable: {first}"
-            # Provisional CLI shape from the plan (`aitp provider add`,
-            # `aitp profile use`); adjust when the command lands.
-            add = ws.aitp(
-                self.args.aitp,
-                "provider",
-                "add",
-                "--name",
-                "e2e-b",
-                "--base-url",
-                self.gateway_b.url,
-                "--api-key",
-                self.keys["B"],
+            return f"aitp init (B); listen {before} -> {ws.listen()}; " + " | ".join(lines)
+        # Provisional CLI shape from the plan (`aitp provider add`,
+        # `aitp profile use`); adjust when the command lands.
+        add = ws.aitp(
+            self.args.aitp,
+            "provider",
+            "add",
+            "--name",
+            "e2e-b",
+            "--base-url",
+            self.gateway_b.url,
+            "--api-key",
+            self.keys["B"],
+        )
+        use = ws.aitp(self.args.aitp, "profile", "use", "e2e-b")
+        if add.returncode != 0 or use.returncode != 0:
+            raise RuntimeError(
+                f"profile switch failed: add={add.returncode} {add.stderr.strip()[:200]} "
+                f"use={use.returncode} {use.stderr.strip()[:200]}"
             )
-            use = ws.aitp(self.args.aitp, "profile", "use", "e2e-b")
-            if add.returncode != 0 or use.returncode != 0:
-                raise RuntimeError(
-                    f"profile switch failed: add={add.returncode} {add.stderr.strip()} "
-                    f"use={use.returncode} {use.stderr.strip()}"
-                )
-            return True, f"aitp provider add + profile use: {use.stdout.strip()[:200]}"
-        raise ValueError(strategy)
+        return f"aitp provider add + profile use: {use.stdout.strip()[:200]}"
 
     def scenario_switch(self, strategy: str) -> None:
         name = f"2 switch ({strategy}, {self.args.mode})"
         ws = self.workspace(f"switch-{strategy}")
         if strategy == "profile-use":
-            probe = ws.aitp(self.args.aitp, "profile", "list")
-            if probe.returncode != 0:
-                first = (probe.stderr or probe.stdout).strip().splitlines()[:1]
-                self.results.add(
-                    name,
-                    "switch",
-                    "SKIP",
-                    f"`aitp profile list` is not available in this build: {first}",
-                )
+            support, evidence = self.profile_support(ws)
+            if support == "unknown-command":
+                self.results.add(name, "switch", "SKIP", f"this build has no `aitp profile`: {evidence}")
+                return
+            if support == "error":
+                self.results.add(name, "`aitp profile list` works", "FAIL", evidence)
                 return
         self.bring_up(ws, self.args.aitp, self.gateway_a.url, self.keys["A"])
-        # What a Claude Code session started now holds for its lifetime.
+        # What a session started now holds: proxy address, CA and token.
         session_listen = ws.listen()
         session_key = ws.session_key()
         session_ca = ws.ca_path()
         tag = f"inflight-{uuid.uuid4().hex[:8]}"
         chunks, delay_ms = 12, 400
-        holder: dict = {}
+        response = Response()
 
         def stream() -> None:
-            holder["response"] = proxy_request(
+            proxy_request(
                 session_listen,
                 session_ca,
                 "POST",
@@ -825,66 +1261,75 @@ class Run:
                     "x-e2e-delay-ms": str(delay_ms),
                 },
                 timeout=60,
+                response=response,
             )
 
         thread = threading.Thread(target=stream, daemon=True)
         thread.start()
+        # Precondition: A has this request, chunks are out, the stream is open.
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not self.gateway_a.tagged(tag):
+        while time.monotonic() < deadline and not (
+            self.gateway_a.tagged(tag, "first_chunk") and response.deltas >= 2
+        ):
             time.sleep(0.05)
-        time.sleep(delay_ms / 1000 * 2)  # a few chunks are out
+        in_flight = (
+            bool(self.gateway_a.tagged(tag, "first_chunk"))
+            and 2 <= response.deltas < chunks
+            and not self.gateway_a.tagged(tag, "response_end")
+            and not response.complete
+        )
+        precondition = f"A first_chunk logged={bool(self.gateway_a.tagged(tag, 'first_chunk'))}; client {response.describe()}"
+        if not self.results.check(name, "precondition: a stream from A is in flight", in_flight, precondition):
+            thread.join(chunks * delay_ms / 1000 + 10)
+            ws.stop_proxy()
+            return
         switch_at = time.monotonic()
+        before_switch = response.deltas
         try:
-            performed, how = self.switch(strategy, ws)
+            how = self.switch(strategy, ws)
         except Exception as error:
             thread.join(chunks * delay_ms / 1000 + 10)
             self.results.add(name, "switch command", "FAIL", f"{type(error).__name__}: {error}")
             ws.stop_proxy()
             return
-        if not performed:
-            thread.join(chunks * delay_ms / 1000 + 10)
-            self.results.add(name, "switch", "SKIP", how)
-            ws.stop_proxy()
-            return
-        self.results.add(
-            name, "switch performed", "INFO", f"{how}\nswitch took {time.monotonic() - switch_at:.2f}s"
-        )
+        self.results.add(name, "switch performed", "INFO", f"{how}\nswitch took {time.monotonic() - switch_at:.2f}s")
         thread.join(chunks * delay_ms / 1000 + 20)
-        response: Response = holder.get("response") or Response()
         # Gateway A notices a vanished peer only at its next write.
         deadline = time.monotonic() + delay_ms / 1000 * 3
         while time.monotonic() < deadline and not self.gateway_a.tagged(tag, "response_end"):
             time.sleep(0.05)
         ends = self.gateway_a.tagged(tag, "response_end")
         end = ends[0] if ends else {}
-        before_switch = sum(1 for t, n in response.events if n == "content_block_delta" and t < switch_at)
-        known_gap = strategy == "reinit"
-        foreground_reinit = known_gap and ws.mode == "foreground"
+        gap = strategy == "reinit"
+        foreground_reinit = gap and ws.mode == "foreground"
         self.results.check(
             name,
             "stream in flight during the switch completes from A",
-            response.status == 200
+            not thread.is_alive()
+            and response.status == 200
             and response.gateway == "A"
             and response.completed_stream
-            and response.text.count("[gateway A") == chunks,
+            and response.text == expected_text("A", chunks),
             f"client: {response.describe()}; deltas before switch={before_switch}/{chunks}\n"
             f"gateway A: chunks_sent={end.get('chunks_sent')} completed={end.get('completed')} "
             f"error={end.get('error')}",
-            known_gap=known_gap,
+            gap=gap,
+            known_failure=stream_cut(response, end),
         )
-        # The next request of the same session: same proxy address and the
-        # token the session started with. (Claude Code 2.1.326 re-reads the
-        # token from settings.json after a 401; the Claude driver shows it.)
         listen_now = ws.listen()
+        moved = listen_now != session_listen
         self.results.check(
             name,
             "proxy address unchanged (running sessions keep working)",
-            listen_now == session_listen,
+            not moved,
             f"session proxy={session_listen} config now={listen_now}",
             # init sees the port held by a process that is not its managed
             # service and allocates another one.
-            known_gap=foreground_reinit,
+            gap=foreground_reinit,
+            known_failure=moved,
         )
+        # The next request of the same session: same proxy address and the
+        # token the session started with.
         next_tag = f"next-{uuid.uuid4().hex[:8]}"
         nxt = proxy_request(
             session_listen,
@@ -896,40 +1341,56 @@ class Run:
         )
         b_records = self.gateway_b.tagged(next_tag)
         a_records = self.gateway_a.tagged(next_tag)
-        reached = (b_records or a_records or [None])[0]
+        refused = moved and nxt.status == 0 and "ConnectionRefused" in str(nxt.error)
         self.results.check(
             name,
             "next request of the same session goes to B",
             bool(b_records) and not a_records,
-            f"client: {nxt.describe()}\n{gateway_evidence(reached)}",
-            known_gap=foreground_reinit,
+            f"client: {nxt.describe()}\n{gateway_evidence((b_records or a_records or [None])[0])}",
+            gap=foreground_reinit,
+            known_failure=refused,
+        )
+        stale = (
+            bool(b_records)
+            and auth_hash_of(b_records[0]) == key_hash(self.keys["A"])
+            and nxt.status == 401
+            and nxt.gateway == "B"
         )
         self.results.check(
             name,
             "next request of the same session is accepted by B (B's key on the wire)",
             nxt.status == 200
             and nxt.gateway == "B"
+            and nxt.completed_stream
             and bool(b_records)
             and auth_hash_of(b_records[0]) == key_hash(self.keys["B"]),
             f"session token sha256={key_hash(session_key)} (A={key_hash(self.keys['A'])}, "
             f"B={key_hash(self.keys['B'])}); B saw "
             f"{b_records[0]['headers'].get('authorization') if b_records else None}; status={nxt.status}",
-            known_gap=known_gap,
+            gap=gap,
+            known_failure=stale or (foreground_reinit and refused),
         )
         # A new session re-reads settings.json.
-        if listen_now and wait_listening(listen_now, 5):
-            fresh_tag = f"fresh-{uuid.uuid4().hex[:8]}"
-            fresh = self.send(ws, fresh_tag, "POST", "/v1/messages", message_body(True, "fresh"), ws.session_key())
-            records = self.gateway_b.tagged(fresh_tag)
-            self.results.check(
-                name,
-                "a new session (re-reads settings.json) is answered by B with B's key",
-                fresh.status == 200
-                and fresh.gateway == "B"
-                and bool(records)
-                and auth_hash_of(records[0]) == key_hash(self.keys["B"]),
-                f"client: {fresh.describe()}\n{gateway_evidence(records[0] if records else None)}",
-            )
+        listening = wait_listening(listen_now, 5)
+        fresh_tag = f"fresh-{uuid.uuid4().hex[:8]}"
+        fresh = (
+            self.send(ws, fresh_tag, "POST", "/v1/messages", message_body(True, "fresh"), ws.session_key())
+            if listening
+            else Response()
+        )
+        records = self.gateway_b.tagged(fresh_tag)
+        self.results.check(
+            name,
+            "a new session (re-reads settings.json) is answered by B with B's key",
+            listening
+            and fresh.status == 200
+            and fresh.gateway == "B"
+            and fresh.completed_stream
+            and bool(records)
+            and auth_hash_of(records[0]) == key_hash(self.keys["B"]),
+            f"proxy listening on {listen_now} within 5 s: {listening}\n"
+            f"client: {fresh.describe()}\n{gateway_evidence(records[0] if records else None)}",
+        )
         if self.args.claude:
             self.claude_switch(strategy)
         ws.stop_proxy()
@@ -937,70 +1398,82 @@ class Run:
     def claude_switch(self, strategy: str) -> None:
         name = f"2 switch ({strategy}, {self.args.mode}, Claude Code)"
         ws = self.workspace(f"switch-{strategy}-claude")
-        b_after_turn1 = None
         self.bring_up(ws, self.args.aitp, self.gateway_a.url, self.keys["A"])
         chunks = 12
         self.gateway_a.configure(chunk_delay=0.5, chunks=chunks)
         self.gateway_b.configure(chunk_delay=0.0, chunks=4)
-        a_before = self.gateway_a.count("/v1/messages")
-        b_before = self.gateway_b.count("/v1/messages")
+        a_before = len(self.gateway_a.messages())
+        b_before = len(self.gateway_b.messages())
         session = ClaudeSession(ws, self.args.claude, self.cleanup)
+        turn1 = turn2 = None
+        b_after_turn1 = None
+        request_id = None
         try:
             session.send("First turn: reply with anything.")
+            # Precondition: this turn's /v1/messages reached A, its first
+            # chunk is out, and the stream has not ended.
             deadline = time.monotonic() + 60
-            while time.monotonic() < deadline and self.gateway_a.count("/v1/messages") == a_before:
+            while time.monotonic() < deadline:
+                new = self.gateway_a.messages()[a_before:]
+                if new and self.gateway_a.by_id(new[0]["id"], "first_chunk"):
+                    request_id = new[0]["id"]
+                    break
                 time.sleep(0.1)
             time.sleep(1.2)
-            performed, how = self.switch(strategy, ws)
-            if not performed:
-                self.results.add(name, "switch", "SKIP", how)
+            in_flight = request_id is not None and not self.gateway_a.by_id(request_id, "response_end")
+            if not self.results.check(
+                name,
+                "precondition: turn 1 is streaming from A",
+                in_flight,
+                f"A request id={request_id}; response_end logged="
+                f"{bool(request_id and self.gateway_a.by_id(request_id, 'response_end'))}",
+            ):
+                return
+            try:
+                how = self.switch(strategy, ws)
+            except Exception as error:
+                self.results.add(name, "switch command", "FAIL", f"{type(error).__name__}: {error}")
                 return
             self.results.add(name, "switch performed during turn 1", "INFO", how)
-            session.wait_results(1, 120)
-            b_after_turn1 = self.gateway_b.count("/v1/messages")
-            session.send("Second turn: reply with anything.")
-            results = session.wait_results(2, 120)
+            # Claude Code retries a broken stream with backoff (up to ~4 min
+            # when the old proxy port refuses connections).
+            turn1 = session.wait_result(1, 300)
+            b_after_turn1 = len(self.gateway_b.messages())
+            if turn1 is not None:
+                session.send("Second turn: reply with anything.")
+                turn2 = session.wait_result(2, 120)
         finally:
-            session.close()
+            exit_evidence = session.close()
             self.gateway_a.configure(chunk_delay=0.0, chunks=4)
-        turn1 = results[0] if results else None
-        turn2 = results[1] if len(results) > 1 else None
-        a_ends = [
-            r for r in self.gateway_a.records() if r["event"] == "response_end"
-        ]
-        known_gap = strategy == "reinit"
+        end = (self.gateway_a.by_id(request_id, "response_end") or [{}])[0]
+        gap = strategy == "reinit"
+        # The known failure: A's stream to the proxy was cut by the restart.
+        cut = end.get("completed") is False and end.get("error") in ("BrokenPipeError", "ConnectionResetError")
         self.results.check(
             name,
-            "turn 1 (streaming during the switch) completes from A",
-            bool(turn1)
-            and not turn1.get("is_error")
-            and f"chunk {chunks}/{chunks}" in str(turn1.get("result")),
-            f"turn 1: {short_result(turn1)}\n"
-            f"A /v1/messages requests this session: {self.gateway_a.count('/v1/messages') - a_before}; "
-            f"last A stream end: {a_ends[-1] if a_ends else None}",
-            known_gap=known_gap,
+            "turn 1 (streaming during the switch) is A's complete answer",
+            answered_with(turn1, expected_text("A", chunks)),
+            f"turn 1: {short_result(turn1)}\nA stream end: {end}",
+            gap=gap,
+            known_failure=cut,
         )
-        b_all = [
-            r
-            for r in self.gateway_b.records()
-            if r["event"] == "request" and r["path"].startswith("/v1/messages")
-        ]
-        self.results.add(
-            name,
-            "turn 1 requests that reached B (client retries after the cut)",
-            "INFO",
-            "\n".join(gateway_evidence(r) for r in b_all[b_before:b_after_turn1]) or "none",
-        )
-        b_records = b_all[b_after_turn1:]
+        b_all = self.gateway_b.messages()
+        if b_after_turn1 is not None:
+            self.results.add(
+                name,
+                "turn 1 requests that reached B (client retries after the cut)",
+                "INFO",
+                "\n".join(gateway_evidence(r) for r in b_all[b_before:b_after_turn1]) or "none",
+            )
+        b_records = b_all[b_after_turn1:] if b_after_turn1 is not None else []
         self.results.check(
             name,
-            "turn 2 of the same session is answered by B with B's key",
-            bool(turn2)
-            and not turn2.get("is_error")
-            and "gateway B" in str(turn2.get("result"))
+            "turn 2 of the same session is answered by B with B's key, session exits 0",
+            answered_with(turn2, expected_text("B", 4))
             and bool(b_records)
-            and all(auth_hash_of(r) == key_hash(self.keys["B"]) for r in b_records),
-            f"turn 2: {short_result(turn2)}\nB received {len(b_records)} request(s)\n"
+            and all(auth_hash_of(r) == key_hash(self.keys["B"]) for r in b_records)
+            and session.clean_exit,
+            f"turn 2: {short_result(turn2)}; session {exit_evidence}\nB received {len(b_records)} request(s)\n"
             + "\n".join(gateway_evidence(r) for r in b_records[:4]),
         )
         ws.stop_proxy()
@@ -1012,6 +1485,15 @@ class Run:
         old, new = self.args.old_aitp, self.args.aitp
         if not old:
             self.results.add(name, "old -> new -> old -> new", "SKIP", "no --old-aitp given")
+            return
+        old_sha, new_sha = file_sha256(old), file_sha256(new)
+        old_version, new_version = self.version(old), self.version(new)
+        if not self.results.check(
+            name,
+            "old and new binaries differ (sha256 and --version)",
+            old_sha != new_sha and old_version != new_version and "unavailable" not in old_version + new_version,
+            f"old {old_version} sha256={old_sha[:16]}; new {new_version} sha256={new_sha[:16]}",
+        ):
             return
         ws = self.workspace("rollback")
         steps = [
@@ -1025,22 +1507,25 @@ class Run:
         for label, binary, key in steps:
             updated = previous_binary is not None and binary != previous_binary
             if ws.mode == "foreground":
-                # Rollback order from the plan: stop, init, start again.
-                ws.stop_proxy()
+                ws.stop_foreground()  # rollback order from the plan: stop, init, start
             ws.init(binary, self.gateway_a.url, key, binary_updated=updated)
             if ws.mode == "foreground":
                 ws.start_foreground(binary)
             previous_binary = binary
+            exe, exe_evidence = ws.running_proxy()
+            ca_path = ws.ca_path()
             snap = {
                 "step": label,
                 "binary": binary,
-                "version": self.version(binary),
-                "proxy_binary": ws.proxy_binary(),
+                "version": old_version if binary == old else new_version,
+                "proxy_exe": exe,
                 "listen": ws.listen(),
+                "ca_path": ca_path,
+                "ca_sha256": file_sha256(ca_path) if os.path.isfile(ca_path) else None,
                 "files": ws.snapshot(),
             }
             snapshots.append(snap)
-            (self.evidence_dir / f"rollback-{label}.json").write_text(json.dumps(snap, indent=2))
+            write_private(self.evidence_dir / f"rollback-{label}.json", json.dumps(snap, indent=2))
             tag = f"rollback-{label}-{uuid.uuid4().hex[:6]}"
             response = self.send(ws, tag, "POST", "/v1/messages", message_body(True), ws.session_key())
             records = self.gateway_a.tagged(tag)
@@ -1048,30 +1533,30 @@ class Run:
                 name,
                 f"step {label} ({snap['version']}): request reaches A with this step's key",
                 response.status == 200
+                and response.completed_stream
                 and bool(records)
-                and auth_hash_of(records[0]) == key_hash(key)
-                and response.completed_stream,
-                f"client: {response.describe()} running proxy={snap['proxy_binary']}\n"
-                f"{gateway_evidence(records[0] if records else None)}",
+                and auth_hash_of(records[0]) == key_hash(key),
+                f"client: {response.describe()}\n{gateway_evidence(records[0] if records else None)}",
             )
             self.results.check(
                 name,
                 f"step {label}: the running proxy is the binary that ran init",
-                snap["proxy_binary"] is None or os.path.realpath(binary) == snap["proxy_binary"],
-                f"init binary={os.path.realpath(binary)} proxy exe={snap['proxy_binary']} "
+                exe is not None and exe == os.path.realpath(binary),
+                f"init binary={os.path.realpath(binary)}; running: {exe_evidence} "
                 f"(AITP_BINARY_UPDATED={'1' if updated else 'unset'})",
             )
             self.store_hooks(label, snap)
         first = snapshots[0]
-        ca_rel = str(Path(ws.ca_path()).relative_to(ws.home))
         for snap in snapshots[1:]:
             self.results.check(
                 name,
-                f"{snap['step']}: CA and listen port unchanged since step 1",
-                snap["files"].get(ca_rel, {}).get("sha256") == first["files"].get(ca_rel, {}).get("sha256")
+                f"{snap['step']}: CA (own path + digest) and listen port unchanged since step 1",
+                first["ca_sha256"] is not None
+                and snap["ca_sha256"] == first["ca_sha256"]
+                and snap["ca_path"] == first["ca_path"]
                 and snap["listen"] == first["listen"],
-                f"CA {ca_rel} sha256 {first['files'].get(ca_rel, {}).get('sha256', '')[:16]} -> "
-                f"{snap['files'].get(ca_rel, {}).get('sha256', '')[:16]}; listen {first['listen']} -> {snap['listen']}",
+                f"CA {first['ca_path']} {str(first['ca_sha256'])[:16]} -> {snap['ca_path']} "
+                f"{str(snap['ca_sha256'])[:16]}; listen {first['listen']} -> {snap['listen']}",
             )
         for before, after in zip(snapshots, snapshots[1:]):
             added = sorted(set(after["files"]) - set(before["files"]))
@@ -1079,8 +1564,7 @@ class Run:
             changed = sorted(
                 path
                 for path in set(before["files"]) & set(after["files"])
-                if before["files"][path]["sha256"] != after["files"][path]["sha256"]
-                or before["files"][path]["mode"] != after["files"][path]["mode"]
+                if before["files"][path] != after["files"][path] and path != ".aitp/aitp.pid"
             )
             self.results.add(
                 name,
@@ -1100,19 +1584,32 @@ class Run:
     # ------------------------------------------------------------------ main
 
     def run(self) -> int:
-        scenarios = set(self.args.scenarios.split(","))
-        if "1" in scenarios:
+        if "1" in self.args.scenarios:
             self.scenario_baseline()
-        if "2" in scenarios:
+        if "2" in self.args.scenarios:
             strategies = ["reinit", "profile-use"] if self.args.switch == "all" else [self.args.switch]
             for strategy in strategies:
                 self.scenario_switch(strategy)
-        if "3" in scenarios:
+        if "3" in self.args.scenarios:
             self.scenario_rollback()
         counts = self.results.summary()
         print("\nsummary: " + " ".join(f"{k}={v}" for k, v in counts.items()))
+        checks = sum(counts[s] for s in ("PASS", "FAIL", "XFAIL", "XPASS"))
+        if checks == 0:
+            print("no check ran", file=sys.stderr)
+            return 1
         failed = counts["FAIL"] + (counts["XFAIL"] if self.args.strict else 0)
         return 1 if failed else 0
+
+
+def parse_scenarios(value: str) -> list[str]:
+    items = [item.strip() for item in value.split(",") if item.strip()]
+    unknown = [item for item in items if item not in SCENARIOS]
+    if not items or unknown:
+        raise argparse.ArgumentTypeError(
+            f"choose from {','.join(SCENARIOS)} (scenario 4 is the manual procedure in README.md); got {value!r}"
+        )
+    return items
 
 
 def main(argv=None) -> int:
@@ -1124,39 +1621,43 @@ def main(argv=None) -> int:
         "--mode",
         choices=("background", "foreground"),
         default="background" if IS_LINUX else "foreground",
-        help="background: aitp starts its own background proxy (Linux, no systemd); "
+        help="background: aitp starts its own background proxy (Linux only); "
         "foreground: AITP_SKIP_START=1 and the harness runs `aitp` itself",
     )
     parser.add_argument("--switch", choices=("reinit", "profile-use", "all"), default="all")
-    parser.add_argument("--scenarios", default="1,2,3", help="comma list of 1,2,3")
+    parser.add_argument("--scenarios", type=parse_scenarios, default=list(SCENARIOS), help="comma list of 1,2,3")
     parser.add_argument("--strict", action="store_true", help="XFAIL (known gaps) also fail the run")
     parser.add_argument("--keep", action="store_true", help="keep the temp workspace")
-    parser.add_argument("--evidence-dir", help="write rollback snapshots here (kept)")
+    parser.add_argument("--evidence-dir", help="new directory for rollback snapshots (kept; must not exist)")
+    parser.add_argument("--tmp-root", help="where to create the workspace (exec-capable filesystem)")
     args = parser.parse_args(argv)
     for attr in ("aitp", "old_aitp", "claude"):
         value = getattr(args, attr)
         if value:
             value = os.path.abspath(value)
-            if not os.access(value, os.X_OK):
+            if not (os.path.isfile(value) and os.access(value, os.X_OK)):
                 parser.error(f"--{attr.replace('_', '-')}: not an executable file: {value}")
             setattr(args, attr, value)
     if args.mode == "background" and not IS_LINUX:
-        parser.error("background mode needs Linux (elsewhere aitp would install a launchd/Windows service)")
+        parser.error("background mode needs Linux (elsewhere aitp would start a launchd/Windows service)")
 
-    def on_term(signum, _frame):
-        raise KeyboardInterrupt(f"signal {signum}")
-
-    signal.signal(signal.SIGTERM, on_term)
-    # A shell may start background jobs with SIGINT ignored; clean up anyway.
-    signal.signal(signal.SIGINT, signal.default_int_handler)
+    Signals.install()
     cleanup = Cleanup()
+    status = 0
     try:
-        return Run(args, cleanup).run()
+        status = Run(args, cleanup).run()
     except KeyboardInterrupt:
         print("interrupted; cleaning up", file=sys.stderr)
-        return 130
+        status = 130
+    except HarnessError as error:
+        print(f"harness: {error}", file=sys.stderr)
+        status = 2
     finally:
-        cleanup.run()
+        cleanup.run_all()
+    if cleanup.failures:
+        print(f"cleanup failed ({len(cleanup.failures)}): see CLEANUP FAILED lines", file=sys.stderr)
+        return 3 if status in (0, 1) else status
+    return status
 
 
 if __name__ == "__main__":

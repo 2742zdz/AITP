@@ -18,12 +18,14 @@ Per request, the headers ``x-e2e-tag``, ``x-e2e-delay-ms`` and
 ``x-e2e-chunks`` override the defaults (the harness sends them; Claude Code
 does not).
 
-Every request is logged as one JSON line (``--log``): method, path, selected
-headers with secrets reduced to prefix + length + short hash, body sha256 and
-length, the Gateway id; when the response ends, a second line records the
-status, chunks sent and whether the stream completed or the peer went away.
+Every request is logged as one JSON line (``--log``): method, path (never
+the query), selected headers with credentials reduced to length + short
+sha256, body sha256 and length, the Gateway id. A stream logs
+``first_chunk`` once its first delta is out; when the response ends a
+``response_end`` line records the status, chunks sent and whether the stream
+completed or the peer went away.
 
-On start it prints ``READY port=<port>`` on stdout.
+Listens on loopback only. On start it prints ``READY port=<port>``.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.server
+import ipaddress
 import itertools
 import json
 import socketserver
@@ -54,14 +57,14 @@ SECRET_HEADERS = {"authorization", "x-api-key", "cookie"}
 
 
 def redact_secret(value: str) -> str:
-    """Prefix + length + short sha256: enough to tell keys apart, not to use one."""
+    """Scheme + length + short sha256 of the credential; no characters of it."""
     scheme = ""
     token = value
     if " " in value:
         scheme, token = value.split(" ", 1)
         scheme += " "
     digest = hashlib.sha256(token.encode()).hexdigest()[:12]
-    return f"{scheme}{token[:7]}...(len={len(token)},sha256={digest})"
+    return f"{scheme}(len={len(token)},sha256={digest})"
 
 
 def presented_key(headers) -> str | None:
@@ -148,7 +151,9 @@ def make_handler(gateway: str, settings: Settings, log: Log, counter):
                     "event": "request",
                     "id": request_id,
                     "method": self.command,
-                    "path": self.path,
+                    # Path only: a query string may carry secrets.
+                    "path": self.path.split("?", 1)[0],
+                    "has_query": "?" in self.path,
                     "headers": headers,
                     "body_sha256": hashlib.sha256(body).hexdigest(),
                     "body_len": len(body),
@@ -330,6 +335,14 @@ def make_handler(gateway: str, settings: Settings, log: Log, counter):
                         },
                     )
                     sent += 1
+                    if sent == 1:
+                        log.write(
+                            {
+                                "event": "first_chunk",
+                                "id": request_id,
+                                "tag": self.headers.get("x-e2e-tag"),
+                            }
+                        )
                     if delay and sent < len(pieces):
                         time.sleep(delay)
                 event("content_block_stop", {"type": "content_block_stop", "index": 0})
@@ -358,7 +371,9 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--id", required=True, help="Gateway id written in logs and responses")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument(
+        "--host", default="127.0.0.1", help="loopback address only (the config endpoint has no auth)"
+    )
     parser.add_argument("--port", type=int, default=0, help="0 = a free port")
     parser.add_argument("--log", help="JSONL request log (default: stdout)")
     parser.add_argument("--chunks", type=int, default=4)
@@ -368,6 +383,12 @@ def main(argv=None) -> int:
         "--accept-key", action="append", help="if given, answer 401 for every other key"
     )
     args = parser.parse_args(argv)
+    try:
+        loopback = ipaddress.ip_address(args.host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        parser.error(f"--host must be a loopback IP address, not {args.host!r}")
     settings = Settings(args)
     log = Log(args.log, args.id)
     server = Server((args.host, args.port), make_handler(args.id, settings, log, itertools.count(1)))
