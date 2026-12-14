@@ -31,13 +31,18 @@ Options: `--scenarios 1,2,3`, `--switch reinit|profile-use|all`,
 `--tmp-root DIR` (exec-capable; the harness refuses a `noexec` mount).
 An old binary for the drill: `agh release download v0.1.6 -R 2742zdz/AITP -p aitp-linux-x86_64`.
 
-Exit status: 0 when no check FAILed; 1 when a check FAILed or none ran (with
-`--strict` also for an XFAIL); 2 for bad arguments or an unsafe environment
-(shim not effective, existing `--evidence-dir`); 3 when cleanup could not be
-confirmed; 130 when interrupted. `XFAIL` marks a requirement the current
+Exit status: 0 when no check FAILed and cleanup was verified; 1 when a check
+FAILed or none ran (with `--strict` also for an XFAIL); 2 for bad arguments
+or an unsafe environment (shim not effective, existing `--evidence-dir`,
+`aitp --version` failing); 3 when cleanup failed; 4 when everything else
+passed but the platform cannot verify cleanup (macOS, Windows); 130 when
+interrupted. `XFAIL` marks a requirement the current
 release is known to miss (switching by re-running `init`), and only when this
 run reproduced exactly that known failure (for example: the stream was cut
-and Gateway A saw the peer go away; B received A's key and answered 401);
+and Gateway A saw the peer go away; B received A's key and answered 401;
+Claude Code's turn 1: the cut, plus Claude's own result showing the retry
+answered by B in background mode or `ECONNREFUSED` in foreground mode; a
+timeout or another error is FAIL);
 any other failure of the same check is `FAIL`. A precondition (a stream from
 A is really in flight: first chunk logged, at least 2 deltas received, not
 finished) must PASS before the harness switches. `profile-use` is SKIP only
@@ -81,17 +86,36 @@ means a known gap now passes: update the expectation.
   CONNECT) and trusts only the AITP CA from the profile.
 - Cleanup runs on success, failure, Ctrl-C and SIGTERM (signals are held
   while a process is being spawned and registered, and ignored during
-  cleanup). Every spawned process runs in its own process group; the whole
-  group is stopped and Linux confirms it is empty. In background mode `aitp
-  stop` runs with the binary that ran last; a background proxy that survives
-  is killed only if it is the process pinned right after `init` (pid, start
-  time, executable and exactly `AITP_HOME=<this workspace>` all match; signal
-  sent through a pidfd). Anything that cannot be confirmed, or a directory
-  that cannot be removed, prints `CLEANUP FAILED` and makes the exit status
-  3.
+  cleanup). Every spawned process runs in its own process group. A leader is
+  never reaped before its group has been killed (an unreaped leader keeps
+  the group id reserved), so `killpg` cannot hit a recycled id.
+- Background proxy (Linux): `aitp stop` runs with the binary that ran last;
+  whatever it does (error, timeout), the harness then kills only processes
+  whose identity it can confirm: pid, start time, executable and exactly
+  `AITP_HOME=<this workspace>` (the proxies pinned after each `init`, plus
+  any live process with that exact `AITP_HOME`, e.g. one that detached
+  before its pid file existed), signalled through a pidfd. Without
+  `pidfd_open` nothing is killed and the cleanup counts as failed.
+- Before the workspace is removed, Linux scans `/proc` for any live process
+  whose `HOME` or `AITP_HOME` lies in the workspace. A leftover, an
+  unconfirmed kill or a directory that cannot be removed prints
+  `CLEANUP FAILED` and makes the exit status 3.
+- Platform limits (fail closed): macOS stops each group while the leader is
+  unreaped (zombie detection via `waitid` or `ps`) but cannot find processes
+  that left their group; Windows stops each process tree with `taskkill /T
+  /F` but cannot see descendants whose parent already exited. There the run
+  prints `CLEANUP UNVERIFIED` and exits 4 even when everything passed: check
+  by hand that nothing uses the workspace.
 - `--evidence-dir` must be a new path; it is created with mode 0700 and
   every file in it is created exclusively (no existing file or symlink is
-  followed). Snapshots record symlinks as links and never follow them.
+  followed). Snapshots record symlinks as links and never follow them; a
+  file is read only if its real path is inside the workspace and the opened
+  file has the device and inode `lstat` saw. The CA digest of each rollback
+  step is read the same way (a CA configured outside the workspace is not
+  read and fails the check).
+- The running proxy's binary is verified through `/proc/<pid>/exe` (Linux).
+  Elsewhere the launch path is no evidence of what serves the port and the
+  proxy does not report its version, so that rollback check is INFO.
 - Synthetic keys (`sk-e2e-A-<uuid>`) are generated per run; logs and output
   show only length and a short hash (never characters of the key) and paths
   without query strings. The Claude driver's transcript contains only mock
@@ -138,62 +162,77 @@ repository root, with the binary under test at `./aitp`. Every step prints
 its own verdict; keep the whole output.
 
 ```bash
-set -u
-OTHER=e2e-other CREATED=0
-if id "$OTHER" >/dev/null 2>&1; then
-  echo "STOP: account $OTHER already exists; pick an unused name"; exit 1
-fi
-sudo useradd -m "$OTHER" && CREATED=1 || { echo "STOP: useradd failed"; exit 1; }
-W=$(mktemp -d) && chmod 711 "$W"          # the other user may traverse, not list
+set -euo pipefail
+OTHER=e2e-other CREATED=0 W= GW_PID= PROXY_PID=   # never trust inherited values
+cleanup() {
+  set +e
+  [ -n "$PROXY_PID" ] && kill "$PROXY_PID"           # only processes started below
+  [ -n "$GW_PID" ] && kill "$GW_PID"
+  case "$W" in /*/aitp-e2e-manual.*) rm -rf -- "$W" ;; esac
+  [ "$CREATED" = 1 ] && sudo userdel -r "$OTHER"     # only the account made below
+}
+trap cleanup EXIT
+if id "$OTHER" >/dev/null 2>&1; then echo "STOP: account $OTHER already exists"; exit 1; fi
+sudo useradd -m "$OTHER"; CREATED=1
+sudo -u "$OTHER" true                                 # probe: sudo to that user works
+W=$(mktemp -d "${TMPDIR:-/tmp}/aitp-e2e-manual.XXXXXX")
+[ -d "$W" ] || { echo "STOP: mktemp failed"; exit 1; }
+chmod 711 "$W"                                        # the other user may traverse, not list
 mkdir -m 700 "$W/home" "$W/tmp"
 KEY="sk-e2e-manual-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 export HOME="$W/home" TMPDIR="$W/tmp" AITP_HOME="$W/home/.aitp" \
   CLAUDE_CONFIG_DIR="$W/home/.claude" CODEX_HOME="$W/home/.codex" \
   AITP_SKIP_START=1 AITP_UPSTREAM_PROXY=direct
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
-cleanup() {
-  [ -n "${PROXY_PID:-}" ] && kill "$PROXY_PID" 2>/dev/null
-  [ -n "${GW_PID:-}" ] && kill "$GW_PID" 2>/dev/null
-  rm -rf "$W"
-  [ "$CREATED" = 1 ] && sudo userdel -r "$OTHER"     # only the account made above
-}
-trap cleanup EXIT
 
 # Gateway A (stays up for the whole test) and the proxy in the foreground.
 python3 -I scripts/e2e/mock_gateway.py --id A --log "$W/gw.jsonl" --accept-key "$KEY" > "$W/gw.out" &
-GW_PID=$!; GW_PORT=
-for _ in $(seq 50); do GW_PORT=$(sed -n 's/^READY port=//p' "$W/gw.out"); [ -n "$GW_PORT" ] && break; sleep 0.1; done
+GW_PID=$!
+GW_PORT=
+for _ in $(seq 50); do
+  GW_PORT=$(sed -n 's/^READY port=//p' "$W/gw.out"); [ -n "$GW_PORT" ] && break; sleep 0.1
+done
 [ -n "$GW_PORT" ] || { echo "STOP: gateway did not start"; exit 1; }
 ./aitp init --base-url "http://127.0.0.1:$GW_PORT" --api-key "$KEY" --brief
-./aitp > "$W/proxy.log" 2>&1 & PROXY_PID=$!; sleep 1
+./aitp > "$W/proxy.log" 2>&1 &
+PROXY_PID=$!
 LISTEN=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["listen"])' "$AITP_HOME/config.json")
 CA="$CLAUDE_CONFIG_DIR/aitp-ca.crt"
 gw_count() { awk '/"event": "request"/ {n++} END {print n+0}' "$W/gw.jsonl"; }
+sleep 1
 
 # 1. Control: as this user, proxy and upstream work (otherwise nothing below proves anything).
 code=$(curl -sS -o /dev/null -w '%{http_code}' --noproxy '' -x "http://$LISTEN" --cacert "$CA" \
-  -H "authorization: Bearer $KEY" https://api.anthropic.com/v1/models)
-[ "$code" = 200 ] && echo "PASS control: owner gets 200 via proxy" || { echo "STOP control: $code"; exit 1; }
+  -H "authorization: Bearer $KEY" https://api.anthropic.com/v1/models || true)
+[ "$code" = 200 ] || { echo "STOP control: owner got '$code', expected 200"; exit 1; }
+echo "PASS control: owner gets 200 via proxy and Gateway"
 
-# 2. Files: the other user can read none of them (checked one by one).
+# 2. Files: each must exist, and the other user must not be able to read it.
 for f in "$AITP_HOME/config.json" "$CLAUDE_CONFIG_DIR/settings.json" \
          "$CLAUDE_CONFIG_DIR/aitp-ca.key" "$CLAUDE_CONFIG_DIR/.claude.json"; do
-  if sudo -u "$OTHER" test -r "$f"; then echo "FAIL readable by $OTHER: $f"; else echo "PASS not readable: $f"; fi
+  [ -f "$f" ] || { echo "STOP: expected file missing: $f"; exit 1; }
+  rc=0; sudo -u "$OTHER" test -r "$f" || rc=$?
+  case $rc in
+    0) echo "FAIL readable by $OTHER: $f" ;;
+    1) echo "PASS not readable by $OTHER: $f" ;;
+    *) echo "STOP: probe for $f failed (exit $rc)"; exit 1 ;;
+  esac
 done
 
-# 3. Proxy: the other user, without the CA and without a key. TLS is skipped
-#    (-k) so a refusal can only come from the proxy; the Gateway log tells
-#    whether the request was forwarded with the stored key.
+# 3. Proxy: the other user, without the CA (-k, so TLS cannot be the reason)
+#    and without a key. Only an explicit refusal by the proxy (401/403/407)
+#    with an unchanged Gateway request count passes; 200 (forwarded with the
+#    stored key), 000 (connection failure) or anything else fails.
 before=$(gw_count)
 code=$(sudo -u "$OTHER" curl -sS -k -o /dev/null -w '%{http_code}' --noproxy '' -x "http://$LISTEN" \
-  https://api.anthropic.com/v1/models)
+  https://api.anthropic.com/v1/models || true)
 after=$(gw_count)
-echo "other user: HTTP $code, Gateway requests $before -> $after"
-if [ "$after" != "$before" ]; then
-  echo "FAIL forwarded with the stored key (expected for 0.1.7; must be refused once inbound auth lands)"
-else
-  echo "PASS refused at the proxy (HTTP $code), nothing reached the Gateway"
-fi
+echo "other user: HTTP '$code', Gateway requests $before -> $after"
+case "$code" in
+  401|403|407) [ "$after" = "$before" ] && echo "PASS refused by the proxy, nothing reached the Gateway" \
+               || echo "FAIL refused, but the Gateway received a request" ;;
+  *) echo "FAIL not refused by the proxy (0.1.7 forwards with the stored key: 200)" ;;
+esac
 # 0.2.0 adds: `aitp ui` one-time code and the management API must refuse the other user.
 ```
 

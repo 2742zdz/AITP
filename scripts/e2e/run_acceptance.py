@@ -22,9 +22,11 @@ Scenarios (see README.md):
 ``--claude <path>`` adds the real Claude Code binary as a second driver for
 scenarios 1 and 2.
 
-Exit status: 0 all checks PASS/XFAIL/XPASS/SKIP/INFO; 1 a check FAILed (with
-``--strict`` also an XFAIL); 2 bad arguments or an unsafe environment;
-3 cleanup could not be confirmed; 130 interrupted.
+Exit status: 0 all checks PASS/XFAIL/XPASS/SKIP/INFO and cleanup verified;
+1 a check FAILed (with ``--strict`` also an XFAIL); 2 bad arguments or an
+unsafe environment; 3 cleanup failed (something may still run or remain);
+4 otherwise clean, but this platform cannot verify that nothing was left
+behind (macOS, Windows); 130 interrupted.
 """
 
 from __future__ import annotations
@@ -129,6 +131,28 @@ def wait_listening(listen: str, timeout: float) -> bool:
     return False
 
 
+def read_regular(path: Path | str, root: Path) -> bytes | None:
+    """Read a regular file inside `root` without following a link: the real
+    path must lie in `root`, and the opened file must be the one lstat saw
+    (same device and inode), so a swap between lstat and open is refused."""
+    root_real = os.path.realpath(root)
+    real = os.path.realpath(path)
+    if os.path.commonpath([root_real, real]) != root_real:
+        return None
+    try:
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        after = os.fstat(handle.fileno())
+        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino) or not stat.S_ISREG(after.st_mode):
+            return None
+        return handle.read()
+
+
 def write_private(path: Path, text: str) -> None:
     """Create a new file (never follow or overwrite anything) with mode 0600."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -177,6 +201,7 @@ def sanitized_env(profile: Path, **extra) -> dict:
         CLAUDE_CONFIG_DIR=str(home / ".claude"),
         CODEX_HOME=str(home / ".codex"),
         AITP_UPSTREAM_PROXY="direct",
+        E2E_SHIM_LOG=str(profile / "service-manager-shim.log"),
     )
     for name in PROXY_ENV:
         env.pop(name, None)
@@ -198,8 +223,10 @@ def make_profile(profile: Path) -> None:
         script = profile / "shim" / tool
         write_private(
             script,
+            # No path is interpolated into the script: the log path comes from
+            # the environment (E2E_SHIM_LOG), so --tmp-root cannot inject code.
             "#!/bin/sh\n"
-            f"echo \"$0 $*\" >> '{log}'\n"
+            'echo "$0 $*" >> "${E2E_SHIM_LOG:-/dev/null}"\n'
             f"echo '{SHIM_MARKER}: service managers are disabled' >&2\n"
             "exit 1\n",
         )
@@ -318,6 +345,7 @@ class Signals:
 
 
 def linux_group_members(pgid: int) -> list[int]:
+    """Live (non-zombie) processes in process group `pgid`."""
     members = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -333,31 +361,41 @@ def linux_group_members(pgid: int) -> list[int]:
 
 
 def leader_exited(proc: subprocess.Popen) -> bool:
-    """Whether the group leader exited, without reaping it (a zombie leader
-    keeps its process group id reserved, so killpg cannot hit a stranger)."""
+    """Whether the group leader exited, WITHOUT reaping it: while it is an
+    unreaped zombie its pid (= the group id) cannot be reused, so killpg
+    on that group cannot hit an unrelated process."""
     if proc.returncode is not None:
         return True
-    try:
-        info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-    except ChildProcessError:
-        return True
-    return info is not None
+    if hasattr(os, "waitid"):
+        try:
+            info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return True
+        return info is not None
+    # macOS Pythons without waitid: a zombie shows state Z in ps.
+    state = subprocess.run(
+        ["/bin/ps", "-o", "stat=", "-p", str(proc.pid)], capture_output=True, text=True
+    ).stdout.strip()
+    return state == "" or state.startswith("Z")
 
 
 class Cleanup:
-    """Owns every spawned process group and the undo stack; any failure to
-    confirm a cleanup step is recorded and changes the exit status."""
+    """Owns every spawned process group and the undo stack.
+
+    `failures` (something is or may still be running / could not be removed)
+    make the exit status 3; `unverified` (this platform cannot confirm that
+    nothing was left behind) makes a clean run exit 4."""
 
     def __init__(self) -> None:
         self.actions: list[tuple[str, callable, object]] = []
         self.failures: list[str] = []
+        self.unverified: list[str] = []
 
     def push(self, label: str, action, owner=None) -> None:
         self.actions.append((label, action, owner))
 
     def forget(self, owner) -> None:
-        """Drop the undo action of a process that has been stopped and reaped
-        (its group id may be reused later and must never be signalled)."""
+        """Drop the undo action of a process that has been stopped and reaped."""
         self.actions = [entry for entry in self.actions if entry[2] is not owner]
 
     def fail(self, message: str) -> None:
@@ -376,9 +414,18 @@ class Cleanup:
             self.push(label, lambda: self.stop_group(label, proc), proc)
         return proc
 
+    def wait_exit(self, proc: subprocess.Popen, timeout: float) -> bool:
+        """Wait for the leader to exit without reaping it."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if leader_exited(proc):
+                return True
+            time.sleep(0.05)
+        return leader_exited(proc)
+
     def run(self, label: str, argv: list[str], timeout: float, **kwargs):
-        """subprocess.run for a short command; on timeout or interrupt the
-        whole group is stopped. Children it leaves in its group are killed."""
+        """subprocess.run for a short command. The leader is reaped only after
+        its group has been killed, so nothing it left behind escapes."""
         proc = self.spawn(
             label,
             argv,
@@ -388,57 +435,60 @@ class Cleanup:
             text=True,
             **kwargs,
         )
+        output = {"stdout": "", "stderr": ""}
+        readers = [
+            threading.Thread(target=lambda n=n: output.__setitem__(n, getattr(proc, n).read()), daemon=True)
+            for n in ("stdout", "stderr")
+        ]
+        for reader in readers:
+            reader.start()
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
+            exited = self.wait_exit(proc, timeout)
         except BaseException:
             self.stop_group(label, proc)
             raise
-        lingering = linux_group_members(proc.pid) if IS_LINUX else []
-        if lingering:
-            self.stop_group(label, proc, members=lingering)
-        else:
-            self.forget(proc)
-        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+        if not exited:
+            self.stop_group(label, proc)
+            raise subprocess.TimeoutExpired(argv, timeout)
+        self.stop_group(label, proc)
+        for reader in readers:
+            reader.join(5)
+        return subprocess.CompletedProcess(argv, proc.returncode, output["stdout"], output["stderr"])
 
-    def stop_group(self, label: str, proc: subprocess.Popen, members=None) -> None:
+    def stop_group(self, label: str, proc: subprocess.Popen) -> None:
+        """Stop the whole group (or, on Windows, the process tree), then reap
+        the leader. Linux confirms the group is empty."""
         self.forget(proc)
-        if not POSIX:
+        if IS_WINDOWS:
             if proc.poll() is None:
-                proc.kill()
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, text=True
+                )
                 try:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    self.fail(f"{label}: pid {proc.pid} still running")
+                    self.fail(f"{label}: pid {proc.pid} still running after taskkill /T /F")
+            self.unverified.append(
+                f"{label}: Windows cannot confirm that no descendant outlived pid {proc.pid}"
+            )
+            return
+        if proc.returncode is not None:
+            # Reaped elsewhere: the group id may be reused, never signal it.
+            if IS_LINUX and linux_group_members(proc.pid):
+                self.fail(f"{label}: leader {proc.pid} was reaped before its group was stopped")
             return
         pgid = proc.pid
-        if proc.returncode is None:
-            # Leader not reaped: the group id is still ours.
+        # Leader not reaped (running or zombie): the group id is still ours.
+        if not leader_exited(proc):
             try:
                 os.killpg(pgid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            if hasattr(os, "waitid"):
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and not leader_exited(proc):
-                    time.sleep(0.05)
-            else:  # no way to look without reaping: give it a moment
-                time.sleep(1)
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.fail(f"{label}: group leader {pgid} did not exit")
-                return
-        elif members:
-            # The leader was reaped but members keep the group id allocated.
-            for pid in members:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            self.wait_exit(proc, 5)
+        try:
+            os.killpg(pgid, signal.SIGKILL)  # whatever is left in the group
+        except (ProcessLookupError, PermissionError):
+            pass
         if IS_LINUX:
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline and linux_group_members(pgid):
@@ -446,6 +496,12 @@ class Cleanup:
             left = linux_group_members(pgid)
             if left:
                 self.fail(f"{label}: process group {pgid} still has {left}")
+        elif not self.wait_exit(proc, 10):
+            self.fail(f"{label}: group leader {pgid} did not exit")
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail(f"{label}: group leader {pgid} could not be reaped")
 
     def run_all(self) -> None:
         # A second Ctrl-C must not abandon processes half way.
@@ -456,6 +512,41 @@ class Cleanup:
                 action()
             except Exception as error:
                 self.fail(f"{label}: {type(error).__name__}: {error}")
+
+
+def linux_processes_under(base: Path) -> list[str]:
+    """Live processes of this user whose HOME or AITP_HOME lies in `base`."""
+    found = []
+    prefix = str(base).rstrip("/") + "/"
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            environ = Path(f"/proc/{entry}/environ").read_bytes().split(b"\0")
+            state = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            continue
+        if state == "Z":
+            continue
+        for item in environ:
+            name, _, value = item.decode(errors="replace").partition("=")
+            if name in ("HOME", "AITP_HOME") and value.startswith(prefix):
+                found.append(f"pid {entry} {name}={value}")
+                break
+    return found
+
+
+def verify_nothing_left(cleanup: Cleanup, base: Path) -> None:
+    """Final check before the workspace is removed."""
+    if IS_LINUX:
+        left = linux_processes_under(base)
+        if left:
+            cleanup.fail(f"processes still use the workspace: {left}")
+    else:
+        cleanup.unverified.append(
+            f"{sys.platform}: processes that left their group (e.g. a setsid background "
+            "proxy) cannot be detected; check manually that none uses the workspace"
+        )
 
 
 def remove_tree(cleanup: Cleanup, path: Path) -> None:
@@ -676,15 +767,15 @@ class Workspace:
 
     def running_proxy(self) -> tuple[str | None, str]:
         """(realpath of the running proxy's executable, evidence)."""
-        if self.foreground is not None and self.foreground.poll() is None:
-            exe = None
-            if IS_LINUX:
-                identity = ProcessIdentity.read(self.foreground.pid)
-                exe = identity.exe if identity else None
-            if exe is None:
-                exe = os.path.realpath(self.foreground_binary)
-                return exe, f"harness started {exe} as pid {self.foreground.pid}"
-            return exe, f"/proc/{self.foreground.pid}/exe={exe}"
+        if not IS_LINUX:
+            # The launch path is not evidence of the process that serves the
+            # port, and the proxy does not report its own version.
+            return None, f"unverifiable on {sys.platform} (no /proc/<pid>/exe)"
+        if self.foreground is not None and not leader_exited(self.foreground):
+            identity = ProcessIdentity.read(self.foreground.pid)
+            if identity is None:
+                return None, f"/proc/{self.foreground.pid}/exe unreadable"
+            return identity.exe, f"/proc/{self.foreground.pid}/exe={identity.exe}"
         pid = self.pidfile_pid()
         identity = ProcessIdentity.read(pid) if pid else None
         if identity is None:
@@ -707,43 +798,60 @@ class Workspace:
         self.stop_foreground()
         if self.mode != "background" or not (self.aitp_home / "config.json").exists():
             return
-        if self.last_binary and os.path.exists(self.last_binary):
-            result = self.aitp(self.last_binary, "stop", timeout=30)
-            if result.returncode != 0:
-                print(f"aitp stop exited {result.returncode}: {result.stderr.strip()[:200]}", file=sys.stderr)
-        self.kill_background_fallback()
+        try:
+            if self.last_binary and os.path.exists(self.last_binary):
+                result = self.aitp(self.last_binary, "stop", timeout=30)
+                if result.returncode != 0:
+                    print(f"aitp stop exited {result.returncode}: {result.stderr.strip()[:200]}", file=sys.stderr)
+        except (subprocess.TimeoutExpired, OSError) as error:
+            print(f"aitp stop: {type(error).__name__}: {error}", file=sys.stderr)
+        finally:
+            # Always verify, whatever `aitp stop` did.
+            self.kill_background_fallback()
 
     def kill_background_fallback(self) -> None:
-        pid = self.pidfile_pid()
-        live = ProcessIdentity.read(pid) if pid is not None else None
-        if live is not None and not any(live.same(known) for known in self.background):
-            self.cleanup.fail(f"pid file names live process {live}, never pinned to this workspace; not killed")
+        """Kill what is still running for this AITP_HOME: the proxies pinned
+        after init, and (Linux) any live process whose environment has
+        exactly AITP_HOME=<this workspace>, e.g. a background proxy that
+        detached before its pid file was written."""
         for pinned in self.background:
             self.kill_pinned(pinned)
+        if not IS_LINUX:
+            return
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            found = ProcessIdentity.read(int(entry))
+            if found is not None and found.aitp_home == str(self.aitp_home):
+                self.kill_pinned(found)
 
     def kill_pinned(self, pinned: ProcessIdentity) -> None:
+        """SIGKILL exactly `pinned` through a pidfd. Without pidfd_open (or if
+        the identity no longer matches) nothing is killed and the cleanup is
+        reported as failed."""
         current = ProcessIdentity.read(pinned.pid)
         if current is None or current.start != pinned.start:
             return  # gone (or the pid now belongs to another process)
         if not pinned.same(current) or pinned.aitp_home != str(self.aitp_home):
             self.cleanup.fail(f"pid {pinned.pid} no longer matches {pinned}; not killed")
             return
-        pidfd = None
+        if not hasattr(os, "pidfd_open"):
+            self.cleanup.fail(f"{pinned} is still running and no pidfd is available; not killed")
+            return
         try:
-            if hasattr(os, "pidfd_open"):
-                pidfd = os.pidfd_open(pinned.pid)
-                # Re-check through the pidfd's pid: it cannot be recycled now.
-                if not pinned.same(ProcessIdentity.read(pinned.pid)):
-                    self.cleanup.fail(f"pid {pinned.pid} changed identity; not killed")
-                    return
-                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-            else:
-                os.kill(pinned.pid, signal.SIGKILL)
+            pidfd = os.pidfd_open(pinned.pid)
+        except ProcessLookupError:
+            return
+        try:
+            # The pidfd now pins the process; re-check it is still the same one.
+            if not pinned.same(ProcessIdentity.read(pinned.pid)):
+                self.cleanup.fail(f"pid {pinned.pid} changed identity; not killed")
+                return
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
         except ProcessLookupError:
             return
         finally:
-            if pidfd is not None:
-                os.close(pidfd)
+            os.close(pidfd)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             current = ProcessIdentity.read(pinned.pid)
@@ -769,9 +877,10 @@ class Workspace:
                     continue
                 if name.endswith(".lock") or name.endswith(".log"):
                     continue
-                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                with os.fdopen(fd, "rb") as handle:
-                    data = handle.read()
+                data = read_regular(path, self.root)
+                if data is None:
+                    files[rel] = {"error": "changed while reading or outside the workspace; not read"}
+                    continue
                 entry = {"mode": oct(info.st_mode & 0o777), "size": len(data), "sha256": sha256(data)}
                 if name.endswith(".json") and name != "aitp.pid":
                     try:
@@ -872,6 +981,13 @@ def proxy_request(
                 for line in block.split(b"\n"):
                     if line.startswith(b"event: "):
                         response.events.append((time.monotonic(), line[7:].decode()))
+        # read1() returns b"" at an early EOF too: require the framing to be
+        # satisfied (Content-Length fully read; chunked: the terminating
+        # chunk was read, which closes the response).
+        if resp.length:
+            raise http.client.IncompleteRead(b"", resp.length)
+        if resp.chunked and resp.fp is not None:
+            raise http.client.IncompleteRead(b"")
         response.complete = True
     except Exception as error:  # evidence, not a crash
         response.error = f"{type(error).__name__}: {error}"
@@ -969,7 +1085,7 @@ class ClaudeSession:
             results = self.results()
             if len(results) >= number:
                 return results[number - 1]
-            if self.proc.poll() is not None:
+            if leader_exited(self.proc):
                 self.reader.join(2)
                 results = self.results()
                 return results[number - 1] if len(results) >= number else None
@@ -982,13 +1098,10 @@ class ClaudeSession:
             self.proc.stdin.close()
         except OSError:
             pass
-        try:
-            self.proc.wait(timeout=20)
-            # Leader reaped: stop what it left in its group, then forget it.
-            self.cleanup.stop_group("claude session", self.proc, members=linux_group_members(self.proc.pid) if IS_LINUX else None)
-        except subprocess.TimeoutExpired:
+        if not self.cleanup.wait_exit(self.proc, 20):
             self.killed = True
-            self.cleanup.stop_group("claude session", self.proc)
+        # Kills what is left in the group, then reaps the leader.
+        self.cleanup.stop_group("claude session", self.proc)
         self.reader.join(2)
         self.log.close()
         return f"exit {self.proc.returncode}" + (" (killed after 20 s)" if self.killed else "")
@@ -1028,6 +1141,8 @@ class Run:
                 cleanup.push("kept workspace", lambda: print(f"kept: {self.base}"))
             else:
                 cleanup.push("temp dir", lambda: remove_tree(cleanup, self.base))
+            # Runs after every process cleanup, just before the removal.
+            cleanup.push("leftover check", lambda: verify_nothing_left(cleanup, self.base))
         self.base.chmod(0o700)
         print(f"workspace: {self.base}")
         # The harness's own profile: `--version` probes run in it too.
@@ -1041,7 +1156,10 @@ class Run:
         }
         self.gateway_a = Gateway("A", self.base, cleanup, [self.keys["A"], self.keys["A2"]])
         self.gateway_b = Gateway("B", self.base, cleanup, [self.keys["B"]])
-        print(f"aitp under test: {args.aitp} ({self.version(args.aitp)})")
+        version = self.version(args.aitp)
+        if version is None:
+            raise HarnessError(f"{args.aitp} --version failed or printed nothing")
+        print(f"aitp under test: {args.aitp} ({version})")
         print(f"gateway A: {self.gateway_a.url}  gateway B: {self.gateway_b.url}")
         print(f"proxy mode: {args.mode}")
 
@@ -1058,7 +1176,8 @@ class Run:
             raise HarnessError(f"--evidence-dir {path}: parent directory missing") from error
         return path
 
-    def version(self, binary: str) -> str:
+    def version(self, binary: str) -> str | None:
+        """`--version` output, or None if it fails or prints nothing."""
         try:
             result = self.cleanup.run(
                 "version",
@@ -1067,9 +1186,10 @@ class Run:
                 env=sanitized_env(self.profile),
                 cwd=self.profile / "work",
             )
-            return result.stdout.strip()
-        except (OSError, subprocess.TimeoutExpired) as error:
-            return f"unavailable: {error}"
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        out = result.stdout.strip()
+        return out if result.returncode == 0 and out else None
 
     def workspace(self, name: str) -> Workspace:
         return Workspace(self.base, name, self.cleanup, self.args.mode)
@@ -1447,15 +1567,22 @@ class Run:
             self.gateway_a.configure(chunk_delay=0.0, chunks=4)
         end = (self.gateway_a.by_id(request_id, "response_end") or [{}])[0]
         gap = strategy == "reinit"
-        # The known failure: A's stream to the proxy was cut by the restart.
+        # The known failure: A's stream to the proxy was cut by the restart AND
+        # the client's own turn-1 result shows the known retry outcome: the
+        # retry answered by B (background: same port) or ECONNREFUSED on the
+        # old port (foreground: init moved the port). A timeout or any other
+        # result is FAIL.
         cut = end.get("completed") is False and end.get("error") in ("BrokenPipeError", "ConnectionResetError")
+        retried_to_b = answered_with(turn1, expected_text("B", 4))
+        refused = bool(turn1) and bool(turn1.get("is_error")) and "ECONNREFUSED" in str(turn1.get("result"))
+        known = cut and (retried_to_b if ws.mode == "background" else refused)
         self.results.check(
             name,
             "turn 1 (streaming during the switch) is A's complete answer",
             answered_with(turn1, expected_text("A", chunks)),
             f"turn 1: {short_result(turn1)}\nA stream end: {end}",
             gap=gap,
-            known_failure=cut,
+            known_failure=known,
         )
         b_all = self.gateway_b.messages()
         if b_after_turn1 is not None:
@@ -1491,7 +1618,10 @@ class Run:
         if not self.results.check(
             name,
             "old and new binaries differ (sha256 and --version)",
-            old_sha != new_sha and old_version != new_version and "unavailable" not in old_version + new_version,
+            old_sha != new_sha
+            and old_version is not None
+            and new_version is not None
+            and old_version != new_version,
             f"old {old_version} sha256={old_sha[:16]}; new {new_version} sha256={new_sha[:16]}",
         ):
             return
@@ -1521,7 +1651,10 @@ class Run:
                 "proxy_exe": exe,
                 "listen": ws.listen(),
                 "ca_path": ca_path,
-                "ca_sha256": file_sha256(ca_path) if os.path.isfile(ca_path) else None,
+                # Only a CA inside this workspace counts; never read elsewhere.
+                "ca_sha256": (lambda data: sha256(data) if data is not None else None)(
+                    read_regular(ca_path, ws.root)
+                ),
                 "files": ws.snapshot(),
             }
             snapshots.append(snap)
@@ -1538,13 +1671,19 @@ class Run:
                 and auth_hash_of(records[0]) == key_hash(key),
                 f"client: {response.describe()}\n{gateway_evidence(records[0] if records else None)}",
             )
-            self.results.check(
-                name,
-                f"step {label}: the running proxy is the binary that ran init",
-                exe is not None and exe == os.path.realpath(binary),
+            evidence = (
                 f"init binary={os.path.realpath(binary)}; running: {exe_evidence} "
-                f"(AITP_BINARY_UPDATED={'1' if updated else 'unset'})",
+                f"(AITP_BINARY_UPDATED={'1' if updated else 'unset'})"
             )
+            if IS_LINUX:
+                self.results.check(
+                    name,
+                    f"step {label}: the running proxy is the binary that ran init",
+                    exe is not None and exe == os.path.realpath(binary),
+                    evidence,
+                )
+            else:
+                self.results.add(name, f"step {label}: running proxy binary", "INFO", evidence)
             self.store_hooks(label, snap)
         first = snapshots[0]
         for snap in snapshots[1:]:
@@ -1657,6 +1796,10 @@ def main(argv=None) -> int:
     if cleanup.failures:
         print(f"cleanup failed ({len(cleanup.failures)}): see CLEANUP FAILED lines", file=sys.stderr)
         return 3 if status in (0, 1) else status
+    if cleanup.unverified and status == 0:
+        for item in dict.fromkeys(cleanup.unverified):
+            print(f"CLEANUP UNVERIFIED: {item}", file=sys.stderr)
+        return 4
     return status
 
 

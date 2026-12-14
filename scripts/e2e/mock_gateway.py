@@ -56,15 +56,22 @@ LOGGED_HEADERS = (
 SECRET_HEADERS = {"authorization", "x-api-key", "cookie"}
 
 
-def redact_secret(value: str) -> str:
-    """Scheme + length + short sha256 of the credential; no characters of it."""
-    scheme = ""
-    token = value
-    if " " in value:
-        scheme, token = value.split(" ", 1)
-        scheme += " "
-    digest = hashlib.sha256(token.encode()).hexdigest()[:12]
-    return f"{scheme}(len={len(token)},sha256={digest})"
+KNOWN_SCHEMES = {"bearer": "Bearer", "basic": "Basic"}
+
+
+def digest(value: str) -> str:
+    return f"(len={len(value)},sha256={hashlib.sha256(value.encode()).hexdigest()[:12]})"
+
+
+def redact_secret(name: str, value: str) -> str:
+    """Length + short sha256; no characters of the credential. Only a
+    recognized Authorization scheme name is kept; anything else (x-api-key,
+    cookies, unknown schemes) is digested whole."""
+    if name == "authorization":
+        scheme, sep, token = value.partition(" ")
+        if sep and scheme.lower() in KNOWN_SCHEMES:
+            return f"{KNOWN_SCHEMES[scheme.lower()]} {digest(token.strip())}"
+    return digest(value)
 
 
 def presented_key(headers) -> str | None:
@@ -145,7 +152,7 @@ def make_handler(gateway: str, settings: Settings, log: Log, counter):
                 value = self.headers.get(name)
                 if value is None:
                     continue
-                headers[name] = redact_secret(value) if name in SECRET_HEADERS else value
+                headers[name] = redact_secret(name, value) if name in SECRET_HEADERS else value
             log.write(
                 {
                     "event": "request",
