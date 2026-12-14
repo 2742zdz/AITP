@@ -62,7 +62,9 @@ POSIX = os.name == "posix"
 SCENARIOS = ("1", "2", "3", "5")
 SHIM_MARKER = "E2E-SERVICE-MANAGER-SHIM"
 # Scenario 5: seconds between the upgrade writing settings.json and the
-# first turn that must follow the switch (Claude Code's settings watcher).
+# turn that must follow the switch. Claude Code 2.1.326 re-reads
+# settings.json from a file watcher a moment after it changes (under 3 s
+# observed), not at its next request.
 UPGRADE_SETTLE_S = 3.0
 PROXY_ENV = (
     "http_proxy",
@@ -1771,7 +1773,7 @@ class Run:
         a0 = len(self.gateway_a.messages())
         b0 = len(self.gateway_b.messages())
         session = ClaudeSession(ws, claude, self.cleanup)
-        turn1 = turn2 = turn3 = None
+        turn1 = turn2 = turn3 = turn4 = None
         token = ""
         use = None
         marks = {}
@@ -1797,16 +1799,26 @@ class Run:
                 )
                 use = ws.aitp(new, "profile", "use", "e2e-b")
                 marks["b2"] = len(self.gateway_b.messages())
-                # Claude Code re-reads settings.json from a file watcher, a
-                # moment after the write (not at the next request): give the
-                # session that moment since the upgrade wrote the secret.
-                settle = UPGRADE_SETTLE_S - (time.monotonic() - marks["upgraded_at"])
-                if settle > 0:
-                    time.sleep(settle)
+                marks["a2b"] = len(self.gateway_a.messages())
+                # Right after the switch (within Claude Code's settings
+                # re-read moment, observed on 2.1.326): the session may
+                # still send the old key. It must then reach only A, with
+                # A's key, through its legacy grant; with the secret it
+                # reaches B with B's key. Nothing else.
                 marks["turn3_after"] = time.monotonic() - marks["upgraded_at"]
                 session.send("Turn 3: reply with anything.")
                 turn3 = session.wait_result(3, 120)
                 marks["a3"] = len(self.gateway_a.messages())
+                marks["b3"] = len(self.gateway_b.messages())
+                # After the moment: the session holds the secret and
+                # follows the switch.
+                settle = UPGRADE_SETTLE_S - (time.monotonic() - marks["upgraded_at"])
+                if settle > 0:
+                    time.sleep(settle)
+                marks["turn4_after"] = time.monotonic() - marks["upgraded_at"]
+                session.send("Turn 4: reply with anything.")
+                turn4 = session.wait_result(4, 120)
+                marks["a4"] = len(self.gateway_a.messages())
         finally:
             exit_evidence = session.close()
         a_msgs, b_msgs = self.gateway_a.messages(), self.gateway_b.messages()
@@ -1841,20 +1853,38 @@ class Run:
             use is not None and use.returncode == 0 and "已切换到 e2e-b" in use.stdout,
             f"exit {use.returncode if use else None}: {use_text[:300]}",
         )
-        turn3_b = b_msgs[marks.get("b2", b0):]
-        turn3_a = a_msgs[marks.get("a2", a0):marks.get("a3", a0)]
+        # Turn 3: sent right after the switch.
+        turn3_b = b_msgs[marks.get("b2", b0):marks.get("b3", b0)]
+        turn3_a = a_msgs[marks.get("a2b", a0):marks.get("a3", a0)]
         self.results.check(
             name,
-            "turn 3 of the same session is answered by B with B's key, session exits 0",
-            answered_with(turn3, expected_text("B", 4))
-            and bool(turn3_b)
-            and all(auth_hash_of(r) == key_hash(self.keys["B"]) for r in turn3_b)
-            and not turn3_a
+            "turn 3 right after the switch: the old key reaches only A (A's key), the secret only B (B's key)",
+            turn3 is not None
+            and (
+                answered_with(turn3, expected_text("A", 4)) or answered_with(turn3, expected_text("B", 4))
+            )
+            and bool(turn3_a or turn3_b)
+            and all(auth_hash_of(r) == key_hash(self.keys["A"]) for r in turn3_a)
+            and all(auth_hash_of(r) == key_hash(self.keys["B"]) for r in turn3_b),
+            f"turn 3: {short_result(turn3)}; sent {marks.get('turn3_after', 0):.1f} s after the upgrade\n"
+            f"A received {len(turn3_a)}, B received {len(turn3_b)} request(s)\n"
+            + "\n".join(gateway_evidence(r) for r in (turn3_a + turn3_b)[:4]),
+        )
+        # Turn 4: after Claude Code's settings re-read moment.
+        turn4_b = b_msgs[marks.get("b3", b0):]
+        turn4_a = a_msgs[marks.get("a3", a0):marks.get("a4", a0)]
+        self.results.check(
+            name,
+            "turn 4 (after the re-read moment) is answered by B with B's key, session exits 0",
+            answered_with(turn4, expected_text("B", 4))
+            and bool(turn4_b)
+            and all(auth_hash_of(r) == key_hash(self.keys["B"]) for r in turn4_b)
+            and not turn4_a
             and session.clean_exit,
-            f"turn 3: {short_result(turn3)}; session {exit_evidence}; sent "
-            f"{marks.get('turn3_after', 0):.1f} s after the upgrade\n"
-            f"B received {len(turn3_b)}, A received {len(turn3_a)} request(s) during turn 3\n"
-            + "\n".join(gateway_evidence(r) for r in (turn3_b + turn3_a)[:4]),
+            f"turn 4: {short_result(turn4)}; session {exit_evidence}; sent "
+            f"{marks.get('turn4_after', 0):.1f} s after the upgrade\n"
+            f"B received {len(turn4_b)}, A received {len(turn4_a)} request(s) during turn 4\n"
+            + "\n".join(gateway_evidence(r) for r in (turn4_b + turn4_a)[:4]),
         )
         ws.stop_proxy()
 

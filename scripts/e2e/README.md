@@ -169,13 +169,15 @@ means a known gap now passes: update the expectation.
    binary re-runs `init` with the same URL and key (`AITP_BINARY_UPDATED=1`,
    as `setup.sh` does) while the session keeps running: settings.json must
    hold the local secret and turn 2 is answered by A with A's key (the
-   secret, or the old key through its legacy grant). After `aitp provider
-   add` + `aitp profile use e2e-b`, turn 3 of the same session must be
-   answered by B with B's key and nothing more reaches A. Turn 3 is sent at
-   least `UPGRADE_SETTLE_S` (3 s) after the upgrade: Claude Code 2.1.326
-   re-reads settings.json from a file watcher a moment after the write, not
-   at its next request (sent 0.6 s after the upgrade, turns 2 and 3 both
-   still carried the old key and went to A through its legacy grant).
+   secret, or the old key through its legacy grant). Then `aitp provider
+   add` + `aitp profile use e2e-b`, and two more turns of the same session:
+   - turn 3, sent right after the switch: Claude Code 2.1.326 re-reads
+     settings.json from a file watcher a moment after it changes (under 3 s
+     observed), not at its next request, so this turn may still carry the
+     old key. It must then reach only A, with A's key (its legacy grant);
+     with the secret it reaches B with B's key; nothing else;
+   - turn 4, sent at least `UPGRADE_SETTLE_S` (3 s) after the upgrade: must
+     be answered by B with B's key, and nothing more reaches A.
 
 ## Local-user isolation (acceptance item 2, manual)
 
