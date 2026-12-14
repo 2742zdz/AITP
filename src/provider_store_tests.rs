@@ -1044,3 +1044,32 @@ fn unix_private_files() {
     assert_eq!(mode(&env.settings_path()), 0o600);
     assert_eq!(mode(&env.claude.join(".claude.json")), 0o600);
 }
+
+#[test]
+fn strict_parse_rejects_duplicates_and_never_quotes_values() {
+    let valid = serde_json::to_string(&valid_store_json()).unwrap();
+    // A duplicated field (a JSON object keeps the last one) is corrupt.
+    let duplicated = valid.replacen("\"revision\":1", "\"revision\":1,\"revision\":2", 1);
+    assert!(
+        matches!(classify(duplicated.as_bytes(), None), Loaded::Corrupt(reason) if reason.starts_with("shape"))
+    );
+    // A secret pasted into an enum field never appears in the reason.
+    let mut pasted = valid_store_json();
+    pasted["providers"][0]["auth_style"] = "sk-test-PASTED-SECRET".into();
+    let Loaded::Corrupt(reason) = classify(&serde_json::to_vec(&pasted).unwrap(), None) else {
+        panic!("expected corrupt");
+    };
+    assert!(!reason.contains("PASTED"), "{reason}");
+    let mut pasted = valid_store_json();
+    pasted["providers"][0]["id"] = "sk-test-PASTED-SECRET".into();
+    let Loaded::Corrupt(reason) = classify(&serde_json::to_vec(&pasted).unwrap(), None) else {
+        panic!("expected corrupt");
+    };
+    assert!(!reason.contains("PASTED"), "{reason}");
+    let mut pasted = valid_store_json();
+    pasted["active"]["claude"] = "sk-test-PASTED-SECRET".into();
+    let Loaded::Corrupt(reason) = classify(&serde_json::to_vec(&pasted).unwrap(), None) else {
+        panic!("expected corrupt");
+    };
+    assert!(!reason.contains("PASTED"), "{reason}");
+}

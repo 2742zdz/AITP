@@ -643,85 +643,88 @@ impl Store {
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
         let mut slots = HashSet::new();
-        for provider in &self.providers {
+        // Messages name entries by position, never by a value from the file.
+        for (index, provider) in self.providers.iter().enumerate() {
             let id = &provider.id;
+            let label = format!("providers[{index}]");
             if !is_hex_id(id, "p_") || !ids.insert(id.clone()) {
-                bail!("provider id {id} is invalid or duplicated");
+                bail!("{label}: id is invalid or duplicated");
             }
             if !valid_name(&provider.name) || !names.insert(provider.name.to_lowercase()) {
-                bail!("provider {id}: invalid or duplicated name");
+                bail!("{label}: invalid or duplicated name");
             }
             if provider.protocol != "anthropic" {
-                bail!("provider {id}: unsupported protocol");
+                bail!("{label}: unsupported protocol");
             }
             let official = provider.template == Template::Official;
             if official != (provider.auth_style == AuthStyle::SetupToken) {
-                bail!("provider {id}: only the official template uses setup_token auth");
+                bail!("{label}: only the official template uses setup_token auth");
             }
             if official && provider.base_url != OFFICIAL_BASE_URL {
-                bail!("provider {id}: the official template uses {OFFICIAL_BASE_URL}");
+                bail!("{label}: the official template uses {OFFICIAL_BASE_URL}");
             }
             if normalize_base_url(&provider.base_url).ok().as_deref()
                 != Some(provider.base_url.as_str())
             {
-                bail!("provider {id}: base_url is not normalized");
+                bail!("{label}: base_url is not normalized");
             }
             let credential = provider.credential.expose();
             if validate_api_key(credential).is_err()
                 || credential.trim() != credential
                 || credential.len() > MAX_CREDENTIAL_BYTES
             {
-                bail!("provider {id}: invalid credential");
+                bail!("{label}: invalid credential");
             }
             if self
                 .local_secret
                 .as_ref()
                 .is_some_and(|secret| secret.expose() == credential)
             {
-                bail!("provider {id}: the credential is the local secret");
+                bail!("{label}: the credential is the local secret");
             }
             provider
                 .egress
                 .validate(listen)
-                .with_context(|| format!("provider {id}"))?;
+                .with_context(|| format!("{label}"))?;
             provider.source.validate()?;
             if let Some(slot) = provider.source.slot()
                 && (official || slot != provider.base_url || !slots.insert(slot.to_string()))
             {
-                bail!("provider {id}: invalid one-click slot");
+                bail!("{label}: invalid one-click slot");
             }
             if official && provider.source.kind != "manual" {
-                bail!("provider {id}: official providers are manual");
+                bail!("{label}: official providers are manual");
             }
         }
         let mut profile_ids = HashSet::new();
         let mut profile_names = HashSet::new();
         let mut profile_slots = HashSet::new();
-        for profile in &self.profiles {
+        for (index, profile) in self.profiles.iter().enumerate() {
             let id = &profile.id;
+            let label = format!("profiles[{index}]");
             if !is_hex_id(id, "c_") || !profile_ids.insert(id.clone()) {
-                bail!("profile id {id} is invalid or duplicated");
+                bail!("{label}: id is invalid or duplicated");
             }
             if !valid_name(&profile.name) || !profile_names.insert(profile.name.to_lowercase()) {
-                bail!("profile {id}: invalid or duplicated name");
+                bail!("{label}: invalid or duplicated name");
             }
             let Some(provider) = self.provider(&profile.tiers.default.provider) else {
-                bail!("profile {id}: names a missing provider");
+                bail!("{label}: names a missing provider");
             };
             if profile.tiers.default.model.is_some() {
-                bail!("profile {id}: model mapping is not supported in schema 1");
+                bail!("{label}: model mapping is not supported in schema 1");
             }
             profile.source.validate()?;
             if let Some(slot) = profile.source.slot()
                 && (slot != provider.base_url || !profile_slots.insert(slot.to_string()))
             {
-                bail!("profile {id}: invalid one-click slot");
+                bail!("{label}: invalid one-click slot");
             }
         }
         if let Some(active) = &self.active.claude
             && self.profile(active).is_none()
         {
-            bail!("active profile {active} does not exist");
+            bail!("the active profile does not exist");
         }
         let mut granted = HashSet::new();
         let mut digests = HashSet::new();
@@ -873,9 +876,18 @@ pub(crate) fn classify(bytes: &[u8], listen: Option<SocketAddr>) -> Loaded {
         Some(schema) if schema > SCHEMA => return Loaded::FutureSchema(schema),
         _ => return Loaded::Corrupt("schema".to_string()),
     }
-    let store: Store = match serde_json::from_value(value) {
+    // Strictly from the same bytes (duplicate fields are an error); the
+    // reason never quotes a value from the file.
+    let store: Store = match serde_json::from_slice(bytes) {
         Ok(store) => store,
-        Err(error) => return Loaded::Corrupt(format!("shape: {error}")),
+        Err(error) => {
+            return Loaded::Corrupt(format!(
+                "shape: {:?} error at line {} column {}",
+                error.classify(),
+                error.line(),
+                error.column()
+            ));
+        }
     };
     if let Err(error) = store.validate(listen) {
         return Loaded::Corrupt(format!("invalid: {error:#}"));

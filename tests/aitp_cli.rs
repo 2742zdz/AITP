@@ -2415,6 +2415,19 @@ mod profiles {
         let list = sandbox.run(&["provider", "list", "--json"]);
         assert!(!list.contains("TEST_ONLY_KEY_A2"), "{list}");
         assert!(list.contains("****Y_A2"), "{list}");
+        // A short key is masked completely.
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "kq7z",
+            "--name",
+            "short",
+        ]);
+        let list = sandbox.run(&["provider", "list"]);
+        assert!(!list.contains("kq7z"), "{list}");
         // The local secret is never accepted as a provider key.
         let (code, text) = sandbox.exit(&["init", "--base-url", URL_A, "--api-key", &secret]);
         assert_eq!(code, Some(2), "{text}");

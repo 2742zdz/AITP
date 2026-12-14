@@ -502,9 +502,14 @@ pub(crate) fn run(command: ProfileCommand) -> Result<()> {
     }
 }
 
+/// `****` and the last four characters; a key shorter than 12 characters
+/// is masked completely (as uninstall masks keys).
 fn last4(secret: &Secret) -> String {
     let chars: Vec<char> = secret.expose().chars().collect();
-    let tail: String = chars[chars.len().saturating_sub(4)..].iter().collect();
+    if chars.len() < 12 {
+        return "****".to_string();
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("****{tail}")
 }
 
