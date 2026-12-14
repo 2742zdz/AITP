@@ -304,10 +304,6 @@ pub(crate) struct InitSession {
     current: Option<(Box<Store>, String)>,
     next: Store,
     profile_name: String,
-    /// The corrupt store was rebuilt: the proxy must restart.
-    pub(crate) rebuilt: bool,
-    /// The running proxy's routes change (even when config.json does not).
-    pub(crate) route_changed: bool,
     /// No local secret existed before this init (judged before migration).
     first_secret: bool,
 }
@@ -339,7 +335,6 @@ impl InitSession {
         for notice in &prepared.notices {
             println!("{notice}");
         }
-        let mut rebuilt = false;
         let mut loaded = prepared.loaded;
         match &loaded {
             Loaded::Unreadable(_) | Loaded::FutureSchema(_) => {
@@ -351,7 +346,6 @@ impl InitSession {
                     "providers.json was corrupt ({reason}); saved as {} and rebuilt",
                     quarantined.display()
                 );
-                rebuilt = true;
                 loaded = Loaded::Missing;
             }
             Loaded::Missing | Loaded::Ok(..) => {}
@@ -412,9 +406,6 @@ impl InitSession {
         let profile = next.slot_profile(&provider_id);
         next.active.claude = Some(profile.clone());
         let profile_name = next.profile(&profile).expect("profile").name.clone();
-        let route_changed = current
-            .as_ref()
-            .is_none_or(|(store, _)| store.route_signature() != next.route_signature());
         // Validated now, before anything (the running proxy included) is
         // touched: the commit would refuse it after the proxy was stopped.
         let mut candidate = next.clone();
@@ -427,13 +418,11 @@ impl InitSession {
         }
         Ok(Self {
             first_secret,
-            route_changed,
             paths,
             _providers_lock: providers_lock,
             current,
             next,
             profile_name,
-            rebuilt,
         })
     }
 

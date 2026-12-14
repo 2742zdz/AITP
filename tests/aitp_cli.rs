@@ -3159,6 +3159,47 @@ mod profiles {
         assert!(response.contains(r#"{"gw":"G"}"#), "{response}");
     }
 
+    /// Review round 2, item 3: init retried after a skipped start reloads
+    /// the running proxy even though the store on disk already matches.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retried_init_reloads_the_proxy() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let mut skipped = sandbox.managed(&[
+            "init",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+        ]);
+        skipped.env("AITP_SKIP_START", "1");
+        let (_, text) = sandbox.output(&mut skipped);
+        assert!(text.contains("但代理未确认生效"), "{text}");
+        let text = sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+        ]);
+        assert!(text.contains("代理已生效"), "{text}");
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
+    }
+
     /// Review round 2, item 2: a key the store would refuse is refused
     /// before the running proxy is stopped.
     #[cfg(target_os = "linux")]

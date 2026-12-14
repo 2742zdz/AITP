@@ -981,7 +981,6 @@ fn init_claude(args: InitArgs) -> Result<()> {
     let app_config = if let Some(session) = profiles {
         // Computed, not written: the commit writes the store, config.json
         // and the settings with the local secret, journaled.
-        let rebuilt = session.rebuilt || session.route_changed;
         let mut update = update_app_provider_config_with(
             &app_config_path()?,
             ProviderKind::Claude,
@@ -1000,7 +999,9 @@ fn init_claude(args: InitArgs) -> Result<()> {
             stop_proxy_before_secret();
         }
         committed = Some(session.commit(&update.config)?);
-        update.changed |= rebuilt;
+        // A running proxy always reloads after init: whether it already
+        // holds this store cannot be known in this version (no receipt).
+        update.changed = true;
         update
     } else {
         let app_config = update_app_provider_config(ProviderKind::Claude, credential, ca_paths)?;

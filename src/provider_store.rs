@@ -771,36 +771,6 @@ impl Store {
         Ok(())
     }
 
-    /// What a running proxy derives from this store (active route, local
-    /// secret, legacy grants): equal signatures need no restart.
-    pub(crate) fn route_signature(&self) -> Vec<String> {
-        let mut signature = vec![format!(
-            "secret:{}",
-            self.local_secret
-                .as_ref()
-                .map(|secret| sha256_hex(secret.expose().as_bytes()))
-                .unwrap_or_default()
-        )];
-        if let Some(provider) = self.active_provider() {
-            signature.push(format!(
-                "active:{}|{}|{}|{:?}|{}",
-                provider.id,
-                provider.base_url,
-                sha256_hex(provider.credential.expose().as_bytes()),
-                provider.auth_style,
-                serde_json::to_string(&provider.egress).unwrap_or_default()
-            ));
-        }
-        let mut grants: Vec<String> = self
-            .unambiguous_grants()
-            .iter()
-            .map(|(digest, provider)| format!("grant:{}:{provider}", hex(digest)))
-            .collect();
-        grants.sort();
-        signature.extend(grants);
-        signature
-    }
-
     pub(crate) fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
