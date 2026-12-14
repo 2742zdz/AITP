@@ -1224,3 +1224,38 @@ fn settings_that_bypass_the_proxy_are_not_migrated() {
         assert!(!bypasses_anthropic(entry), "{entry}");
     }
 }
+
+#[test]
+fn recovery_writes_only_the_settings_the_operation_targeted() {
+    // Review B11: an interrupted init bound to one Claude directory is not
+    // replayed into another one.
+    let env = Env::new();
+    let config = app_config(Some((URL_A, KEY_A)), None);
+    env.write_config(&config);
+    let (store, _) = migrated_store(&config);
+    crash_after(Some(Step::Config));
+    assert!(
+        commit(
+            &env.paths,
+            None,
+            Op::Init,
+            store.unwrap(),
+            Some(&config),
+            SettingsStep::WriteLocalSecret,
+            env.listen()
+        )
+        .is_err()
+    );
+    crash_after(None);
+    let other = env.paths.dir.join("other-claude");
+    fs::create_dir_all(&other).unwrap();
+    TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = Some(other.clone()));
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert!(recovery.settings_pending && env.journal_exists());
+    assert!(!other.join("settings.json").exists());
+    // Back in its own directory, the next writer finishes it.
+    TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = Some(env.claude.clone()));
+    recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert!(!env.journal_exists());
+    assert!(env.settings_path().exists());
+}

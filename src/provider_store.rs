@@ -975,8 +975,12 @@ pub(crate) fn claude_paths() -> Result<ClaudeConfigPaths> {
     if let Some(dir) = TEST_CLAUDE_DIR.with(|dir| dir.borrow().clone()) {
         return Ok(claude_dir_paths(dir));
     }
-    if let Some(dir) = environment_scope::recorded_product_dir() {
-        return Ok(claude_dir_paths(dir));
+    // An isolated environment's settings are only its recorded directory;
+    // never fall back to another profile's settings.
+    if environment_scope::isolated() {
+        return environment_scope::recorded_product_dir()
+            .map(claude_dir_paths)
+            .context("this environment's Claude directory is not available");
     }
     resolve_claude_config_paths()
 }
@@ -1101,6 +1105,10 @@ struct Journal {
     config_prev_sha256: Option<String>,
     config_target: Option<Value>,
     settings_step: SettingsStep,
+    /// The Claude settings file the settings step targets (bound to this
+    /// operation; recovery never writes another one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings_path: Option<String>,
     started_at: String,
     pid: u32,
 }
@@ -1210,6 +1218,12 @@ pub(crate) fn commit(
         config_prev_sha256: file_digest(&paths.config)?,
         config_target: config_target_value.clone(),
         settings_step,
+        settings_path: match settings_step {
+            SettingsStep::WriteLocalSecret => {
+                Some(claude_paths()?.settings_path.to_string_lossy().into_owned())
+            }
+            SettingsStep::None => None,
+        },
         started_at: now(),
         pid: std::process::id(),
     };
@@ -1279,6 +1293,7 @@ pub(crate) fn write_config_journaled(
         config_prev_sha256: file_digest(&paths.config)?,
         config_target: Some(serde_json::to_value(config)?),
         settings_step: SettingsStep::None,
+        settings_path: None,
         started_at: now(),
         pid: std::process::id(),
     };
@@ -1613,6 +1628,19 @@ pub(crate) fn recover(
         if caller == Caller::Proxy && journal.op != Op::Create {
             recovery.pending_journal = true;
             recovery.settings_pending = true;
+            return Ok(recovery);
+        }
+        // Only the settings file this operation targeted (an isolated
+        // environment's directory may be unavailable now: stay pending).
+        let target = claude_paths()
+            .ok()
+            .map(|paths| paths.settings_path.to_string_lossy().into_owned());
+        if journal.settings_path.is_some() && target != journal.settings_path {
+            recovery.pending_journal = true;
+            recovery.settings_pending = true;
+            recovery.message = Some(format!(
+                "the Claude Code settings of an interrupted {op} are not available here; rerun `{bin} init …` in that environment"
+            ));
             return Ok(recovery);
         }
         let config = match &journal.config_target {
