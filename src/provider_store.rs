@@ -1045,7 +1045,7 @@ pub(crate) fn lock_providers(paths: &StorePaths) -> Result<fs::File> {
 /// page; its eligibility check refuses a directory others may write).
 pub(crate) fn lock_providers_inspect(paths: &StorePaths) -> Result<fs::File> {
     private_file::check_directory_with(&paths.dir, private_file::Repair::Inspect)?;
-    fs::create_dir_all(&paths.dir)?;
+    private_file::create_dir_all(&paths.dir)?;
     private_file::check_directory_with(&paths.dir, private_file::Repair::Inspect)?;
     let file = private_file::open_lock(&paths.lock)?;
     file.lock().context("failed to lock the provider store")?;
@@ -1053,11 +1053,37 @@ pub(crate) fn lock_providers_inspect(paths: &StorePaths) -> Result<fs::File> {
 }
 
 /// The lock file, in a directory of this user only, never through a link.
+/// Every store write takes it: this program's own directories are created
+/// 0700 and narrowed to 0700 here (Unix).
 fn open_lock(paths: &StorePaths) -> Result<fs::File> {
     private_file::check_directory(&paths.dir)?;
-    fs::create_dir_all(&paths.dir)?;
+    private_file::create_dir_all(&paths.dir)?;
     private_file::check_directory(&paths.dir)?;
+    narrow_own_directories(&paths.dir);
     private_file::open_lock(&paths.lock)
+}
+
+/// The store's directory and, when it is an isolated environment's
+/// (`<root>/environments/<name>`), `environments` and the program root.
+/// Never the home directory (a program root set to it by the variable).
+pub(crate) fn narrow_own_directories(dir: &Path) {
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(scope) = crate::environment_scope::active()
+        && scope.directory == dir
+        && dir.parent() == Some(scope.root.join("environments").as_path())
+    {
+        dirs.push(scope.root.join("environments"));
+        dirs.push(scope.root.clone());
+    }
+    let home = crate::home_dir();
+    for dir in dirs
+        .iter()
+        .filter(|dir| home.as_deref() != Some(dir.as_path()))
+    {
+        if let Err(error) = private_file::narrow_own_directory(dir) {
+            eprintln!("warning: {error:#}");
+        }
+    }
 }
 
 /// Both locks (initialization first), each retried every 100 ms for at

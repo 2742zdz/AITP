@@ -1366,7 +1366,7 @@ fn probe_config(listen: &str, ca_path: &std::path::Path) -> crate::AppConfig {
         api_key: "unused".into(),
         listen: listen.to_string(),
         ca_cert_path: ca_path.display().to_string(),
-        ca_key_path: String::new(),
+        ca_key_path: ca_path.with_extension("key").display().to_string(),
         chatgpt_chat_passthrough: true,
         desktop_browser_use: true,
         upstream_proxy: None,
@@ -1412,6 +1412,7 @@ async fn run_id_only_over_verified_tls() {
     let ca = test_ca();
     let ca_path = dir.path().join("ca.crt");
     std::fs::write(&ca_path, &ca.0).unwrap();
+    std::fs::write(ca_path.with_extension("key"), &ca.1).unwrap();
     let mut state = State::new(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
     state.profiles = Some(Arc::new(ProfileRuntime::new(
         ActiveRoutes::from_store(&store, false).unwrap(),
@@ -1511,6 +1512,12 @@ async fn state_path_checks_the_inner_authority_and_is_narrow() {
     );
     store.active.claude = Some(profile);
     let path = crate::local_proxy::state_path();
+    let state = profile_state(&store, &default.url);
+    let token = format!(
+        "{}: {}\r\n",
+        crate::local_proxy::STATE_TOKEN_HEADER,
+        crate::local_proxy::state_token(&state.ca_key_pem)
+    );
     for (target, host, served) in [
         (path.clone(), Some("api.anthropic.com"), true),
         (path.clone(), Some("API.anthropic.com:443"), true),
@@ -1540,13 +1547,9 @@ async fn state_path_checks_the_inner_authority_and_is_narrow() {
         let host_line = host
             .map(|host| format!("Host: {host}\r\n"))
             .unwrap_or_default();
-        let request = format!("GET {target} HTTP/1.1\r\n{host_line}Connection: close\r\n\r\n");
-        let response = send(
-            profile_state(&store, &default.url),
-            EntryPoint::Main,
-            request,
-        )
-        .await;
+        let request =
+            format!("GET {target} HTTP/1.1\r\n{host_line}{token}Connection: close\r\n\r\n");
+        let response = send(Arc::clone(&state), EntryPoint::Main, request).await;
         if served {
             assert!(
                 response.starts_with("HTTP/1.1 200"),
@@ -1574,15 +1577,31 @@ async fn state_path_checks_the_inner_authority_and_is_narrow() {
     }
     // Two Host headers: not served.
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: api.anthropic.com\r\nHost: api.anthropic.com\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: api.anthropic.com\r\nHost: api.anthropic.com\r\n{token}Connection: close\r\n\r\n"
     );
-    let response = send(
-        profile_state(&store, &default.url),
-        EntryPoint::Main,
-        request,
-    )
-    .await;
+    let response = send(Arc::clone(&state), EntryPoint::Main, request).await;
     assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    // Without the token (another local user cannot form it), with a wrong
+    // one, or with two: the 204 fallback, as with profiles off.
+    let header = crate::local_proxy::STATE_TOKEN_HEADER;
+    for tokens in [
+        String::new(),
+        format!("{header}: {}\r\n", "0".repeat(64)),
+        format!(
+            "{header}: {}\r\n",
+            crate::local_proxy::state_token("another key")
+        ),
+        format!("{token}{token}"),
+    ] {
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: api.anthropic.com\r\n{tokens}Connection: close\r\n\r\n"
+        );
+        let response = send(Arc::clone(&state), EntryPoint::Main, request).await;
+        assert!(
+            response.starts_with("HTTP/1.1 204"),
+            "{tokens:?}: {response}"
+        );
+    }
     assert!(default.requests().is_empty());
 }
 
@@ -1606,6 +1625,7 @@ async fn a_refusal_is_final_only_without_a_write_in_progress() {
     let ca = test_ca();
     let ca_path = dir.path().join("ca.crt");
     std::fs::write(&ca_path, &ca.0).unwrap();
+    std::fs::write(ca_path.with_extension("key"), &ca.1).unwrap();
     let mut state = State::new(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
     let refused = crate::provider_store::RefusedBlock {
         store_id: Some(store.store_id.clone()),

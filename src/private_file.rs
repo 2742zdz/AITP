@@ -109,7 +109,7 @@ pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .context("failed to resolve the private file's directory")?;
-    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
     let temporary = temporary_path(parent, path);
     let result = (|| -> Result<()> {
         let mut file = fs::OpenOptions::new()
@@ -155,6 +155,54 @@ pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
         .with_context(|| format!("failed to resolve {}", path.display()))?;
     let temporary = temporary_path(parent, path);
     windows::write_private(&temporary, &target, data)
+}
+
+/// Creates `directory` and any missing parent. Unix: every directory
+/// created here is 0700 (the umask can only narrow it); one that exists
+/// is left as it is. Elsewhere `fs::create_dir_all`.
+pub(crate) fn create_dir_all(directory: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(directory)
+}
+
+/// Unix: narrows a directory of this program's own state to 0700 when this
+/// user owns it. Opened once without following a link; owner, mode and
+/// the change are on that descriptor. A missing directory, a link, a
+/// non-directory or one owned by another user is left as it is. Nothing
+/// elsewhere (Windows files carry their own DACL).
+#[cfg(unix)]
+pub(crate) fn narrow_own_directory(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let handle = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory)
+    {
+        Ok(handle) => handle,
+        Err(_) => return Ok(()),
+    };
+    let metadata = handle
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", directory.display()))?;
+    if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    handle
+        .set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o7700))
+        .with_context(|| format!("failed to protect {}", directory.display()))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn narrow_own_directory(_directory: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Flushes a directory entry change (rename, removal) to disk.
@@ -1566,6 +1614,46 @@ mod tests {
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o777
         );
+    }
+
+    #[test]
+    fn own_directories_are_created_and_narrowed_to_0700() {
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        // Every directory created is 0700; an existing parent is kept.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let nested = dir.path().join("root").join("environments").join("e");
+        create_dir_all(&nested).unwrap();
+        assert_eq!(mode(dir.path()), 0o755);
+        for path in [
+            dir.path().join("root"),
+            dir.path().join("root/environments"),
+            nested.clone(),
+        ] {
+            assert_eq!(mode(&path), 0o700, "{}", path.display());
+        }
+        // A private file's missing directory is created 0700.
+        write(&dir.path().join("fresh").join("store.json"), b"{}").unwrap();
+        assert_eq!(mode(&dir.path().join("fresh")), 0o700);
+        // An existing directory of this user is narrowed.
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        narrow_own_directory(&state).unwrap();
+        assert_eq!(mode(&state), 0o700);
+        // Another user's directory, a link (and its target) and a missing
+        // directory are left as they are.
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        TEST_OWNER.with(|owner| owner.set(Some(4242)));
+        let foreign = narrow_own_directory(&state);
+        TEST_OWNER.with(|owner| owner.set(None));
+        foreign.unwrap();
+        assert_eq!(mode(&state), 0o755);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        narrow_own_directory(&link).unwrap();
+        assert_eq!(mode(&state), 0o755);
+        narrow_own_directory(&dir.path().join("absent")).unwrap();
     }
 }
 

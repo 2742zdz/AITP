@@ -160,7 +160,9 @@ alone unless you opt in (`--configure-vscode-editor`; on Windows also
 AITP keeps a list of Claude Code providers (Anthropic-compatible gateways)
 in `providers.json` next to `config.json`, readable by the current user only
 (on Windows a protected ACL that grants only your account; Windows 10
-version 1709 or later is required). Each `aitp init` is a one-click slot keyed by its base
+version 1709 or later is required). The local CA's private key is kept the
+same way, and on Linux and macOS AITP's own directory is mode 700 (a
+`.claude` directory is created 700 only when AITP creates it). Each `aitp init` is a one-click slot keyed by its base
 URL: running the same command again updates that slot's key and switches
 back to it; another gateway's command adds a slot and switches to it.
 
@@ -276,7 +278,10 @@ Use the program of the specific older version instead, and keep the same
    upstream-proxy` first if needed). It writes the key into Claude Code's
    settings and starts the old proxy.
 5. Check with `<install dir>/aitp --environment claude doctor claude`, then
-   start Claude Code again.
+   start Claude Code again. 0.1.x's doctor also requires a successful `GET
+   <base URL>/health`: on a Gateway that answers 401, 403 or 404 there it
+   prints `FAIL AITP health` although the Gateway works; then the other
+   lines must be OK and a request from Claude Code is the check.
 
 `providers.json` stays. When you upgrade again, a key changed under 0.1.x is
 imported automatically only if the active provider is the custom provider
