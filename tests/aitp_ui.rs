@@ -78,6 +78,17 @@ impl Sandbox {
         }
     }
 
+    /// Replaces the opener scripts.
+    fn set_opener(&self, script: &str) {
+        for opener in ["xdg-open", "open"] {
+            let path = self.bin.join(opener);
+            let temporary = self.bin.join(format!(".{opener}.new"));
+            std::fs::write(&temporary, script).unwrap();
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&temporary, &path).unwrap();
+        }
+    }
+
     fn aitp_dir(&self) -> PathBuf {
         self.home.join(".aitp")
     }
@@ -624,8 +635,20 @@ fn launch_code_is_one_time_and_throttled() {
         ui.child.try_wait().unwrap().is_none(),
         "the process keeps running"
     );
-    std::thread::sleep(Duration::from_millis(1200));
-    // Two exchanges at once: exactly one wins.
+    // The bucket is empty: a right code still passes (only failures are
+    // throttled), and of concurrent exchanges exactly one wins.
+    let mut empty = false;
+    for _ in 0..50 {
+        if ui
+            .post("/api/session", &json!({"code": "AAAA-AAAA-AAAA-AAAB"}))
+            .status
+            == 429
+        {
+            empty = true;
+            break;
+        }
+    }
+    assert!(empty, "the failure bucket is empty");
     let port = ui.port;
     let code = ui.code.clone();
     let origin = ui.origin();
@@ -647,9 +670,53 @@ fn launch_code_is_one_time_and_throttled() {
     );
     assert!(!dir.exists(), "the launch file is removed on exchange");
     let reply = ui.post("/api/session", &json!({"code": ui.code.clone()}));
-    assert_eq!(reply.status, 401);
-    assert_eq!(reply.json()["error"], "code_gone");
+    assert!(matches!(reply.status, 401 | 429), "{}", reply.status);
     ui.session = None;
+}
+
+/// B1: the launch file stays until the exchange (a slow browser finds it);
+/// B9: an opener that fails without a terminal: cleaned up, exit 2.
+#[test]
+fn the_launch_file_waits_for_the_browser_and_a_failed_opener_exits() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let copy = sandbox.root.join("late-copy.html");
+    // Returns at once; reads the file 1.5 s later (three watcher ticks).
+    sandbox.set_opener(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$UI_OPENED_LOG\"\n( sleep 1.5; cat \"$1\" > '{}' ) &\n",
+        copy.display()
+    ));
+    let mut ui = sandbox.ui();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !copy.exists()
+        || std::fs::read_to_string(&copy)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        assert!(Instant::now() < deadline, "the late reader got nothing");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(std::fs::read_to_string(&copy).unwrap().contains("#k="));
+    assert!(ui.file.exists(), "kept until the exchange");
+    ui.login();
+    assert!(!ui.file.exists(), "removed on the exchange");
+    drop(ui);
+    sandbox.set_opener("#!/bin/sh\nexit 3\n");
+    let (code, text) = sandbox.exit(&["ui"]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("无法自动打开浏览器"), "{text}");
+    let leftovers: Vec<_> = std::fs::read_dir(sandbox.aitp_dir())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("ui-launch-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "the launch directory is removed");
 }
 
 /// `--no-open` without a terminal cannot show the code: exit 2.
@@ -1349,6 +1416,23 @@ fn settings_must_route_through_this_instance() {
         &json!({"baseline": snapshot["baseline"]}),
     );
     assert_eq!(reply.json()["error"], "not_connected", "{}", reply.text());
+    // Another backend, or an env that is not an object.
+    let mut settings: Value = serde_json::from_slice(&original).unwrap();
+    settings["env"]["CLAUDE_CODE_USE_BEDROCK"] = json!("1");
+    std::fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ui.snapshot()["settings"], "foreign");
+    let mut settings: Value = serde_json::from_slice(&original).unwrap();
+    settings["env"] = json!(["not", "an", "object"]);
+    std::fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ui.snapshot()["settings"], "unknown");
     std::fs::write(&settings_path, &original).unwrap();
     assert_eq!(ui.snapshot()["settings"], "this_instance");
     // The settings hold the active provider's key with its legacy grant.
@@ -1381,4 +1465,135 @@ fn settings_must_route_through_this_instance() {
     assert_eq!(snapshot["repair"]["code"], "settings_migration_pending");
     assert_eq!(snapshot["repair"]["command"], "aitp restart");
     assert!(!snapshot.to_string().contains(STORED_KEY));
+}
+
+/// B3: the exchange proves it comes from the process that served the page
+/// (HMAC under the key embedded in the first page served; later pages carry
+/// none). B7: a GET with a body, repeated or unknown fields: 400.
+#[test]
+fn the_exchange_is_proven_and_bodies_are_strict() {
+    use ring::hmac;
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let mut ui = sandbox.ui();
+    let page = ui.get("/").text();
+    let key = page
+        .split(r#"<meta name="aitp-proof" content=""#)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(key.len(), 43, "{page}");
+    let again = ui.get("/").text();
+    assert!(
+        again.contains(r#"<meta name="aitp-proof" content="">"#),
+        "served once"
+    );
+    let code = ui.code.clone();
+    let reply = ui.login();
+    let data = reply.json();
+    let raw_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&key)
+        .unwrap();
+    let tag = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, &raw_key),
+        format!(
+            "{code}\n{}\n{}",
+            data["session"].as_str().unwrap(),
+            data["seal"].as_str().unwrap()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        data["proof"].as_str().unwrap(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref())
+    );
+    // A GET with a body.
+    let session = ui.session.clone().unwrap();
+    for extra in [
+        "Content-Length: 2\r\n\r\n{}",
+        "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    ] {
+        let reply = raw(
+            ui.port,
+            format!(
+                "GET /api/snapshot HTTP/1.1\r\nHost: {}\r\nX-AITP-Session: {session}\r\n{extra}",
+                ui.host()
+            )
+            .as_bytes(),
+        );
+        assert_eq!(reply.status, 400, "{extra}");
+    }
+    // Repeated and unknown fields.
+    let baseline = ui.baseline();
+    let first = ui.snapshot()["providers"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/api/providers/{first}/test");
+    let body = format!(r#"{{"baseline":"{baseline}","baseline":"{baseline}"}}"#);
+    let reply = raw(
+        ui.port,
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nContent-Type: application/json\r\nX-AITP-Session: {session}\r\nContent-Length: {}\r\n\r\n{body}",
+            ui.host(),
+            ui.origin(),
+            body.len()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(reply.status, 400);
+    let reply = ui.post(&path, &json!({"baseline": baseline, "extra": 1}));
+    assert_eq!(reply.status, 400);
+}
+
+/// B4: routing inputs others could change put the page in repair mode
+/// with the command that fixes it; B5: a UI write leaves the receipt's
+/// mode as it was.
+#[test]
+fn untrusted_inputs_are_refused_and_the_receipt_is_not_repaired() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let receipt = sandbox.aitp_dir().join("providers.applied.json");
+    let uid = unsafe { libc::geteuid() };
+    std::fs::write(
+        &receipt,
+        serde_json::to_vec_pretty(&json!({
+            "schema": 1, "run_id": "r", "pid": 1, "listen": "127.0.0.1:9", "user": format!("uid:{uid}"),
+            "applied": {"store_id": null, "revision": 0, "store_sha256": null, "active_profile": null, "status": "inactive"},
+            "trusted": null, "last_refused": null, "pending_journal": false, "written_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut ui = sandbox.ui();
+    ui.login();
+    assert_eq!(ui.snapshot()["mode"], "ok");
+    let reply = ui.add_custom(&gw.url, OTHER_KEY, "B");
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(
+        std::fs::metadata(&receipt).unwrap().mode() & 0o777,
+        0o644,
+        "the receipt is not repaired by a UI write"
+    );
+    let config = sandbox.aitp_dir().join("config.json");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["mode"], "repair", "{snapshot}");
+    assert_eq!(snapshot["repair"]["code"], "permissions");
+    let command = snapshot["repair"]["command"].as_str().unwrap();
+    assert!(
+        command.starts_with("chmod go-w '") && command.contains("config.json"),
+        "{command}"
+    );
+    assert_eq!(
+        std::fs::metadata(&config).unwrap().mode() & 0o777,
+        0o666,
+        "nothing repaired"
+    );
 }

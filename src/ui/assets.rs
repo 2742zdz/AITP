@@ -41,6 +41,24 @@ pub(crate) const ASSETS: &[Asset] = &[
     },
 ];
 
+/// The page's placeholder for the proof key.
+const PROOF_PLACEHOLDER: &str = r#"<meta name="aitp-proof" content="">"#;
+
+/// The page with this process's proof key (empty when already served).
+pub(crate) fn index_with_proof(key: &str) -> Vec<u8> {
+    let html = std::str::from_utf8(include_bytes!("assets/index.html")).expect("UTF-8 page");
+    debug_assert!(
+        key.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
+    html.replacen(
+        PROOF_PLACEHOLDER,
+        &format!(r#"<meta name="aitp-proof" content="{key}">"#),
+        1,
+    )
+    .into_bytes()
+}
+
 pub(crate) fn find(path: &str) -> Option<&'static Asset> {
     let path = if path == "/index.html" { "/" } else { path };
     ASSETS.iter().find(|asset| asset.path == path)
@@ -55,6 +73,9 @@ mod tests {
         let total: usize = ASSETS.iter().map(|asset| asset.body.len()).sum();
         assert!(total <= 600 * 1024, "assets are {total} bytes");
         let html = std::str::from_utf8(find("/").unwrap().body).unwrap();
+        assert_eq!(html.matches(PROOF_PLACEHOLDER).count(), 1);
+        let served = String::from_utf8(index_with_proof("abc_-1")).unwrap();
+        assert!(served.contains(r#"<meta name="aitp-proof" content="abc_-1">"#));
         assert!(!html.contains("style=\""), "no style attributes");
         let scripts: Vec<&str> = html.split("<script").skip(1).collect();
         assert_eq!(scripts.len(), 1);

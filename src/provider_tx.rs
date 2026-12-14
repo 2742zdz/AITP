@@ -438,11 +438,12 @@ pub(crate) fn commit(
     op: Op,
     next: Store,
     settings_step: SettingsStep,
+    floor_read: store::FloorRead,
 ) -> Result<CommitOutcome> {
     let mut target = config.clone();
     target.providers.claude = next.projection();
     let config_target = (target != *config).then_some(&target);
-    store::commit(
+    store::commit_with(
         paths,
         current,
         op,
@@ -450,5 +451,6 @@ pub(crate) fn commit(
         config_target,
         settings_step,
         config.listen.parse().ok(),
+        floor_read,
     )
 }

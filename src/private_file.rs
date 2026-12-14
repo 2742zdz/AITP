@@ -1162,7 +1162,22 @@ pub(crate) mod windows {
         if !handle.metadata()?.is_dir() {
             bail!("{} is not a directory", dir.display());
         }
-        let security = Security::of(&handle)?;
+        verify_handle_writers(&handle, dir)
+    }
+
+    /// [`verify_directory_writers`] for a file or a directory (a missing
+    /// path is fine); nothing is changed.
+    pub(crate) fn verify_writers(path: &Path) -> Result<()> {
+        let handle = match open_directory(path) {
+            Ok(handle) => handle,
+            Err(_) if fs::symlink_metadata(path).is_err() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        verify_handle_writers(&handle, path)
+    }
+
+    fn verify_handle_writers(handle: &fs::File, dir: &Path) -> Result<()> {
+        let security = Security::of(handle)?;
         let user = process_user_sid()?;
         let trusted = |sid: &str| sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
         let owner = security.owner_sid()?;

@@ -109,15 +109,12 @@ fn present(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-/// The Claude settings `env` object (`None` when missing or unreadable).
-fn settings_env() -> Option<serde_json::Map<String, Value>> {
+/// The Claude settings object (`None` when missing or unreadable).
+fn settings_object() -> Option<serde_json::Map<String, Value>> {
     let paths = store::claude_paths().ok()?;
     let raw = private_file::read_owned(&paths.settings_path).ok()??;
     match serde_json::from_slice::<Value>(&raw).ok()? {
-        Value::Object(mut settings) => match settings.remove("env") {
-            Some(Value::Object(env)) => Some(env),
-            _ => Some(serde_json::Map::new()),
-        },
+        Value::Object(settings) => Some(settings),
         _ => None,
     }
 }
@@ -157,19 +154,22 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
             );
         }
     };
-    // A store directory others may write: the CLI fixes it on its next
-    // read; the page never changes a permission and never writes there.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if std::fs::symlink_metadata(&paths.dir).is_ok_and(|meta| meta.mode() & 0o022 != 0) {
+    // Routing inputs others could change (the state directory,
+    // config.json, providers.json): refused, read-only (the page never
+    // changes a permission), with the command that fixes it.
+    for (path, directory) in [
+        (&paths.dir, true),
+        (&paths.config, false),
+        (&paths.store, false),
+    ] {
+        if let Some(fix) = untrusted_writers(path, directory) {
             return refuse(
                 Some(config),
                 receipt,
                 repair(
-                    "directory_writable",
-                    "AITP 的数据目录可被其他用户写入",
-                    command("provider list"),
+                    "permissions",
+                    "AITP 的数据目录或文件可被其他用户修改（或不属于你）",
+                    fix,
                 ),
             );
         }
@@ -322,11 +322,14 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
             ),
         );
     }
-    // Claude settings still holding a migrated provider key: the proxy
-    // replaces it with the local secret at its next start, which needs the
-    // key's legacy grant to stay as it is.
-    if let Some(token) = settings_env()
+    // Claude settings still holding a migrated provider key (one with a
+    // legacy grant): editing it would drop the grant. `restart` fixes it
+    // only when the proxy's startup migration would take it (the same
+    // predicate); otherwise init rewrites the settings.
+    let settings = settings_object();
+    if let Some(token) = settings
         .as_ref()
+        .and_then(|settings| settings.get("env"))
         .and_then(|env| env.get("CLAUDE_CODE_OAUTH_TOKEN"))
         .and_then(Value::as_str)
         && store_box
@@ -338,13 +341,28 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
             .iter()
             .any(|(granted, _)| *granted == store::sha256_bytes(token.as_bytes()))
     {
+        let migrates = settings.as_ref().is_some_and(|settings| {
+            matches!(
+                store::settings_token_migratable(
+                    &store_box,
+                    &config,
+                    settings,
+                    store::TokenRule::GrantOfActive
+                ),
+                Ok(true)
+            )
+        });
         return refuse(
             Some(config),
             receipt,
             repair(
                 "settings_migration_pending",
-                "Claude Code 设置里还是旧版本的 Key，代理下次启动时会换成本机密钥",
-                command("restart"),
+                "Claude Code 设置里还是旧版本的 Key，需要换成本机密钥",
+                if migrates {
+                    command("restart")
+                } else {
+                    init_command()
+                },
             ),
         );
     }
@@ -373,13 +391,71 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
     }
 }
 
-fn receipt_repair() -> Repair {
+/// The command that closes `path` to others, when it is not this user's
+/// or others may write it (`None` when fine or missing). Read-only.
+fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<String> {
+    let quoted = path.display().to_string();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A directory is used only as itself; a file is read through a link.
+        let meta = if directory {
+            std::fs::symlink_metadata(path).ok()?
+        } else {
+            std::fs::metadata(path).ok()?
+        };
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let quoted = format!("'{}'", quoted.replace('\'', "'\\''"));
+        if meta.uid() != uid {
+            return Some(format!(
+                "sudo chown \"$(id -un)\" {quoted} && chmod go-w {quoted}"
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Some(format!("chmod go-w {quoted}"));
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        crate::private_file::windows::verify_writers(path).err()?;
+        let grant = if directory { "(OI)(CI)F" } else { "F" };
+        Some(format!(
+            "icacls \"{quoted}\" /inheritance:r /grant:r \"%USERNAME%:{grant}\" /grant:r \"SYSTEM:{grant}\""
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (directory, quoted);
+        None
+    }
+}
+
+pub(crate) fn receipt_repair() -> Repair {
     repair(
         "receipt_corrupt",
         "代理的生效记录（providers.applied.json）已损坏",
         command("restart"),
     )
 }
+
+/// Settings keys (from the routing keys `init` manages) that send Claude
+/// Code to another backend or credential than this proxy and its local
+/// secret.
+const ROUTING_DIVERTERS: &[&str] = &[
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+];
 
 /// Whether the Claude Code settings point at this instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -429,10 +505,12 @@ pub(crate) fn settings_status(classified: &Classified) -> Settings {
         return Settings::TakenOver;
     }
     let empty = serde_json::Map::new();
-    let env = settings
-        .get("env")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
+    let env = match settings.get("env") {
+        None => &empty,
+        Some(Value::Object(env)) => env,
+        // Not an object: Claude Code's reading of it is unknown.
+        Some(_) => return Settings::Unknown,
+    };
     // Every value of a key, any case (as the startup migration reads them).
     let values = |key: &str| -> Vec<&str> {
         env.iter()
@@ -449,7 +527,15 @@ pub(crate) fn settings_status(classified: &Classified) -> Settings {
     }
     // Requests must reach this proxy as api.anthropic.com: no other API
     // origin, no bypass, no second proxy, this environment's CA.
-    let routed = proxies.iter().all(|proxy| *proxy == ours)
+    // Another backend or credential source would take the request
+    // elsewhere (or not carry the local secret).
+    let diverted = ROUTING_DIVERTERS.iter().any(|key| {
+        values(key)
+            .iter()
+            .any(|value| !(key.starts_with("CLAUDE_CODE_USE_") && matches!(*value, "0" | "false")))
+    });
+    let routed = !diverted
+        && proxies.iter().all(|proxy| *proxy == ours)
         && values("all_proxy").iter().all(|proxy| *proxy == ours)
         && env.get("https_proxy").and_then(Value::as_str) == Some(ours.as_str())
         && values("ANTHROPIC_BASE_URL").is_empty()
@@ -474,5 +560,16 @@ pub(crate) fn settings_status(classified: &Classified) -> Settings {
             Settings::ThisInstance
         }
         _ => Settings::MissingToken,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The diverting keys are among the routing keys `init` manages.
+    #[test]
+    fn diverters_come_from_the_managed_routing_keys() {
+        for key in super::ROUTING_DIVERTERS {
+            assert!(crate::CLAUDE_MANAGED_ROUTING_ENV.contains(key), "{key}");
+        }
     }
 }

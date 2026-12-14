@@ -179,6 +179,17 @@ impl AuthState {
     }
 }
 
+/// The exchange's proof: HMAC-SHA256 under the page's proof key over
+/// `code \n session \n seal`, base64url. The key is in the page this
+/// process served once; a process that takes the port later cannot make
+/// it, so the page refuses a session from it.
+pub(crate) fn proof(key: &[u8; 32], code: &str, session: &str, seal: &str) -> String {
+    use base64::Engine;
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let tag = ring::hmac::sign(&key, format!("{code}\n{session}\n{seal}").as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref())
+}
+
 /// A global token bucket for failed exchanges and session checks.
 pub(crate) struct Bucket {
     tokens: f64,
@@ -289,6 +300,21 @@ mod tests {
             .count();
         assert_eq!(won, 1);
     }
+
+    /// The page verifies this with WebCrypto (HMAC SHA-256, raw key).
+    #[test]
+    fn proof_is_hmac_over_code_session_and_seal() {
+        let key = [3_u8; 32];
+        let a = proof(&key, "AAAA-BBBB-CCCC-DDDD", "s", "k");
+        assert_eq!(a.len(), 43);
+        assert_ne!(a, proof(&key, "AAAA-BBBB-CCCC-DDDE", "s", "k"));
+        assert_ne!(a, proof(&key, "AAAA-BBBB-CCCC-DDDD", "s", "l"));
+        assert_ne!(a, proof(&[4_u8; 32], "AAAA-BBBB-CCCC-DDDD", "s", "k"));
+        // A WebCrypto vector (Node 24 crypto.subtle.sign("HMAC", …)).
+        assert_eq!(proof(&key, "code", "session", "seal"), WEBCRYPTO_PROOF);
+    }
+
+    const WEBCRYPTO_PROOF: &str = "_pWzYAZnHDvinotJyGV7ivSx7BLAVYT_S0ioLS9Rfzo";
 
     #[test]
     fn bucket_throttles_failures_and_refills() {

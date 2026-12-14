@@ -15,7 +15,7 @@ use crate::provider_store::{self as store, Op, Secret, SettingsStep};
 use crate::provider_tx::{self as tx, TxError};
 use crate::upstream_proxy::{HttpClients, UpstreamProxy};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -135,11 +135,20 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
     };
     match head.method.as_str() {
         "GET" => {
+            // A GET carries no body (before any store read).
+            if http::check_get(head).is_err() || !started.is_empty() {
+                return Response::status(400);
+            }
             if let Some(asset) = super::assets::find(&path) {
+                let body = if asset.path == "/" {
+                    super::assets::index_with_proof(&ui.take_proof_text())
+                } else {
+                    asset.body.to_vec()
+                };
                 return Response {
                     status: 200,
                     content_type: asset.content_type,
-                    body: asset.body.to_vec(),
+                    body,
                 };
             }
             if !path.starts_with("/api/") {
@@ -179,21 +188,20 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             let Some(body) = http::read_body(stream, started, length).await else {
                 return Response::status(400);
             };
-            let Ok(body) = serde_json::from_slice::<Value>(&body) else {
-                return Response::status(400);
-            };
             let Some(seal) = seal else {
                 return exchange(ui, &body);
             };
-            ui.touch();
+            // Each endpoint parses its own strict body from the raw bytes
+            // (unknown or repeated fields refused) and counts as a user
+            // action only once it is valid.
             match action {
                 Action::Session => unreachable!("handled above"),
-                Action::AddProvider => add(ui, &path, &seal, body).await,
-                Action::Edit(id) => edit(ui, &path, &seal, &id, body).await,
-                Action::Delete(id) => delete(ui, &id, body).await,
-                Action::Use(id) => use_profile(ui, &id, body).await,
-                Action::Test(id) => network(ui, &id, body, false).await,
-                Action::Models(id) => network(ui, &id, body, true).await,
+                Action::AddProvider => add(ui, &path, &seal, &body).await,
+                Action::Edit(id) => edit(ui, &path, &seal, &id, &body).await,
+                Action::Delete(id) => delete(ui, &id, &body).await,
+                Action::Use(id) => use_profile(ui, &id, &body).await,
+                Action::Test(id) => network(ui, &id, &body, false).await,
+                Action::Models(id) => network(ui, &id, &body, true).await,
             }
         }
         _ => Response::status(405),
@@ -202,48 +210,45 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
 
 // ------------------------------------------------------------------ Session
 
-fn exchange(ui: &Arc<Ui>, body: &Value) -> Response {
-    // An empty bucket refuses every exchange (also a right code) until it
-    // refills: guessing is rate-limited, nothing ends.
-    if !ui
-        .bucket
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allows(Instant::now())
-    {
-        return Response::status(429);
-    }
-    let Some(code) = body
-        .as_object()
-        .filter(|object| object.len() == 1)
-        .and_then(|object| object.get("code"))
-        .and_then(Value::as_str)
-    else {
-        count_failure(ui);
-        return Response::status(400);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionBody {
+    code: String,
+}
+
+/// The exchange. A right code always passes; failures (a wrong, used or
+/// expired code, a malformed body) go through the bucket, and an empty
+/// bucket answers them 429. The response proves it comes from this
+/// process: HMAC-SHA256 under the page's proof key over the code as sent,
+/// the session and the seal key.
+fn exchange(ui: &Arc<Ui>, body: &[u8]) -> Response {
+    let failed = |status: u16, code: &str, message: &str| {
+        if count_failure(ui) {
+            error(status, code, message)
+        } else {
+            Response::status(429)
+        }
+    };
+    let Ok(body) = serde_json::from_slice::<SessionBody>(body) else {
+        return failed(400, "bad_request", "请求无效");
     };
     let result = ui
         .auth
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .exchange(code, Instant::now());
+        .exchange(&body.code, Instant::now());
     match result {
         Exchange::Ok(session, seal) => {
             ui.remove_launch_file();
             ui.touch();
+            let proof = super::auth::proof(ui.proof_key(), &body.code, &session, &seal);
             Response::json(
                 200,
-                &json!({"ok": true, "session": session.as_str(), "seal": seal.as_str()}),
+                &json!({"ok": true, "session": session.as_str(), "seal": seal.as_str(), "proof": proof}),
             )
         }
-        Exchange::Refused => {
-            count_failure(ui);
-            error(401, "code_refused", "登录码不对")
-        }
-        Exchange::Gone => {
-            count_failure(ui);
-            error(401, "code_gone", "登录码已使用或已过期；重新运行 aitp ui")
-        }
+        Exchange::Refused => failed(401, "code_refused", "登录码不对"),
+        Exchange::Gone => failed(401, "code_gone", "登录码已使用或已过期；重新运行 aitp ui"),
     }
 }
 
@@ -449,11 +454,24 @@ fn diagnostics_text(
 
 // ------------------------------------------------------------------ Writes
 
-fn baseline_of(body: &Value) -> Option<String> {
-    body.get("baseline")
-        .and_then(Value::as_str)
-        .filter(|baseline| baseline.len() <= 64)
-        .map(str::to_string)
+/// `{"baseline": …}` and nothing else.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BaselineBody {
+    baseline: String,
+}
+
+/// A strict body: unknown or repeated fields, a wrong type or a baseline
+/// longer than any this process issues are refused.
+fn parse<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    baseline: impl Fn(&T) -> &str,
+) -> Result<T, Response> {
+    let parsed: T = serde_json::from_slice(body).map_err(|_| Response::status(400))?;
+    if baseline(&parsed).len() > 64 {
+        return Err(Response::status(400));
+    }
+    Ok(parsed)
 }
 
 fn tx_error(failure: &TxError) -> Response {
@@ -583,10 +601,17 @@ async fn write(
                     op,
                     *next,
                     SettingsStep::None,
+                    // Nothing repaired; an unreadable receipt refuses.
+                    store::FloorRead::Inspect,
                 )
                 .map_err(|error| {
-                    if error.to_string().contains("refusing to save an invalid") {
+                    let text = format!("{error:#}");
+                    if text.contains("refusing to save an invalid") {
                         Failed::Response(tx_error(&TxError::Invalid(error)))
+                    } else if text.contains(store::APPLIED_FILE) && !store::journal_present(&paths)
+                    {
+                        // Refused before anything was written.
+                        Failed::Response(repair_response(&state::receipt_repair()))
                     } else {
                         Failed::Unknown
                     }
@@ -640,16 +665,19 @@ pub(super) fn proxy_outcome(waited: &Waited, revision: u64) -> (&'static str, Op
 }
 
 /// Opens a sealed credential bound to this request.
-fn unseal(seal: &[u8; 32], path: &str, baseline: &str, value: &Value) -> Result<Secret, Response> {
-    let refused = || {
+fn unseal(
+    seal: &[u8; 32],
+    path: &str,
+    baseline: &str,
+    sealed: &Sealed,
+) -> Result<Secret, Response> {
+    crypto::open(seal, &crypto::aad("POST", path, baseline), sealed).ok_or_else(|| {
         error(
             400,
             "credential_sealed",
-            "凭证必须在页面内加密后提交；刷新后重新运行 aitp ui",
+            "凭证必须在页面内加密后提交；重新运行 aitp ui",
         )
-    };
-    let sealed: Sealed = serde_json::from_value(value.clone()).map_err(|_| refused())?;
-    crypto::open(seal, &crypto::aad("POST", path, baseline), &sealed).ok_or_else(refused)
+    })
 }
 
 #[derive(Deserialize)]
@@ -663,7 +691,7 @@ struct AddBody {
     base_url: Option<String>,
     #[serde(default)]
     auth: Option<String>,
-    credential: Value,
+    credential: Sealed,
     egress: EgressBody,
 }
 
@@ -674,12 +702,13 @@ struct EgressBody {
     #[serde(default)]
     keep: bool,
     #[serde(default)]
-    proxy: Option<Value>,
+    proxy: Option<Sealed>,
 }
 
-async fn add(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], body: Value) -> Response {
-    let Ok(body) = serde_json::from_value::<AddBody>(body) else {
-        return Response::status(400);
+async fn add(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], body: &[u8]) -> Response {
+    let body: AddBody = match parse(body, |body: &AddBody| &body.baseline) {
+        Ok(body) => body,
+        Err(response) => return response,
     };
     let key = match unseal(seal, path, &body.baseline, &body.credential) {
         Ok(key) => key,
@@ -720,6 +749,7 @@ async fn add(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], body: Value) -> Response
     if let Err(error) = tx::check_key(&key) {
         return tx_error(&error);
     }
+    ui.touch();
     write(ui, body.baseline, move |classified| {
         let empty = store::Store::new_empty();
         let current = classified
@@ -750,20 +780,21 @@ struct EditBody {
     base_url: Option<String>,
     #[serde(default)]
     auth: Option<String>,
-    /// `null`: keep (only for the same origin and auth).
+    /// `null` or absent: keep (only for the same origin and auth).
     #[serde(default)]
-    credential: Option<Value>,
+    credential: Option<Sealed>,
     #[serde(default)]
     egress: Option<EgressBody>,
 }
 
-async fn edit(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], id: &str, body: Value) -> Response {
-    let Ok(body) = serde_json::from_value::<EditBody>(body) else {
-        return Response::status(400);
+async fn edit(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], id: &str, body: &[u8]) -> Response {
+    let body: EditBody = match parse(body, |body: &EditBody| &body.baseline) {
+        Ok(body) => body,
+        Err(response) => return response,
     };
     let credential = match &body.credential {
-        None | Some(Value::Null) => None,
-        Some(value) => match unseal(seal, path, &body.baseline, value) {
+        None => None,
+        Some(sealed) => match unseal(seal, path, &body.baseline, sealed) {
             Ok(key) => Some(key),
             Err(response) => return response,
         },
@@ -789,6 +820,7 @@ async fn edit(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], id: &str, body: Value) 
         credential,
         egress,
     };
+    ui.touch();
     let id = id.to_string();
     write(ui, body.baseline, move |classified| {
         let (current, _) = classified
@@ -803,15 +835,16 @@ async fn edit(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], id: &str, body: Value) 
     .await
 }
 
-fn only_baseline(body: &Value) -> Option<String> {
-    let object = body.as_object()?;
-    (object.len() == 1).then(|| baseline_of(body)).flatten()
+fn only_baseline(body: &[u8]) -> Result<String, Response> {
+    parse(body, |body: &BaselineBody| &body.baseline).map(|body| body.baseline)
 }
 
-async fn delete(ui: &Arc<Ui>, id: &str, body: Value) -> Response {
-    let Some(baseline) = only_baseline(&body) else {
-        return Response::status(400);
+async fn delete(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
+    let baseline = match only_baseline(body) {
+        Ok(baseline) => baseline,
+        Err(response) => return response,
     };
+    ui.touch();
     let id = id.to_string();
     write(ui, baseline, move |classified| {
         let (current, _) = classified
@@ -824,10 +857,12 @@ async fn delete(ui: &Arc<Ui>, id: &str, body: Value) -> Response {
     .await
 }
 
-async fn use_profile(ui: &Arc<Ui>, id: &str, body: Value) -> Response {
-    let Some(baseline) = only_baseline(&body) else {
-        return Response::status(400);
+async fn use_profile(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
+    let baseline = match only_baseline(body) {
+        Ok(baseline) => baseline,
+        Err(response) => return response,
     };
+    ui.touch();
     let id = id.to_string();
     write(ui, baseline, move |classified| {
         // Only when Claude Code already goes through this instance: the
@@ -864,10 +899,12 @@ fn failure_response(failure: &net::Failure) -> Response {
 
 /// test / models: eligibility and the baseline checked on every request,
 /// and everything the request uses from that one snapshot.
-async fn network(ui: &Arc<Ui>, id: &str, body: Value, models: bool) -> Response {
-    let Some(baseline) = only_baseline(&body) else {
-        return Response::status(400);
+async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response {
+    let baseline = match only_baseline(body) {
+        Ok(baseline) => baseline,
+        Err(response) => return response,
     };
+    ui.touch();
     let action = if models { "models" } else { "test" };
     // One budget for the whole action, preparation included.
     let deadline = Instant::now() + net::BUDGET_TIME;
@@ -909,6 +946,14 @@ async fn network(ui: &Arc<Ui>, id: &str, body: Value, models: bool) -> Response 
                 .choice()
                 .map_err(|_| tx_error(&TxError::Egress(anyhow::anyhow!("egress"))))?;
             let config = classified.config.as_ref().ok_or_else(unknown_result)?;
+            // The self-loop check needs the real listen address.
+            let listen: std::net::SocketAddr = config.listen.parse().map_err(|_| {
+                error(
+                    409,
+                    "listen_invalid",
+                    "config.json 里的代理监听地址无效；运行 aitp init 修复",
+                )
+            })?;
             // A regular file of bounded size (a FIFO would block); without it
             // no TLS root is trusted and an https test fails at `tls`.
             let ca = provider_cli::ca_file_ok(std::path::Path::new(&config.ca_cert_path))
@@ -928,7 +973,7 @@ async fn network(ui: &Arc<Ui>, id: &str, body: Value, models: bool) -> Response 
                     egress,
                 },
                 config.upstream_proxy.clone(),
-                config.listen.parse().ok(),
+                Some(listen),
                 ca,
             ))
         }),
@@ -975,6 +1020,15 @@ async fn network(ui: &Arc<Ui>, id: &str, body: Value, models: bool) -> Response 
                     json!({"ok": true, "action": action, "via": "count_tokens", "millis": millis})
                 }
             })
+    };
+    // The budget covers everything up to here (client construction and
+    // the final parse included): late success is not success.
+    let result = match result {
+        Ok(_) if Instant::now() > deadline => Err(net::Failure {
+            stage: net::Stage::Budget,
+            status: None,
+        }),
+        other => other,
     };
     match result {
         Ok(value) => Response::json(200, &value),

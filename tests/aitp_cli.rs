@@ -2542,10 +2542,7 @@ mod profiles {
             text.contains("已在磁盘选中 127.0.0.1:9（revision 1）；代理未运行"),
             "{text}"
         );
-        assert!(
-            text.contains("管理服务商：运行 aitp profile list"),
-            "{text}"
-        );
+        assert!(text.contains("管理服务商：运行 aitp ui"), "{text}");
         let secret = sandbox.token();
         assert!(secret.starts_with("aitp-local-"), "{secret}");
         sandbox.init(URL_B, "TEST_ONLY_KEY_B1");

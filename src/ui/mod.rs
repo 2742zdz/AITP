@@ -38,10 +38,20 @@ pub(crate) struct Ui {
     pub(crate) bucket: Mutex<auth::Bucket>,
     pub(crate) last_action: Mutex<Instant>,
     pub(crate) launch: Mutex<Option<launch::Launch>>,
+    /// Set on exchange, expiry or exit: from then on the launch file goes
+    /// (the watcher retries a removal that failed); never before, so a
+    /// slow browser or opener still finds it.
+    pub(crate) launch_doomed: std::sync::atomic::AtomicBool,
     /// The last network-action failure of this session (diagnostics).
     pub(crate) last_failure: Mutex<Option<(&'static str, net::Failure)>>,
     /// The launch code as shown (scrubbed from diagnostics).
     pub(crate) code: Zeroizing<String>,
+    /// The page's proof key (the exchange answers with an HMAC under it).
+    pub(crate) proof_key: Zeroizing<[u8; 32]>,
+    /// The key as text, embedded in the page the first time it is served
+    /// and never again (another local user who loads the page later gets
+    /// none, so cannot answer for this process after it exits).
+    pub(crate) proof_text: Mutex<Option<Zeroizing<String>>>,
     /// UI writes run one at a time (the locks also serialize them with
     /// every other writer).
     pub(crate) writes: tokio::sync::Mutex<()>,
@@ -49,6 +59,19 @@ pub(crate) struct Ui {
 }
 
 impl Ui {
+    pub(crate) fn proof_key(&self) -> &[u8; 32] {
+        &self.proof_key
+    }
+
+    /// The proof key for the first page served; empty afterwards.
+    pub(crate) fn take_proof_text(&self) -> Zeroizing<String> {
+        self.proof_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn paths(&self) -> StorePaths {
         StorePaths::for_dir(&self.state_dir)
     }
@@ -58,9 +81,19 @@ impl Ui {
         *self.last_action.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
-    /// Removes the launch file and its directory; the record is kept (and
-    /// the removal tried again later) until both are gone.
+    /// Dooms the launch file (exchange, expiry, exit) and removes it with
+    /// its directory; the record is kept until both are gone.
     pub(crate) fn remove_launch_file(&self) {
+        self.launch_doomed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.retry_launch_removal();
+    }
+
+    /// Removes a doomed launch file; nothing while it is still needed.
+    pub(crate) fn retry_launch_removal(&self) {
+        if !self.launch_doomed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let mut launch = self.launch.lock().unwrap_or_else(|e| e.into_inner());
         if launch.as_ref().is_some_and(launch::Launch::remove) {
             *launch = None;
@@ -153,7 +186,12 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         }
     } else {
         println!("{url}");
-        if launch_file.is_none() {
+        if !opened {
+            // No launch file, or the opener failed: without a terminal
+            // there is no way to the code.
+            if let Some(launch) = &launch_file {
+                let _ = launch.remove();
+            }
             println!("无法自动打开浏览器；在交互终端运行 {} ui 查看登录码", bin());
             std::process::exit(2);
         }
@@ -164,6 +202,13 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
     }
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    let proof_key = Zeroizing::new(rand::random::<[u8; 32]>());
+    let proof_text = {
+        use base64::Engine;
+        Zeroizing::new(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(proof_key.as_slice()),
+        )
+    };
     let ui = Arc::new(Ui {
         port,
         state_dir: paths.dir.clone(),
@@ -171,8 +216,11 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         bucket: Mutex::new(auth::Bucket::new(10.0, 5.0)),
         last_action: Mutex::new(Instant::now()),
         launch: Mutex::new(launch_file),
+        launch_doomed: std::sync::atomic::AtomicBool::new(false),
         last_failure: Mutex::new(None),
         code: shown,
+        proof_key,
+        proof_text: Mutex::new(Some(proof_text)),
         writes: tokio::sync::Mutex::new(()),
         shutdown: tokio::sync::Notify::new(),
     });
@@ -203,8 +251,9 @@ async fn serve(ui: Arc<Ui>, listener: std::net::TcpListener) -> String {
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let now = Instant::now();
-                // A pending removal (a file briefly in use) is retried.
-                ui.remove_launch_file();
+                // A removal that failed (a file briefly in use) is retried;
+                // a file not yet doomed is left for the browser.
+                ui.retry_launch_removal();
                 let mut auth = ui.auth.lock().unwrap_or_else(|e| e.into_inner());
                 if let auth::AuthState::Waiting(code) = &*auth
                     && code.expired(now)

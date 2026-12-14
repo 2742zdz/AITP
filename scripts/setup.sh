@@ -490,6 +490,7 @@ main() {
       note "Codex: run ${aitp_command} codex"
     fi
     note "Check: ${aitp_command} doctor    Remove: ${aitp_command} uninstall"
+    note "Manage providers: ${aitp_command} ui"
   fi
   if [ "${proxy_given}" = 1 ]; then
     local upstream="${aitp_command} upstream-proxy http://host:port" after=""

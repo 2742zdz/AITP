@@ -80,6 +80,11 @@ fn verify_not_replaceable(dir: &Path, parent: &Path) -> Result<()> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let dir_meta = std::fs::symlink_metadata(dir)?;
+    #[cfg(target_os = "macos")]
+    {
+        macos_acl::refuse_other_writers(dir)?;
+        macos_acl::refuse_other_writers(parent)?;
+    }
     if !dir_meta.is_dir() || dir_meta.uid() != uid || dir_meta.mode() & 0o022 != 0 {
         anyhow::bail!(
             "{} is not a directory of this user closed to others",
@@ -112,16 +117,141 @@ fn verify_not_replaceable(dir: &Path, parent: &Path) -> Result<()> {
         let (entry, directory) = (&chain[index], &chain[index + 1]);
         let writable = directory.mode() & 0o022 != 0;
         let sticky = directory.mode() & 0o1000 != 0;
+        let path = parent.ancestors().nth(index + 1).unwrap_or(parent);
         if !directory.is_dir()
             || !trusted(directory.uid())
             || !trusted(entry.uid())
             || (writable && !sticky)
         {
-            let path = parent.ancestors().nth(index + 1).unwrap_or(parent);
             anyhow::bail!("{} could be changed by another user", path.display());
         }
+        #[cfg(target_os = "macos")]
+        macos_acl::refuse_other_writers(path)?;
     }
     Ok(())
+}
+
+/// macOS extended ACLs: the mode bits do not show an ALLOW entry that
+/// lets another principal add, delete or re-permission entries. Deny-only
+/// ACLs (the default `everyone deny delete` on a home directory) are fine;
+/// an ACL that cannot be read is a refusal.
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use anyhow::Result;
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    type Acl = *mut c_void;
+    type AclEntry = *mut c_void;
+    type AclPermset = *mut c_void;
+
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_EXTENDED_ALLOW: c_int = 1;
+    // sys/acl.h acl_perm_t
+    const ACL_ADD_FILE: c_int = 1 << 2;
+    const ACL_DELETE: c_int = 1 << 4;
+    const ACL_ADD_SUBDIRECTORY: c_int = 1 << 5;
+    const ACL_DELETE_CHILD: c_int = 1 << 6;
+    const ACL_WRITE_SECURITY: c_int = 1 << 12;
+    const ACL_CHANGE_OWNER: c_int = 1 << 13;
+
+    unsafe extern "C" {
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> Acl;
+        fn acl_get_entry(acl: Acl, entry_id: c_int, entry: *mut AclEntry) -> c_int;
+        fn acl_get_tag_type(entry: AclEntry, tag: *mut c_int) -> c_int;
+        fn acl_get_permset(entry: AclEntry, permset: *mut AclPermset) -> c_int;
+        fn acl_get_perm_np(permset: AclPermset, perm: c_int) -> c_int;
+        fn acl_get_qualifier(entry: AclEntry) -> *mut c_void;
+        fn acl_free(object: *mut c_void) -> c_int;
+        fn mbr_uid_to_uuid(uid: u32, uuid: *mut u8) -> c_int;
+    }
+
+    /// Frees an ACL object once.
+    struct Owned(*mut c_void);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: allocated by the ACL library, freed once.
+                unsafe { acl_free(self.0) };
+            }
+        }
+    }
+
+    pub(super) fn refuse_other_writers(path: &Path) -> Result<()> {
+        let refuse = || {
+            anyhow::anyhow!(
+                "{} has an access list that lets others change it",
+                path.display()
+            )
+        };
+        let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| refuse())?;
+        let mut user = [0_u8; 16];
+        // SAFETY: a 16-byte buffer for the uuid.
+        if unsafe { mbr_uid_to_uuid(libc::geteuid(), user.as_mut_ptr()) } != 0 {
+            return Err(refuse());
+        }
+        // SAFETY: a NUL-terminated path; the result is freed by `Owned`.
+        let acl = unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            // No extended ACL at all.
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENOENT) => Ok(()),
+                _ => Err(refuse()),
+            };
+        }
+        let acl = Owned(acl);
+        let mut which = ACL_FIRST_ENTRY;
+        loop {
+            let mut entry: AclEntry = std::ptr::null_mut();
+            // SAFETY: a valid ACL; `entry` points into it.
+            if unsafe { acl_get_entry(acl.0, which, &mut entry) } != 0 {
+                return Ok(());
+            }
+            which = ACL_NEXT_ENTRY;
+            let mut tag = 0;
+            // SAFETY: a valid entry.
+            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+                return Err(refuse());
+            }
+            if tag != ACL_EXTENDED_ALLOW {
+                continue;
+            }
+            let mut permset: AclPermset = std::ptr::null_mut();
+            // SAFETY: a valid entry.
+            if unsafe { acl_get_permset(entry, &mut permset) } != 0 {
+                return Err(refuse());
+            }
+            let writes = [
+                ACL_ADD_FILE,
+                ACL_ADD_SUBDIRECTORY,
+                ACL_DELETE,
+                ACL_DELETE_CHILD,
+                ACL_WRITE_SECURITY,
+                ACL_CHANGE_OWNER,
+            ]
+            .into_iter()
+            // SAFETY: a valid permset.
+            .any(|perm| unsafe { acl_get_perm_np(permset, perm) } == 1);
+            if !writes {
+                continue;
+            }
+            // SAFETY: a valid entry; the qualifier is a 16-byte guid_t,
+            // freed by `Owned`.
+            let qualifier = Owned(unsafe { acl_get_qualifier(entry) });
+            if qualifier.0.is_null() {
+                return Err(refuse());
+            }
+            // SAFETY: a guid_t is 16 bytes.
+            let guid = unsafe { std::slice::from_raw_parts(qualifier.0.cast::<u8>(), 16) };
+            if guid != user {
+                return Err(refuse());
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -197,7 +327,21 @@ pub(crate) fn open(path: &Path) -> Result<()> {
             .stderr(std::process::Stdio::null())
             .spawn()
             .with_context(|| format!("failed to run {program}"))?;
-        // Reaped in the background (the opener may wait for the browser).
+        // An opener that exits at once reports its result; one still
+        // running after a moment (waiting for the browser) is reaped in the
+        // background and counts as opened.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => anyhow::bail!("{program} failed ({status})"),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Ok(None) => break,
+                Err(error) => return Err(error).context("failed to wait for the opener"),
+            }
+        }
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -301,6 +445,41 @@ mod windows_tests {
             .status()
             .unwrap();
         assert!(status.success());
+        assert!(create(&state, 1, "X").is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    #[test]
+    fn an_allow_acl_for_others_refuses_the_launch_file() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let mode = |path: &Path, mode: u32| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(root.path(), 0o700);
+        mode(&state, 0o700);
+        assert!(create(&state, 1, "X").unwrap().remove());
+        // A deny entry is fine.
+        let chmod = |rule: &str, path: &Path| {
+            assert!(
+                std::process::Command::new("/bin/chmod")
+                    .arg(rule.split_once(' ').unwrap().0)
+                    .arg(rule.split_once(' ').unwrap().1)
+                    .arg(path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        chmod("+a everyone deny delete", &state);
+        assert!(create(&state, 1, "X").unwrap().remove());
+        chmod("+a everyone allow add_file,delete_child", &state);
         assert!(create(&state, 1, "X").is_err());
     }
 }

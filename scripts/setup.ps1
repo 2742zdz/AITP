@@ -658,6 +658,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         else { Write-Note "Next: run claude" }
         if ($Codex) { Write-Note "Codex: run aitp codex$newTerminal" }
         Write-Note "Check: aitp doctor    Remove: aitp uninstall$newTerminal"
+        Write-Note "Manage providers: aitp ui$newTerminal"
         if ($ProxyGiven) { Write-Note $proxyHint }
     }
 

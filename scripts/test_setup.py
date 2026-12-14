@@ -394,6 +394,7 @@ class SetupTests:
         self.assertEqual(lines[0], f"Installing AITP {VERSION} ...")
         self.assertIn("Done: Claude Code now goes through the AITP local proxy.", lines)
         self.assertIn("Next: run claude", lines)
+        self.assertIn("Manage providers: aitp ui", lines)
         self.assertTrue(any(line.startswith("Check: ") and "doctor" in line and "uninstall" in line for line in lines),
                         lines)
         for step in ("release manifest", "latest release", "downloading", "configuring Claude Code", "installed aitp"):
@@ -852,6 +853,7 @@ class PowerShellSetupTests(SetupTests):
             "Done: Claude Code now goes through the AITP local proxy.",
             "Next: run claude",
             "Check: aitp doctor    Remove: aitp uninstall",
+            "Manage providers: aitp ui",
         ])
 
     def test_iex_alone_only_defines_install_aitp(self):

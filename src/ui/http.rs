@@ -128,12 +128,7 @@ pub(crate) fn check_post(head: &Head, port: u16) -> Result<usize, u16> {
         _ => return Err(403),
     }
     match head.single("content-type") {
-        Ok(Some(value)) => {
-            let media = value.split(';').next().unwrap_or_default().trim();
-            if !media.eq_ignore_ascii_case("application/json") || value.contains(',') {
-                return Err(415);
-            }
-        }
+        Ok(Some(value)) if is_json_media_type(value) => {}
         _ => return Err(415),
     }
     if !head.values("transfer-encoding").is_empty() {
@@ -150,6 +145,96 @@ pub(crate) fn check_post(head: &Head, port: u16) -> Result<usize, u16> {
         return Err(413);
     }
     Ok(length)
+}
+
+/// A GET carries no body: no `Transfer-Encoding`, no `Content-Length`
+/// other than 0.
+pub(crate) fn check_get(head: &Head) -> Result<(), u16> {
+    if !head.values("transfer-encoding").is_empty() {
+        return Err(400);
+    }
+    match head.single("content-length") {
+        Ok(None) | Ok(Some("0")) => Ok(()),
+        _ => Err(400),
+    }
+}
+
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// `application/json` with optional parameters, by the media-type grammar
+/// (RFC 9110 §8.3.1): `type "/" subtype *( OWS ";" OWS [ token "="
+/// ( token / quoted-string ) ] )`. Anything else is refused.
+pub(crate) fn is_json_media_type(value: &str) -> bool {
+    let (media, mut rest) = match value.find(';') {
+        Some(index) => (&value[..index], &value[index..]),
+        None => (value, ""),
+    };
+    let Some((kind, subtype)) = media.trim_end_matches([' ', '\t']).split_once('/') else {
+        return false;
+    };
+    if !is_token(kind)
+        || !is_token(subtype)
+        || !kind.eq_ignore_ascii_case("application")
+        || !subtype.eq_ignore_ascii_case("json")
+    {
+        return false;
+    }
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(after) = rest.strip_prefix(';') else {
+            return false;
+        };
+        rest = after.trim_start_matches([' ', '\t']);
+        if rest.is_empty() || rest.starts_with(';') {
+            continue;
+        }
+        let Some((name, after)) = rest.split_once('=') else {
+            return false;
+        };
+        if !is_token(name) {
+            return false;
+        }
+        if let Some(quoted) = after.strip_prefix('"') {
+            // quoted-string: qdtext or a backslash pair, up to the quote.
+            let mut chars = quoted.char_indices();
+            let mut end = None;
+            while let Some((index, ch)) = chars.next() {
+                match ch {
+                    '"' => {
+                        end = Some(index);
+                        break;
+                    }
+                    '\\' => {
+                        if chars.next().is_none() {
+                            return false;
+                        }
+                    }
+                    ch if ch == '\t' || (' '..='~').contains(&ch) || ch as u32 >= 0x80 => {}
+                    _ => return false,
+                }
+            }
+            let Some(end) = end else {
+                return false;
+            };
+            rest = &quoted[end + 1..];
+        } else {
+            let length = after
+                .find([';', ' ', '\t'])
+                .unwrap_or(after.len());
+            if !is_token(&after[..length]) {
+                return false;
+            }
+            rest = &after[length..];
+        }
+    }
 }
 
 /// The session header: `Err` when repeated.
@@ -425,6 +510,23 @@ mod tests {
                 "{content_type:?}"
             );
         }
+        for (value, ok) in [
+            ("application/json", true),
+            ("Application/JSON", true),
+            ("application/json;charset=utf-8", true),
+            ("application/json ; charset=\"utf-8\"", true),
+            ("application/json; a=\"x,y;z\"", true),
+            ("application/json; a=\"q\\\"q\"", true),
+            ("application/json; charset", false),
+            ("application/json; =x", false),
+            ("application/json; a=\"unterminated", false),
+            ("application/json x", false),
+            ("application/json, text/plain", false),
+            ("application/json; a=b c", false),
+            ("application /json", false),
+        ] {
+            assert_eq!(is_json_media_type(value), ok, "{value}");
+        }
         let two_types = base(&[
             good[0],
             good[1],
@@ -446,6 +548,23 @@ mod tests {
         assert_eq!(check_post(&missing, PORT), Err(411));
         let negative = base(&[good[0], good[1], ("Content-Length", "-1")]);
         assert_eq!(check_post(&negative, PORT), Err(400));
+    }
+
+    #[test]
+    fn a_get_carries_no_body() {
+        let get = |headers: &[(&str, &str)]| {
+            let mut all = vec![("Host", "127.0.0.1:41234")];
+            all.extend_from_slice(headers);
+            check_get(&request("GET", "/api/snapshot", &all))
+        };
+        assert_eq!(get(&[]), Ok(()));
+        assert_eq!(get(&[("Content-Length", "0")]), Ok(()));
+        assert_eq!(get(&[("Content-Length", "5")]), Err(400));
+        assert_eq!(get(&[("Transfer-Encoding", "chunked")]), Err(400));
+        assert_eq!(
+            get(&[("Content-Length", "0"), ("Content-Length", "0")]),
+            Err(400)
+        );
     }
 
     #[test]

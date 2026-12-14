@@ -298,6 +298,7 @@ impl Writer {
             } else {
                 SettingsStep::None
             },
+            store::FloorRead::Repair,
         )
         .map_err(|error| {
             if error.to_string().contains("refusing to save an invalid") {
@@ -620,7 +621,7 @@ pub(crate) fn report_init(committed: &InitCommitted, waited: &Waited) {
     let line = result_line(&committed.name, &committed.target, waited);
     println!("{}", line.text);
     if !brief_output() {
-        println!("管理服务商：运行 {} profile list", bin());
+        println!("管理服务商：运行 {} ui", bin());
     }
 }
 
