@@ -728,6 +728,7 @@ fn route_rows(store: &store::Store) -> Option<Vec<RouteRow>> {
 /// (§5): `None` when it needs none, else the rows before and after and the
 /// token that confirms exactly this change on exactly this baseline.
 fn route_confirmation(
+    action: &str,
     baseline: &str,
     current: Option<&store::Store>,
     next: &store::Store,
@@ -737,11 +738,21 @@ fn route_confirmation(
     }
     let before = current.and_then(route_rows);
     let after = route_rows(next);
-    let material = format!(
-        "aitp-route-confirm\n{baseline}\n{}\n{}",
-        serde_json::to_string(&before).unwrap_or_default(),
-        serde_json::to_string(&after).unwrap_or_default()
-    );
+    // The token binds the whole change, not its redacted rows: the request
+    // (path), the baseline and every byte of the store the commit would
+    // write, without the time stamps a resubmission changes (another
+    // egress credential, auth, key or profile is another token). Only its
+    // digest leaves this process.
+    let mut written = next.clone();
+    for provider in &mut written.providers {
+        provider.created_at.clear();
+        provider.updated_at.clear();
+    }
+    for grant in &mut written.legacy_grants {
+        grant.created_at.clear();
+    }
+    let digest = store::sha256_hex(&written.to_bytes().unwrap_or_default());
+    let material = format!("aitp-route-confirm\n{action}\n{baseline}\n{digest}");
     let token = store::sha256_hex(material.as_bytes())[..32].to_string();
     Some(json!({"token": token, "before": before, "after": after}))
 }
@@ -759,6 +770,7 @@ async fn write(
     ui: &Arc<Ui>,
     baseline: String,
     confirm: Option<String>,
+    action: String,
     plan: impl FnOnce(&Classified) -> Result<Plan, Response> + Send + 'static,
 ) -> Response {
     let _serial = ui.writes.lock().await;
@@ -778,7 +790,12 @@ async fn write(
         }
         let config = classified.config.clone().ok_or(Failed::Unknown)?;
         let confirmed = |next: &store::Store| -> Result<(), Failed> {
-            match route_confirmation(&baseline, classified.current().map(|(store, _)| store), next) {
+            match route_confirmation(
+                &action,
+                &baseline,
+                classified.current().map(|(store, _)| store),
+                next,
+            ) {
                 Some(needed)
                     if confirm.as_deref() != needed["token"].as_str() =>
                 {
@@ -839,11 +856,13 @@ async fn write(
                                 "未保存：运行中的代理（该监听器）未声明支持 schema 2；先运行 aitp restart",
                             )));
                         }
-                        provider_cli::Capability::Refused(_) => {
+                        provider_cli::Capability::Refused(reason) => {
                             return Err(Failed::Response(error(
                                 409,
                                 "capability_refused",
-                                "未保存：无法确认运行中的代理支持 schema 2；运行 aitp doctor 查看",
+                                &format!(
+                                    "未保存：无法确认运行中的代理支持 schema 2（{reason}）；运行 aitp doctor 查看"
+                                ),
                             )));
                         }
                     }
@@ -1041,23 +1060,29 @@ async fn add(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], body: &[u8]) -> Response
         return tx_error(&error);
     }
     ui.touch();
-    write(ui, body.baseline, None, move |classified| {
-        let empty = store::Store::new_empty();
-        let current = classified
-            .current()
-            .map(|(store, _)| store)
-            .unwrap_or(&empty);
-        // A first store (never enabled): revision 0 until its commit.
-        let mut current = current.clone();
-        if matches!(classified.store, Some(StoreView::Absent)) {
-            current.revision = 0;
-        }
-        // Never selects the new profile (no `--use`) and never writes the
-        // Claude settings.
-        tx::add(&current, &fields, &key, false, classified.listen())
-            .map(|added| Plan::Commit(Op::ProviderAdd, Box::new(added.next)))
-            .map_err(|error| tx_error(&error))
-    })
+    write(
+        ui,
+        body.baseline,
+        None,
+        path.to_string(),
+        move |classified| {
+            let empty = store::Store::new_empty();
+            let current = classified
+                .current()
+                .map(|(store, _)| store)
+                .unwrap_or(&empty);
+            // A first store (never enabled): revision 0 until its commit.
+            let mut current = current.clone();
+            if matches!(classified.store, Some(StoreView::Absent)) {
+                current.revision = 0;
+            }
+            // Never selects the new profile (no `--use`) and never writes the
+            // Claude settings.
+            tx::add(&current, &fields, &key, false, classified.listen())
+                .map(|added| Plan::Commit(Op::ProviderAdd, Box::new(added.next)))
+                .map_err(|error| tx_error(&error))
+        },
+    )
     .await
 }
 
@@ -1116,16 +1141,22 @@ async fn edit(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], id: &str, body: &[u8]) 
     };
     ui.touch();
     let id = id.to_string();
-    write(ui, body.baseline, body.confirm, move |classified| {
-        let (current, _) = classified
-            .current()
-            .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
-        tx::edit(current, &id, input, classified.listen())
-            // An existing journal operation name keeps older versions able
-            // to read an interrupted edit's journal (no settings step).
-            .map(|next| Plan::Commit(Op::ProviderAdd, Box::new(next)))
-            .map_err(|error| tx_error(&error))
-    })
+    write(
+        ui,
+        body.baseline,
+        body.confirm,
+        path.to_string(),
+        move |classified| {
+            let (current, _) = classified
+                .current()
+                .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
+            tx::edit(current, &id, input, classified.listen())
+                // An existing journal operation name keeps older versions able
+                // to read an interrupted edit's journal (no settings step).
+                .map(|next| Plan::Commit(Op::ProviderAdd, Box::new(next)))
+                .map_err(|error| tx_error(&error))
+        },
+    )
     .await
 }
 
@@ -1140,7 +1171,8 @@ async fn delete(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
     };
     ui.touch();
     let id = id.to_string();
-    write(ui, baseline, None, move |classified| {
+    let action = format!("/api/providers/{id}/delete");
+    write(ui, baseline, None, action, move |classified| {
         let (current, _) = classified
             .current()
             .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
@@ -1162,6 +1194,28 @@ struct UseBody {
     confirm: Option<String>,
 }
 
+/// A value that must be a JSON object (serde would also take a struct
+/// written as an array); `T` still refuses unknown and repeated fields.
+struct ObjectOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = T;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer
+            .deserialize_map(Object(std::marker::PhantomData))
+            .map(ObjectOnly)
+    }
+}
+
 /// A field that may be absent but never `null`.
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
@@ -1176,7 +1230,8 @@ async fn use_profile(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
     };
     ui.touch();
     let id = id.to_string();
-    write(ui, body.baseline, body.confirm, move |classified| {
+    let action = format!("/api/profiles/{id}/use");
+    write(ui, body.baseline, body.confirm, action, move |classified| {
         // Only when Claude Code already goes through this instance: the
         // page never takes over or writes the settings.
         if state::settings_status(classified) != Settings::ThisInstance {
@@ -1211,7 +1266,7 @@ struct MappingBody {
     #[serde(default, deserialize_with = "present")]
     passthrough: Option<bool>,
     #[serde(default, deserialize_with = "present")]
-    tiers: Option<TiersBody>,
+    tiers: Option<ObjectOnly<TiersBody>>,
     #[serde(default, deserialize_with = "present")]
     confirm: Option<String>,
 }
@@ -1220,15 +1275,15 @@ struct MappingBody {
 #[serde(deny_unknown_fields)]
 struct TiersBody {
     #[serde(default, deserialize_with = "present")]
-    opus: Option<TierOpBody>,
+    opus: Option<ObjectOnly<TierOpBody>>,
     #[serde(default, deserialize_with = "present")]
-    sonnet: Option<TierOpBody>,
+    sonnet: Option<ObjectOnly<TierOpBody>>,
     #[serde(default, deserialize_with = "present")]
-    haiku: Option<TierOpBody>,
+    haiku: Option<ObjectOnly<TierOpBody>>,
     #[serde(default, deserialize_with = "present")]
-    fable: Option<TierOpBody>,
+    fable: Option<ObjectOnly<TierOpBody>>,
     #[serde(default, deserialize_with = "present")]
-    default: Option<TierOpBody>,
+    default: Option<ObjectOnly<TierOpBody>>,
 }
 
 #[derive(Deserialize)]
@@ -1247,7 +1302,7 @@ fn mapping_input(body: &MappingBody) -> Result<tx::ProfileEditInput, Response> {
         passthrough: body.passthrough,
         ..tx::ProfileEditInput::default()
     };
-    if let Some(tiers) = &body.tiers {
+    if let Some(ObjectOnly(tiers)) = &body.tiers {
         for (tier, op) in [
             (Tier::Opus, &tiers.opus),
             (Tier::Sonnet, &tiers.sonnet),
@@ -1255,7 +1310,7 @@ fn mapping_input(body: &MappingBody) -> Result<tx::ProfileEditInput, Response> {
             (Tier::Fable, &tiers.fable),
             (Tier::Default, &tiers.default),
         ] {
-            let Some(op) = op else { continue };
+            let Some(ObjectOnly(op)) = op else { continue };
             match (op.op.as_str(), &op.model) {
                 ("keep", None) => {}
                 ("set", Some(model)) => input.tiers.push((tier, tx::TierEdit::Set(model.clone()))),
@@ -1278,7 +1333,8 @@ async fn mapping(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
     };
     ui.touch();
     let id = id.to_string();
-    write(ui, body.baseline, body.confirm, move |classified| {
+    let action = format!("/api/profiles/{id}");
+    write(ui, body.baseline, body.confirm, action, move |classified| {
         let (current, _) = classified
             .current()
             .ok_or_else(|| tx_error(&TxError::ProfileMissing))?;

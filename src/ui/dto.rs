@@ -60,6 +60,8 @@ pub(crate) struct ProviderDto {
     pub(crate) used_by: Vec<UseDto>,
     /// The profiles deleting this provider removes with it.
     pub(crate) removes: Vec<String>,
+    /// A tier of the active profile sends to it (it cannot be deleted).
+    pub(crate) in_active_route: bool,
 }
 
 #[derive(Serialize)]
@@ -231,6 +233,9 @@ pub(crate) fn providers(store: &Store) -> Vec<ProviderDto> {
                 .into_iter()
                 .map(|profile| profile.id.clone())
                 .collect(),
+            in_active_route: store
+                .active_profile()
+                .is_some_and(|profile| profile.uses(&provider.id)),
         })
         .collect()
 }

@@ -1985,6 +1985,25 @@ fn cross_provider_changes_need_the_page_confirmation() {
         let reply = ui.post(&edit, &body);
         assert_eq!(reply.status, 200, "{}", reply.text());
     }
+    // The token binds the whole change: two egress proxies that read the
+    // same once redacted (other passwords) get other tokens, and one's
+    // token does not confirm the other.
+    let proxy_body = |password: &str| {
+        let baseline = ui.baseline();
+        let proxy = format!("http://user:{password}@127.0.0.1:7890");
+        json!({"baseline": baseline, "credential": null, "egress": {"mode": "proxy", "proxy": ui.seal(&edit, &baseline, &proxy)}})
+    };
+    let first = proxy_body("SENTINELPWONE1");
+    let second = proxy_body("SENTINELPWTWO2");
+    let one = route_confirmation(&ui.post(&edit, &first));
+    let two = route_confirmation(&ui.post(&edit, &second));
+    assert_eq!(one["after"], two["after"], "the rows read the same");
+    assert_ne!(one["token"], two["token"]);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut crossed = second.clone();
+    crossed["confirm"] = one["token"].clone();
+    route_confirmation(&ui.post(&edit, &crossed));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     let stored = sandbox.store();
     assert_eq!(stored["providers"][2]["base_url"], format!("{}/c2", gw.url));
     assert_eq!(stored["providers"][2]["egress"]["mode"], "direct");
@@ -2120,6 +2139,8 @@ fn mapping_writes_through_the_page() {
     assert_eq!(profile["passthrough"], true);
     assert_eq!(profile["preview"][0]["sent"], "claude-opus-5-5");
     assert_eq!(profile["preview"][0]["rule"], "passthrough");
+    assert_eq!(snapshot["providers"][0]["in_active_route"], true);
+    assert_eq!(snapshot["providers"][1]["in_active_route"], false);
     let endpoint = format!("/api/profiles/{id}");
     // An empty form: unchanged, nothing written.
     let bytes = std::fs::read(&path).unwrap();
@@ -2141,6 +2162,9 @@ fn mapping_writes_through_the_page() {
         json!({"baseline": baseline, "tiers": {"opus": {"op": "set"}}}),
         json!({"baseline": baseline, "tiers": {"opus": {"op": "remove", "model": null}}}),
         json!({"baseline": baseline, "tiers": {"opus": {"op": "rename", "model": "x"}}}),
+        // Objects only (serde would take a struct written as an array).
+        json!({"baseline": baseline, "tiers": [{"op": "keep"}]}),
+        json!({"baseline": baseline, "tiers": {"opus": ["set", "model-a"]}}),
     ] {
         let reply = ui.post(&endpoint, &body);
         assert_eq!(reply.status, 400, "{body}: {}", reply.text());

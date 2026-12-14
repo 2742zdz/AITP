@@ -23,7 +23,8 @@
 //     the profiles it removes; a cross-provider switch confirmed with the
 //     tiers listed, a stale confirmation refused, the resubmitted request
 //     being the first plus the token; a provider edit's confirmation
-//     resubmitting the validated request;
+//     resubmitting the validated request; a pulled list dropped when the
+//     data changes; a dialog closed mid-request never confirming;
 //   - repair mode starting while a dialog is open: dialog closed, inputs
 //     cleared;
 //   - disconnect: the page goes dead, every input empty and disabled;
@@ -885,8 +886,42 @@ async function chromeSession(page, ws, results, gateway) {
         assert.deepEqual(bodies[1], Object.assign({}, bodies[0], {confirm: bodies[1].confirm}));
         assert.equal(ws.store().providers.find((p) => p.name === 'browser-b2').base_url, 'http://127.0.0.2:9/changed2');
     });
+    // M7. The mapping dialog: a pulled list is dropped once the data
+    //     changes; a dialog closed while its first request is in flight
+    //     never opens the confirmation or sends again.
+    await check(results, 'chrome', 'mapping dialog: stale list dropped; a closed dialog never confirms or resubmits', async () => {
+        await openMappingDialog();
+        await page.evaluate(click('document.querySelector("#dlg-mapping [data-pull]")'));
+        await waitFor('the pulled models offered', () => page.evaluate(`document.querySelectorAll('#m-list-opus option').length === 2`));
+        const moved = ws.store();
+        moved.providers.find((p) => p.name === 'gateway').updated_at = '2026-01-02T00:00:00Z';
+        moved.revision += 1;
+        ws.writeStore(moved);
+        await waitFor('the list dropped', () => page.evaluate(`document.querySelectorAll('#m-list-opus option').length === 0`), 12000);
+        await page.evaluate(click(byText('#dlg-mapping button', '按最新数据继续')));
+        // Haiku's target on browser-b2 renamed: the active route changes.
+        const posts = [];
+        const hold = await page.intercept([{urlPattern: '*/api/profiles/*', requestStage: 'Request'}], (params) => {
+            if (params.request.method !== 'POST') return 'continue';
+            posts.push(params.request.postData);
+            return 'hold';
+        });
+        await page.evaluate(setTier('haiku', 'model', 'kimi-renamed'));
+        await page.evaluate(`(() => { document.querySelector('#dlg-mapping form').requestSubmit(); return true; })()`);
+        await waitFor('the request held', () => hold.held.size === 1);
+        await page.evaluate(click(byText('#dlg-mapping button', '取消')));
+        const [requestId] = hold.held.keys();
+        hold.held.clear();
+        await hold.release(requestId);
+        await hold.stop();
+        await sleep(1500);
+        assert.equal(await page.evaluate('document.getElementById("dlg-route").open'), false, 'no confirmation for a closed dialog');
+        assert.equal(posts.length, 1, 'never resubmitted');
+        assert.equal(gatewayProfile().tiers.haiku.model, 'kimi-x');
+    });
     // 9. Repair mode while the dialog is open: closed, inputs cleared.
     await check(results, 'chrome', 'repair mode closes an open dialog and clears its inputs', async () => {
+        await page.evaluate(click(byText('.tab', '服务商')));
         await page.evaluate(click(byText('.rail-item', 'browser-b2')));
         await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
         await page.evaluate(`(() => { document.getElementById('f-cred').value = 'sk-typed-but-not-saved-000'; return true; })()`);
