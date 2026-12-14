@@ -1141,7 +1141,8 @@
             {},
             el("span", { class: "prov-name", text: provider.name }),
             provider.source === "one_click" ? [" ", el("span", { class: "chip accent", text: "一键配置" })] : null,
-            provider.active ? [" ", el("span", { class: "chip ok", text: "当前" })] : null,
+            provider.in_active_route ? [" ", el("span", { class: "chip ok", text: "当前配置使用中" })] : null,
+            provider.active ? [" ", el("span", { class: "chip", text: "默认" })] : null,
             el("span", { class: "prov-url mono", text: provider.base_url }),
           ),
           el("td", { text: provider.template === "official" ? "Claude 官方" : "自定义" }),
@@ -2014,8 +2015,10 @@
         const confirmation = routeConfirmOf(done.result);
         if (confirmation) {
           const label = editing ? `保存「${draft.name || current.name}」` : "新增服务商";
+          // 对话框已关闭（或已重画）：不再弹出确认，也不再提交。
+          if (my !== instance || !node.open || S.dead) return;
           const yes = await askRoute(confirmation, payload.baseline, label);
-          if (my !== instance || S.dead) return;
+          if (my !== instance || !node.open || S.dead) return;
           if (!yes) {
             showError("未确认，没有保存。");
             dialog.sync();
@@ -2051,14 +2054,16 @@
     const groups = new Map();
     for (const use of provider.used_by) {
       if (!groups.has(use.profile_id)) groups.set(use.profile_id, []);
-      groups.get(use.profile_id).push(TIER_LABEL[use.tier]);
+      const profile = profileById(use.profile_id);
+      const tier = profile ? profile.tiers.find((t) => t.tier === use.tier) : null;
+      groups.get(use.profile_id).push(tier && !tier.forwards ? `${TIER_LABEL[use.tier]}（当前本机拒绝）` : TIER_LABEL[use.tier]);
     }
     if (!groups.size) return el("p", { class: "hint", id: "used-by", text: "没有配置的档位发往这个服务商。" });
     const lines = [...groups.entries()].map(([id, tiers]) => {
       const profile = profileById(id);
       return el("li", {}, el("span", { text: `「${profile ? profile.name : id}」${profile && profile.active ? "（当前）" : ""}：${tiers.join("、")}` }));
     });
-    return el("div", { class: "field", id: "used-by" }, el("span", { class: "label", text: "受影响的档位（修改地址、认证或出口会改变它们的去向）" }), el("ul", { class: "consequences" }, ...lines));
+    return el("div", { class: "field", id: "used-by" }, el("span", { class: "label", text: "引用此服务商的档位（修改地址、认证或出口会改变它们的去向）" }), el("ul", { class: "consequences" }, ...lines));
   }
 
   // ---------------------------------------------------------------- 模型映射对话框
