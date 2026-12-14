@@ -1,27 +1,42 @@
 #!/usr/bin/env node
-// Real-browser check of `aitp ui` (spec §9): the launch file opened in a
-// headless browser leads to the page, whose own fetch exchanges the code
-// (the server refuses an exchange without the page's exact Origin, so a
-// success proves the Origin header); then the code-entry fallback (the
-// page without `#k`, the code typed in). Chrome also adds a provider
-// through the page's form (the key encrypted in the browser) and switches
-// to it.
-//
-// Plain Node 24 (global WebSocket), no dependencies. Chrome is driven over
-// the DevTools protocol, Firefox over WebDriver BiDi. A browser that is not
-// installed is SKIP; with none at all the script exits 0 (CI may skip it).
+// Real-browser checks of `aitp ui` (spec §9, review round 1 F16). Plain
+// Node 24 (global WebSocket, fetch), no dependencies. Chrome is driven over
+// the DevTools protocol (with request interception for the ordering and
+// body checks), Firefox over WebDriver BiDi.
 //
 //   node scripts/ui_browser_test.js --aitp target/debug/aitp [--browsers chrome,firefox] [--keep]
 //
+// Chrome:
+//   - launch file -> page -> session exchange (the page's Origin captured);
+//   - a squatter on the port after the process exited answers the exchange:
+//     the page refuses it (server proof);
+//   - code entry; adding a provider through the form: the request body
+//     carries only ciphertext (key and proxy password never in clear);
+//   - an older snapshot resolving after a write does not undo it;
+//   - test and models interleaved and resolved in reverse order;
+//   - 409 after the provider's URL changed: "按最新数据继续" shows the change
+//     and asks for the key again;
+//   - repair mode starting while a dialog is open: dialog closed, inputs
+//     cleared;
+//   - disconnect: the page goes dead, every input empty and disabled;
+//   - reload: dead, no login form.
+// Firefox: launch file -> page -> exchange, code entry, reload.
+//
 // Everything runs in a throwaway home (HOME, AITP_HOME, CLAUDE_CONFIG_DIR,
-// CODEX_HOME, TMPDIR); the platform opener is a script on PATH that only
-// records the launch file's path. Nothing outside the workspace is read or
-// written, and no service is installed (AITP_SKIP_START=1).
+// CODEX_HOME, TMPDIR) under the system temp directory; the platform opener
+// is a script on PATH that only records the launch file's path, and the
+// browsers run with throwaway profiles inside the same workspace. No
+// service is installed (AITP_SKIP_START=1). CHROME_BIN / FIREFOX_BIN pick
+// the browser program to run (with that throwaway profile); nothing else
+// is taken from the environment. A browser that is not installed is SKIP.
+// Windows: refused (exit 0, SKIP): the opener is ShellExecuteW there and
+// cannot be intercepted, so a real browser would open.
 'use strict';
 
 const assert = require('node:assert/strict');
 const {spawn, spawnSync} = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -51,7 +66,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitFor(what, check, timeoutMs = 20000) {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-        const value = await check();
+        let value;
+        try {
+            value = await check();
+        } catch (_) {
+            value = false;
+        }
         if (value) return value;
         if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
         await sleep(100);
@@ -66,6 +86,36 @@ function freePort() {
             server.close(() => resolve(port));
         });
         server.on('error', reject);
+    });
+}
+
+/** Each spawned program leads its own process group: stop the whole group. */
+function killGroup(child) {
+    try {
+        process.kill(-child.pid, 'SIGKILL');
+    } catch (_) {
+        try {
+            child.kill('SIGKILL');
+        } catch (_) {
+            /* already gone */
+        }
+    }
+}
+
+/** A gateway answering /v1/models with two models. */
+function startGateway() {
+    return new Promise((resolve) => {
+        const server = http.createServer((request, response) => {
+            request.resume();
+            if (request.url.startsWith('/gw/v1/models')) {
+                response.writeHead(200, {'content-type': 'application/json'});
+                response.end(JSON.stringify({data: [{id: 'model-a'}, {id: 'model-b'}], has_more: false}));
+                return;
+            }
+            response.writeHead(404);
+            response.end();
+        });
+        server.listen(0, '127.0.0.1', () => resolve({server, url: `http://127.0.0.1:${server.address().port}/gw`}));
     });
 }
 
@@ -89,6 +139,7 @@ class Workspace {
             fs.writeFileSync(file, '#!/bin/sh\nprintf \'%s\\n\' "$1" >> "$UI_OPENED_LOG"\n', {mode: 0o755});
         }
         this.children = [];
+        this.servers = [];
     }
 
     env(extra) {
@@ -118,8 +169,12 @@ class Workspace {
         return result.stdout;
     }
 
+    storePath() {
+        return path.join(this.home, '.aitp', 'providers.json');
+    }
+
     store() {
-        return JSON.parse(fs.readFileSync(path.join(this.home, '.aitp', 'providers.json'), 'utf8'));
+        return JSON.parse(fs.readFileSync(this.storePath(), 'utf8'));
     }
 
     /** `aitp ui` (non-TTY): its address, and the launch file the opener got. */
@@ -140,24 +195,17 @@ class Workspace {
         return {child, port, file, code, output: () => out};
     }
 
+    async stopUi(ui) {
+        killGroup(ui.child);
+        await waitFor('aitp ui to exit', () => ui.child.exitCode !== null || ui.child.signalCode !== null, 10000);
+    }
+
     async cleanup(keep) {
         for (const child of this.children) killGroup(child);
+        for (const server of this.servers) server.close();
         // Browser helper processes may still be writing their profile.
         await sleep(500);
         if (!keep) fs.rmSync(this.dir, {recursive: true, force: true, maxRetries: 10, retryDelay: 200});
-    }
-}
-
-/** Each spawned program leads its own process group: stop the whole group. */
-function killGroup(child) {
-    try {
-        process.kill(-child.pid, 'SIGKILL');
-    } catch (_) {
-        try {
-            child.kill('SIGKILL');
-        } catch (_) {
-            /* already gone */
-        }
     }
 }
 
@@ -173,14 +221,14 @@ async function exchangeStatus(port, code) {
 
 // ---------------------------------------------------------------- Chrome (CDP)
 
-class Cdp {
+class Wire {
     static async connect(url) {
         const socket = new WebSocket(url);
         await new Promise((resolve, reject) => {
             socket.onopen = resolve;
             socket.onerror = () => reject(new Error(`cannot connect to ${url}`));
         });
-        return new Cdp(socket);
+        return new Wire(socket);
     }
 
     constructor(socket) {
@@ -188,6 +236,7 @@ class Cdp {
         this.id = 0;
         this.pending = new Map();
         this.events = [];
+        this.listeners = [];
         socket.onmessage = (message) => {
             const data = JSON.parse(message.data);
             if (data.id && this.pending.has(data.id)) {
@@ -195,7 +244,10 @@ class Cdp {
                 this.pending.delete(data.id);
                 if (data.error) reject(new Error(JSON.stringify(data.error)));
                 else resolve(data.result);
-            } else if (data.method) this.events.push(data);
+            } else if (data.method) {
+                this.events.push(data);
+                for (const listener of this.listeners) listener(data);
+            }
         };
     }
 
@@ -220,14 +272,22 @@ async function withChrome(binary, ws, body) {
     const portFile = path.join(profile, 'DevToolsActivePort');
     const [port, browserPath] = await waitFor('Chrome DevTools', () =>
         fs.existsSync(portFile) ? fs.readFileSync(portFile, 'utf8').trim().split('\n') : null);
-    const cdp = await Cdp.connect(`ws://127.0.0.1:${port}${browserPath}`);
+    const cdp = await Wire.connect(`ws://127.0.0.1:${port}${browserPath}`);
     try {
         const {targetId} = await cdp.send('Target.createTarget', {url: 'about:blank'});
         const {sessionId} = await cdp.send('Target.attachToTarget', {targetId, flatten: true});
         await cdp.send('Network.enable', {}, sessionId);
         await cdp.send('Page.enable', {}, sessionId);
+        // Accept confirm() dialogs (plain-HTTP warning, delete).
+        cdp.listeners.push((event) => {
+            if (event.method === 'Page.javascriptDialogOpening' && event.sessionId === sessionId) {
+                cdp.send('Page.handleJavaScriptDialog', {accept: true}, sessionId).catch(() => {});
+            }
+        });
         const page = {
+            browser: 'chrome',
             navigate: (url) => cdp.send('Page.navigate', {url}, sessionId),
+            reload: () => cdp.send('Page.reload', {}, sessionId),
             evaluate: async (expression) => {
                 const result = await cdp.send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true}, sessionId);
                 if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
@@ -240,6 +300,31 @@ async function withChrome(binary, ws, body) {
                 const ids = new Set(sent.map((event) => event.params.requestId));
                 const extra = cdp.events.filter((event) => event.method === 'Network.requestWillBeSentExtraInfo' && ids.has(event.params.requestId));
                 return extra.map((event) => event.params.headers).concat(sent.map((event) => event.params.request.headers));
+            },
+            /**
+             * Intercepts requests matching `pattern` at `stage`: `decide(event)`
+             * returns 'continue' or 'hold' (held ones are released later, in
+             * any order, through the returned release(requestId)).
+             */
+            intercept: async (patterns, decide) => {
+                const held = new Map();
+                const listener = (event) => {
+                    if (event.method !== 'Fetch.requestPaused' || event.sessionId !== sessionId) return;
+                    const verdict = decide(event.params);
+                    if (verdict === 'hold') held.set(event.params.requestId, event.params);
+                    else cdp.send('Fetch.continueRequest', {requestId: event.params.requestId}, sessionId).catch(() => {});
+                };
+                cdp.listeners.push(listener);
+                await cdp.send('Fetch.enable', {patterns}, sessionId);
+                return {
+                    held,
+                    release: (requestId) => cdp.send('Fetch.continueRequest', {requestId}, sessionId),
+                    stop: async () => {
+                        cdp.listeners.splice(cdp.listeners.indexOf(listener), 1);
+                        for (const requestId of held.keys()) await cdp.send('Fetch.continueRequest', {requestId}, sessionId).catch(() => {});
+                        await cdp.send('Fetch.disable', {}, sessionId);
+                    },
+                };
             },
         };
         await body(page);
@@ -254,7 +339,6 @@ async function withChrome(binary, ws, body) {
 async function withFirefox(binary, ws, body) {
     const profile = path.join(ws.dir, 'firefox-profile');
     fs.mkdirSync(profile, {mode: 0o700});
-    // Remote access only from this machine; no first-run pages or updates.
     fs.writeFileSync(path.join(profile, 'user.js'), [
         'user_pref("browser.shell.checkDefaultBrowser", false);',
         'user_pref("browser.startup.homepage_override.mstone", "ignore");',
@@ -269,14 +353,16 @@ async function withFirefox(binary, ws, body) {
     let stderr = '';
     child.stderr.on('data', (data) => (stderr += data));
     await waitFor('Firefox WebDriver BiDi', () => stderr.includes('WebDriver BiDi listening'), 30000);
-    const bidi = await Cdp.connect(`ws://127.0.0.1:${port}/session`);
+    const bidi = await Wire.connect(`ws://127.0.0.1:${port}/session`);
     const send = (method, params) => bidi.send(method, params);
     try {
         await send('session.new', {capabilities: {}});
         const tree = await send('browsingContext.getTree', {});
         const context = tree.contexts[0].context;
         const page = {
+            browser: 'firefox',
             navigate: (url) => send('browsingContext.navigate', {context, url, wait: 'none'}),
+            reload: () => send('browsingContext.reload', {context, wait: 'none'}),
             evaluate: async (expression) => {
                 const result = await send('script.evaluate', {expression, target: {context}, awaitPromise: true, resultOwnership: 'none'});
                 if (result.type === 'exception') throw new Error(JSON.stringify(result.exceptionDetails));
@@ -295,104 +381,236 @@ async function withFirefox(binary, ws, body) {
 
 const LOGGED_IN = `(() => { const strip = document.getElementById('strip');
   return Boolean(strip && !strip.hidden && document.querySelector('.brand')); })()`;
+const DEAD_TEXT = `(() => { const veil = document.getElementById('dead'); return veil && !veil.hidden ? veil.innerText : ''; })()`;
+const INPUTS_EMPTY = `[...document.querySelectorAll('input, textarea')].every((input) => input.value === '' || input.type === 'radio' || input.type === 'checkbox')`;
 
-async function launchFileFlow(page, ws, results, browser) {
-    const ui = await ws.startUi();
+async function check(results, browser, name, run) {
     try {
-        await page.navigate(`file://${ui.file}`);
-        await waitFor(`${browser}: page logged in from the launch file`, async () => {
-            try {
-                return await page.evaluate(LOGGED_IN);
-            } catch (_) {
-                return false;
-            }
-        }, 30000);
-        const href = await page.evaluate('location.href');
-        assert.equal(href, `http://127.0.0.1:${ui.port}/`, 'the code is removed from the address bar');
-        assert.equal(fs.existsSync(path.dirname(ui.file)), false, 'the launch file is removed on exchange');
-        assert.equal(await exchangeStatus(ui.port, ui.code), 401, 'the code worked once (the page used it)');
-        const headers = page.sessionHeaders();
-        let origin = 'not captured (the server accepted the exchange, which requires it)';
-        for (const set of headers) {
-            for (const [key, value] of Object.entries(set)) {
-                if (key.toLowerCase() === 'origin') {
-                    assert.equal(value, `http://127.0.0.1:${ui.port}`);
-                    origin = value;
-                }
-            }
-        }
-        results.push(['PASS', browser, 'launch file -> page -> session exchange', `Origin: ${origin}`]);
-        return ui;
+        const evidence = await run();
+        results.push(['PASS', browser, name, evidence || '']);
+        return true;
     } catch (error) {
-        results.push(['FAIL', browser, 'launch file -> page -> session exchange', `${error.message}\n${ui.output()}`]);
-        return null;
+        results.push(['FAIL', browser, name, error.stack || error.message]);
+        return false;
     }
 }
 
-async function codeEntryFlow(page, ws, results, browser) {
-    const ui = await ws.startUi();
-    try {
+const click = (selectorExpression) => `(() => { const node = ${selectorExpression}; if (!node) throw new Error('missing'); node.click(); return true; })()`;
+const byText = (selector, text) => `[...document.querySelectorAll(${JSON.stringify(selector)})].find((node) => node.textContent.includes(${JSON.stringify(text)}))`;
+
+async function login(page, ui) {
+    await page.navigate(`file://${ui.file}`);
+    await waitFor('page logged in from the launch file', () => page.evaluate(LOGGED_IN), 30000);
+}
+
+async function chromeSession(page, ws, results, gateway) {
+    // 1. Launch file, Origin.
+    let ui = await ws.startUi();
+    await check(results, 'chrome', 'launch file -> page -> session exchange', async () => {
+        await login(page, ui);
+        assert.equal(await page.evaluate('location.href'), `http://127.0.0.1:${ui.port}/`);
+        assert.equal(fs.existsSync(path.dirname(ui.file)), false, 'launch file removed on exchange');
+        assert.equal(await exchangeStatus(ui.port, ui.code), 401, 'the code worked once');
+        let origin = null;
+        for (const set of page.sessionHeaders()) for (const [key, value] of Object.entries(set)) if (key.toLowerCase() === 'origin') origin = value;
+        assert.equal(origin, `http://127.0.0.1:${ui.port}`);
+        return `Origin: ${origin}`;
+    });
+    // 2. Reload: dead, no login form.
+    await check(results, 'chrome', 'reload ends the session (no login form)', async () => {
+        await page.reload();
+        await waitFor('dead after reload', async () => (await page.evaluate(DEAD_TEXT)).includes('页面已刷新'));
+        assert.equal(await page.evaluate('Boolean(document.getElementById("code"))'), false);
+    });
+    await ws.stopUi(ui);
+    // 3. A squatter after the process exited: the page refuses its session.
+    ui = await ws.startUi();
+    await check(results, 'chrome', 'a squatter on the port is refused (server proof)', async () => {
         await page.navigate(`http://127.0.0.1:${ui.port}/`);
-        await waitFor(`${browser}: the code-entry form`, async () => {
-            try {
-                return await page.evaluate('Boolean(document.getElementById("code"))');
-            } catch (_) {
-                return false;
-            }
+        await waitFor('code entry', () => page.evaluate('Boolean(document.getElementById("code"))'));
+        await ws.stopUi(ui);
+        let answered = 0;
+        const squatter = http.createServer((request, response) => {
+            request.resume();
+            answered += 1;
+            response.writeHead(200, {'content-type': 'application/json'});
+            response.end(JSON.stringify({ok: true, session: 'A'.repeat(43), seal: 'B'.repeat(43), proof: 'C'.repeat(43)}));
         });
-        // Typed in lower case with spaces: the server normalizes it.
+        await new Promise((resolve, reject) => squatter.listen(ui.port, '127.0.0.1', resolve).on('error', reject));
+        ws.servers.push(squatter);
+        await page.evaluate(`(() => { const input = document.getElementById('code'); input.value = ${JSON.stringify(ui.code)}; input.form.requestSubmit(); return true; })()`);
+        await waitFor('the refusal', async () => (await page.evaluate(DEAD_TEXT)).includes('服务端校验失败'));
+        assert.ok(answered >= 1, 'the squatter answered');
+        squatter.close();
+    });
+    // 4. Code entry on a fresh tab-less navigation (new process, new origin).
+    ui = await ws.startUi();
+    await check(results, 'chrome', 'code-entry fallback', async () => {
+        await page.navigate(`http://127.0.0.1:${ui.port}/`);
+        await waitFor('code entry', () => page.evaluate('Boolean(document.getElementById("code"))'));
         const typed = ui.code.toLowerCase().replace(/-/g, ' ');
-        await page.evaluate(`(() => { const input = document.getElementById('code'); input.value = ${JSON.stringify(typed)};
-            input.form.requestSubmit(); return true; })()`);
-        await waitFor(`${browser}: page logged in from the typed code`, () => page.evaluate(LOGGED_IN));
-        results.push(['PASS', browser, 'code-entry fallback', 'typed code accepted']);
-        return ui;
-    } catch (error) {
-        results.push(['FAIL', browser, 'code-entry fallback', `${error.message}\n${ui.output()}`]);
-        return null;
-    }
-}
-
-/** Chrome: add a provider through the form (key sealed in the browser), then switch to it. */
-async function addAndSwitchFlow(page, ws, results, browser) {
+        await page.evaluate(`(() => { const input = document.getElementById('code'); input.value = ${JSON.stringify(typed)}; input.form.requestSubmit(); return true; })()`);
+        await waitFor('logged in from the typed code', () => page.evaluate(LOGGED_IN));
+        const box = await page.evaluate(`(() => { const r = document.querySelector('.strip').getBoundingClientRect(); return r.width; })()`);
+        assert.ok(box > 0);
+    });
+    // 5. Add a provider: only ciphertext in the request body.
     const key = `sk-browser-${Date.now()}-0123456789`;
-    try {
-        await page.evaluate(`(() => { [...document.querySelectorAll('.tab')].find((tab) => tab.textContent === '服务商').click(); return true; })()`);
-        await waitFor('the providers page', () => page.evaluate(`Boolean([...document.querySelectorAll('button')].find((b) => b.textContent.includes('新增服务商')))`));
-        await page.evaluate(`(() => { [...document.querySelectorAll('button')].find((b) => b.textContent.includes('新增服务商')).click(); return true; })()`);
+    const proxyPassword = `pw${Date.now()}secret`;
+    await check(results, 'chrome', 'add a provider: the request body carries only ciphertext', async () => {
+        const bodies = [];
+        const capture = await page.intercept([{urlPattern: '*/api/providers', requestStage: 'Request'}], (params) => {
+            if (params.request.method === 'POST') bodies.push(params.request.postData || '');
+            return 'continue';
+        });
+        await page.evaluate(click(byText('.tab', '服务商')));
+        await page.evaluate(click(byText('button', '新增服务商')));
         await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
         await page.evaluate(`(() => {
             document.getElementById('f-name').value = 'browser-b';
             document.getElementById('f-url').value = 'http://127.0.0.1:9/browser';
             document.getElementById('f-cred').value = ${JSON.stringify(key)};
+            const proxy = document.querySelector('input[name="egress"][value="proxy"]');
+            proxy.checked = true; proxy.dispatchEvent(new Event('change'));
+            document.getElementById('f-proxy').value = ${JSON.stringify(`http://u:${proxyPassword}@127.0.0.1:7890`)};
             document.querySelector('#dlg-provider form').requestSubmit();
             return true; })()`);
         await waitFor('the dialog to close after saving', async () => !(await page.evaluate('document.getElementById("dlg-provider").open')));
+        await capture.stop();
+        assert.equal(bodies.length, 1);
+        const sent = JSON.parse(bodies[0]);
+        assert.ok(sent.credential.ct && sent.credential.nonce && sent.egress.proxy.ct, bodies[0]);
+        assert.ok(!bodies[0].includes(key) && !bodies[0].includes(proxyPassword), 'plaintext in the body');
         const saved = ws.store().providers.find((provider) => provider.name === 'browser-b');
-        assert.ok(saved, 'the provider was saved');
-        assert.equal(saved.credential, key, 'the key decrypted on the server is the typed one');
-        const shown = await page.evaluate('document.body.innerText');
-        assert.ok(!shown.includes(key), 'the key is not shown on the page');
-        // Switch to its profile (the proxy is not running: saved on disk).
-        await page.evaluate(`(() => { [...document.querySelectorAll('.tab')].find((tab) => tab.textContent === '配置').click(); return true; })()`);
-        await page.evaluate(`(() => { [...document.querySelectorAll('.rail-item')].find((item) => item.textContent.includes('browser-b')).click(); return true; })()`);
+        assert.equal(saved.credential, key);
+        assert.ok(!(await page.evaluate('document.body.innerText')).includes(key));
+        assert.ok(await page.evaluate(INPUTS_EMPTY), 'inputs cleared after save');
+    });
+    // 6. An older snapshot resolving after a write does not undo it.
+    await check(results, 'chrome', 'an older snapshot arriving after a write is dropped', async () => {
+        let first = true;
+        const hold = await page.intercept([{urlPattern: '*/api/snapshot', requestStage: 'Response'}], () => {
+            if (first) {
+                first = false;
+                return 'hold';
+            }
+            return 'continue';
+        });
+        await waitFor('a poll held', () => hold.held.size === 1, 12000);
+        await page.evaluate(click(byText('.tab', '配置')));
+        await page.evaluate(click(byText('.rail-item', 'browser-b')));
         await waitFor('the switch button', () => page.evaluate('Boolean(document.getElementById("switch-btn")) && !document.getElementById("switch-btn").disabled'));
-        await page.evaluate('document.getElementById("switch-btn").click(), true');
+        await page.evaluate(click('document.getElementById("switch-btn")'));
         await waitFor('the switch confirmation', () => page.evaluate('document.getElementById("dlg-switch").open'));
-        const text = await page.evaluate('document.getElementById("dlg-switch").innerText');
-        assert.ok(text.includes('prompt 缓存会重新建立'), text);
-        await page.evaluate(`(() => { document.querySelector('#dlg-switch button[value="ok"]').click(); return true; })()`);
+        assert.ok((await page.evaluate('document.getElementById("dlg-switch").innerText')).includes('prompt 缓存会重新建立'));
+        await page.evaluate(click('document.querySelector(\'#dlg-switch button[value="ok"]\')'));
         const profile = ws.store().profiles.find((item) => item.name === 'browser-b');
-        await waitFor('the switch saved on disk', () => ws.store().active.claude === profile.id);
-        await waitFor('the result shown', () => page.evaluate(`document.body.innerText.includes('已在磁盘选中「browser-b」')`));
-        results.push(['PASS', browser, 'add a provider (key encrypted in the browser) and switch', 'store updated, key never shown']);
-    } catch (error) {
-        results.push(['FAIL', browser, 'add a provider (key encrypted in the browser) and switch', error.stack || error.message]);
-    }
+        await waitFor('the switch saved', () => ws.store().active.claude === profile.id);
+        await waitFor('the result shown', () => page.evaluate(`document.body.innerText.includes('切换到「browser-b」')`));
+        const [requestId] = hold.held.keys();
+        hold.held.clear();
+        await hold.release(requestId);
+        await sleep(500);
+        await hold.stop();
+        const strip = await page.evaluate('document.getElementById("strip").innerText');
+        assert.ok(strip.includes('browser-b'), strip);
+    });
+    // 7. Test and models interleaved, resolved in reverse order.
+    await check(results, 'chrome', 'test and models resolve separately in reverse order', async () => {
+        const hold = await page.intercept([{urlPattern: '*/test', requestStage: 'Response'}, {urlPattern: '*/models', requestStage: 'Response'}], () => 'hold');
+        await page.evaluate(click(byText('.tab', '服务商')));
+        await page.evaluate(click(byText('.rail-item', 'gateway')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
+        await page.evaluate(click('document.getElementById("btn-test")'));
+        await page.evaluate(click('document.getElementById("btn-models")'));
+        await waitFor('both requests held', () => hold.held.size === 2);
+        const ids = [...hold.held.entries()];
+        const models = ids.find(([, params]) => params.request.url.endsWith('/models'))[0];
+        const test = ids.find(([, params]) => params.request.url.endsWith('/test'))[0];
+        hold.held.clear();
+        await hold.release(models);
+        await waitFor('models shown', () => page.evaluate(`document.getElementById('dlg-provider').innerText.includes('拉到 2 个模型')`));
+        assert.ok((await page.evaluate(`document.getElementById('dlg-provider').innerText`)).includes('正在测试'), 'test still pending');
+        await hold.release(test);
+        await waitFor('test shown', () => page.evaluate(`document.getElementById('dlg-provider').innerText.includes('模型列表正常（2 个）')`));
+        assert.ok((await page.evaluate(`document.getElementById('dlg-provider').innerText`)).includes('model-b'));
+        await hold.stop();
+        await page.evaluate(click(byText('#dlg-provider button', '取消')));
+    });
+    // 8. 409 after the URL changed: the latest data, the key asked again.
+    await check(results, 'chrome', '409 after a URL change: latest data shown, key required', async () => {
+        await page.evaluate(click(byText('.rail-item', 'browser-b')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
+        const store = ws.store();
+        store.providers.find((provider) => provider.name === 'browser-b').base_url = 'http://127.0.0.2:9/changed';
+        fs.writeFileSync(ws.storePath(), JSON.stringify(store, null, 2) + '\n', {mode: 0o600});
+        await page.evaluate(`(() => { document.getElementById('f-name').value = 'browser-b2'; document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
+        await waitFor('the conflict or the stale notice', () => page.evaluate(byText('#dlg-provider button', '按最新数据继续') + ' !== undefined'));
+        await page.evaluate(click(byText('#dlg-provider button', '按最新数据继续')));
+        await waitFor('the change list', () => page.evaluate(`document.getElementById('dlg-provider').innerText.includes('http://127.0.0.2:9/changed')`));
+        assert.equal(await page.evaluate('document.getElementById("f-name").value'), 'browser-b2', 'the draft is kept');
+        await page.evaluate(`(() => { document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
+        await waitFor('the key asked again', () => page.evaluate(`document.getElementById('dlg-provider').innerText.includes('请重新填写 Key')`));
+        assert.equal(ws.store().providers.find((provider) => provider.base_url === 'http://127.0.0.2:9/changed').name, 'browser-b');
+    });
+    // 9. Repair mode while the dialog is open: closed, inputs cleared.
+    await check(results, 'chrome', 'repair mode closes an open dialog and clears its inputs', async () => {
+        await page.evaluate(`(() => { document.getElementById('f-cred').value = 'sk-typed-but-not-saved-000'; return true; })()`);
+        const journal = path.join(ws.home, '.aitp', 'providers.journal.json');
+        fs.writeFileSync(journal, '{"schema":1}\n', {mode: 0o600});
+        try {
+            await waitFor('repair mode', () => page.evaluate(`document.body.innerText.includes('需要先在终端修复')`), 12000);
+            assert.equal(await page.evaluate('document.getElementById("dlg-provider").open'), false);
+            assert.equal(await page.evaluate('Boolean(document.getElementById("f-cred"))'), false);
+            assert.ok(await page.evaluate(INPUTS_EMPTY));
+        } finally {
+            fs.rmSync(journal, {force: true});
+        }
+        await waitFor('back to normal', () => page.evaluate(`!document.body.innerText.includes('需要先在终端修复')`), 12000);
+    });
+    // 10. Disconnect: dead, every input empty and disabled.
+    await check(results, 'chrome', 'disconnect: dead page, inputs empty and disabled', async () => {
+        await page.evaluate(click(byText('.tab', '服务商')));
+        await page.evaluate(click(byText('.rail-item', 'gateway')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
+        await page.evaluate(`(() => { document.getElementById('f-cred').value = 'sk-typed-before-disconnect-1'; return true; })()`);
+        await ws.stopUi(ui);
+        await waitFor('dead after the connection drops', async () => (await page.evaluate(DEAD_TEXT)).includes('连接已断开'), 15000);
+        assert.ok(await page.evaluate(INPUTS_EMPTY));
+        assert.ok(await page.evaluate('[...document.querySelectorAll("button, input")].every((node) => node.disabled)'));
+        assert.equal(await page.evaluate('document.getElementById("dlg-provider").open'), false);
+    });
+    void gateway;
+}
+
+async function firefoxSession(page, ws, results) {
+    let ui = await ws.startUi();
+    await check(results, 'firefox', 'launch file -> page -> session exchange', async () => {
+        await login(page, ui);
+        assert.equal(await exchangeStatus(ui.port, ui.code), 401, 'the code worked once');
+        return 'Origin enforced by the server (exchange accepted)';
+    });
+    await check(results, 'firefox', 'reload ends the session (no login form)', async () => {
+        await page.reload();
+        await waitFor('dead after reload', async () => (await page.evaluate(DEAD_TEXT)).includes('页面已刷新'));
+        assert.equal(await page.evaluate('Boolean(document.getElementById("code"))'), false);
+    });
+    await ws.stopUi(ui);
+    ui = await ws.startUi();
+    await check(results, 'firefox', 'code-entry fallback', async () => {
+        await page.navigate(`http://127.0.0.1:${ui.port}/`);
+        await waitFor('code entry', () => page.evaluate('Boolean(document.getElementById("code"))'));
+        await page.evaluate(`(() => { const input = document.getElementById('code'); input.value = ${JSON.stringify(ui.code)}; input.form.requestSubmit(); return true; })()`);
+        await waitFor('logged in from the typed code', () => page.evaluate(LOGGED_IN));
+    });
 }
 
 async function main() {
     const args = parseArgs(process.argv.slice(2));
+    if (process.platform === 'win32') {
+        console.log('SKIP Windows: the opener (ShellExecuteW) cannot be intercepted; a real browser would open');
+        return 0;
+    }
     const results = [];
     const browsers = args.browsers.map((name) => [name, findBrowser(name)]);
     if (!browsers.some(([, binary]) => binary)) {
@@ -406,22 +624,24 @@ async function main() {
         }
         const ws = new Workspace(args.aitp);
         try {
-            ws.run('init', '--base-url', 'http://127.0.0.1:9/a', '--api-key', 'sk-browser-a-0123456789');
-            const runner = name === 'chrome' ? withChrome : withFirefox;
-            await runner(binary, ws, async (page) => {
-                const first = await launchFileFlow(page, ws, results, name);
-                if (first) killGroup(first.child);
-                const second = await codeEntryFlow(page, ws, results, name);
-                if (second && name === 'chrome') await addAndSwitchFlow(page, ws, results, name);
-            });
+            const gateway = await startGateway();
+            ws.servers.push(gateway.server);
+            ws.run('init', '--base-url', gateway.url, '--api-key', 'sk-browser-a-0123456789');
+            // Its display name.
+            ws.run('provider', 'list');
+            const store = ws.store();
+            store.providers[0].name = 'gateway';
+            fs.writeFileSync(ws.storePath(), JSON.stringify(store, null, 2) + '\n', {mode: 0o600});
+            if (name === 'chrome') await withChrome(binary, ws, (page) => chromeSession(page, ws, results, gateway));
+            else await withFirefox(binary, ws, (page) => firefoxSession(page, ws, results));
         } catch (error) {
             results.push(['FAIL', name, 'browser session', error.stack || error.message]);
         } finally {
             await ws.cleanup(args.keep);
         }
     }
-    for (const [status, browser, check, evidence] of results) {
-        console.log(`${status.padEnd(4)} ${browser.padEnd(7)} ${check}${evidence ? `\n       ${evidence.split('\n').join('\n       ')}` : ''}`);
+    for (const [status, browser, name, evidence] of results) {
+        console.log(`${status.padEnd(4)} ${browser.padEnd(7)} ${name}${evidence ? `\n       ${evidence.split('\n').join('\n       ')}` : ''}`);
     }
     return results.some(([status]) => status === 'FAIL') ? 1 : 0;
 }
