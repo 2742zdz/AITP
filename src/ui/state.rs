@@ -244,25 +244,42 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
     }
     // The checks above and the reads below go by path: they see the same
     // files only when nobody else can rename or replace a directory on the
-    // way to them. The same rule as the launch file's walk (S3).
-    if present(&paths.dir)
-        && let Err(error) = super::launch::verify_state_path(&paths.dir)
-    {
-        return refuse(
-            None,
-            receipt,
-            fix(
-                "path_replaceable",
-                "AITP 数据目录所在路径上有其他用户能改名或替换的目录",
-                None,
-                || {
-                    format!(
-                        "{}。路径上每一级目录只能由你自己或 root（Windows：SYSTEM、Administrators）修改；其他用户可写的上级目录必须带粘滞位",
-                        printable(&format!("{error:#}"))
-                    )
-                },
-            ),
-        );
+    // way to them. The same rule as the launch file's walk (S3), on the
+    // resolved path, which must be the one this process uses (it resolves
+    // the state directory once at start; one that appeared later through a
+    // link is refused until `aitp ui` runs again).
+    if present(&paths.dir) {
+        match super::launch::verify_state_path(&paths.dir) {
+            Ok(verified) if verified == paths.dir => {}
+            Ok(_) => {
+                return refuse(
+                    None,
+                    receipt,
+                    repair(
+                        "path_unresolved",
+                        "AITP 数据目录是本次 aitp ui 启动后才出现的，路径里有符号链接；重新运行 aitp ui",
+                        command("ui"),
+                    ),
+                );
+            }
+            Err(error) => {
+                return refuse(
+                    None,
+                    receipt,
+                    fix(
+                        "path_replaceable",
+                        "AITP 数据目录所在路径上有其他用户能改名或替换的目录",
+                        None,
+                        || {
+                            format!(
+                                "{}。路径上每一级目录只能由你自己或 root（Windows：SYSTEM、Administrators）修改；其他用户可写的上级目录必须带粘滞位",
+                                printable(&format!("{error:#}"))
+                            )
+                        },
+                    ),
+                );
+            }
+        }
     }
     let config = match store::read_config(paths) {
         Ok(Some(config)) => config,

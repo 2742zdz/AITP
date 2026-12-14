@@ -49,11 +49,27 @@ fn canonical(state_dir: &Path) -> Result<(PathBuf, PathBuf)> {
 
 /// The state directory's path (resolved) passes the launch file's walk:
 /// nobody else can rename or replace the directory, its parent or any
-/// directory above them. The page reads its routing inputs by path, so
-/// this is what makes the permission check and the read see the same files.
-pub(crate) fn verify_state_path(state_dir: &Path) -> Result<()> {
+/// directory above them. Returns the resolved path it checked: the page
+/// reads, locks and commits only through it (a raw path with a link in it
+/// could lead elsewhere later).
+pub(crate) fn verify_state_path(state_dir: &Path) -> Result<PathBuf> {
     let (state_dir, parent) = canonical(state_dir)?;
-    verify_not_replaceable(&state_dir, &parent)
+    verify_not_replaceable(&state_dir, &parent)?;
+    Ok(state_dir)
+}
+
+/// The paths the page uses for the whole process: the resolved state
+/// directory when it exists (so a link on the raw path, such as macOS
+/// `/var` → `/private/var`, is resolved once and never followed again),
+/// otherwise the raw paths (the page then refuses until restarted, see
+/// `state::classify`).
+pub(crate) fn resolved_paths(
+    paths: crate::provider_store::StorePaths,
+) -> crate::provider_store::StorePaths {
+    match canonical(&paths.dir) {
+        Ok((dir, _)) => crate::provider_store::StorePaths::for_dir(&dir),
+        Err(_) => paths,
+    }
 }
 
 pub(crate) fn html(port: u16, code: &str) -> String {

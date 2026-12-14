@@ -1668,6 +1668,63 @@ fn the_exchange_is_proven_and_bodies_are_strict() {
     assert_eq!(ui.post(&path, &json!([baseline])).status, 400, "an array");
 }
 
+/// The state directory reached through a link on the raw path: the page
+/// resolves it once at start, and every later read and commit lands in the
+/// directory it checked, even after the link is pointed elsewhere.
+#[test]
+fn a_link_on_the_state_path_is_resolved_once() {
+    let mut sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let real = sandbox.home.clone();
+    let link = sandbox.root.join("home-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    sandbox.home = link.clone();
+    let mut ui = sandbox.ui();
+    ui.login();
+    assert_eq!(ui.snapshot()["mode"], "ok");
+    // The link now leads to a copy of the state.
+    let decoy = sandbox.root.join("decoy");
+    std::fs::create_dir(&decoy).unwrap();
+    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = Command::new("cp")
+        .arg("-a")
+        .arg(real.join(".aitp"))
+        .arg(&decoy)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&decoy, &link).unwrap();
+    let before = std::fs::read(decoy.join(".aitp/providers.json")).unwrap();
+    let reply = ui.add_custom(&gw.url, OTHER_KEY, "after-swap");
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let names = |dir: &PathBuf| -> Vec<String> {
+        let store: Value =
+            serde_json::from_slice(&std::fs::read(dir.join(".aitp/providers.json")).unwrap())
+                .unwrap();
+        store["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|provider| provider["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(names(&real).contains(&"after-swap".to_string()));
+    assert_eq!(
+        std::fs::read(decoy.join(".aitp/providers.json")).unwrap(),
+        before,
+        "nothing written through the swapped link"
+    );
+    assert!(
+        ui.snapshot()["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|provider| provider["name"] == "after-swap")
+    );
+}
+
 /// B4: routing inputs others could change put the page in repair mode
 /// with the command that fixes it; B5: a UI write leaves the receipt's
 /// mode as it was.

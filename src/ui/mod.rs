@@ -128,7 +128,9 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         eprintln!("在交互终端运行 {} ui", bin());
         std::process::exit(2);
     }
-    let paths = StorePaths::current()?;
+    // Resolved once: every read, lock and commit of this process goes
+    // through the directory the walk checks (`state::classify`).
+    let paths = launch::resolved_paths(StorePaths::current()?);
     // Classified first, with inspect semantics (nothing repaired or
     // replayed); the page re-reads it for every request.
     let repair = state::classify(&paths).repair;
