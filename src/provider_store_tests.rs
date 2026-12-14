@@ -3526,3 +3526,415 @@ fn the_models_destination_is_always_compared() {
     egress.providers[0].egress = EgressSetting::parse("direct").unwrap();
     assert!(needs_route_confirmation(Some(&strict), &egress));
 }
+
+/// A rotation's store commit as `rotate-secret` makes it (the floor
+/// adoption set by the command); its settings write is separate.
+fn rotate_store(env: &Env, store: &Store, digest: &str) -> (Store, String) {
+    let mut next = store.clone();
+    next.local_secret = Some(new_local_secret());
+    next.adopted_from = read_floor(&env.paths)
+        .map(|floor| floor.adopted_from())
+        .or_else(|| store.adopted_from.clone());
+    commit(
+        &env.paths,
+        Some((store, digest)),
+        Op::RotateSecret,
+        next,
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    env.loaded()
+}
+
+/// The whole rotation: store commit, then the settings write.
+fn rotate(env: &Env, store: &Store, digest: &str) -> (Store, String, Rotation) {
+    let (rotated, rotated_digest) = rotate_store(env, store, digest);
+    let rotation = complete_rotation(&rotated, &env.config()).unwrap();
+    (rotated, rotated_digest, rotation)
+}
+
+/// A migrated store, settings holding its secret, and a floor naming it
+/// (a proxy confirmed it).
+fn confirmed(env: &Env) -> (Store, String) {
+    let (store, digest) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    write_floor(env, Trusted::of(&store, &digest));
+    (store, digest)
+}
+
+fn secret_of(store: &Store) -> String {
+    store.local_secret.as_ref().unwrap().expose().to_string()
+}
+
+/// `rotate-secret`: only that operation may replace the local secret of a
+/// trusted store, as a store write with no settings step and no journal
+/// left behind; it records `rotated_from`, which ordinary commits keep and
+/// an adoption drops. A rotation stopped after its store commit is pending
+/// (derived from store and settings) until its settings write, which
+/// rewrites only the token and is idempotent.
+#[test]
+fn a_rotation_is_a_store_commit_then_a_settings_write() {
+    let env = Env::new();
+    let (store, digest) = confirmed(&env);
+    let old = secret_of(&store);
+    let settings_before: Value =
+        serde_json::from_slice(&fs::read(env.settings_path()).unwrap()).unwrap();
+    let mut changed = store.clone();
+    changed.local_secret = Some(new_local_secret());
+    assert!(
+        commit(
+            &env.paths,
+            Some((&store, &digest)),
+            Op::Switch,
+            changed,
+            None,
+            SettingsStep::None,
+            env.listen(),
+        )
+        .err()
+        .is_some_and(|error| error
+            .to_string()
+            .contains("refusing to change the local secret"))
+    );
+    // Stopped after the store commit (a crash before the settings write).
+    let (rotated, rotated_digest) = rotate_store(&env, &store, &digest);
+    assert!(!env.journal_exists());
+    assert_eq!(rotated.rotated_from, Some(sha256_hex(old.as_bytes())));
+    assert_eq!(env.settings_token(), old);
+    assert!(rotation_pending(&rotated));
+    assert_eq!(restored_kind(&env.paths, &rotated, &rotated_digest), None);
+    let new = secret_of(&rotated);
+    assert_eq!(
+        complete_rotation(&rotated, &env.config()).unwrap(),
+        Rotation::Done
+    );
+    assert!(!rotation_pending(&rotated));
+    let mut expected = settings_before;
+    expected["env"]["CLAUDE_CODE_OAUTH_TOKEN"] = Value::String(new.clone());
+    let settings_after: Value =
+        serde_json::from_slice(&fs::read(env.settings_path()).unwrap()).unwrap();
+    assert_eq!(settings_after, expected);
+    assert_eq!(
+        complete_rotation(&rotated, &env.config()).unwrap(),
+        Rotation::Done
+    );
+    // An ordinary commit keeps the marker; an adoption drops it.
+    commit(
+        &env.paths,
+        Some((&rotated, &rotated_digest)),
+        Op::Switch,
+        rotated.clone(),
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    let (latest, latest_digest) = env.loaded();
+    assert_eq!(latest.rotated_from, rotated.rotated_from);
+    let mut adopted = latest.clone();
+    adopted.local_secret = Some(new_local_secret());
+    commit(
+        &env.paths,
+        Some((&latest, &latest_digest)),
+        Op::Adopt,
+        adopted,
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    assert_eq!(env.loaded().0.rotated_from, None);
+}
+
+/// Without a floor, a rotation stopped before its settings write looks
+/// like a replaced store (the store's own `rotated_from` is never trust
+/// evidence); writers refuse it and nothing rewrites the settings.
+#[test]
+fn a_pending_rotation_without_a_floor_looks_replaced() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    env.write_settings(&secret_of(&store));
+    let (rotated, rotated_digest) = rotate_store(&env, &store, &digest);
+    let settings = fs::read(env.settings_path()).unwrap();
+    assert_eq!(
+        restored_kind(&env.paths, &rotated, &rotated_digest),
+        Some("store_replaced")
+    );
+    let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+    assert_eq!(prepared.restored, Some("store_replaced"));
+    assert_eq!(fs::read(env.settings_path()).unwrap(), settings);
+}
+
+/// Confirm round 2 (3): a rotation interrupted after its store write, with
+/// the commit journal still on disk, is recovered first; the pending
+/// rotation is then visible and finished.
+#[test]
+fn a_rotation_interrupted_with_its_commit_journal_is_pending_after_recovery() {
+    let env = Env::new();
+    let (store, digest) = confirmed(&env);
+    let mut next = store.clone();
+    next.local_secret = Some(new_local_secret());
+    next.adopted_from = read_floor(&env.paths).map(|floor| floor.adopted_from());
+    crash_after(Some(Step::Store));
+    assert!(
+        commit(
+            &env.paths,
+            Some((&store, &digest)),
+            Op::RotateSecret,
+            next,
+            None,
+            SettingsStep::None,
+            env.listen(),
+        )
+        .is_err()
+    );
+    crash_after(None);
+    assert!(env.journal_exists());
+    let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+    assert_eq!(prepared.restored, None);
+    assert!(!env.journal_exists());
+    let (rotated, _) = env.loaded();
+    assert!(rotation_pending(&rotated));
+    assert_eq!(
+        complete_rotation(&rotated, &env.config()).unwrap(),
+        Rotation::Done
+    );
+    assert_eq!(env.settings_token(), secret_of(&rotated));
+}
+
+/// Confirm round 2 (1): the settings write runs the full ownership and
+/// route guards: settings that now name another API origin, another proxy
+/// or a bypass are never written, on the first write or a re-run.
+#[test]
+fn a_rotation_never_writes_settings_that_point_elsewhere() {
+    let env = Env::new();
+    let (store, digest) = confirmed(&env);
+    let old = secret_of(&store);
+    let (rotated, _) = rotate_store(&env, &store, &digest);
+    for (key, value) in [
+        ("ANTHROPIC_BASE_URL", "https://elsewhere.example"),
+        ("https_proxy", "http://127.0.0.1:4000"),
+        ("no_proxy", "api.anthropic.com"),
+    ] {
+        let mut settings = serde_json::json!({"env": {
+            "CLAUDE_CODE_OAUTH_TOKEN": old,
+            "https_proxy": format!("http://{LISTEN}"),
+            "NODE_EXTRA_CA_CERTS": "/ca/test-ca.crt",
+        }});
+        settings["env"][key] = Value::String(value.to_string());
+        fs::write(env.settings_path(), serde_json::to_vec(&settings).unwrap()).unwrap();
+        let before = fs::read(env.settings_path()).unwrap();
+        assert!(
+            matches!(
+                complete_rotation(&rotated, &env.config()).unwrap(),
+                Rotation::NotDone(_)
+            ),
+            "{key}"
+        );
+        assert_eq!(fs::read(env.settings_path()).unwrap(), before, "{key}");
+    }
+}
+
+/// Review B1: an old store restored while the receipt and the settings are
+/// newer (a later rotation) is refused by the ordinary checks; nothing
+/// rewrites the settings (no journal exists to replay).
+#[test]
+fn a_restored_rotated_store_never_rewrites_newer_settings() {
+    let env = Env::new();
+    let (store, digest) = confirmed(&env);
+    let (first, first_digest) = rotate_store(&env, &store, &digest);
+    let old_store = fs::read(&env.paths.store).unwrap();
+    assert_eq!(
+        complete_rotation(&first, &env.config()).unwrap(),
+        Rotation::Done
+    );
+    write_floor(&env, Trusted::of(&first, &first_digest));
+    let (second, second_digest, done) = rotate(&env, &first, &first_digest);
+    assert_eq!(done, Rotation::Done);
+    write_floor(&env, Trusted::of(&second, &second_digest));
+    let settings = fs::read(env.settings_path()).unwrap();
+    private_file::write(&env.paths.store, &old_store).unwrap();
+    let (restored, _) = env.loaded();
+    assert!(!rotation_pending(&restored));
+    for preparer in [Preparer::Writer, Preparer::Init, Preparer::Proxy] {
+        let prepared = prepare(&env.paths, preparer).unwrap();
+        assert_eq!(prepared.restored, Some("revision_regressed"));
+        assert_eq!(fs::read(env.settings_path()).unwrap(), settings);
+    }
+    assert_eq!(complete_rotation(&restored, &env.config()).unwrap(), Rotation::NotDone(
+        "the Claude Code settings no longer hold the replaced secret (something else changed them)".to_string()
+    ));
+    assert_eq!(fs::read(env.settings_path()).unwrap(), settings);
+}
+
+/// Review B2: the settings write never replaces another token of the same
+/// prefix (it is not pending then either).
+#[test]
+fn a_rotation_never_overwrites_another_token_of_the_same_prefix() {
+    let env = Env::new();
+    let (store, digest) = confirmed(&env);
+    let (rotated, _) = rotate_store(&env, &store, &digest);
+    env.write_settings(new_local_secret().expose());
+    let before = fs::read(env.settings_path()).unwrap();
+    assert!(!rotation_pending(&rotated));
+    assert!(matches!(
+        complete_rotation(&rotated, &env.config()).unwrap(),
+        Rotation::NotDone(reason) if reason.contains("no longer hold the replaced secret")
+    ));
+    assert_eq!(fs::read(env.settings_path()).unwrap(), before);
+}
+
+/// An unreadable settings file is unknown (never "not written"); a crash
+/// right after the settings write leaves settings the next run finds done.
+#[test]
+fn a_pending_rotation_converges_after_unknown_and_crash() {
+    let env = Env::new();
+    let (store, digest) = confirmed(&env);
+    let old = secret_of(&store);
+    let (rotated, _) = rotate_store(&env, &store, &digest);
+    fs::write(env.settings_path(), b"{not json").unwrap();
+    assert!(matches!(
+        complete_rotation(&rotated, &env.config()).unwrap(),
+        Rotation::Unknown(reason) if reason.contains("cannot be read")
+    ));
+    env.write_settings(&old);
+    assert!(rotation_pending(&rotated));
+    crash_after(Some(Step::SettingsFile));
+    assert!(complete_rotation(&rotated, &env.config()).is_err());
+    crash_after(None);
+    assert_eq!(env.settings_token(), secret_of(&rotated));
+    assert!(!rotation_pending(&rotated));
+    assert_eq!(
+        complete_rotation(&rotated, &env.config()).unwrap(),
+        Rotation::Done
+    );
+}
+
+/// `init` repairs a pending rotation with its ordinary settings write (the
+/// store's current secret).
+#[test]
+fn init_settings_finish_a_pending_rotation() {
+    let env = Env::new();
+    let (store, digest) = confirmed(&env);
+    let (rotated, _) = rotate_store(&env, &store, &digest);
+    assert!(rotation_pending(&rotated));
+    write_init_settings(&rotated, &env.config()).unwrap();
+    assert_eq!(env.settings_token(), secret_of(&rotated));
+    assert!(!rotation_pending(&rotated));
+}
+
+/// A rotation with a recorded floor (the proxy confirmed the old secret)
+/// is trusted through `adopted_from` until the floor names the new secret:
+/// ordinary commits continue meanwhile and drop it once confirmed.
+#[test]
+fn a_rotated_secret_is_trusted_from_the_floor_until_confirmed() {
+    let env = Env::new();
+    let (store, digest) = confirmed(&env);
+    let floor = Trusted::of(&store, &digest);
+    let (rotated, rotated_digest, done) = rotate(&env, &store, &digest);
+    assert_eq!(done, Rotation::Done);
+    assert_eq!(env.settings_token(), secret_of(&rotated));
+    assert_eq!(rotated.adopted_from, Some(floor.adopted_from()));
+    assert_eq!(restored_kind(&env.paths, &rotated, &rotated_digest), None);
+    commit(
+        &env.paths,
+        Some((&rotated, &rotated_digest)),
+        Op::Switch,
+        rotated.clone(),
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    let (kept, kept_digest) = env.loaded();
+    assert_eq!(kept.adopted_from, Some(floor.adopted_from()));
+    let mut forged = kept.clone();
+    forged.adopted_from = None;
+    let forged_bytes = forged.to_bytes().unwrap();
+    assert!(
+        commit(
+            &env.paths,
+            Some((&forged, &sha256_hex(&forged_bytes))),
+            Op::Switch,
+            forged.clone(),
+            None,
+            SettingsStep::None,
+            env.listen(),
+        )
+        .err()
+        .is_some_and(|error| error.to_string().contains("not the trusted one"))
+    );
+    write_floor(&env, Trusted::of(&kept, &kept_digest));
+    commit(
+        &env.paths,
+        Some((&kept, &kept_digest)),
+        Op::Switch,
+        kept.clone(),
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    assert_eq!(env.loaded().0.adopted_from, None);
+}
+
+/// Rebase on schema 2: a rotation keeps the schema the content needs. A
+/// schema 2 store stays schema 2 with every tier and `passthrough`
+/// unchanged; a schema 1 store stays schema 1. `rotated_from` is valid in
+/// both strict decodes and never forces schema 2.
+#[test]
+fn a_rotation_keeps_the_schema_and_the_model_mapping() {
+    let env = Env::new();
+    let (store, digest) = confirmed(&env);
+    // Schema 1 in, schema 1 out (with the marker).
+    let (v1, v1_digest) = rotate_store(&env, &store, &digest);
+    let bytes = fs::read(&env.paths.store).unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["schema"], 1);
+    assert!(value["rotated_from"].is_string());
+    assert!(matches!(
+        load(&env.paths.store, env.listen()),
+        Loaded::Ok(..)
+    ));
+    assert_eq!(
+        complete_rotation(&v1, &env.config()).unwrap(),
+        Rotation::Done
+    );
+    // Map Opus (schema 2), then rotate.
+    let id = v1.active.claude.clone().unwrap();
+    let mapped = edit(&v1, &id, set(MapTier::Opus, Some("glm-5")));
+    commit(
+        &env.paths,
+        Some((&v1, &v1_digest)),
+        Op::Switch,
+        mapped,
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    let (v2, v2_digest) = env.loaded();
+    let before: Value = serde_json::from_slice(&fs::read(&env.paths.store).unwrap()).unwrap();
+    assert_eq!(before["schema"], 2);
+    let (rotated, _) = rotate_store(&env, &v2, &v2_digest);
+    let after: Value = serde_json::from_slice(&fs::read(&env.paths.store).unwrap()).unwrap();
+    assert_eq!(after["schema"], 2);
+    assert_eq!(after["profiles"], before["profiles"]);
+    assert_eq!(after["providers"], before["providers"]);
+    assert_eq!(after["active"], before["active"]);
+    assert_eq!(
+        after["rotated_from"].as_str(),
+        Some(sha256_hex(secret_of(&v2).as_bytes()).as_str())
+    );
+    assert!(matches!(
+        load(&env.paths.store, env.listen()),
+        Loaded::Ok(..)
+    ));
+    assert_eq!(
+        complete_rotation(&rotated, &env.config()).unwrap(),
+        Rotation::Done
+    );
+    assert_eq!(env.settings_token(), secret_of(&rotated));
+}

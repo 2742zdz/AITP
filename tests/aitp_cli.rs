@@ -4560,6 +4560,360 @@ mod profiles {
         assert!(text.contains("is missing"), "{text}");
     }
 
+    /// `rotate-secret` with the proxy running: only the settings token
+    /// changes, the running proxy (same process) applies the new secret and
+    /// still accepts the replaced one for its grace; later commands work;
+    /// after a restart only the new secret is accepted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rotate_secret_replaces_only_the_token_and_the_running_proxy_follows() {
+        let a = gateway("A");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let old = sandbox.token();
+        let settings = sandbox.home.join(".claude/settings.json");
+        let before = read_json(&settings);
+        let config_before = sandbox.config();
+        let pid = sandbox.proxy_pid();
+        let text = sandbox.run_managed(&["rotate-secret"]);
+        assert!(text.contains("代理已生效"), "{text}");
+        let new = sandbox.token();
+        assert!(new.starts_with("aitp-local-"), "{new}");
+        assert_ne!(new, old);
+        assert_eq!(sandbox.store()["local_secret"].as_str(), Some(new.as_str()));
+        let mut expected = before.clone();
+        expected["env"]["CLAUDE_CODE_OAUTH_TOKEN"] = serde_json::Value::from(new.clone());
+        assert_eq!(read_json(&settings), expected);
+        assert_eq!(sandbox.config(), config_before);
+        assert_eq!(sandbox.proxy_pid(), pid);
+        for token in [&new, &old] {
+            let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(token));
+            assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        }
+        assert_eq!(
+            a.authorizations(),
+            ["Bearer TEST_ONLY_KEY_A1", "Bearer TEST_ONLY_KEY_A1"]
+        );
+        // The new secret is trusted by later writers before and after the
+        // proxy confirmed it.
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+        ]);
+        sandbox.run_managed(&["restart"]);
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&old));
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&new));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        sandbox.assert_only_aitp_names();
+    }
+
+    /// `rotate-secret` refuses settings it does not manage (another
+    /// token, another program's proxy and CA, another proxy address)
+    /// before writing anything; with the proxy stopped it rotates and says
+    /// so.
+    #[test]
+    fn rotate_secret_refuses_settings_it_does_not_manage_and_changes_nothing() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let secret = sandbox.token();
+        let settings = sandbox.home.join(".claude/settings.json");
+        let store = sandbox.aitp_dir().join("providers.json");
+        let original = read_json(&settings);
+        let ca = sandbox.home.join("other/other-ca.crt");
+        other_installation_ca(&ca);
+        let mut edited_token = original.clone();
+        edited_token["env"]["CLAUDE_CODE_OAUTH_TOKEN"] =
+            serde_json::Value::from("TEST_ONLY_SOMETHING_ELSE");
+        let mut foreign = original.clone();
+        foreign["env"]["https_proxy"] = serde_json::Value::from("http://127.0.0.1:4000");
+        foreign["env"]["NODE_EXTRA_CA_CERTS"] = serde_json::Value::from(ca.to_str().unwrap());
+        let mut other_proxy = original.clone();
+        other_proxy["env"]["https_proxy"] = serde_json::Value::from("http://127.0.0.1:4000");
+        // Another local secret of the same shape, with no proxy
+        // confirmation on record (no receipt): still exit 2, not the
+        // restored-store refusal.
+        let mut same_prefix = original.clone();
+        same_prefix["env"]["CLAUDE_CODE_OAUTH_TOKEN"] =
+            serde_json::Value::from(format!("aitp-local-{}", "x".repeat(43)));
+        assert!(!sandbox.aitp_dir().join("providers.applied.json").exists());
+        for (case, content, expected) in [
+            ("token", &edited_token, "current local secret"),
+            ("same prefix", &same_prefix, "other than the current one"),
+            ("foreign", &foreign, "managed by another program"),
+            ("other proxy", &other_proxy, "another proxy"),
+        ] {
+            std::fs::write(&settings, serde_json::to_vec_pretty(content).unwrap()).unwrap();
+            let settings_before = snapshot(&settings);
+            let store_before = snapshot(&store);
+            let (code, text) = sandbox.exit(&["rotate-secret"]);
+            assert_eq!(code, Some(2), "{case}: {text}");
+            assert!(text.contains(expected), "{case}: {text}");
+            assert!(
+                text.contains("local secret was not changed"),
+                "{case}: {text}"
+            );
+            assert_eq!(snapshot(&settings), settings_before, "{case}");
+            assert_eq!(snapshot(&store), store_before, "{case}");
+        }
+        let (code, text) = sandbox.exit(&["rotate-secret", "--now"]);
+        assert_ne!(code, Some(0), "{text}");
+        std::fs::write(&settings, serde_json::to_vec_pretty(&original).unwrap()).unwrap();
+        let text = sandbox.run(&["rotate-secret"]);
+        assert!(text.contains("代理未运行"), "{text}");
+        let new = sandbox.token();
+        assert_ne!(new, secret);
+        assert_eq!(sandbox.store()["local_secret"].as_str(), Some(new.as_str()));
+        sandbox.assert_only_aitp_names();
+    }
+
+    /// A rotation interrupted right after its commit journal (store never
+    /// written) changed nothing: `rotate-secret` again rotates once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rotation_interrupted_before_its_store_is_rotated_once_by_the_next_run() {
+        use sha2::{Digest, Sha256};
+        let hex = |bytes: &[u8]| -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let old = sandbox.token();
+        let store_bytes = std::fs::read(sandbox.aitp_dir().join("providers.json")).unwrap();
+        let config_bytes = std::fs::read(sandbox.aitp_dir().join("config.json")).unwrap();
+        let store = sandbox.store();
+        let revision = store["revision"].as_u64().unwrap();
+        let journal = serde_json::json!({
+            "schema": 1,
+            "op": "rotate_secret",
+            "store_id": store["store_id"],
+            "from_revision": revision,
+            "target_revision": revision + 1,
+            "from_store_sha256": hex(&store_bytes),
+            "target_store_sha256": "0".repeat(64),
+            "config_prev_sha256": hex(&config_bytes),
+            "config_target": null,
+            "settings_step": "none",
+            "started_at": "2026-12-14T00:00:00Z",
+            "pid": 1,
+        });
+        Sandbox::put_private(
+            &sandbox.aitp_dir().join("providers.journal.json"),
+            &serde_json::to_vec_pretty(&journal).unwrap(),
+        );
+        let text = sandbox.run(&["rotate-secret"]);
+        assert!(!text.contains("finishing the rotation"), "{text}");
+        let new = sandbox.token();
+        assert_ne!(new, old);
+        assert_eq!(sandbox.store()["local_secret"].as_str(), Some(new.as_str()));
+        assert_eq!(sandbox.store()["revision"].as_u64(), Some(revision + 1));
+        assert!(!sandbox.aitp_dir().join("providers.journal.json").exists());
+    }
+
+    /// Makes the Claude directory refuse new files (the settings backup);
+    /// `false` when running as root, where the mode refuses nothing.
+    #[cfg(unix)]
+    fn refuse_settings_backup(sandbox: &Sandbox) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let claude = sandbox.home.join(".claude");
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(claude.join("probe"), b"").is_ok() {
+            allow_settings_backup(sandbox);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    fn allow_settings_backup(sandbox: &Sandbox) {
+        use std::os::unix::fs::PermissionsExt;
+        let claude = sandbox.home.join(".claude");
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// A rotation whose settings write cannot happen (the Claude directory
+    /// refuses the backup) keeps the new secret in the store and exits 3.
+    /// With no proxy confirmation on record (no floor) the store then looks
+    /// replaced: the message and the refusals name `--adopt-restored`,
+    /// which repairs it. Unix, not as root.
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_rotation_without_a_floor_is_repaired_by_adopting() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let old = sandbox.token();
+        let settings = sandbox.home.join(".claude/settings.json");
+        let before = snapshot(&settings);
+        if !refuse_settings_backup(&sandbox) {
+            return;
+        }
+        let (code, text) = sandbox.exit(&["rotate-secret"]);
+        allow_settings_backup(&sandbox);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("a new local secret is saved"), "{text}");
+        assert!(text.contains("--adopt-restored"), "{text}");
+        assert_eq!(snapshot(&settings), before);
+        let saved = sandbox.store()["local_secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(saved, old);
+        // A re-run refuses the store that looks replaced (exit 3, as
+        // documented); nothing written.
+        let (code, text) = sandbox.exit(&["rotate-secret"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("--adopt-restored"), "{text}");
+        assert_eq!(snapshot(&settings), before);
+        assert_eq!(
+            sandbox.store()["local_secret"].as_str(),
+            Some(saved.as_str())
+        );
+        sandbox.run(&["profile", "use", "127.0.0.1:9", "--adopt-restored"]);
+        let repaired = sandbox.token();
+        assert_eq!(
+            sandbox.store()["local_secret"].as_str(),
+            Some(repaired.as_str())
+        );
+        assert_ne!(repaired, old);
+        // Usable again.
+        sandbox.run(&["rotate-secret"]);
+        assert_ne!(sandbox.token(), repaired);
+    }
+
+    /// The same failure with a running proxy (its floor on record): exit 3;
+    /// other writers (and a config.json import) leave the pending rotation
+    /// alone; `rotate-secret` again only finishes it; `init` repairs a
+    /// pending rotation with its ordinary settings write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pending_rotation_is_finished_by_a_second_run_or_init() {
+        let a = gateway("A");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let old = sandbox.token();
+        let settings = sandbox.home.join(".claude/settings.json");
+        let before = snapshot(&settings);
+        if !refuse_settings_backup(&sandbox) {
+            return;
+        }
+        let (code, text) = sandbox.exit(&["rotate-secret"]);
+        allow_settings_backup(&sandbox);
+        assert_eq!(code, Some(3), "{text}");
+        assert_eq!(snapshot(&settings), before);
+        let saved = sandbox.store()["local_secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(saved, old);
+        // The proxy applied the rotation: the old secret is in its grace.
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&old));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        // A config.json change the next writer imports (a key-only change on
+        // the active one-click slot): the secret and the pending state stay.
+        let config_path = sandbox.aitp_dir().join("config.json");
+        let mut config = sandbox.config();
+        config["providers"]["claude"]["api_key"] = serde_json::Value::from("TEST_ONLY_KEY_A2");
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let name = a.url.trim_start_matches("http://").to_string();
+        let text = sandbox.run_managed(&["profile", "use", &name]);
+        assert!(text.contains("检测到本版本之外的修改"), "{text}");
+        assert_eq!(
+            sandbox.store()["local_secret"].as_str(),
+            Some(saved.as_str())
+        );
+        assert_eq!(snapshot(&settings), before);
+        let revision = sandbox.store()["revision"].as_u64().unwrap();
+        // Interrupted with its commit journal still on disk (the store is
+        // the journal's target): recovered first, then finished.
+        {
+            use sha2::{Digest, Sha256};
+            let hex = |bytes: &[u8]| -> String {
+                Sha256::digest(bytes)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect()
+            };
+            let store_bytes = std::fs::read(sandbox.aitp_dir().join("providers.json")).unwrap();
+            let config_bytes = std::fs::read(&config_path).unwrap();
+            let journal = serde_json::json!({
+                "schema": 1,
+                "op": "rotate_secret",
+                "store_id": sandbox.store()["store_id"],
+                "from_revision": revision - 1,
+                "target_revision": revision,
+                "from_store_sha256": "1".repeat(64),
+                "target_store_sha256": hex(&store_bytes),
+                "config_prev_sha256": hex(&config_bytes),
+                "config_target": null,
+                "settings_step": "none",
+                "started_at": "2026-12-14T00:00:00Z",
+                "pid": 1,
+            });
+            Sandbox::put_private(
+                &sandbox.aitp_dir().join("providers.journal.json"),
+                &serde_json::to_vec_pretty(&journal).unwrap(),
+            );
+        }
+        let text = sandbox.run_managed(&["rotate-secret"]);
+        assert!(!sandbox.aitp_dir().join("providers.journal.json").exists());
+        assert!(
+            text.contains("finishing the rotation saved as revision"),
+            "{text}"
+        );
+        assert!(text.contains("代理已生效"), "{text}");
+        assert_eq!(sandbox.token(), saved);
+        assert_eq!(
+            sandbox.store()["local_secret"].as_str(),
+            Some(saved.as_str())
+        );
+        assert_eq!(sandbox.store()["revision"].as_u64(), Some(revision));
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&saved));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        // Pending again: `init` finishes it.
+        assert!(refuse_settings_backup(&sandbox));
+        let (code, text) = sandbox.exit(&["rotate-secret"]);
+        allow_settings_backup(&sandbox);
+        assert_eq!(code, Some(3), "{text}");
+        let pending = sandbox.store()["local_secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(pending, saved);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        assert_eq!(sandbox.token(), pending);
+        assert_eq!(
+            sandbox.store()["local_secret"].as_str(),
+            Some(pending.as_str())
+        );
+    }
+
     /// Review B2 blocker 6: the 8 s wait is one absolute deadline over
     /// every probe step. A listener that answers CONNECT slowly and then
     /// stalls the TLS handshake (each probe step under its own bound) never

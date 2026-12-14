@@ -182,6 +182,7 @@ aitp profile use <id|name> [--adopt-restored] [--yes]
 aitp profile edit <id|name> [--opus|--sonnet|--haiku|--fable|--default <model>|-|inherit] \
     [--passthrough on|off] [--reset] [--yes]   # model mapping (see below)
 aitp ui [--no-open]                            # local management page (127.0.0.1)
+aitp rotate-secret
 ```
 
 `aitp ui` opens a local page to add, edit, test and remove providers and to
@@ -257,6 +258,13 @@ the page protects against.
 - Claude Desktop keeps the route it loaded at start and works only with a
   custom Bearer provider with inherited egress; run `aitp restart` after a
   switch.
+- `aitp rotate-secret` replaces the local secret in `providers.json` and
+  in Claude Code's settings (only `CLAUDE_CODE_OAUTH_TOKEN`). The running
+  proxy applies it without a restart; from that moment it accepts the old
+  secret for 30 more seconds while open Claude Code sessions re-read their
+  settings (until then the old secret is still the current one). After a
+  suspected leak, also run `aitp stop` and `aitp start` once it reports
+  `代理已生效`. Exit codes and details: [SECURITY.md](SECURITY.md).
 - Where the keys and the local secret are stored, their permissions, and
   what to do when a key leaks: [SECURITY.md](SECURITY.md).
 

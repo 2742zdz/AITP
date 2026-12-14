@@ -165,6 +165,13 @@ pub(crate) struct ActiveRoutes {
     /// The active profile's tiers (present exactly when `active` is).
     pub(crate) mapping: Option<Arc<ActiveMapping>>,
     secret_sha256: Option<[u8; 32]>,
+    /// The secret a `rotate-secret` commit replaced (the store's
+    /// `rotated_from`); only that one gets a grace when applied.
+    rotated_from: Option<[u8; 32]>,
+    /// The local secret this store replaced (`rotate-secret`), still
+    /// accepted until the instant: Claude Code re-reads settings.json only
+    /// every few seconds.
+    previous_secret: Option<([u8; 32], Instant)>,
     /// SHA-256 of a provider's credential → that provider's own route: only
     /// valid, unambiguous legacy grants.
     legacy: HashMap<[u8; 32], Arc<ProviderRoute>>,
@@ -181,6 +188,8 @@ impl ActiveRoutes {
             active: None,
             mapping: None,
             secret_sha256: None,
+            rotated_from: None,
+            previous_secret: None,
             legacy: HashMap::new(),
         }
     }
@@ -268,8 +277,41 @@ impl ActiveRoutes {
             active,
             mapping,
             secret_sha256: Some(sha256_bytes(secret.expose().as_bytes())),
+            rotated_from: store.rotated_from.as_deref().and_then(digest_from_hex),
+            previous_secret: None,
             legacy,
         })
+    }
+
+    /// Routes of the same store (same id) whose `rotate-secret` commit
+    /// replaced exactly `current`'s local secret accept it for
+    /// [`PREVIOUS_SECRET_GRACE`] from `now` (when the proxy applies them).
+    /// Any other secret change (`--adopt-restored`, `init`) gets none; a
+    /// later store with the same secret keeps a window, never extends it.
+    fn keep_previous_secret(&mut self, current: &ActiveRoutes, now: Instant) {
+        if self.store_id.is_none() || self.store_id != current.store_id {
+            return;
+        }
+        let (Some(new), Some(old)) = (self.secret_sha256, current.secret_sha256) else {
+            return;
+        };
+        self.previous_secret = if new != old {
+            // This adoption is the rotation: its marker is new and names
+            // exactly the secret the running routes hold.
+            (self.rotated_from == Some(old) && current.rotated_from != self.rotated_from)
+                .then_some((old, now + PREVIOUS_SECRET_GRACE))
+        } else {
+            current
+                .previous_secret
+                .filter(|(previous, until)| *previous != new && now < *until)
+        };
+    }
+
+    /// Whether `digest` is the replaced local secret, still in its window.
+    fn previous_secret_matches(&self, digest: &[u8; 32], now: Instant) -> bool {
+        self.previous_secret
+            .as_ref()
+            .is_some_and(|(previous, until)| now < *until && bool::from(previous.ct_eq(digest)))
     }
 
     pub(crate) fn legacy_len(&self) -> usize {
@@ -313,6 +355,23 @@ impl ActiveRoutes {
         )
     }
 }
+
+/// A 64-digit lowercase hex SHA-256 (as the store writes it).
+fn digest_from_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(digest)
+}
+
+/// How long the running proxy still accepts a local secret that
+/// `rotate-secret` replaced: Claude Code (2.1.326) re-reads settings.json
+/// about every 3 s, the poller sees the store within 5 s.
+pub(crate) const PREVIOUS_SECRET_GRACE: Duration = Duration::from_secs(30);
 
 /// Fast-path poll interval: a metadata stamp of `providers.json`.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -827,7 +886,8 @@ impl ProfileRuntime {
                     .as_deref()
                     .is_none_or(|path| store::settings_has_local_token(path).unwrap_or(true));
                 match ActiveRoutes::from_loaded(&store, &digest, local) {
-                    Ok(routes) => {
+                    Ok(mut routes) => {
+                        routes.keep_previous_secret(&current, Instant::now());
                         // The new floor is on disk before anything (the
                         // routes, the state path) reports it: a revision
                         // the proxy confirmed is never above the floor a
@@ -1280,6 +1340,16 @@ impl ProfileRuntime {
                 legacy: None,
             });
         }
+        // The secret `rotate-secret` just replaced, within its window.
+        if !from_api_key
+            && routes.previous_secret_matches(&digest, Instant::now())
+            && routes.active.is_some()
+        {
+            return MainDecision::Forward(Grant {
+                routes: Arc::clone(&routes),
+                legacy: None,
+            });
+        }
         if let Some(route) = routes.legacy.get(&digest) {
             return MainDecision::Forward(Grant {
                 legacy: Some(Arc::clone(route)),
@@ -1402,5 +1472,152 @@ mod tests {
             gateway: &crate::NoGatewayExtension,
         };
         crate::validate_features(&plain, Features::provider_profiles()).unwrap();
+    }
+
+    fn rotation_store() -> Store {
+        use crate::provider_store::{EgressSetting, Source};
+        let mut store = Store::new_empty();
+        let provider = store.new_provider(
+            "a",
+            Template::Custom,
+            "https://a.example",
+            "sk-test-A-0001",
+            AuthStyle::Bearer,
+            EgressSetting::inherit(),
+            Source::manual(),
+        );
+        let profile = store.add_provider_with_profile(provider);
+        store.active.claude = Some(profile);
+        store.ensure_local_secret();
+        store
+    }
+
+    /// As a `rotate-secret` commit writes it (with the marker).
+    fn rotated(store: &Store) -> Store {
+        let mut next = store.clone();
+        next.revision += 1;
+        next.rotated_from = store.local_secret.as_ref().map(store::secret_digest);
+        next.local_secret = Some(store::new_local_secret());
+        next
+    }
+
+    fn digest_of(store: &Store) -> [u8; 32] {
+        sha256_bytes(store.local_secret.as_ref().unwrap().expose().as_bytes())
+    }
+
+    fn bearer_of(store: &Store) -> Vec<(String, String)> {
+        vec![(
+            "authorization".to_string(),
+            format!("Bearer {}", store.local_secret.as_ref().unwrap().expose()),
+        )]
+    }
+
+    /// `rotate-secret`: the routes of the rotated store accept the replaced
+    /// secret (as a Bearer only) until the grace ends; a later store with
+    /// the same secret keeps that window without extending it; another
+    /// rotation replaces it; another store id never inherits it.
+    #[test]
+    fn a_replaced_local_secret_is_accepted_only_within_its_grace() {
+        let first = rotation_store();
+        let current = ActiveRoutes::from_loaded(&first, "d1", true).unwrap();
+        let second = rotated(&first);
+        let now = Instant::now();
+        let mut routes = ActiveRoutes::from_loaded(&second, "d2", true).unwrap();
+        routes.keep_previous_secret(&current, now);
+        let old = digest_of(&first);
+        assert!(routes.previous_secret_matches(&old, now));
+        assert!(
+            routes.previous_secret_matches(
+                &old,
+                now + PREVIOUS_SECRET_GRACE - Duration::from_millis(1)
+            )
+        );
+        assert!(!routes.previous_secret_matches(&old, now + PREVIOUS_SECRET_GRACE));
+        assert!(!routes.previous_secret_matches(&digest_of(&second), now));
+
+        // A switch after the rotation (same secret, the marker kept by its
+        // commit) keeps the window.
+        let mut switch = second.clone();
+        switch.revision += 1;
+        let later = now + Duration::from_secs(10);
+        let mut after_switch = ActiveRoutes::from_loaded(&switch, "d3", true).unwrap();
+        after_switch.keep_previous_secret(&routes, later);
+        assert_eq!(
+            after_switch.previous_secret,
+            Some((old, now + PREVIOUS_SECRET_GRACE))
+        );
+        // ... and drops it once it has ended.
+        let mut expired = ActiveRoutes::from_loaded(&switch, "d3", true).unwrap();
+        expired.keep_previous_secret(&routes, now + PREVIOUS_SECRET_GRACE);
+        assert_eq!(expired.previous_secret, None);
+
+        // A second rotation: only the secret it replaced is accepted.
+        let third = rotated(&switch);
+        let mut again = ActiveRoutes::from_loaded(&third, "d4", true).unwrap();
+        again.keep_previous_secret(&after_switch, later);
+        assert!(again.previous_secret_matches(&digest_of(&second), later));
+        assert!(!again.previous_secret_matches(&old, later));
+
+        // A secret change that is not a rotation (`--adopt-restored`,
+        // `init`: no marker), or whose marker names another secret, gets
+        // no grace.
+        let mut adopted = rotated(&first);
+        adopted.rotated_from = None;
+        let mut no_marker = ActiveRoutes::from_loaded(&adopted, "d6", true).unwrap();
+        no_marker.keep_previous_secret(&current, now);
+        assert_eq!(no_marker.previous_secret, None);
+        let mut elsewhere = rotated(&first);
+        elsewhere.rotated_from = Some(store::secret_digest(&store::new_local_secret()));
+        let mut other_marker = ActiveRoutes::from_loaded(&elsewhere, "d7", true).unwrap();
+        other_marker.keep_previous_secret(&current, now);
+        assert_eq!(other_marker.previous_secret, None);
+
+        // A secret change whose marker is not new (an `init` or an adoption
+        // after a rotation keeps or carries the old marker) gets none.
+        let mut stale = rotated(&first);
+        stale.rotated_from = second.rotated_from.clone();
+        let mut carried = ActiveRoutes::from_loaded(&stale, "d8", true).unwrap();
+        let mut marked = ActiveRoutes::from_loaded(&second, "d2", true).unwrap();
+        marked.secret_sha256 = current.secret_sha256;
+        carried.keep_previous_secret(&marked, now);
+        assert_eq!(carried.previous_secret, None);
+
+        // Another store (an adoption with a new id) inherits nothing.
+        let mut other = rotated(&first);
+        other.store_id = Store::new_empty().store_id;
+        let mut replaced = ActiveRoutes::from_loaded(&other, "d5", true).unwrap();
+        replaced.keep_previous_secret(&current, now);
+        assert_eq!(replaced.previous_secret, None);
+
+        // The decision: both secrets reach the active provider as a Bearer;
+        // the replaced one never as x-api-key.
+        let runtime = ProfileRuntime::started(
+            StartupState {
+                routes,
+                trusted: None,
+                last_refused: None,
+                pending_journal: false,
+            },
+            None,
+            None,
+        );
+        for store in [&first, &second] {
+            assert!(matches!(
+                runtime.decide(&bearer_of(store)),
+                MainDecision::Forward(_)
+            ));
+        }
+        let api_key = vec![(
+            "x-api-key".to_string(),
+            first.local_secret.as_ref().unwrap().expose().to_string(),
+        )];
+        assert!(!matches!(
+            runtime.decide(&api_key),
+            MainDecision::Forward(_)
+        ));
+        assert!(!matches!(
+            runtime.decide(&bearer_of(&rotated(&second))),
+            MainDecision::Forward(_)
+        ));
     }
 }

@@ -92,10 +92,38 @@ credentials on the proxy.
   `providers.json` (and `config.json`) directly. Another account on the
   same machine that obtains the secret can use the proxy, because loopback
   is shared between accounts.
-- There is no command that only replaces the local secret. `aitp profile
-  use <name> --adopt-restored` issues a new one unless the restored one is
-  current; otherwise `aitp uninstall` and setting up again creates a new
-  store with a new secret (and drops the saved providers).
+- `aitp rotate-secret` replaces only the local secret: in `providers.json`
+  and in `CLAUDE_CODE_OAUTH_TOKEN` of the Claude Code settings this proxy
+  manages, and there only over exactly the secret it replaces. It refuses
+  (exit 2, the secret unchanged) when those settings hold another token,
+  point elsewhere or are managed by another program; opening the store may
+  still finish an earlier interrupted operation, as every command that
+  writes it does.
+  - Until the running proxy has applied the new store, the old secret is
+    still the current one. From the moment it applies it, the proxy accepts
+    the old secret for 30 more seconds so open Claude Code sessions can
+    re-read their settings (only a rotation gets this; `--adopt-restored`
+    and `init` do not; a switch or an import saved right after the rotation
+    keeps it).
+  - After a suspected leak: run `aitp rotate-secret`, wait for `代理已生效`
+    (applied), then `aitp stop` and `aitp start`. Only then does the old
+    secret stop working at once.
+  - Exit codes for scripts: 0 rotated (applied by the running proxy, or the
+    proxy is not running); 2 refused, the secret is unchanged; 3 not
+    finished: the new secret is saved but the settings were not updated
+    (run `aitp rotate-secret` again, or `aitp init …`), the running proxy
+    did not confirm it within 8 s (or already applies a later change), or
+    another interrupted operation is pending (then nothing was rotated by
+    this run); 1 any other error, an unreadable `config.json` included.
+  - A rotation whose settings write did not happen (exit 3) is not
+    recorded anywhere but in the store: while the settings still hold the
+    replaced secret, `aitp rotate-secret` again only finishes that write
+    (under the same checks that the settings point at this proxy; never a
+    second rotation), and `aitp init …` repairs it by writing the settings
+    as it always does. If no running proxy ever confirmed the store, that
+    state looks like a replaced store and both refuse; `aitp profile use
+    <name> --adopt-restored` repairs it (it issues a secret and writes it
+    to the settings).
 - Limit of the restore check: restoring `providers.json`,
   `providers.applied.json` and Claude Code's `settings.json` together from
   one backup is self-consistent and is accepted; the local secret, the
@@ -321,9 +349,24 @@ Key 的请求（升级前已打开的会话还在发送的旧服务商 Key，转
 - 它防不了以你的身份运行的程序：它们可以直接读取 `providers.json`（和
   `config.json`）。同一台机器上的其他账户如果拿到这个密钥，可以使用代理，因为回环
   地址是所有账户共用的。
-- 没有单独更换本机密钥的命令。`aitp profile use <名称> --adopt-restored` 会发新的
-  密钥（恢复的密钥正是当前密钥时除外）；其他情况下，`aitp uninstall` 后重新配置会
-  创建带新密钥的新存储（已保存的服务商也会被删除）。
+- `aitp rotate-secret` 只更换本机密钥：`providers.json` 里的，以及本代理管理的
+  Claude Code 设置里的 `CLAUDE_CODE_OAUTH_TOKEN`，而且只覆盖正要被换掉的那个密钥。
+  设置里是别的值、指向别处或由其他程序管理时拒绝（退出码 2，密钥不变）；打开存储时
+  仍可能先完成之前中断的操作（所有写存储的命令都会这样）。
+  - 正在运行的代理应用新存储之前，旧密钥仍是当前密钥。从代理应用的那一刻起，旧密钥
+    再被接受 30 秒，让已打开的 Claude Code 会话重新读取设置（只有更换密钥才有这段
+    宽限，`--adopt-restored` 和 `init` 没有；紧接着保存的切换或导入不影响这段宽限）。
+  - 怀疑密钥泄露时：运行 `aitp rotate-secret`，等到 `代理已生效`，再运行
+    `aitp stop` 和 `aitp start`，旧密钥这时才立即失效。
+  - 脚本可用的退出码：0 已更换（代理已生效，或代理未运行）；2 拒绝，密钥不变；3 没有
+    完成：新密钥已保存但设置没有更新（再运行一次 `aitp rotate-secret`，或运行
+    `aitp init …`），或正在运行的代理 8 秒内没有确认（或已在用之后的修改），或有另一个
+    中断的操作待完成（这时本次没有更换）；1 其他错误，包括 `config.json` 无法读取。
+  - 设置没有写成的更换（退出码 3）只记在存储里：只要设置里还是被换掉的那个密钥，再运行
+    `aitp rotate-secret` 只会补完设置（同样检查设置指向本代理，不会再换一次），
+    `aitp init …` 照常写设置，也能修好。如果从没有正在运行的代理确认过这个存储，这种
+    状态看起来像被替换的存储，两者都会拒绝；运行
+    `aitp profile use <名称> --adopt-restored` 可以修好（它发一个新密钥并写进设置）。
 - 恢复检查的限制：把 `providers.json`、`providers.applied.json` 和 Claude Code 的
   `settings.json` 从同一份备份一起恢复，三者是一致的，会被接受；这时本机密钥、旧授权
   和服务商 Key 就是那份备份里的。旧的密钥或 Key 可能这样回来，这也是泄露的 Key 要到

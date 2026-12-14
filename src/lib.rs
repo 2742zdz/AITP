@@ -639,6 +639,13 @@ fn parse_command(args: &[String]) -> Result<Command> {
         "ui" if provider_profiles::enabled() => {
             return provider_cli::parse_ui(&args[1..]).map(Command::Profiles);
         }
+        "rotate-secret" if provider_profiles::enabled() => {
+            return parse_no_arg_command(
+                "rotate-secret",
+                &args[1..],
+                Command::Profiles(provider_cli::ProfileCommand::RotateSecret),
+            );
+        }
         "uninstall" => return Ok(Command::Uninstall(uninstall::parse_args(&args[1..])?)),
         "upstream-proxy" => {
             return match &args[1..] {
