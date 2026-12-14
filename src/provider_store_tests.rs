@@ -1045,6 +1045,124 @@ fn unix_private_files() {
     assert_eq!(mode(&env.claude.join(".claude.json")), 0o600);
 }
 
+/// Every private file of the profiles code paths on Windows: owner = user,
+/// a protected DACL with one full-access ACE for the user.
+#[cfg(windows)]
+#[test]
+fn windows_private_files() {
+    use crate::private_file::windows_tests::{assert_private, assert_private_dacl};
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let config = env.config();
+    assert_private(&env.paths.store);
+    assert_private(&env.paths.config);
+    // The journal of an interrupted commit.
+    crashed_switch(&env, Step::Journal);
+    assert_private(&env.paths.journal);
+    recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    // The settings migration: a private backup and private settings.
+    env.write_settings(KEY_A);
+    assert!(migrate_settings_token(&store, &config).unwrap());
+    assert_private(&env.settings_path());
+    let backups: Vec<PathBuf> = fs::read_dir(&env.claude)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("settings.json.bak-"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_private(&backups[0]);
+    // init's settings step.
+    write_init_settings(&store, &config).unwrap();
+    assert_private(&env.settings_path());
+    assert_private(&env.claude.join(".claude.json"));
+    // A store backup and a quarantined store.
+    private_file::backup(&env.paths.store, "t1").unwrap();
+    assert_private(&env.paths.dir.join(format!("{STORE_FILE}.bak-t1")));
+    fs::write(&env.paths.store, b"{").unwrap();
+    let quarantined = quarantine_store(&env.paths).unwrap();
+    assert_private(&quarantined);
+    // A store with an inherited DACL is repaired when loaded (its owner is
+    // whoever created it: an elevated process creates files owned by the
+    // Administrators group).
+    fs::write(&env.paths.store, store.to_bytes().unwrap()).unwrap();
+    assert!(matches!(
+        load(&env.paths.store, env.listen()),
+        Loaded::Ok(..)
+    ));
+    assert_private_dacl(&env.paths.store);
+}
+
+/// The store directory must be this user's (Unix): another owner makes the
+/// store unreadable and every writer refuses the lock; a link at
+/// `providers.lock` is never followed.
+#[cfg(unix)]
+#[test]
+fn untrusted_store_directory_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    env.migrated();
+    crate::private_file::TEST_OWNER.with(|owner| owner.set(Some(4242)));
+    let loaded = load(&env.paths.store, env.listen());
+    let locked = lock_providers(&env.paths);
+    crate::private_file::TEST_OWNER.with(|owner| owner.set(None));
+    assert!(
+        matches!(&loaded, Loaded::Unreadable(reason) if reason.starts_with("untrusted_directory")),
+        "{}",
+        loaded.describe()
+    );
+    let error = format!("{:#}", locked.unwrap_err());
+    assert!(error.contains("owned by another user"), "{error}");
+    // Group-writable (a umask 002 home): fixed, then usable.
+    fs::set_permissions(&env.paths.dir, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(matches!(
+        load(&env.paths.store, env.listen()),
+        Loaded::Ok(..)
+    ));
+    assert_eq!(
+        fs::metadata(&env.paths.dir).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    // providers.lock as a link: refused, the target not created.
+    let target = env.claude.join("planted");
+    std::os::unix::fs::symlink(&target, &env.paths.lock).unwrap();
+    assert!(lock_providers(&env.paths).is_err());
+    assert!(!target.exists());
+}
+
+/// With profiles on, `config.json` and the Claude settings are used only
+/// when this user owns them.
+#[cfg(unix)]
+#[test]
+fn config_and_settings_owner_checked() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let config = env.config();
+    env.write_settings(KEY_A);
+    // Owned: read.
+    assert!(read_config(&env.paths).unwrap().is_some());
+    assert!(!settings_local_token().unwrap());
+    // Pretend both belong to another user.
+    crate::private_file::TEST_OWNER.with(|owner| owner.set(Some(4242)));
+    let config_read = read_config(&env.paths);
+    let digest = file_digest(&env.paths.config);
+    let token = settings_local_token();
+    let migrated = migrate_settings_token(&store, &config);
+    let init = write_init_settings(&store, &config);
+    crate::private_file::TEST_OWNER.with(|owner| owner.set(None));
+    for result in [
+        config_read.map(|_| ()),
+        digest.map(|_| ()),
+        token.map(|_| ()),
+        migrated.map(|_| ()),
+        init,
+    ] {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("owned by another user"), "{error}");
+    }
+    // Nothing was written over the foreign settings.
+    assert_eq!(env.settings_token(), KEY_A);
+}
+
 #[test]
 fn strict_parse_rejects_duplicates_and_never_quotes_values() {
     let valid = serde_json::to_string(&valid_store_json()).unwrap();

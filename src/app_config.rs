@@ -455,7 +455,7 @@ pub(crate) fn read_app_config_at_if_present(path: &Path) -> Result<Option<AppCon
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         _ => {
-            let raw = fs::read_to_string(path)
+            let raw = read_config_text(path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
             serde_json::from_str(&raw)
                 .map(Some)
@@ -464,9 +464,21 @@ pub(crate) fn read_app_config_at_if_present(path: &Path) -> Result<Option<AppCon
     }
 }
 
+/// The text of `config.json`. With provider profiles it holds the
+/// projected key: only a file this user owns is read.
+fn read_config_text(path: &Path) -> Result<String> {
+    if !crate::provider_profiles::enabled() {
+        return Ok(fs::read_to_string(path)?);
+    }
+    let raw = crate::private_file::read_owned(path)?.ok_or_else(|| {
+        std::io::Error::new(ErrorKind::NotFound, format!("{} not found", path.display()))
+    })?;
+    Ok(String::from_utf8(raw)?)
+}
+
 pub(crate) fn read_app_config() -> Result<AppConfig> {
     let path = app_config_path()?;
-    let raw = fs::read_to_string(&path).with_context(|| {
+    let raw = read_config_text(&path).with_context(|| {
         format!(
             "failed to read {}; run the {brand_product} setup command first",
             path.display(),

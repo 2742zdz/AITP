@@ -875,6 +875,11 @@ impl Loaded {
 }
 
 pub(crate) fn load(path: &Path, listen: Option<SocketAddr>) -> Loaded {
+    if let Some(directory) = path.parent()
+        && let Err(error) = private_file::check_directory(directory)
+    {
+        return Loaded::Unreadable(format!("untrusted_directory: {error:#}"));
+    }
     match private_file::read(path, MAX_STORE_BYTES) {
         private_file::PrivateRead::Missing => Loaded::Missing,
         private_file::PrivateRead::Unreadable(reason) => Loaded::Unreadable(reason),
@@ -960,10 +965,9 @@ pub(crate) fn never_enabled(paths: &StorePaths) -> bool {
 /// unreadable settings file is an error ("not proven").
 pub(crate) fn settings_local_token() -> Result<bool> {
     let paths = claude_paths()?;
-    let settings = match fs::read(&paths.settings_path) {
-        Ok(raw) => parse_json_object_bytes(&paths.settings_path, &raw)?,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
+    let settings = match private_file::read_owned(&paths.settings_path)? {
+        Some(raw) => parse_json_object_bytes(&paths.settings_path, &raw)?,
+        None => return Ok(false),
     };
     Ok(settings
         .get("env")
@@ -1015,16 +1019,12 @@ pub(crate) fn lock_providers(paths: &StorePaths) -> Result<fs::File> {
     Ok(file)
 }
 
+/// The lock file, in a directory of this user only, never through a link.
 fn open_lock(paths: &StorePaths) -> Result<fs::File> {
+    private_file::check_directory(&paths.dir)?;
     fs::create_dir_all(&paths.dir)?;
-    let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    Ok(options.open(&paths.lock)?)
+    private_file::check_directory(&paths.dir)?;
+    private_file::open_lock(&paths.lock)
 }
 
 /// Both locks (initialization first), each retried every 100 ms for at
@@ -1132,11 +1132,16 @@ fn config_value_bytes(value: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Digest of a file this user owns (`config.json`).
 fn file_digest(path: &Path) -> Result<Option<String>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(sha256_hex(&bytes))),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    Ok(private_file::read_owned(path)?.map(|bytes| sha256_hex(&bytes)))
+}
+
+/// A JSON object from a file this user owns (empty when missing).
+fn load_owned_json_object(path: &Path) -> Result<Map<String, Value>> {
+    match private_file::read_owned(path)? {
+        Some(raw) => parse_json_object_bytes(path, &raw),
+        None => Ok(Map::new()),
     }
 }
 
@@ -1313,15 +1318,13 @@ pub(crate) fn write_config_journaled(
     remove_journal(paths)
 }
 
+/// `config.json`, owned by this user.
 pub(crate) fn read_config(paths: &StorePaths) -> Result<Option<AppConfig>> {
-    match fs::read(&paths.config) {
-        Ok(raw) => Ok(Some(serde_json::from_slice(&raw).with_context(|| {
+    match private_file::read_owned(&paths.config)? {
+        Some(raw) => Ok(Some(serde_json::from_slice(&raw).with_context(|| {
             format!("failed to parse {}", paths.config.display())
         })?)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => {
-            Err(error).with_context(|| format!("failed to read {}", paths.config.display()))
-        }
+        None => Ok(None),
     }
 }
 
@@ -1343,7 +1346,7 @@ pub(crate) fn write_init_settings(store: &Store, config: &AppConfig) -> Result<(
         .as_ref()
         .context("the store has no local secret")?;
     let paths = claude_paths()?;
-    let mut settings = load_json_object(&paths.settings_path)?;
+    let mut settings = load_owned_json_object(&paths.settings_path)?;
     clean_claude_settings(&mut settings);
     let mut env_obj = settings
         .remove("env")
@@ -1390,10 +1393,8 @@ pub(crate) fn migrate_settings_token(store: &Store, config: &AppConfig) -> Resul
         return Ok(false);
     };
     let paths = claude_paths()?;
-    let original = match fs::read(&paths.settings_path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
+    let Some(original) = private_file::read_owned(&paths.settings_path)? else {
+        return Ok(false);
     };
     let mut settings = parse_json_object_bytes(&paths.settings_path, &original)?;
     if coexistence::claude_settings_evidence(&settings).is_some() {
@@ -1462,7 +1463,12 @@ pub(crate) fn migrate_settings_token(store: &Store, config: &AppConfig) -> Resul
         "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
         Value::String(secret.expose().to_string()),
     );
-    if fs::read(&paths.settings_path).ok().as_deref() != Some(original.as_slice()) {
+    if private_file::read_owned(&paths.settings_path)
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some(original.as_slice())
+    {
         bail!("Claude Code settings changed meanwhile");
     }
     private_file::backup(&paths.settings_path, &timestamp())?;
@@ -1679,7 +1685,7 @@ fn legacy_settings_present() -> bool {
     let Ok(paths) = claude_paths() else {
         return false;
     };
-    let Ok(settings) = load_json_object(&paths.settings_path) else {
+    let Ok(settings) = load_owned_json_object(&paths.settings_path) else {
         return false;
     };
     let Some(env) = settings.get("env").and_then(Value::as_object) else {
@@ -1961,7 +1967,11 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
 
 /// The settings file a pending journal targets, if it names one.
 pub(crate) fn pending_settings_path(paths: &StorePaths) -> Option<String> {
-    let bytes = fs::read(&paths.journal).ok()?;
+    let private_file::PrivateRead::Bytes { bytes, .. } =
+        private_file::read(&paths.journal, MAX_JOURNAL_BYTES)
+    else {
+        return None;
+    };
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     value.get("settings_path")?.as_str().map(str::to_string)
 }

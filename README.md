@@ -140,8 +140,8 @@ alone unless you opt in (`--configure-vscode-editor`; on Windows also
 
 AITP keeps a list of Claude Code providers (Anthropic-compatible gateways)
 in `providers.json` next to `config.json`, readable by the current user only
-(on Windows this file is not yet ACL-hardened: the same protection as
-`config.json` today). Each `aitp init` is a one-click slot keyed by its base
+(on Windows a protected ACL that grants only your account; Windows 10
+version 1709 or later is required). Each `aitp init` is a one-click slot keyed by its base
 URL: running the same command again updates that slot's key and switches
 back to it; another gateway's command adds a slot and switches to it.
 

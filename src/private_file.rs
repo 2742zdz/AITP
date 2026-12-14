@@ -4,29 +4,82 @@
 //!
 //! Unix: created 0600 through an exclusive temporary file and an atomic
 //! rename; read through one descriptor opened without following links,
-//! whose owner and mode are checked on that same descriptor.
+//! whose owner and mode are checked on that same descriptor. The store
+//! directory must belong to the user and not be writable by others.
 //!
-//! Windows (interim): written through the same atomic path as today's
-//! `config.json` and read without the owner/ACL checks; the security
-//! descriptor at creation and the same-handle checks are a later change.
+//! Windows (10 1709 or later, refused otherwise): the temporary file is
+//! created with a protected DACL granting only the current user (owner =
+//! user) and renamed over the target through its own handle, so the file
+//! never exists with an inherited DACL. Reads open the file without
+//! following a reparse point and check owner and DACL on that handle.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Outcome of a checked read.
 pub(crate) enum PrivateRead {
     Missing,
     /// Not readable as a private file of this user (the reason names what).
     Unreadable(String),
-    /// At most `cap + 1` bytes; `fixed_mode` when group/other access was
+    /// At most `cap + 1` bytes; `fixed_mode` when access for others was
     /// removed (also reported as a warning).
     Bytes {
         bytes: Vec<u8>,
-        #[cfg_attr(not(all(test, unix)), allow(dead_code))]
+        #[cfg_attr(not(test), allow(dead_code))]
         fixed_mode: bool,
     },
+}
+
+/// Windows 10 version 1709: same-handle rename with POSIX semantics.
+#[cfg(any(windows, test))]
+const MIN_WINDOWS_BUILD: u32 = 16299;
+
+/// Refuses a Windows build older than 1709 (no private write fallback).
+#[cfg(any(windows, test))]
+fn require_windows_build(build: u32) -> Result<()> {
+    if build < MIN_WINDOWS_BUILD {
+        bail!(
+            "{} needs Windows 10 version 1709 or later to store provider keys safely",
+            crate::provider_profiles::bin()
+        );
+    }
+    Ok(())
+}
+
+fn temporary_path(parent: &Path, path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("file");
+    parent.join(format!(
+        ".{name}.{}-{}-{}",
+        crate::brand::BRAND.config.temp_file_infix,
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+/// Tests: a hook on a temporary file's path.
+#[cfg(test)]
+type CreateHook = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: called with the temporary file's path right after it is
+    /// created, before any byte is written.
+    pub(crate) static AFTER_CREATE: std::cell::RefCell<Option<CreateHook>> =
+        std::cell::RefCell::new(None);
+}
+
+fn after_create(_temporary: &Path) {
+    #[cfg(test)]
+    AFTER_CREATE.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(_temporary);
+        }
+    });
 }
 
 /// Replaces `path` with `data`, readable by the current user only. Unix:
@@ -41,16 +94,7 @@ pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
         .parent()
         .context("failed to resolve the private file's directory")?;
     fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("file");
-    let temporary = parent.join(format!(
-        ".{name}.{}-{}-{}",
-        crate::brand::BRAND.config.temp_file_infix,
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
+    let temporary = temporary_path(parent, path);
     let result = (|| -> Result<()> {
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -61,6 +105,7 @@ pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
             .with_context(|| format!("failed to create {}", temporary.display()))?;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("failed to protect {}", temporary.display()))?;
+        after_create(&temporary);
         file.write_all(data)
             .and_then(|_| file.sync_all())
             .with_context(|| format!("failed to write {}", temporary.display()))?;
@@ -75,9 +120,20 @@ pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
     sync_directory(parent)
 }
 
-#[cfg(not(unix))]
+/// Windows: refused before 1709; the temporary file has the private
+/// security descriptor from its creation, and the same handle writes,
+/// flushes and renames it over `path` (or deletes it on failure).
+#[cfg(windows)]
 pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
-    crate::write_bytes_atomic(path, data, 0o600)
+    require_windows_build(windows::os_build())?;
+    let parent = path
+        .parent()
+        .context("failed to resolve the private file's directory")?;
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    let target = std::path::absolute(path)
+        .with_context(|| format!("failed to resolve {}", path.display()))?;
+    let temporary = temporary_path(parent, path);
+    windows::write_private(&temporary, &target, data)
 }
 
 /// Flushes a directory entry change (rename, removal) to disk.
@@ -94,15 +150,32 @@ pub(crate) fn sync_directory(_directory: &Path) -> Result<()> {
 }
 
 /// A private copy of `source` at `destination` (never the source's
-/// permissions). A missing source copies nothing.
+/// permissions). A missing source copies nothing. The source is opened
+/// without following a link: a symbolic link (reparse point) is not
+/// copied (`Ok(false)`); the writers replace the link itself, so its
+/// target keeps its contents. Anything but a regular file is an error.
 pub(crate) fn copy(source: &Path, destination: &Path) -> Result<bool> {
-    let bytes = match fs::read(source) {
-        Ok(bytes) => bytes,
+    let file = match open_no_follow(source) {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) if is_link_error(&error) => return Ok(false),
         Err(error) => {
             return Err(error).with_context(|| format!("failed to read {}", source.display()));
         }
     };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to read {}", source.display()))?;
+    if is_link(&metadata) {
+        return Ok(false);
+    }
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", source.display());
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", source.display()))?;
     write(destination, &bytes)
         .with_context(|| format!("failed to back up {}", source.display()))?;
     Ok(true)
@@ -110,21 +183,155 @@ pub(crate) fn copy(source: &Path, destination: &Path) -> Result<bool> {
 
 /// `path.bak-<timestamp>`, private, if `path` exists.
 pub(crate) fn backup(path: &Path, timestamp: &str) -> Result<()> {
-    let backup = std::path::PathBuf::from(format!("{}.bak-{timestamp}", path.display()));
+    let backup = PathBuf::from(format!("{}.bak-{timestamp}", path.display()));
     copy(path, &backup).map(|_| ())
+}
+
+/// Opens `path` for reading without following a final symbolic link
+/// (Unix: `O_NOFOLLOW`, non-blocking so a FIFO cannot hang; Windows: the
+/// reparse point itself is opened).
+fn open_no_follow(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options
+            .share_mode(windows::SHARE_ALL)
+            .custom_flags(windows::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn is_link_error(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ELOOP)
+}
+
+#[cfg(not(unix))]
+fn is_link_error(_error: &std::io::Error) -> bool {
+    false
+}
+
+/// A handle opened by [`open_no_follow`] on a link (Windows only: Unix
+/// fails the open instead).
+fn is_link(_metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        _metadata.file_attributes() & windows::FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Opens (creating) the lock file at `path` without following a link;
+/// a link or anything but a regular file is refused.
+pub(crate) fn open_lock(path: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Err(error) if is_link_error(&error) => {
+            bail!("{} is a symbolic link; refusing to use it", path.display())
+        }
+        result => result.with_context(|| format!("failed to open {}", path.display()))?,
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    if is_link(&metadata) {
+        bail!("{} is a symbolic link; refusing to use it", path.display());
+    }
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    Ok(file)
+}
+
+/// The user this process acts for (tests may pretend to be another one).
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = TEST_OWNER.with(|owner| owner.get()) {
+        return uid;
+    }
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Tests: the uid treated as the current user by the owner checks.
+    pub(crate) static TEST_OWNER: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The directory holding private files must be this user's: one owned by
+/// another user is refused; write access for group/others is removed
+/// (with a warning), as for a private file's mode. A missing directory is
+/// fine (it is created by the first writer). Windows: no check here (the
+/// files themselves carry a private DACL and are checked on read).
+#[cfg(unix)]
+pub(crate) fn check_directory(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = match fs::metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", directory.display()));
+        }
+    };
+    if !metadata.is_dir() {
+        bail!("{} is not a directory", directory.display());
+    }
+    if metadata.uid() != effective_uid() {
+        bail!(
+            "{} is owned by another user; refusing to keep provider keys there",
+            directory.display()
+        );
+    }
+    if metadata.mode() & 0o022 != 0 {
+        let mode = metadata.mode() & 0o7777 & !0o022;
+        fs::set_permissions(directory, fs::Permissions::from_mode(mode))
+            .with_context(|| format!("failed to protect {}", directory.display()))?;
+        eprintln!(
+            "warning: {} was writable by other users; permissions fixed",
+            directory.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn check_directory(_directory: &Path) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(unix)]
 pub(crate) fn read(path: &Path, cap: usize) -> PrivateRead {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let file = match open_no_follow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return PrivateRead::Missing,
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+        Err(error) if is_link_error(&error) => {
             return PrivateRead::Unreadable("symlink".to_string());
         }
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
@@ -139,8 +346,7 @@ pub(crate) fn read(path: &Path, cap: usize) -> PrivateRead {
     if !metadata.is_file() {
         return PrivateRead::Unreadable("not_a_file".to_string());
     }
-    // SAFETY: geteuid has no preconditions.
-    if metadata.uid() != unsafe { libc::geteuid() } {
+    if metadata.uid() != effective_uid() {
         return PrivateRead::Unreadable("foreign_owner".to_string());
     }
     let mut fixed_mode = false;
@@ -157,27 +363,63 @@ pub(crate) fn read(path: &Path, cap: usize) -> PrivateRead {
     read_capped(file, cap, fixed_mode)
 }
 
-#[cfg(not(unix))]
+/// Windows: one handle (the reparse point itself, never its target) is
+/// checked for type, owner and DACL, repaired if others have access, and
+/// read.
+#[cfg(windows)]
 pub(crate) fn read(path: &Path, cap: usize) -> PrivateRead {
-    match fs::symlink_metadata(path) {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let file = match fs::OpenOptions::new()
+        .access_mode(windows::GENERIC_READ | windows::READ_CONTROL | windows::WRITE_DAC)
+        .share_mode(windows::SHARE_READ_DELETE)
+        .custom_flags(windows::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return PrivateRead::Missing,
-        Err(error) => return PrivateRead::Unreadable(format!("stat: {error}")),
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return PrivateRead::Unreadable("reparse".to_string());
-        }
-        Ok(metadata) if !metadata.is_file() => {
-            return PrivateRead::Unreadable("not_a_file".to_string());
-        }
-        Ok(_) => {}
-    }
-    match fs::File::open(path) {
-        Ok(file) => read_capped(file, cap, false),
-        Err(error) if error.kind() == ErrorKind::NotFound => PrivateRead::Missing,
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-            PrivateRead::Unreadable("permission".to_string())
+            return PrivateRead::Unreadable("permission".to_string());
         }
-        Err(error) => PrivateRead::Unreadable(format!("open: {error}")),
+        Err(error) => return PrivateRead::Unreadable(format!("open: {error}")),
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => return PrivateRead::Unreadable(format!("stat: {error}")),
+    };
+    if metadata.file_attributes() & windows::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return PrivateRead::Unreadable("reparse".to_string());
     }
+    if !metadata.is_file() {
+        return PrivateRead::Unreadable("not_a_file".to_string());
+    }
+    let security = match windows::Security::of(&file) {
+        Ok(security) => security,
+        Err(error) => return PrivateRead::Unreadable(format!("security: {error}")),
+    };
+    let user = match windows::current_user_sid() {
+        Ok(user) => user,
+        Err(error) => return PrivateRead::Unreadable(format!("user: {error}")),
+    };
+    match security
+        .owner_sid()
+        .and_then(|owner| windows::owner_is_user(&owner))
+    {
+        Ok(true) => {}
+        Ok(false) => return PrivateRead::Unreadable("foreign_owner".to_string()),
+        Err(error) => return PrivateRead::Unreadable(format!("owner: {error}")),
+    }
+    let mut fixed_mode = false;
+    if !security.is_private(&user) {
+        if let Err(error) = windows::make_private(&file) {
+            return PrivateRead::Unreadable(format!("acl: {error}"));
+        }
+        fixed_mode = true;
+        eprintln!(
+            "warning: {} was readable by other users; permissions fixed; consider rotating stored keys",
+            path.display()
+        );
+    }
+    read_capped(file, cap, fixed_mode)
 }
 
 fn read_capped(file: fs::File, cap: usize, fixed_mode: bool) -> PrivateRead {
@@ -185,6 +427,545 @@ fn read_capped(file: fs::File, cap: usize, fixed_mode: bool) -> PrivateRead {
     match file.take(cap as u64 + 1).read_to_end(&mut bytes) {
         Ok(_) => PrivateRead::Bytes { bytes, fixed_mode },
         Err(error) => PrivateRead::Unreadable(format!("read: {error}")),
+    }
+}
+
+/// Reads a file this user must own (`config.json` and the Claude settings
+/// with profiles on): `None` when missing; an error when it is owned by
+/// another user or is not a regular file. Links are followed (the owner of
+/// the file reached is checked) and the permissions are left as they are:
+/// the next private write replaces the file.
+pub(crate) fn read_owned(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options
+            .access_mode(windows::GENERIC_READ | windows::READ_CONTROL)
+            .share_mode(windows::SHARE_ALL);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    if !owned_by_user(&file, &metadata)? {
+        bail!(
+            "{} is owned by another user; refusing to use it",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    Ok(Some(bytes))
+}
+
+#[cfg(unix)]
+fn owned_by_user(_file: &fs::File, metadata: &fs::Metadata) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(metadata.uid() == effective_uid())
+}
+
+#[cfg(windows)]
+fn owned_by_user(file: &fs::File, _metadata: &fs::Metadata) -> Result<bool> {
+    let owner = windows::Security::of(file)?.owner_sid()?;
+    windows::owner_is_user(&owner)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn owned_by_user(_file: &fs::File, _metadata: &fs::Metadata) -> Result<bool> {
+    Ok(true)
+}
+
+#[cfg(windows)]
+pub(crate) mod windows {
+    //! Win32 parts of the private files: the user's SID, the private
+    //! security descriptor, the same-handle write/rename and the DACL
+    //! checks.
+
+    use super::after_create;
+    use anyhow::{Context, Result, bail};
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+    };
+    use windows_sys::Win32::Security::{
+        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+        GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+        TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
+        FILE_FLAG_WRITE_THROUGH, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfoEx, SetFileInformationByHandle,
+    };
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub(crate) use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    pub(crate) use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL, WRITE_DAC,
+    };
+
+    pub(crate) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    pub(crate) const SHARE_READ_DELETE: u32 = FILE_SHARE_READ | FILE_SHARE_DELETE;
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    #[cfg(test)]
+    thread_local! {
+        /// Tests: the build number `RtlGetVersion` reports.
+        pub(crate) static TEST_BUILD: std::cell::Cell<Option<u32>> =
+            const { std::cell::Cell::new(None) };
+        /// Tests: the SID string treated as the current user by the owner
+        /// checks.
+        pub(crate) static TEST_USER: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The OS build number (`RtlGetVersion`, not subject to manifests).
+    pub(crate) fn os_build() -> u32 {
+        #[cfg(test)]
+        if let Some(build) = TEST_BUILD.with(|build| build.get()) {
+            return build;
+        }
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a valid OSVERSIONINFOW with its size set.
+        let status = unsafe { windows_sys::Wdk::System::SystemServices::RtlGetVersion(&mut info) };
+        if status != 0 {
+            // Unknown: treat as unsupported (no private write fallback).
+            return 0;
+        }
+        info.dwBuildNumber
+    }
+
+    fn wide(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn last_error(what: &str) -> anyhow::Error {
+        anyhow::Error::new(std::io::Error::last_os_error()).context(what.to_string())
+    }
+
+    /// Memory owned by `LocalFree`.
+    struct Local(HLOCAL);
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: allocated by the API that returned it, freed once.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    fn sid_string(sid: PSID) -> Result<String> {
+        let mut text = null_mut();
+        // SAFETY: `sid` is a valid SID; `text` receives a LocalAlloc'd string.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return Err(last_error("ConvertSidToStringSidW"));
+        }
+        let _free = Local(text.cast());
+        // SAFETY: a NUL-terminated wide string from the call above.
+        let length = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+        // SAFETY: `length` u16s are readable at `text`.
+        let slice = unsafe { std::slice::from_raw_parts(text, length) };
+        Ok(String::from_utf16_lossy(slice))
+    }
+
+    /// The SID string of the user this process runs as (`TokenUser`).
+    pub(crate) fn current_user_sid() -> Result<String> {
+        #[cfg(test)]
+        if let Some(user) = TEST_USER.with(|user| user.borrow().clone()) {
+            return Ok(user);
+        }
+        process_user_sid()
+    }
+
+    /// Whether an owner SID is this user's: the user itself, or the default
+    /// owner of the objects this process creates (`TokenOwner`; for an
+    /// elevated administrator this is the Administrators group, which owns
+    /// every file such a process creates without an explicit owner).
+    pub(crate) fn owner_is_user(owner: &str) -> Result<bool> {
+        #[cfg(test)]
+        if let Some(user) = TEST_USER.with(|user| user.borrow().clone()) {
+            return Ok(owner == user);
+        }
+        Ok(owner == process_user_sid()? || owner == process_default_owner_sid()?)
+    }
+
+    pub(crate) fn process_user_sid() -> Result<String> {
+        let buffer = token_information(TokenUser)?;
+        // SAFETY: the buffer holds a TOKEN_USER whose SID lies inside it.
+        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+        sid_string(user.User.Sid)
+    }
+
+    fn process_default_owner_sid() -> Result<String> {
+        let buffer = token_information(TokenOwner)?;
+        // SAFETY: the buffer holds a TOKEN_OWNER whose SID lies inside it.
+        let owner = unsafe { &*(buffer.as_ptr() as *const TOKEN_OWNER) };
+        sid_string(owner.Owner)
+    }
+
+    /// `GetTokenInformation(class)` of this process, in a buffer aligned
+    /// for the pointers the structures hold.
+    fn token_information(class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: the pseudo handle of this process; `token` receives a handle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(last_error("OpenProcessToken"));
+        }
+        // SAFETY: a handle just opened, closed once by OwnedHandle.
+        let token = unsafe { OwnedHandle::from_raw_handle(token as RawHandle) };
+        let mut length = 0u32;
+        // SAFETY: a size query (null buffer, zero length).
+        unsafe {
+            GetTokenInformation(
+                token.as_raw_handle() as HANDLE,
+                class,
+                null_mut(),
+                0,
+                &mut length,
+            )
+        };
+        if length == 0 {
+            return Err(last_error("GetTokenInformation"));
+        }
+        let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+        // SAFETY: `buffer` holds at least `length` bytes.
+        if unsafe {
+            GetTokenInformation(
+                token.as_raw_handle() as HANDLE,
+                class,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &mut length,
+            )
+        } == 0
+        {
+            return Err(last_error("GetTokenInformation"));
+        }
+        Ok(buffer)
+    }
+
+    /// `O:<user>D:P(A;;FA;;;<user>)`: owner = user, a protected DACL with one
+    /// full-access ACE for the user.
+    struct PrivateDescriptor(Local);
+
+    impl PrivateDescriptor {
+        fn new() -> Result<Self> {
+            let user = process_user_sid()?;
+            let sddl = wide(OsStr::new(&format!("O:{user}D:P(A;;FA;;;{user})")));
+            let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+            // SAFETY: a NUL-terminated SDDL; `descriptor` receives LocalAlloc'd memory.
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            } == 0
+            {
+                return Err(last_error(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                ));
+            }
+            Ok(Self(Local(descriptor)))
+        }
+
+        fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+            self.0.0
+        }
+
+        fn dacl(&self) -> Result<*mut ACL> {
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut dacl = null_mut();
+            // SAFETY: a valid descriptor built above.
+            if unsafe {
+                GetSecurityDescriptorDacl(self.as_ptr(), &mut present, &mut dacl, &mut defaulted)
+            } == 0
+                || present == 0
+                || dacl.is_null()
+            {
+                bail!("the private security descriptor has no DACL");
+            }
+            Ok(dacl)
+        }
+    }
+
+    /// Creates `temporary` with the private descriptor, writes and flushes
+    /// `data` through that handle, then renames it over `target` through the
+    /// same handle (POSIX semantics, replacing). On failure the temporary
+    /// file is deleted through the handle and `target` is untouched.
+    pub(crate) fn write_private(temporary: &Path, target: &Path, data: &[u8]) -> Result<()> {
+        let descriptor = PrivateDescriptor::new()?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.as_ptr(),
+            bInheritHandle: 0,
+        };
+        let name = wide(temporary.as_os_str());
+        // SAFETY: a NUL-terminated path and a valid SECURITY_ATTRIBUTES.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_WRITE | DELETE,
+                0,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(last_error("CreateFileW"))
+                .with_context(|| format!("failed to create {}", temporary.display()));
+        }
+        // SAFETY: a handle just opened; the File closes it once.
+        let mut file = unsafe { fs::File::from_raw_handle(handle as RawHandle) };
+        after_create(temporary);
+        let result = (|| -> Result<()> {
+            file.write_all(data)
+                .and_then(|_| file.sync_all())
+                .with_context(|| format!("failed to write {}", temporary.display()))?;
+            rename_by_handle(&file, target)
+                .with_context(|| format!("failed to replace {}", target.display()))
+        })();
+        if result.is_err() {
+            delete_by_handle(&file);
+        }
+        result
+    }
+
+    fn rename_by_handle(file: &fs::File, target: &Path) -> Result<()> {
+        let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+        let header = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let size = header + (name.len() + 1) * 2;
+        let mut buffer = vec![0u64; size.div_ceil(8)];
+        let info = buffer.as_mut_ptr() as *mut FILE_RENAME_INFO;
+        // SAFETY: `buffer` is zeroed, aligned and large enough for the header
+        // and the name plus a NUL.
+        unsafe {
+            (*info).Anonymous.Flags =
+                FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+            (*info).RootDirectory = null_mut();
+            (*info).FileNameLength = (name.len() * 2) as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+                name.len(),
+            );
+        }
+        // SAFETY: an open handle with DELETE access and a valid buffer.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle() as HANDLE,
+                FileRenameInfoEx,
+                info as *const _,
+                size as u32,
+            )
+        } == 0
+        {
+            return Err(last_error("SetFileInformationByHandle(FileRenameInfoEx)"));
+        }
+        Ok(())
+    }
+
+    fn delete_by_handle(file: &fs::File) {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: an open handle with DELETE access and a valid struct.
+        unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle() as HANDLE,
+                FileDispositionInfo,
+                &info as *const FILE_DISPOSITION_INFO as *const _,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+    }
+
+    /// Owner and DACL of an open handle.
+    pub(crate) struct Security {
+        owner: PSID,
+        dacl: *mut ACL,
+        descriptor: Local,
+    }
+
+    impl Security {
+        pub(crate) fn of(file: &fs::File) -> Result<Self> {
+            let mut owner = null_mut();
+            let mut dacl = null_mut();
+            let mut descriptor = null_mut();
+            // SAFETY: an open handle with READ_CONTROL; the out pointers point
+            // into `descriptor`, which is LocalAlloc'd and freed by `Local`.
+            let status = unsafe {
+                GetSecurityInfo(
+                    file.as_raw_handle() as HANDLE,
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner,
+                    null_mut(),
+                    &mut dacl,
+                    null_mut(),
+                    &mut descriptor,
+                )
+            };
+            if status != 0 {
+                return Err(
+                    anyhow::Error::new(std::io::Error::from_raw_os_error(status as i32))
+                        .context("GetSecurityInfo"),
+                );
+            }
+            Ok(Self {
+                owner,
+                dacl,
+                descriptor: Local(descriptor),
+            })
+        }
+
+        pub(crate) fn owner_sid(&self) -> Result<String> {
+            if self.owner.is_null() {
+                bail!("no owner");
+            }
+            sid_string(self.owner)
+        }
+
+        pub(crate) fn protected(&self) -> bool {
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            // SAFETY: a valid descriptor from GetSecurityInfo.
+            let ok = unsafe {
+                GetSecurityDescriptorControl(self.descriptor.0, &mut control, &mut revision)
+            };
+            ok != 0 && control & SE_DACL_PROTECTED != 0
+        }
+
+        /// `(type, mask, sid)` of every ACE; `None` for a null DACL.
+        pub(crate) fn aces(&self) -> Option<Vec<(u8, u32, String)>> {
+            if self.dacl.is_null() {
+                return None;
+            }
+            let mut size = ACL_SIZE_INFORMATION::default();
+            // SAFETY: a valid ACL from GetSecurityInfo.
+            if unsafe {
+                GetAclInformation(
+                    self.dacl,
+                    (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            } == 0
+            {
+                return None;
+            }
+            let mut aces = Vec::new();
+            for index in 0..size.AceCount {
+                let mut ace = null_mut();
+                // SAFETY: `index` < AceCount of a valid ACL.
+                if unsafe { GetAce(self.dacl, index, &mut ace) } == 0 {
+                    return None;
+                }
+                // SAFETY: every ACE starts with an ACE_HEADER.
+                let header = unsafe { &*(ace as *const ACE_HEADER) };
+                if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                    aces.push((header.AceType, 0, String::new()));
+                    continue;
+                }
+                // ACCESS_ALLOWED_ACE: header, mask, then the SID.
+                // SAFETY: an allowed ACE has a u32 mask after the header and
+                // the SID after the mask.
+                let (mask, sid) = unsafe {
+                    let mask_ptr = (ace as *const u8).add(std::mem::size_of::<ACE_HEADER>());
+                    let mask = std::ptr::read_unaligned(mask_ptr as *const u32);
+                    (mask, mask_ptr.add(4) as PSID)
+                };
+                aces.push((header.AceType, mask, sid_string(sid).unwrap_or_default()));
+            }
+            Some(aces)
+        }
+
+        /// Protected, and every ACE allows only `user`.
+        pub(crate) fn is_private(&self, user: &str) -> bool {
+            self.protected()
+                && self.aces().is_some_and(|aces| {
+                    aces.iter()
+                        .all(|(kind, _, sid)| *kind == ACCESS_ALLOWED_ACE_TYPE && sid == user)
+                })
+        }
+    }
+
+    /// Replaces the DACL of an open handle (WRITE_DAC) with the private one.
+    pub(crate) fn make_private(file: &fs::File) -> Result<()> {
+        let descriptor = PrivateDescriptor::new()?;
+        let dacl = descriptor.dacl()?;
+        // SAFETY: an open handle with WRITE_DAC and a valid ACL.
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null(),
+            )
+        };
+        if status != 0 {
+            return Err(
+                anyhow::Error::new(std::io::Error::from_raw_os_error(status as i32))
+                    .context("SetSecurityInfo"),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn windows_build_gate_threshold() {
+        let error = require_windows_build(15063).unwrap_err().to_string();
+        assert!(
+            error.ends_with("needs Windows 10 version 1709 or later to store provider keys safely"),
+            "{error}"
+        );
+        require_windows_build(16299).unwrap();
+        require_windows_build(26100).unwrap();
     }
 }
 
@@ -238,6 +1019,101 @@ mod tests {
             fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        // Another owner is refused (pretending to be uid 4242).
+        TEST_OWNER.with(|owner| owner.set(Some(4242)));
+        let foreign = read(&path, 64);
+        let owned = read_owned(&path);
+        TEST_OWNER.with(|owner| owner.set(None));
+        assert!(matches!(foreign, PrivateRead::Unreadable(reason) if reason == "foreign_owner"));
+        let error = owned.unwrap_err().to_string();
+        assert!(error.contains("owned by another user"), "{error}");
+    }
+
+    #[test]
+    fn temporary_file_is_private_from_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let record = seen.clone();
+        AFTER_CREATE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |temporary: &Path| {
+                record.set(fs::metadata(temporary).unwrap().permissions().mode() & 0o777);
+            }))
+        });
+        let result = write(&path, b"{}");
+        AFTER_CREATE.with(|hook| *hook.borrow_mut() = None);
+        result.unwrap();
+        assert_eq!(seen.get(), 0o600);
+    }
+
+    #[test]
+    fn lock_and_backup_sources_do_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        // providers.lock as a link to a file that does not exist yet: the
+        // open refuses and nothing is created at the target.
+        let lock = dir.path().join("providers.lock");
+        let lock_target = outside.join("created");
+        std::os::unix::fs::symlink(&lock_target, &lock).unwrap();
+        let error = open_lock(&lock).unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(!lock_target.exists());
+        // A link to an existing file is refused too.
+        fs::write(&lock_target, b"").unwrap();
+        assert!(open_lock(&lock).is_err());
+        // A regular lock file opens.
+        let regular = dir.path().join("other.lock");
+        open_lock(&regular).unwrap();
+        assert_eq!(
+            fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // A backup source that is a link is not followed: no copy, the
+        // target unchanged.
+        let secret = outside.join("secret");
+        fs::write(&secret, b"other").unwrap();
+        let settings = dir.path().join("settings.json");
+        std::os::unix::fs::symlink(&secret, &settings).unwrap();
+        assert!(!copy(&settings, &dir.path().join("copy")).unwrap());
+        backup(&settings, "t2").unwrap();
+        assert!(!dir.path().join("settings.json.bak-t2").exists());
+        assert!(!dir.path().join("copy").exists());
+        assert_eq!(fs::read(&secret).unwrap(), b"other");
+        // A FIFO is refused without blocking.
+        let fifo = dir.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(copy(&fifo, &dir.path().join("copy")).is_err());
+        assert!(read_owned(&fifo).is_err());
+    }
+
+    #[test]
+    fn untrusted_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        // Missing: fine (created by the first writer).
+        check_directory(&store).unwrap();
+        fs::create_dir(&store).unwrap();
+        // Group/other write access is removed (read access is kept).
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o777)).unwrap();
+        check_directory(&store).unwrap();
+        assert_eq!(
+            fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // Owned by another user: refused, nothing changed.
+        TEST_OWNER.with(|owner| owner.set(Some(4242)));
+        let refused = check_directory(&store);
+        TEST_OWNER.with(|owner| owner.set(None));
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("owned by another user"), "{error}");
+        // A file is not a directory.
+        let file = dir.path().join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(check_directory(&file).is_err());
     }
 }
 
@@ -280,5 +1156,142 @@ mod write_tests {
             .filter(|name| name.starts_with('.'))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) mod windows_tests {
+    use super::windows::{Security, TEST_BUILD, TEST_USER, process_user_sid};
+    use super::*;
+
+    /// Owner = this user, protected, exactly one full-access ACE for the
+    /// user (what `Get-Acl` shows as one FullControl rule).
+    pub(crate) fn assert_private(path: &Path) {
+        assert_security(path, true);
+    }
+
+    /// A protected DACL with one full-access ACE for this user (any owner).
+    pub(crate) fn assert_private_dacl(path: &Path) {
+        assert_security(path, false);
+    }
+
+    fn assert_security(path: &Path, owner: bool) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .access_mode(windows::READ_CONTROL)
+            .share_mode(windows::SHARE_ALL)
+            .custom_flags(windows::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
+        let security = Security::of(&file).unwrap();
+        let user = process_user_sid().unwrap();
+        if owner {
+            assert_eq!(security.owner_sid().unwrap(), user, "{}", path.display());
+        }
+        assert!(security.protected(), "{} not protected", path.display());
+        assert_eq!(
+            security.aces().unwrap(),
+            vec![(0u8, 0x1F01FFu32, user)],
+            "{}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn windows_refuses_before_1709() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("providers.json");
+        TEST_BUILD.with(|build| build.set(Some(15063)));
+        let result = write(&path, b"{}");
+        TEST_BUILD.with(|build| build.set(None));
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("needs Windows 10 version 1709 or later"),
+            "{error}"
+        );
+        // Nothing written: not even the directory or a temporary file.
+        assert!(!dir.path().join("sub").exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        // The real build passes.
+        assert!(windows::os_build() >= MIN_WINDOWS_BUILD);
+    }
+
+    #[test]
+    fn windows_private_file_primitives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        // The temporary file has the private DACL before any byte.
+        let checked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let record = checked.clone();
+        AFTER_CREATE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |temporary: &Path| {
+                assert_private(temporary);
+                record.set(true);
+            }))
+        });
+        let result = write(&path, b"{}");
+        AFTER_CREATE.with(|hook| *hook.borrow_mut() = None);
+        result.unwrap();
+        assert!(checked.get());
+        assert_private(&path);
+        // Replacing keeps it private; no temporary file is left.
+        write(&path, b"{\"a\":1}").unwrap();
+        assert_private(&path);
+        assert_eq!(fs::read(&path).unwrap(), b"{\"a\":1}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        match read(&path, 64) {
+            PrivateRead::Bytes { bytes, fixed_mode } => {
+                assert_eq!(bytes, b"{\"a\":1}");
+                assert!(!fixed_mode);
+            }
+            _ => panic!("expected bytes"),
+        }
+        // A file with an inherited (unprotected) DACL is repaired on read.
+        let plain = dir.path().join("plain.json");
+        fs::write(&plain, b"{}").unwrap();
+        match read(&plain, 64) {
+            PrivateRead::Bytes { fixed_mode, .. } => assert!(fixed_mode),
+            _ => panic!("expected bytes"),
+        }
+        assert_private_dacl(&plain);
+        // A private copy of a non-private source is private.
+        let source = dir.path().join("settings.json");
+        fs::write(&source, b"{}").unwrap();
+        backup(&source, "t1").unwrap();
+        assert_private(&dir.path().join("settings.json.bak-t1"));
+        // Another owner: refused by the checked and the owner-only reads.
+        TEST_USER.with(|user| *user.borrow_mut() = Some("S-1-5-18".to_string()));
+        let foreign = read(&path, 64);
+        let owned = read_owned(&path);
+        TEST_USER.with(|user| *user.borrow_mut() = None);
+        assert!(matches!(foreign, PrivateRead::Unreadable(reason) if reason == "foreign_owner"));
+        assert!(owned.is_err());
+        assert_eq!(read_owned(&path).unwrap().unwrap(), b"{\"a\":1}");
+        // Missing and directory.
+        assert!(matches!(
+            read(&dir.path().join("absent"), 16),
+            PrivateRead::Missing
+        ));
+        assert!(matches!(read(dir.path(), 16), PrivateRead::Unreadable(_)));
+        // A reparse point (symbolic link) is refused, never followed, and
+        // not copied as a backup source; a lock path that is a link is
+        // refused.
+        let link = dir.path().join("link.json");
+        match std::os::windows::fs::symlink_file(&path, &link) {
+            Ok(()) => {
+                assert!(
+                    matches!(read(&link, 64), PrivateRead::Unreadable(reason) if reason == "reparse")
+                );
+                assert!(!copy(&link, &dir.path().join("link-copy")).unwrap());
+                assert!(!dir.path().join("link-copy").exists());
+                assert!(open_lock(&link).is_err());
+            }
+            Err(error) => {
+                // Creating a link needs Developer Mode or the privilege.
+                eprintln!("symlink not created ({error}); reparse checks skipped");
+            }
+        }
+        let lock = dir.path().join("providers.lock");
+        open_lock(&lock).unwrap();
     }
 }
