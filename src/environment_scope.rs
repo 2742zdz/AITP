@@ -219,6 +219,7 @@ fn command_product(command: &Command) -> Option<&'static str> {
     match command {
         Command::Init(_)
         | Command::Claude(_)
+        | Command::Profiles(_)
         | Command::Doctor(DoctorTarget::Claude)
         | Command::ClaudeDesktopDoctor
         | Command::Desktop {

@@ -201,6 +201,18 @@ pub(crate) fn update_app_provider_config_at(
     credential: ProviderCredential,
     ca_paths: Option<(PathBuf, PathBuf)>,
 ) -> Result<AppConfigUpdate> {
+    update_app_provider_config_with(path, provider, credential, ca_paths, &write_app_config_at)
+}
+
+/// `update_app_provider_config_at` with the config written by `write`
+/// (provider profiles journal it, or write nothing yet).
+pub(crate) fn update_app_provider_config_with(
+    path: &Path,
+    provider: ProviderKind,
+    credential: ProviderCredential,
+    ca_paths: Option<(PathBuf, PathBuf)>,
+    write: &dyn Fn(&Path, &AppConfig) -> Result<()>,
+) -> Result<AppConfigUpdate> {
     let existing = fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok());
@@ -269,7 +281,7 @@ pub(crate) fn update_app_provider_config_at(
     .expect("selected provider credential was just inserted");
     config.base_url = selected.base_url.clone();
     config.api_key = selected.api_key.clone();
-    write_app_config_at(path, &config)?;
+    write(path, &config)?;
     Ok(AppConfigUpdate {
         changed: proxy_runtime_config_changed(previous.as_ref(), &config),
         config,

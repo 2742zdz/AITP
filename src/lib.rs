@@ -51,6 +51,11 @@ mod gateway;
 #[cfg(test)]
 mod gateway_test;
 mod local_proxy;
+// Provider profiles (opt-in through `run_with`).
+mod private_file;
+mod provider_cli;
+mod provider_profiles;
+mod provider_store;
 mod runtime;
 mod script_brand;
 mod uninstall;
@@ -93,6 +98,7 @@ pub use gateway::{
     ConfiguredRoute, GatewayExtension, GatewayHttp, GatewaySession, GatewayStart,
     NativeChatProtocol, NoGatewayExtension, SignInput, StateFile, Transport, wire_target,
 };
+pub use provider_profiles::Features;
 pub use runtime::RuntimeContext;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use update_candidate::{
@@ -331,8 +337,21 @@ fn is_managed_claude_env(key: &str) -> bool {
 /// about the final program (its release version) that the library must not
 /// take from its own package metadata.
 pub fn run(distribution: &'static Brand, context: RuntimeContext) -> Result<()> {
+    run_with(distribution, context, Features::none())
+}
+
+/// [`run`] with optional kernel features. The combination is checked before
+/// anything is installed: provider profiles need a distribution without a
+/// Gateway extension.
+pub fn run_with(
+    distribution: &'static Brand,
+    context: RuntimeContext,
+    features: Features,
+) -> Result<()> {
+    validate_features(&context, features)?;
     brand::install(distribution)?;
     runtime::install(context)?;
+    provider_profiles::install(features)?;
     let mut args = env::args().skip(1).collect::<Vec<_>>();
     let selector = environment_scope::parse_selector(&mut args)?;
     let command = parse_command(&args)?;
@@ -369,8 +388,12 @@ pub fn run(distribution: &'static Brand, context: RuntimeContext) -> Result<()> 
     match command {
         Command::Help => {
             println!("{USAGE}");
+            if provider_profiles::enabled() {
+                println!("{}", provider_cli::usage_tail());
+            }
             Ok(())
         }
+        Command::Profiles(command) => provider_cli::run(command),
         Command::RunProxy { verbose } => run_local_proxy(verbose, !pinned),
         Command::Start => run_service_start(),
         Command::Stop => run_service_stop(),
@@ -394,6 +417,16 @@ pub fn run(distribution: &'static Brand, context: RuntimeContext) -> Result<()> 
         #[cfg(target_os = "windows")]
         Command::RunWindowsBackgroundProxy => run_windows_background_proxy_worker(),
     }
+}
+
+/// Refuses a feature set the distribution cannot use, before any install.
+fn validate_features(context: &RuntimeContext, features: Features) -> Result<()> {
+    if features.provider_profiles
+        && gateway::extension_type(context.gateway) != std::any::TypeId::of::<NoGatewayExtension>()
+    {
+        bail!("provider profiles need a distribution without a Gateway extension");
+    }
+    Ok(())
 }
 
 /// Arguments of `command` for one product environment, or `None` when the
@@ -474,6 +507,8 @@ enum Command {
     },
     Uninstall(uninstall::Args),
     UpstreamProxy(Option<String>),
+    /// `provider …` / `profile …` (provider profiles only).
+    Profiles(provider_cli::ProfileCommand),
     #[cfg(target_os = "linux")]
     RunLinuxBackgroundProxy,
     #[cfg(target_os = "windows")]
@@ -579,6 +614,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
             return Ok(Command::Codex(codex_args));
         }
         "vscode" => return parse_no_arg_command("vscode", &args[1..], Command::VSCode),
+        group @ ("provider" | "profile") if provider_profiles::enabled() => {
+            return provider_cli::parse(group, &args[1..]).map(Command::Profiles);
+        }
         "uninstall" => return Ok(Command::Uninstall(uninstall::parse_args(&args[1..])?)),
         "upstream-proxy" => {
             return match &args[1..] {
@@ -878,6 +916,16 @@ fn open_initialization_lock() -> Result<fs::File> {
 fn init_claude(args: InitArgs) -> Result<()> {
     set_brief_output(args.brief);
     let _initialization_lock = lock_initialization()?;
+    // Provider profiles: recovery, store classification and the one-click
+    // slot, before anything is written.
+    let profiles = if provider_profiles::enabled() {
+        Some(provider_cli::InitSession::open(
+            &args.base_url,
+            &args.api_key,
+        )?)
+    } else {
+        None
+    };
     warn_process_env_conflicts();
     let paths = resolve_claude_config_paths().context("failed to resolve Claude config paths")?;
     let claude_dir = &paths.config_dir;
@@ -907,37 +955,64 @@ fn init_claude(args: InitArgs) -> Result<()> {
     // Another local proxy program's settings are taken over (the last setup
     // run wins); read before anything is written, reported once done.
     let previous_owner = coexistence::claude_profile_evidence(settings_path);
-    backup_if_exists(settings_path, &timestamp)?;
-    backup_if_exists(state_path, &timestamp)?;
-    remove_if_exists_with_backup(credentials_path, &timestamp)?;
+    if profiles.is_some() {
+        // The settings hold the local secret, the backups the old key.
+        private_file::backup(settings_path, &timestamp)?;
+        private_file::backup(state_path, &timestamp)?;
+        if credentials_path.exists() {
+            private_file::backup(credentials_path, &timestamp)?;
+            fs::remove_file(credentials_path)
+                .with_context(|| format!("failed to remove {}", credentials_path.display()))?;
+        }
+    } else {
+        backup_if_exists(settings_path, &timestamp)?;
+        backup_if_exists(state_path, &timestamp)?;
+        remove_if_exists_with_backup(credentials_path, &timestamp)?;
+    }
 
     let ca_changed = ensure_installation_ca(&ca_path, &ca_key_path, &timestamp)?;
 
-    let app_config = update_app_provider_config(
-        ProviderKind::Claude,
-        ProviderCredential {
-            base_url: args.base_url.clone(),
-            api_key: args.api_key.clone(),
-        },
-        Some((ca_path.clone(), ca_key_path.clone())),
-    )?;
+    let credential = ProviderCredential {
+        base_url: args.base_url.clone(),
+        api_key: args.api_key.clone(),
+    };
+    let ca_paths = Some((ca_path.clone(), ca_key_path.clone()));
+    let mut committed = None;
+    let app_config = if let Some(session) = profiles {
+        // Computed, not written: the commit writes the store, config.json
+        // and the settings with the local secret, journaled.
+        let rebuilt = session.rebuilt;
+        let mut update = update_app_provider_config_with(
+            &app_config_path()?,
+            ProviderKind::Claude,
+            credential,
+            ca_paths,
+            &|_, _| Ok(()),
+        )?;
+        committed = Some(session.commit(&update.config)?);
+        update.changed |= rebuilt;
+        update
+    } else {
+        let app_config = update_app_provider_config(ProviderKind::Claude, credential, ca_paths)?;
 
-    let mut settings = load_json_object(settings_path)?;
-    clean_claude_settings(&mut settings);
-    let env_value = settings
-        .remove("env")
-        .and_then(as_object)
-        .unwrap_or_default();
-    let mut env_obj = env_value;
-    apply_common_claude_env(&mut env_obj, &args.api_key);
-    apply_claude_local_proxy_env(&mut env_obj, &app_config.config.listen, &ca_path);
-    settings.insert("env".to_string(), Value::Object(env_obj));
-    write_json_object(settings_path, Value::Object(settings))?;
+        let mut settings = load_json_object(settings_path)?;
+        clean_claude_settings(&mut settings);
+        let env_value = settings
+            .remove("env")
+            .and_then(as_object)
+            .unwrap_or_default();
+        let mut env_obj = env_value;
+        apply_common_claude_env(&mut env_obj, &args.api_key);
+        apply_claude_local_proxy_env(&mut env_obj, &app_config.config.listen, &ca_path);
+        settings.insert("env".to_string(), Value::Object(env_obj));
+        write_json_object(settings_path, Value::Object(settings))?;
 
-    let mut state = load_json_object(state_path)?;
-    clean_claude_state(&mut state);
-    state.insert("hasCompletedOnboarding".to_string(), Value::Bool(true));
-    write_json_object(state_path, Value::Object(state))?;
+        let mut state = load_json_object(state_path)?;
+        clean_claude_state(&mut state);
+        state.insert("hasCompletedOnboarding".to_string(), Value::Bool(true));
+        write_json_object(state_path, Value::Object(state))?;
+        app_config
+    };
 
     say!(
         "{brand_product} configured Claude Code for local proxy mode.",
@@ -968,6 +1043,12 @@ fn init_claude(args: InitArgs) -> Result<()> {
         args.trust_vscode_ca,
     );
     start_managed_service_after_initialization(app_config.changed || ca_changed)?;
+    if let Some(committed) = &committed {
+        provider_cli::report_init(
+            committed,
+            should_skip_initialization_proxy_start(env::var(BRAND.env.skip_start).ok().as_deref()),
+        );
+    }
 
     Ok(())
 }
@@ -997,6 +1078,10 @@ fn refuse_macos_root(command: &Command, euid: u32) -> Result<()> {
             | Command::Update
             | Command::Uninstall(_)
             | Command::UpstreamProxy(None)
+            | Command::Profiles(
+                provider_cli::ProfileCommand::ProviderList { .. }
+                    | provider_cli::ProfileCommand::ProfileList { .. }
+            )
     ) {
         return Ok(());
     }
@@ -1112,7 +1197,22 @@ fn init_codex(args: InitArgs) -> Result<()> {
     backup_if_exists(&config_path, &timestamp)?;
     backup_if_exists(&auth_path, &timestamp)?;
 
-    let proxy_init = initialize_codex_local_proxy(&args, &timestamp)?;
+    // Provider profiles: config.json is written under the providers lock,
+    // journaled, keeping the Claude projection.
+    let config_writer = provider_cli::ConfigWriter::open(provider_store::Op::CodexInit)?;
+    let proxy_init = match &config_writer {
+        Some(writer) => initialize_codex_local_proxy_at_with(
+            &app_config_dir()?,
+            &args,
+            &timestamp,
+            &ConfigIo {
+                write: &|path, config| writer.write(path, config),
+                backup: &|path, timestamp| writer.backup(path, timestamp),
+            },
+        )?,
+        None => initialize_codex_local_proxy(&args, &timestamp)?,
+    };
+    drop(config_writer);
     let oauth_init = configure_codex_oauth_local_proxy(&codex_dir, &proxy_init)?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     prepare_desktop_onboarding_state(&codex_dir)?;
@@ -1203,6 +1303,29 @@ fn initialize_codex_local_proxy_at(
     args: &InitArgs,
     timestamp: &str,
 ) -> Result<CodexLocalProxyInit> {
+    initialize_codex_local_proxy_at_with(
+        config_dir,
+        args,
+        timestamp,
+        &ConfigIo {
+            write: &write_app_config_at,
+            backup: &backup_if_exists,
+        },
+    )
+}
+
+/// How an initialization writes and backs up `config.json`.
+struct ConfigIo<'a> {
+    write: &'a dyn Fn(&Path, &AppConfig) -> Result<()>,
+    backup: &'a dyn Fn(&Path, &str) -> Result<()>,
+}
+
+fn initialize_codex_local_proxy_at_with(
+    config_dir: &Path,
+    args: &InitArgs,
+    timestamp: &str,
+    io: &ConfigIo<'_>,
+) -> Result<CodexLocalProxyInit> {
     fs::create_dir_all(config_dir)
         .with_context(|| format!("failed to create {}", config_dir.display()))?;
     let config_path = config_dir.join(CONFIG_FILENAME.get());
@@ -1223,10 +1346,10 @@ fn initialize_codex_local_proxy_at(
                 base_url: migrated.base_url.clone(),
                 api_key: migrated.api_key.clone(),
             });
-            write_app_config_at(&config_path, &migrated)?;
+            (io.write)(&config_path, &migrated)?;
             migrated_legacy = true;
         }
-        let updated = update_app_provider_config_at(
+        let updated = update_app_provider_config_with(
             &config_path,
             ProviderKind::Codex,
             ProviderCredential {
@@ -1234,6 +1357,7 @@ fn initialize_codex_local_proxy_at(
                 api_key: args.api_key.clone(),
             },
             None,
+            io.write,
         )?;
         return Ok(CodexLocalProxyInit {
             config_path,
@@ -1258,7 +1382,7 @@ fn initialize_codex_local_proxy_at(
         .as_ref()
         .and_then(|existing| existing.get("upstream_proxy")?.as_str())
         .map(str::to_string);
-    backup_if_exists(&config_path, timestamp)?;
+    (io.backup)(&config_path, timestamp)?;
     let ca_cert_path = config_dir.join(CA_FILENAME.get());
     let ca_key_path = config_dir.join(CA_KEY_FILENAME.get());
     let _ca_changed = ensure_installation_ca(&ca_cert_path, &ca_key_path, timestamp)?;
@@ -1278,7 +1402,7 @@ fn initialize_codex_local_proxy_at(
         base_url: proxy_base_url,
         api_key: args.api_key.clone(),
     });
-    write_app_config_at(&config_path, &config)?;
+    (io.write)(&config_path, &config)?;
     Ok(CodexLocalProxyInit {
         config_path,
         config_changed: true,
@@ -4391,6 +4515,22 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
     {
         eprintln!("warning: could not update Codex respect_system_proxy: {error:#}");
     }
+    // Provider profiles: the store is recovered, migrated and loaded once
+    // per start (a switch restarts the proxy); config.json may change.
+    let (cfg, profiles) = if provider_profiles::enabled() {
+        let profiles = provider_cli::proxy_startup(verbose).unwrap_or_else(|error| {
+            eprintln!("provider store: {error:#}");
+            provider_profiles::ProfileRuntime {
+                routes: provider_profiles::ActiveRoutes::with_status(
+                    provider_profiles::StoreStatus::Broken("startup".to_string()),
+                ),
+                desktop_block: Some(format!("{error:#}")),
+            }
+        });
+        (read_app_config()?, Some(profiles))
+    } else {
+        (cfg, None)
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -4411,25 +4551,51 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
             base_url: credential.base_url.clone(),
             api_key: credential.api_key.clone(),
         });
-    runtime.block_on(local_proxy::run(local_proxy::Config {
-        listen: cfg.listen,
-        base_url: cfg.base_url,
-        api_key: cfg.api_key,
-        claude,
-        codex,
-        ca_cert_pem,
-        ca_key_pem,
-        verbose,
-        chatgpt_chat_passthrough: cfg.chatgpt_chat_passthrough,
-        desktop_browser_use: cfg.desktop_browser_use,
-        gateway_state_dir: app_config_dir().ok(),
-        desktop_config_root: if cfg!(target_os = "linux") {
-            Some(app_config_dir()?)
-        } else {
-            None
+    runtime.block_on(local_proxy::run_with_profiles(
+        local_proxy::Config {
+            listen: cfg.listen,
+            base_url: cfg.base_url,
+            api_key: cfg.api_key,
+            claude,
+            codex,
+            ca_cert_pem,
+            ca_key_pem,
+            verbose,
+            chatgpt_chat_passthrough: cfg.chatgpt_chat_passthrough,
+            desktop_browser_use: cfg.desktop_browser_use,
+            gateway_state_dir: app_config_dir().ok(),
+            desktop_config_root: if cfg!(target_os = "linux") {
+                Some(app_config_dir()?)
+            } else {
+                None
+            },
+            upstream_proxy: cfg.upstream_proxy,
         },
-        upstream_proxy: cfg.upstream_proxy,
-    }))
+        profiles,
+    ))
+}
+
+/// B1 switching: restarts the managed proxy so it loads the saved store,
+/// then checks that it listens.
+fn restart_proxy_for_profiles() -> provider_cli::Applied {
+    if should_skip_initialization_proxy_start(env::var(BRAND.env.skip_start).ok().as_deref()) {
+        return provider_cli::Applied::NotRunning;
+    }
+    if !managed_service_is_active() {
+        return if configured_local_proxy_reachable() {
+            provider_cli::Applied::Failed(format!(
+                "the running proxy is not the managed service; restart it (`{} restart`)",
+                BRAND.binary_name
+            ))
+        } else {
+            provider_cli::Applied::NotRunning
+        };
+    }
+    match run_service_start() {
+        Ok(()) if configured_local_proxy_reachable() => provider_cli::Applied::Restarted,
+        Ok(()) => provider_cli::Applied::Failed("the proxy did not come back".to_string()),
+        Err(error) => provider_cli::Applied::Failed(format!("{error:#}")),
+    }
 }
 
 fn run_upstream_proxy_command(value: Option<String>) -> Result<()> {
@@ -4448,10 +4614,15 @@ fn run_upstream_proxy_command(value: Option<String>) -> Result<()> {
     };
     upstream_proxy::validate_setting(&value)?;
     let _initialization_lock = lock_initialization()?;
+    let config_writer = provider_cli::ConfigWriter::open(provider_store::Op::UpstreamProxy)?;
     let mut cfg = read_app_config()?;
     let value = value.trim();
     cfg.upstream_proxy = (!value.eq_ignore_ascii_case("system")).then(|| value.to_string());
-    write_app_config_at(&app_config_path()?, &cfg)?;
+    match &config_writer {
+        Some(writer) => writer.write(&app_config_path()?, &cfg)?,
+        None => write_app_config_at(&app_config_path()?, &cfg)?,
+    }
+    drop(config_writer);
     println!(
         "upstream proxy set to {}; run `{brand_binary}{selector} restart` to apply it to the running service",
         upstream_proxy::describe_setting(cfg.upstream_proxy.as_deref()),
@@ -6455,6 +6626,32 @@ fn check_claude_config(
         None => report.error("NODE_EXTRA_CA_CERTS", "missing or not a string"),
     }
 
+    if provider_profiles::enabled() {
+        provider_cli::doctor(report, env_string(env, "CLAUDE_CODE_OAUTH_TOKEN"));
+    } else {
+        check_claude_token(report, cfg, env);
+    }
+
+    check_claude_state(report, &paths.state_path);
+    if paths.credentials_path.exists() {
+        report.warn(
+            "Claude credentials",
+            format!(
+                "{} still exists; rerun `{brand_binary} init ...` to remove stale OAuth state",
+                paths.credentials_path.display(),
+                brand_binary = BRAND.binary_name
+            ),
+        );
+    } else {
+        report.ok("Claude credentials", "stale .credentials.json absent");
+    }
+}
+
+fn check_claude_token(
+    report: &mut DoctorReport,
+    cfg: Option<&AppConfig>,
+    env: &Map<String, Value>,
+) {
     match env_string(env, "CLAUDE_CODE_OAUTH_TOKEN") {
         Some(value) if !value.trim().is_empty() => {
             if let Some(cfg) = cfg {
@@ -6480,20 +6677,6 @@ fn check_claude_config(
             }
         }
         _ => report.error("CLAUDE_CODE_OAUTH_TOKEN", "missing or empty"),
-    }
-
-    check_claude_state(report, &paths.state_path);
-    if paths.credentials_path.exists() {
-        report.warn(
-            "Claude credentials",
-            format!(
-                "{} still exists; rerun `{brand_binary} init ...` to remove stale OAuth state",
-                paths.credentials_path.display(),
-                brand_binary = BRAND.binary_name
-            ),
-        );
-    } else {
-        report.ok("Claude credentials", "stale .credentials.json absent");
     }
 }
 

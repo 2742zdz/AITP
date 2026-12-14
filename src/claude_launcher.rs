@@ -58,7 +58,16 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut command = process_command()?;
     let config = read_app_config()
         .with_context(|| format!("{brand_product} local proxy is not configured; run the {brand_product} Claude setup first", brand_product = BRAND.product_name))?;
-    let token = claude_token(&config)?;
+    // Provider profiles: the child gets the local secret, never a key.
+    let local_secret = if crate::provider_profiles::enabled() {
+        crate::provider_cli::launcher_secret()?
+    } else {
+        None
+    };
+    let token = match &local_secret {
+        Some(secret) => secret.as_str(),
+        None => claude_token(&config)?,
+    };
     validate_listen(&config.listen)?;
     let _runtime_ca = read_runtime_ca(&config).with_context(|| {
         format!(
