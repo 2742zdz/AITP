@@ -33,8 +33,11 @@ fn foreign_names() -> Vec<String> {
     parse_foreign_names(value.as_deref())
 }
 
+/// The kernel's neutral test brand (src/brand_test.rs).
+const TEST_BRAND: &str = "ktest";
+
 fn parse_foreign_names(value: Option<&str>) -> Vec<String> {
-    let mut names = vec!["ktest".to_string()];
+    let mut names = vec![TEST_BRAND.to_string()];
     for name in value.into_iter().flat_map(|value| value.split(',')) {
         let name = name.trim();
         assert!(
@@ -54,7 +57,7 @@ fn parse_foreign_names(value: Option<&str>) -> Vec<String> {
 /// never empties or weakens the list.
 #[test]
 fn foreign_names_always_include_the_test_brand() {
-    assert_eq!(parse_foreign_names(None), ["ktest"]);
+    assert_eq!(parse_foreign_names(None), [TEST_BRAND]);
     assert_eq!(
         parse_foreign_names(Some(" Other ,KTEST,other2")),
         ["ktest", "other", "other2"]
@@ -77,7 +80,7 @@ fn foreign_names_always_include_the_test_brand() {
     // Whatever the environment says, the list is never empty and holds no
     // empty name (which every text would contain).
     let names = foreign_names();
-    assert!(names.contains(&"ktest".to_string()));
+    assert!(names.contains(&TEST_BRAND.to_string()));
     assert!(names.iter().all(|name| name.len() >= 3));
 }
 
@@ -738,6 +741,42 @@ fn unexplained_occurrences(view: &[u8], name: &[u8], paths: &[Vec<u8>]) -> Vec<u
         .collect()
 }
 
+/// Neither the byte before nor the byte after `at..at + len` is an ASCII
+/// letter or digit.
+fn whole_token(view: &[u8], at: usize, len: usize) -> bool {
+    let alnum = |index: Option<usize>| {
+        index
+            .and_then(|index| view.get(index))
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+    };
+    !alnum(at.checked_sub(1)) && !alnum(Some(at + len))
+}
+
+/// The two accidental adjacencies seen in a macOS build are not tokens;
+/// the test brand's own strings are.
+#[test]
+fn the_test_brand_counts_only_as_a_whole_token() {
+    let found = |text: &[u8]| {
+        let view = path_view(text);
+        unexplained_occurrences(&view, TEST_BRAND.as_bytes(), &[])
+            .into_iter()
+            .filter(|&at| whole_token(&view, at, TEST_BRAND.len()))
+            .count()
+    };
+    assert_eq!(found(b"keepdisktestchat"), 0);
+    assert_eq!(found(b"\0Ktest0EBJ"), 0);
+    for leaked in [
+        &b"\0.ktest\0"[..],
+        b"KTEST_HOME",
+        b"x-ktest-client-proof",
+        b"/tmp/ktest-tmp/",
+        b"\"ktest\"",
+        b"ktest",
+    ] {
+        assert_eq!(found(leaked), 1, "{}", String::from_utf8_lossy(leaked));
+    }
+}
+
 #[test]
 fn only_the_known_build_paths_explain_the_name() {
     let name = b"other";
@@ -780,7 +819,16 @@ fn the_program_carries_no_other_distribution_name() {
     let view = path_view(&bytes);
     for other in foreign_names() {
         let paths = build_paths_naming(&other);
-        let unexplained = unexplained_occurrences(&view, other.as_bytes(), &paths);
+        let mut unexplained = unexplained_occurrences(&view, other.as_bytes(), &paths);
+        // The short test brand name also turns up where two unrelated
+        // packed literals happen to meet ("disk" + "test", a 'K' byte before
+        // "test"): for it only a whole token counts. Every string of the
+        // test brand is one (`.ktest`, `KTEST_HOME`, `x-ktest-...`,
+        // `ktest-tmp`), so a leaked brand is still found. Names passed in
+        // the variable keep the plain substring check.
+        if other == TEST_BRAND {
+            unexplained.retain(|&at| whole_token(&view, at, other.len()));
+        }
         let context: Vec<String> = unexplained
             .iter()
             .take(5)
