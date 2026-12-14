@@ -245,6 +245,7 @@ impl Writer {
             store_id: self.store.store_id.clone(),
             revision: self.store.revision,
             digest: self.digest.clone(),
+            profile: self.store.active.claude.clone(),
         }
     }
 
@@ -1031,7 +1032,6 @@ fn use_profile(reference: &str, adopt_restored: bool) -> Result<()> {
         drop(_initialization_lock);
         finish(already_active_line(
             &profile.name,
-            &profile.id,
             &target,
             &wait_applied(&target),
         ));
@@ -1136,6 +1136,8 @@ pub(crate) struct Target {
     pub(crate) store_id: String,
     pub(crate) revision: u64,
     pub(crate) digest: String,
+    /// When set, the applied profile must be this one too.
+    pub(crate) profile: Option<String>,
 }
 
 impl Target {
@@ -1144,6 +1146,7 @@ impl Target {
             store_id: outcome.store_id.clone(),
             revision: outcome.revision,
             digest: outcome.digest.clone(),
+            profile: None,
         }
     }
 
@@ -1151,6 +1154,10 @@ impl Target {
         applied.store_id.as_deref() == Some(self.store_id.as_str())
             && applied.revision == self.revision
             && applied.store_sha256.as_deref() == Some(self.digest.as_str())
+            && self
+                .profile
+                .as_ref()
+                .is_none_or(|profile| applied.active_profile.as_ref() == Some(profile))
     }
 
     fn refused(&self, refused: Option<&RefusedBlock>) -> Option<String> {
@@ -1479,12 +1486,7 @@ pub(crate) fn result_line(name: &str, target: &Target, waited: &Waited) -> Resul
 }
 
 /// `profile use X` where X is already selected on disk (§2.4).
-pub(crate) fn already_active_line(
-    name: &str,
-    profile_id: &str,
-    target: &Target,
-    waited: &Waited,
-) -> ResultLine {
+pub(crate) fn already_active_line(name: &str, target: &Target, waited: &Waited) -> ResultLine {
     let revision = target.revision;
     match waited {
         Waited::Applied => ResultLine::ok(format!(
@@ -1493,17 +1495,15 @@ pub(crate) fn already_active_line(
         Waited::NotRunning => ResultLine::ok(format!(
             "{name} 已在磁盘选中（revision {revision}）；代理未运行"
         )),
+        // A later revision is another store state (the same profile id may
+        // now name other credentials): shown as it is, never success.
         Waited::Superseded {
             revision: current,
             active_profile,
-        } if active_profile.as_deref() == Some(profile_id) => ResultLine::ok(format!(
-            "{name} 已是当前配置，代理已生效（revision {current}）"
-        )),
-        Waited::Superseded {
-            revision: current, ..
         } => ResultLine {
             text: format!(
-                "{name} 已在磁盘选中（revision {revision}），但代理当前生效的是 revision {current}"
+                "{name} 已在磁盘选中（revision {revision}），但代理当前生效的是 revision {current}（配置 {}）",
+                profile_label(active_profile.as_deref())
             ),
             code: 3,
         },
@@ -1953,6 +1953,7 @@ mod tests {
             store_id: "s1".to_string(),
             revision: 5,
             digest: "d5".to_string(),
+            profile: None,
         }
     }
 
@@ -2028,12 +2029,7 @@ mod tests {
             active_profile: Some("c_000000000001".to_string()),
             status: "active".to_string(),
         };
-        let line = already_active_line(
-            "A",
-            "c_000000000001",
-            &target(),
-            &Waited::TimedOut(Some(applied)),
-        );
+        let line = already_active_line("A", &target(), &Waited::TimedOut(Some(applied)));
         assert_eq!(line.code, 3);
         assert!(
             line.text
@@ -2041,12 +2037,34 @@ mod tests {
             "{}",
             line.text
         );
-        let line = already_active_line("A", "c_000000000001", &target(), &Waited::Applied);
+        let line = already_active_line("A", &target(), &Waited::Applied);
         assert_eq!(
             (line.code, line.text.as_str()),
             (0, "A 已是当前配置，代理已生效（revision 5）")
         );
-        let line = already_active_line("A", "c_000000000001", &target(), &Waited::NotRunning);
+        // A later revision, even with the same profile id: not success.
+        let line = already_active_line(
+            "A",
+            &target(),
+            &Waited::Superseded {
+                revision: 6,
+                active_profile: Some("c_000000000001".to_string()),
+            },
+        );
+        assert_eq!(line.code, 3, "{}", line.text);
+        assert!(
+            line.text.contains("但代理当前生效的是 revision 6"),
+            "{}",
+            line.text
+        );
+        // The triple alone is not enough when the profile differs.
+        let mut with_profile = target();
+        with_profile.profile = Some("c_000000000009".to_string());
+        assert_eq!(
+            judge(&state("s1", 5, "d5", "uid:1"), &with_profile, "uid:1"),
+            None
+        );
+        let line = already_active_line("A", &target(), &Waited::NotRunning);
         assert_eq!(line.code, 0);
         assert!(line.text.contains("代理未运行"));
     }
