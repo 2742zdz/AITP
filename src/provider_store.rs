@@ -1,0 +1,1717 @@
+//! The provider store (`providers.json`, provider profiles only): schema,
+//! validation, load classification, locks, the commit journal and its
+//! recovery, migration from a legacy `config.json`, the compatibility
+//! projection into `config.json`, and the key-only import.
+//!
+//! Nothing here runs, and none of these files is opened, created or
+//! deleted, unless `provider_profiles::enabled()`.
+
+use super::*;
+use crate::provider_profiles::{MAX_CREDENTIAL_BYTES, bin};
+use crate::upstream_proxy::{EgressChoice, Endpoint};
+use std::cell::Cell;
+use std::collections::HashSet;
+use zeroize::Zeroizing;
+
+pub(crate) const SCHEMA: u64 = 1;
+pub(crate) const MAX_STORE_BYTES: usize = 1024 * 1024;
+const MAX_JOURNAL_BYTES: usize = 2 * MAX_STORE_BYTES;
+pub(crate) const OFFICIAL_BASE_URL: &str = "https://api.anthropic.com";
+pub(crate) const STORE_FILE: &str = "providers.json";
+pub(crate) const LOCK_FILE: &str = "providers.lock";
+pub(crate) const JOURNAL_FILE: &str = "providers.journal.json";
+pub(crate) const APPLIED_FILE: &str = "providers.applied.json";
+
+/// Files of this feature in an environment directory (uninstall owns them).
+pub(crate) fn is_store_file(name: &str) -> bool {
+    [STORE_FILE, LOCK_FILE, JOURNAL_FILE, APPLIED_FILE]
+        .iter()
+        .any(|file| {
+            name == *file
+                || name.starts_with(&format!("{file}.bak-"))
+                || name.starts_with(&format!("{file}.corrupt-"))
+                || name.starts_with(&format!(".{file}."))
+        })
+}
+
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&sha256_bytes(bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn now() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn timestamp() -> String {
+    Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string()
+}
+
+// ------------------------------------------------------------------ Schema
+
+/// A secret string: zeroized on drop, never printed by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Secret(Zeroizing<String>);
+
+impl Secret {
+    pub(crate) fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("[redacted]")
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Template {
+    Official,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AuthStyle {
+    Bearer,
+    XApiKey,
+    SetupToken,
+}
+
+impl AuthStyle {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::XApiKey => "x-api-key",
+            Self::SetupToken => "setup-token",
+        }
+    }
+}
+
+/// `{"mode":"inherit"|"system"|"direct"}` or
+/// `{"mode":"proxy","url":"http://[user:pass@]host:port"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EgressSetting {
+    pub(crate) mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) url: Option<Secret>,
+}
+
+impl EgressSetting {
+    pub(crate) fn inherit() -> Self {
+        Self {
+            mode: "inherit".to_string(),
+            url: None,
+        }
+    }
+
+    /// `inherit`, `system`, `direct` or an `http://` proxy URL.
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        let value = value.trim();
+        Ok(match value {
+            "inherit" | "system" | "direct" => Self {
+                mode: value.to_string(),
+                url: None,
+            },
+            _ => {
+                Endpoint::parse(value).map_err(|error| anyhow::anyhow!("egress proxy {error}"))?;
+                if !value.starts_with("http://") {
+                    bail!("egress must be inherit, system, direct or an http:// proxy URL");
+                }
+                Self {
+                    mode: "proxy".to_string(),
+                    url: Some(Secret::new(value)),
+                }
+            }
+        })
+    }
+
+    pub(crate) fn is_inherit(&self) -> bool {
+        self.mode == "inherit"
+    }
+
+    pub(crate) fn choice(&self) -> Result<EgressChoice> {
+        Ok(match (self.mode.as_str(), &self.url) {
+            ("inherit", None) => EgressChoice::Inherit,
+            ("system", None) => EgressChoice::System,
+            ("direct", None) => EgressChoice::Direct,
+            ("proxy", Some(url)) => EgressChoice::Proxy(
+                Endpoint::parse(url.expose())
+                    .map_err(|error| anyhow::anyhow!("egress proxy {error}"))?,
+            ),
+            _ => bail!("invalid egress setting"),
+        })
+    }
+
+    /// Without credentials.
+    pub(crate) fn describe(&self) -> String {
+        match self.choice() {
+            Ok(EgressChoice::Proxy(endpoint)) => endpoint.to_string(),
+            Ok(_) => self.mode.clone(),
+            Err(_) => "invalid".to_string(),
+        }
+    }
+
+    fn validate(&self, listen: Option<SocketAddr>) -> Result<()> {
+        if let EgressChoice::Proxy(endpoint) = self.choice()? {
+            if !self
+                .url
+                .as_ref()
+                .is_some_and(|url| url.expose().starts_with("http://"))
+            {
+                bail!("egress proxy must be an http:// URL");
+            }
+            if endpoint.is_listener(listen) {
+                bail!("egress proxy must not be this local proxy");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Source {
+    pub(crate) kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) slot: Option<String>,
+}
+
+impl Source {
+    pub(crate) fn one_click(slot: &str) -> Self {
+        Self {
+            kind: "one_click".to_string(),
+            slot: Some(slot.to_string()),
+        }
+    }
+
+    pub(crate) fn manual() -> Self {
+        Self {
+            kind: "manual".to_string(),
+            slot: None,
+        }
+    }
+
+    pub(crate) fn slot(&self) -> Option<&str> {
+        (self.kind == "one_click")
+            .then_some(self.slot.as_deref())
+            .flatten()
+    }
+
+    fn validate(&self) -> Result<()> {
+        match (self.kind.as_str(), &self.slot) {
+            ("one_click", Some(_)) | ("manual", None) => Ok(()),
+            _ => bail!("invalid source"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Provider {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) protocol: String,
+    pub(crate) template: Template,
+    pub(crate) base_url: String,
+    pub(crate) credential: Secret,
+    pub(crate) auth_style: AuthStyle,
+    pub(crate) egress: EgressSetting,
+    pub(crate) source: Source,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Tier {
+    pub(crate) provider: String,
+    pub(crate) model: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Tiers {
+    pub(crate) default: Tier,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Profile {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) tiers: Tiers,
+    pub(crate) source: Source,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActiveProfiles {
+    pub(crate) claude: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LegacyGrant {
+    pub(crate) provider: String,
+    pub(crate) credential_sha256: String,
+    pub(crate) created_at: String,
+    pub(crate) reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Projection {
+    pub(crate) base_url: String,
+    pub(crate) api_key: Secret,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LastProjection {
+    pub(crate) claude: Option<Projection>,
+}
+
+/// Written by a later version's `--adopt-restored`; kept until the next
+/// ordinary commit, which removes it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdoptedFrom {
+    pub(crate) store_id: String,
+    pub(crate) revision: u64,
+    pub(crate) digest: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Store {
+    pub(crate) schema: u64,
+    pub(crate) store_id: String,
+    pub(crate) revision: u64,
+    pub(crate) local_secret: Option<Secret>,
+    pub(crate) providers: Vec<Provider>,
+    pub(crate) profiles: Vec<Profile>,
+    pub(crate) active: ActiveProfiles,
+    pub(crate) legacy_grants: Vec<LegacyGrant>,
+    pub(crate) last_projection: LastProjection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) adopted_from: Option<AdoptedFrom>,
+}
+
+fn random_hex_id(prefix: &str) -> String {
+    let bytes: [u8; 6] = rand::random();
+    format!("{prefix}{}", hex(&bytes))
+}
+
+pub(crate) fn new_local_secret() -> Secret {
+    let bytes: [u8; 32] = rand::random();
+    Secret::new(format!(
+        "{}-local-{}",
+        bin(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    ))
+}
+
+/// The prefix of this program's local secret.
+pub(crate) fn local_secret_prefix() -> String {
+    format!("{}-local-", bin())
+}
+
+fn is_hex_id(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|rest| {
+        rest.len() == 12
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+fn valid_name(name: &str) -> bool {
+    let count = name.chars().count();
+    (1..=64).contains(&count) && !name.chars().any(char::is_control) && name.trim() == name
+}
+
+/// `host[:port]` of a base URL (one-click provider names).
+pub(crate) fn host_name(base_url: &str) -> String {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?.to_string();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        })
+        .unwrap_or_else(|| base_url.to_string())
+}
+
+impl Store {
+    pub(crate) fn new_empty() -> Self {
+        Self {
+            schema: SCHEMA,
+            store_id: Uuid::new_v4().to_string(),
+            revision: 0,
+            local_secret: None,
+            providers: Vec::new(),
+            profiles: Vec::new(),
+            active: ActiveProfiles::default(),
+            legacy_grants: Vec::new(),
+            last_projection: LastProjection::default(),
+            adopted_from: None,
+        }
+    }
+
+    pub(crate) fn provider(&self, id: &str) -> Option<&Provider> {
+        self.providers.iter().find(|provider| provider.id == id)
+    }
+
+    pub(crate) fn profile(&self, id: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    pub(crate) fn active_profile(&self) -> Option<&Profile> {
+        self.active
+            .claude
+            .as_deref()
+            .and_then(|id| self.profile(id))
+    }
+
+    pub(crate) fn active_provider_id(&self) -> Option<&str> {
+        self.active_profile()
+            .map(|profile| profile.tiers.default.provider.as_str())
+    }
+
+    pub(crate) fn active_provider(&self) -> Option<&Provider> {
+        self.active_provider_id().and_then(|id| self.provider(id))
+    }
+
+    /// `config.json`'s Claude route for this store.
+    pub(crate) fn projection(&self) -> Option<ProviderCredential> {
+        self.active_provider().map(|provider| ProviderCredential {
+            base_url: provider.base_url.clone(),
+            api_key: provider.credential.expose().to_string(),
+        })
+    }
+
+    pub(crate) fn ensure_local_secret(&mut self) {
+        if self.local_secret.is_none() {
+            self.local_secret = Some(new_local_secret());
+        }
+    }
+
+    pub(crate) fn unique_name(&self, wanted: &str, except: Option<&str>) -> String {
+        let taken = |name: &str| {
+            self.providers.iter().any(|provider| {
+                Some(provider.id.as_str()) != except && provider.name.eq_ignore_ascii_case(name)
+            })
+        };
+        let base: String = wanted.chars().take(56).collect();
+        if !taken(&base) {
+            return base;
+        }
+        (2..)
+            .map(|n| format!("{base} ({n})"))
+            .find(|name| !taken(name))
+            .expect("an unused name")
+    }
+
+    fn profile_name_taken(&self, name: &str) -> bool {
+        self.profiles
+            .iter()
+            .any(|profile| profile.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Adds a provider and a single-provider profile with the same name and
+    /// source; returns the profile id.
+    pub(crate) fn add_provider_with_profile(&mut self, provider: Provider) -> String {
+        let mut name = provider.name.clone();
+        if self.profile_name_taken(&name) {
+            name = (2..)
+                .map(|n| format!("{} ({n})", provider.name))
+                .find(|name| !self.profile_name_taken(name))
+                .expect("an unused name");
+        }
+        let profile = Profile {
+            id: random_hex_id("c_"),
+            name,
+            tiers: Tiers {
+                default: Tier {
+                    provider: provider.id.clone(),
+                    model: None,
+                },
+            },
+            source: provider.source.clone(),
+        };
+        let id = profile.id.clone();
+        self.providers.push(provider);
+        self.profiles.push(profile);
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_provider(
+        &self,
+        name: &str,
+        template: Template,
+        base_url: &str,
+        credential: &str,
+        auth_style: AuthStyle,
+        egress: EgressSetting,
+        source: Source,
+    ) -> Provider {
+        let at = now();
+        Provider {
+            id: random_hex_id("p_"),
+            name: self.unique_name(name, None),
+            protocol: "anthropic".to_string(),
+            template,
+            base_url: base_url.to_string(),
+            credential: Secret::new(credential),
+            auth_style,
+            egress,
+            source,
+            created_at: at.clone(),
+            updated_at: at,
+        }
+    }
+
+    /// Recreates the single-provider profile of a one-click slot if it was
+    /// deleted; returns its id.
+    pub(crate) fn slot_profile(&mut self, provider_id: &str) -> String {
+        let provider = self.provider(provider_id).expect("provider exists").clone();
+        if let Some(profile) = self.profiles.iter().find(|profile| {
+            profile.tiers.default.provider == provider_id && profile.source == provider.source
+        }) {
+            return profile.id.clone();
+        }
+        let mut name = provider.name.clone();
+        if self.profile_name_taken(&name) {
+            name = (2..)
+                .map(|n| format!("{} ({n})", provider.name))
+                .find(|name| !self.profile_name_taken(name))
+                .expect("an unused name");
+        }
+        let profile = Profile {
+            id: random_hex_id("c_"),
+            name,
+            tiers: Tiers {
+                default: Tier {
+                    provider: provider.id.clone(),
+                    model: None,
+                },
+            },
+            source: provider.source.clone(),
+        };
+        let id = profile.id.clone();
+        self.profiles.push(profile);
+        id
+    }
+
+    fn credential_digest_counts(&self) -> HashMap<[u8; 32], usize> {
+        let mut counts = HashMap::new();
+        for provider in &self.providers {
+            *counts
+                .entry(sha256_bytes(provider.credential.expose().as_bytes()))
+                .or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Valid, unambiguous grants: digest → the grant's own provider id.
+    /// Independent of the order of providers and grants.
+    pub(crate) fn unambiguous_grants(&self) -> Vec<([u8; 32], &str)> {
+        let counts = self.credential_digest_counts();
+        let mut grants: Vec<([u8; 32], &str)> = Vec::new();
+        for grant in &self.legacy_grants {
+            let Some(provider) = self.provider(&grant.provider) else {
+                continue;
+            };
+            let digest = sha256_bytes(provider.credential.expose().as_bytes());
+            if hex(&digest) != grant.credential_sha256 || counts.get(&digest) != Some(&1) {
+                continue;
+            }
+            grants.push((digest, provider.id.as_str()));
+        }
+        let mut seen: HashMap<[u8; 32], usize> = HashMap::new();
+        for (digest, _) in &grants {
+            *seen.entry(*digest).or_insert(0) += 1;
+        }
+        grants.retain(|(digest, _)| seen.get(digest) == Some(&1));
+        grants
+    }
+
+    /// Adds a legacy grant for `provider_id`'s current credential unless
+    /// another provider uses the same key (a warning is returned then).
+    pub(crate) fn grant(&mut self, provider_id: &str, reason: &str) -> Option<String> {
+        self.legacy_grants
+            .retain(|grant| grant.provider != provider_id);
+        let provider = self.provider(provider_id)?;
+        let digest = sha256_bytes(provider.credential.expose().as_bytes());
+        if let Some(other) = self.providers.iter().find(|other| {
+            other.id != provider_id && sha256_bytes(other.credential.expose().as_bytes()) == digest
+        }) {
+            return Some(ambiguous_grant_warning(&other.name));
+        }
+        let grant = LegacyGrant {
+            provider: provider_id.to_string(),
+            credential_sha256: hex(&digest),
+            created_at: now(),
+            reason: reason.to_string(),
+        };
+        self.legacy_grants.push(grant);
+        None
+    }
+
+    /// Drops grants that are stale (key changed, provider deleted) or
+    /// ambiguous (another provider uses the key); warnings for the latter.
+    pub(crate) fn drop_invalid_grants(&mut self) -> Vec<String> {
+        let counts = self.credential_digest_counts();
+        let mut warnings = Vec::new();
+        let providers = self.providers.clone();
+        self.legacy_grants.retain(|grant| {
+            let Some(provider) = providers.iter().find(|p| p.id == grant.provider) else {
+                return false;
+            };
+            let digest = sha256_bytes(provider.credential.expose().as_bytes());
+            if hex(&digest) != grant.credential_sha256 {
+                return false;
+            }
+            if counts.get(&digest).copied().unwrap_or(0) > 1 {
+                if let Some(other) = providers.iter().find(|other| {
+                    other.id != provider.id
+                        && sha256_bytes(other.credential.expose().as_bytes()) == digest
+                }) {
+                    warnings.push(ambiguous_grant_warning(&other.name));
+                }
+                return false;
+            }
+            true
+        });
+        warnings
+    }
+
+    pub(crate) fn validate(&self, listen: Option<SocketAddr>) -> Result<()> {
+        if self.schema != SCHEMA {
+            bail!("unsupported schema");
+        }
+        match Uuid::parse_str(&self.store_id) {
+            Ok(id) if id.get_version_num() == 4 && id.to_string() == self.store_id => {}
+            _ => bail!("store_id is not a UUID v4"),
+        }
+        if self.revision < 1 {
+            bail!("revision must be at least 1");
+        }
+        if let Some(secret) = &self.local_secret {
+            let rest = secret.expose().strip_prefix(&local_secret_prefix());
+            if !rest.is_some_and(|rest| {
+                rest.len() == 43
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            }) {
+                bail!("local_secret has an invalid shape");
+            }
+        } else if !self.providers.is_empty() || self.active.claude.is_some() {
+            bail!("providers exist without a local_secret");
+        }
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        let mut slots = HashSet::new();
+        for provider in &self.providers {
+            let id = &provider.id;
+            if !is_hex_id(id, "p_") || !ids.insert(id.clone()) {
+                bail!("provider id {id} is invalid or duplicated");
+            }
+            if !valid_name(&provider.name) || !names.insert(provider.name.to_lowercase()) {
+                bail!("provider {id}: invalid or duplicated name");
+            }
+            if provider.protocol != "anthropic" {
+                bail!("provider {id}: unsupported protocol");
+            }
+            let official = provider.template == Template::Official;
+            if official != (provider.auth_style == AuthStyle::SetupToken) {
+                bail!("provider {id}: only the official template uses setup_token auth");
+            }
+            if official && provider.base_url != OFFICIAL_BASE_URL {
+                bail!("provider {id}: the official template uses {OFFICIAL_BASE_URL}");
+            }
+            if normalize_base_url(&provider.base_url).ok().as_deref()
+                != Some(provider.base_url.as_str())
+            {
+                bail!("provider {id}: base_url is not normalized");
+            }
+            let credential = provider.credential.expose();
+            if validate_api_key(credential).is_err()
+                || credential.trim() != credential
+                || credential.len() > MAX_CREDENTIAL_BYTES
+            {
+                bail!("provider {id}: invalid credential");
+            }
+            if self
+                .local_secret
+                .as_ref()
+                .is_some_and(|secret| secret.expose() == credential)
+            {
+                bail!("provider {id}: the credential is the local secret");
+            }
+            provider
+                .egress
+                .validate(listen)
+                .with_context(|| format!("provider {id}"))?;
+            provider.source.validate()?;
+            if let Some(slot) = provider.source.slot()
+                && (official || slot != provider.base_url || !slots.insert(slot.to_string()))
+            {
+                bail!("provider {id}: invalid one-click slot");
+            }
+            if official && provider.source.kind != "manual" {
+                bail!("provider {id}: official providers are manual");
+            }
+        }
+        let mut profile_ids = HashSet::new();
+        let mut profile_names = HashSet::new();
+        let mut profile_slots = HashSet::new();
+        for profile in &self.profiles {
+            let id = &profile.id;
+            if !is_hex_id(id, "c_") || !profile_ids.insert(id.clone()) {
+                bail!("profile id {id} is invalid or duplicated");
+            }
+            if !valid_name(&profile.name) || !profile_names.insert(profile.name.to_lowercase()) {
+                bail!("profile {id}: invalid or duplicated name");
+            }
+            let Some(provider) = self.provider(&profile.tiers.default.provider) else {
+                bail!("profile {id}: names a missing provider");
+            };
+            if profile.tiers.default.model.is_some() {
+                bail!("profile {id}: model mapping is not supported in schema 1");
+            }
+            profile.source.validate()?;
+            if let Some(slot) = profile.source.slot()
+                && (slot != provider.base_url || !profile_slots.insert(slot.to_string()))
+            {
+                bail!("profile {id}: invalid one-click slot");
+            }
+        }
+        if let Some(active) = &self.active.claude
+            && self.profile(active).is_none()
+        {
+            bail!("active profile {active} does not exist");
+        }
+        let mut granted = HashSet::new();
+        let mut digests = HashSet::new();
+        for grant in &self.legacy_grants {
+            if self.provider(&grant.provider).is_none() || !granted.insert(&grant.provider) {
+                bail!("legacy grant for a missing or repeated provider");
+            }
+            if grant.credential_sha256.len() != 64
+                || !grant
+                    .credential_sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || !digests.insert(&grant.credential_sha256)
+            {
+                bail!("legacy grant digest is invalid or repeated");
+            }
+            if !matches!(grant.reason.as_str(), "migration" | "import") {
+                bail!("legacy grant reason is invalid");
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    /// A provider by exact id or unique case-insensitive name.
+    pub(crate) fn find_provider(&self, reference: &str) -> Result<&Provider, Vec<String>> {
+        find(&self.providers, reference, |p| (&p.id, &p.name))
+    }
+
+    pub(crate) fn find_profile(&self, reference: &str) -> Result<&Profile, Vec<String>> {
+        find(&self.profiles, reference, |p| (&p.id, &p.name))
+    }
+}
+
+fn find<'a, T>(
+    items: &'a [T],
+    reference: &str,
+    key: impl Fn(&T) -> (&String, &String),
+) -> Result<&'a T, Vec<String>> {
+    if let Some(item) = items.iter().find(|item| key(item).0 == reference) {
+        return Ok(item);
+    }
+    let matching: Vec<&T> = items
+        .iter()
+        .filter(|item| key(item).1.eq_ignore_ascii_case(reference))
+        .collect();
+    match matching.as_slice() {
+        [item] => Ok(item),
+        items => Err(items.iter().map(|item| key(item).0.clone()).collect()),
+    }
+}
+
+pub(crate) fn ambiguous_grant_warning(other: &str) -> String {
+    format!(
+        "the old session key is also used by {other}; sessions started before the upgrade must be restarted"
+    )
+}
+
+// ------------------------------------------------------------------ Paths and loading
+
+pub(crate) struct StorePaths {
+    pub(crate) dir: PathBuf,
+    pub(crate) store: PathBuf,
+    pub(crate) lock: PathBuf,
+    pub(crate) journal: PathBuf,
+    pub(crate) config: PathBuf,
+}
+
+impl StorePaths {
+    pub(crate) fn for_dir(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            store: dir.join(STORE_FILE),
+            lock: dir.join(LOCK_FILE),
+            journal: dir.join(JOURNAL_FILE),
+            config: dir.join(CONFIG_FILENAME.get()),
+        }
+    }
+
+    pub(crate) fn current() -> Result<Self> {
+        Ok(Self::for_dir(&app_config_dir()?))
+    }
+}
+
+pub(crate) enum Loaded {
+    Missing,
+    Unreadable(String),
+    FutureSchema(u64),
+    Corrupt(String),
+    Ok(Box<Store>, String),
+}
+
+impl Loaded {
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Missing => "missing".to_string(),
+            Self::Unreadable(reason) => format!("unreadable: {reason}"),
+            Self::FutureSchema(schema) => format!("future_schema: {schema}"),
+            Self::Corrupt(reason) => format!("corrupt: {reason}"),
+            Self::Ok(store, _) => format!("ok (revision {})", store.revision),
+        }
+    }
+
+    pub(crate) fn store(&self) -> Option<(&Store, &str)> {
+        match self {
+            Self::Ok(store, digest) => Some((store, digest)),
+            _ => None,
+        }
+    }
+
+    /// The reason a non-Ok, non-missing store is broken.
+    pub(crate) fn broken_reason(&self) -> Option<String> {
+        match self {
+            Self::Unreadable(reason) => Some(format!("unreadable: {reason}")),
+            Self::FutureSchema(_) => Some("future_schema".to_string()),
+            Self::Corrupt(reason) => Some(format!("corrupt: {reason}")),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn load(path: &Path, listen: Option<SocketAddr>) -> Loaded {
+    match private_file::read(path, MAX_STORE_BYTES) {
+        private_file::PrivateRead::Missing => Loaded::Missing,
+        private_file::PrivateRead::Unreadable(reason) => Loaded::Unreadable(reason),
+        private_file::PrivateRead::Bytes { bytes, .. } => classify(&bytes, listen),
+    }
+}
+
+/// Classifies store bytes (the schema is read before the strict parse).
+pub(crate) fn classify(bytes: &[u8], listen: Option<SocketAddr>) -> Loaded {
+    if bytes.len() > MAX_STORE_BYTES {
+        return Loaded::Corrupt("too_large".to_string());
+    }
+    let value: Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(_) => return Loaded::Corrupt("syntax".to_string()),
+    };
+    let Some(object) = value.as_object() else {
+        return Loaded::Corrupt("not_an_object".to_string());
+    };
+    match object.get("schema").and_then(Value::as_u64) {
+        Some(SCHEMA) => {}
+        Some(schema) if schema > SCHEMA => return Loaded::FutureSchema(schema),
+        _ => return Loaded::Corrupt("schema".to_string()),
+    }
+    let store: Store = match serde_json::from_value(value) {
+        Ok(store) => store,
+        Err(error) => return Loaded::Corrupt(format!("shape: {error}")),
+    };
+    if let Err(error) = store.validate(listen) {
+        return Loaded::Corrupt(format!("invalid: {error:#}"));
+    }
+    Loaded::Ok(Box::new(store), sha256_hex(bytes))
+}
+
+/// Proof that profiles were never enabled in this environment: no store
+/// file of any kind, and Claude settings without a local secret.
+pub(crate) fn never_enabled(paths: &StorePaths) -> bool {
+    let Ok(entries) = fs::read_dir(&paths.dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if [STORE_FILE, JOURNAL_FILE, APPLIED_FILE]
+            .iter()
+            .any(|file| name.starts_with(file))
+        {
+            return false;
+        }
+    }
+    matches!(settings_local_token(), Ok(false))
+}
+
+/// Whether the Claude settings token carries the local-secret prefix; an
+/// unreadable settings file is an error ("not proven").
+pub(crate) fn settings_local_token() -> Result<bool> {
+    let paths = claude_paths()?;
+    let settings = match fs::read(&paths.settings_path) {
+        Ok(raw) => parse_json_object_bytes(&paths.settings_path, &raw)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(settings
+        .get("env")
+        .and_then(|env| env.get("CLAUDE_CODE_OAUTH_TOKEN"))
+        .and_then(Value::as_str)
+        .is_some_and(|token| token.starts_with(&local_secret_prefix())))
+}
+
+/// The Claude settings this environment manages: the recorded directory of
+/// an isolated environment (the service does not inherit
+/// `CLAUDE_CONFIG_DIR`), else the usual locations.
+pub(crate) fn claude_paths() -> Result<ClaudeConfigPaths> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_CLAUDE_DIR.with(|dir| dir.borrow().clone()) {
+        return Ok(claude_dir_paths(dir));
+    }
+    if let Some(dir) = environment_scope::recorded_product_dir() {
+        return Ok(claude_dir_paths(dir));
+    }
+    resolve_claude_config_paths()
+}
+
+fn claude_dir_paths(dir: PathBuf) -> ClaudeConfigPaths {
+    ClaudeConfigPaths {
+        settings_path: dir.join("settings.json"),
+        state_path: dir.join(".claude.json"),
+        credentials_path: dir.join(".credentials.json"),
+        config_dir: dir,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the Claude directory of this thread (no process environment).
+    pub(crate) static TEST_CLAUDE_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// ------------------------------------------------------------------ Locks
+
+/// `providers.lock`, taken only while the initialization lock is held.
+pub(crate) fn lock_providers(paths: &StorePaths) -> Result<fs::File> {
+    let file = open_lock(paths)?;
+    file.lock().context("failed to lock the provider store")?;
+    Ok(file)
+}
+
+fn open_lock(paths: &StorePaths) -> Result<fs::File> {
+    fs::create_dir_all(&paths.dir)?;
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(&paths.lock)?)
+}
+
+/// Both locks (initialization first), each retried every 100 ms for at
+/// most 2 s; `None` when either stays busy.
+pub(crate) fn try_lock_bounded(paths: &StorePaths) -> Result<Option<(fs::File, fs::File)>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let initialization = loop {
+        if let Some(lock) = try_lock_initialization()? {
+            break lock;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let providers = open_lock(paths)?;
+    loop {
+        match providers.try_lock() {
+            Ok(()) => return Ok(Some((initialization, providers))),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(error).context("failed to lock the provider store");
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// ------------------------------------------------------------------ Journal
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Op {
+    Init,
+    Create,
+    Switch,
+    ProviderAdd,
+    ProviderRm,
+    Import,
+    CodexInit,
+    UpstreamProxy,
+}
+
+impl Op {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Init => "init",
+            Self::Create => "create",
+            Self::Switch => "switch",
+            Self::ProviderAdd => "provider_add",
+            Self::ProviderRm => "provider_rm",
+            Self::Import => "import",
+            Self::CodexInit => "codex_init",
+            Self::UpstreamProxy => "upstream_proxy",
+        }
+    }
+
+    fn config_only(self) -> bool {
+        matches!(self, Self::CodexInit | Self::UpstreamProxy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SettingsStep {
+    None,
+    WriteLocalSecret,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    schema: u64,
+    op: Op,
+    store_id: String,
+    from_revision: u64,
+    target_revision: u64,
+    from_store_sha256: Option<String>,
+    target_store_sha256: String,
+    config_prev_sha256: Option<String>,
+    config_target: Option<Value>,
+    settings_step: SettingsStep,
+    started_at: String,
+    pid: u32,
+}
+
+/// The exact bytes this version writes for a config (as `write_json_object`).
+pub(crate) fn config_bytes(config: &AppConfig) -> Result<Vec<u8>> {
+    let value = serde_json::to_value(config)?;
+    let mut bytes = serde_json::to_vec_pretty(&value)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn config_value_bytes(value: &Value) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn file_digest(path: &Path) -> Result<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(sha256_hex(&bytes))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// Crash points for the recovery tests: the commit stops (as if killed)
+/// right after the named step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Journal,
+    Store,
+    Config,
+    SettingsFile,
+    Settings,
+}
+
+thread_local! {
+    static CRASH_AFTER: Cell<Option<Step>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn crash_after(step: Option<Step>) {
+    CRASH_AFTER.with(|cell| cell.set(step));
+}
+
+pub(crate) fn crash_point(step: Step) -> Result<()> {
+    if CRASH_AFTER.with(Cell::get) == Some(step) {
+        bail!("simulated crash after {step:?}");
+    }
+    Ok(())
+}
+
+/// What a commit saved. The applied-state check (a later change) waits on
+/// exactly `(store_id, revision, digest)`.
+pub(crate) struct CommitOutcome {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) store_id: String,
+    pub(crate) revision: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) digest: String,
+    pub(crate) warnings: Vec<String>,
+    /// Why the settings step did not run (R4), if it did not.
+    pub(crate) settings_error: Option<String>,
+}
+
+/// Commits `next` (the caller holds both locks and ran `recover`).
+/// `current` is the store on disk (`None` when missing or being rebuilt).
+pub(crate) fn commit(
+    paths: &StorePaths,
+    current: Option<(&Store, &str)>,
+    op: Op,
+    mut next: Store,
+    config_target: Option<&AppConfig>,
+    settings_step: SettingsStep,
+    listen: Option<SocketAddr>,
+) -> Result<CommitOutcome> {
+    let warnings = next.drop_invalid_grants();
+    next.adopted_from = None;
+    next.revision = current
+        .map(|(store, _)| store.revision)
+        .unwrap_or(0)
+        .checked_add(1)
+        .context("the store revision cannot advance any further")?;
+    if let Some(projection) = next.projection() {
+        next.last_projection.claude = Some(Projection {
+            base_url: projection.base_url,
+            api_key: Secret::new(projection.api_key),
+        });
+    }
+    next.validate(listen)
+        .context("refusing to save an invalid provider store")?;
+    let store_bytes = next.to_bytes()?;
+    if store_bytes.len() > MAX_STORE_BYTES {
+        bail!("the provider store would exceed 1 MiB; remove providers first");
+    }
+    let target_digest = sha256_hex(&store_bytes);
+    let config_target_value = config_target.map(serde_json::to_value).transpose()?;
+    let journal = Journal {
+        schema: 1,
+        op,
+        store_id: next.store_id.clone(),
+        from_revision: current.map(|(store, _)| store.revision).unwrap_or(0),
+        target_revision: next.revision,
+        from_store_sha256: current.map(|(_, digest)| digest.to_string()),
+        target_store_sha256: target_digest.clone(),
+        config_prev_sha256: file_digest(&paths.config)?,
+        config_target: config_target_value.clone(),
+        settings_step,
+        started_at: now(),
+        pid: std::process::id(),
+    };
+    let mut journal_bytes = serde_json::to_vec_pretty(&journal)?;
+    journal_bytes.push(b'\n');
+    private_file::write(&paths.journal, &journal_bytes)?;
+    let interrupted = |error: anyhow::Error| {
+        error.context("nothing was rolled back; the next command will finish or undo it")
+    };
+    crash_point(Step::Journal)?;
+    private_file::write(&paths.store, &store_bytes).map_err(interrupted)?;
+    crash_point(Step::Store)?;
+    if let Some(value) = &config_target_value {
+        private_file::write(&paths.config, &config_value_bytes(value)?).map_err(interrupted)?;
+    }
+    crash_point(Step::Config)?;
+    let mut settings_error = None;
+    if settings_step == SettingsStep::WriteLocalSecret
+        && let Some(config) = config_target
+            .cloned()
+            .or_else(|| read_config(paths).ok().flatten())
+        && let Err(error) = run_settings_step(op, &next, &config)
+    {
+        if error.to_string().starts_with("simulated crash") {
+            return Err(error);
+        }
+        settings_error = Some(format!("{error:#}"));
+    }
+    crash_point(Step::Settings)?;
+    remove_journal(paths)?;
+    Ok(CommitOutcome {
+        store_id: next.store_id,
+        revision: next.revision,
+        digest: target_digest,
+        warnings,
+        settings_error,
+    })
+}
+
+fn remove_journal(paths: &StorePaths) -> Result<()> {
+    match fs::remove_file(&paths.journal) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("failed to remove the provider journal"),
+    }
+}
+
+/// `config.json` written by an operation that does not change the store
+/// (`init-codex`, `upstream-proxy`), journaled against the store on disk.
+pub(crate) fn write_config_journaled(
+    paths: &StorePaths,
+    store: Option<(&Store, &str)>,
+    op: Op,
+    config: &AppConfig,
+) -> Result<()> {
+    let Some((store, digest)) = store else {
+        return private_file::write(&paths.config, &config_bytes(config)?);
+    };
+    let journal = Journal {
+        schema: 1,
+        op,
+        store_id: store.store_id.clone(),
+        from_revision: store.revision,
+        target_revision: store.revision,
+        from_store_sha256: Some(digest.to_string()),
+        target_store_sha256: digest.to_string(),
+        config_prev_sha256: file_digest(&paths.config)?,
+        config_target: Some(serde_json::to_value(config)?),
+        settings_step: SettingsStep::None,
+        started_at: now(),
+        pid: std::process::id(),
+    };
+    let mut journal_bytes = serde_json::to_vec_pretty(&journal)?;
+    journal_bytes.push(b'\n');
+    private_file::write(&paths.journal, &journal_bytes)?;
+    crash_point(Step::Journal)?;
+    private_file::write(&paths.config, &config_bytes(config)?)?;
+    crash_point(Step::Config)?;
+    remove_journal(paths)
+}
+
+pub(crate) fn read_config(paths: &StorePaths) -> Result<Option<AppConfig>> {
+    match fs::read(&paths.config) {
+        Ok(raw) => Ok(Some(serde_json::from_slice(&raw).with_context(|| {
+            format!("failed to parse {}", paths.config.display())
+        })?)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to read {}", paths.config.display()))
+        }
+    }
+}
+
+/// The settings step of `op` (idempotent; derived from the store and the
+/// config): `init` writes the full init settings, `create` replaces a
+/// migrated key with the local secret under the startup-migration guards.
+fn run_settings_step(op: Op, store: &Store, config: &AppConfig) -> Result<()> {
+    match op {
+        Op::Init => write_init_settings(store, config),
+        _ => migrate_settings_token(store, config).map(|_| ()),
+    }
+}
+
+/// Settings and Claude state as `init` writes them, with the local secret.
+pub(crate) fn write_init_settings(store: &Store, config: &AppConfig) -> Result<()> {
+    let secret = store
+        .local_secret
+        .as_ref()
+        .context("the store has no local secret")?;
+    let paths = claude_paths()?;
+    let mut settings = load_json_object(&paths.settings_path)?;
+    clean_claude_settings(&mut settings);
+    let mut env_obj = settings
+        .remove("env")
+        .and_then(as_object)
+        .unwrap_or_default();
+    apply_common_claude_env(&mut env_obj, secret.expose());
+    apply_claude_local_proxy_env(
+        &mut env_obj,
+        &config.listen,
+        Path::new(&config.ca_cert_path),
+    );
+    settings.insert("env".to_string(), Value::Object(env_obj));
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(settings))?;
+    bytes.push(b'\n');
+    private_file::write(&paths.settings_path, &bytes)?;
+    crash_point(Step::SettingsFile)?;
+    let mut state = load_json_object(&paths.state_path)?;
+    clean_claude_state(&mut state);
+    state.insert("hasCompletedOnboarding".to_string(), Value::Bool(true));
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(state))?;
+    bytes.push(b'\n');
+    private_file::write(&paths.state_path, &bytes)
+}
+
+/// Startup settings migration: replaces the token with the local secret
+/// only in settings this listener manages that still carry the active
+/// provider's legacy-granted key. `Ok(true)` when written.
+pub(crate) fn migrate_settings_token(store: &Store, config: &AppConfig) -> Result<bool> {
+    let Some(secret) = store.local_secret.as_ref() else {
+        return Ok(false);
+    };
+    let Some(active) = store.active_provider() else {
+        return Ok(false);
+    };
+    let paths = claude_paths()?;
+    let original = match fs::read(&paths.settings_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut settings = parse_json_object_bytes(&paths.settings_path, &original)?;
+    if coexistence::claude_settings_evidence(&settings).is_some() {
+        bail!("Claude Code settings are managed by another program");
+    }
+    let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    let token = env
+        .get("CLAUDE_CODE_OAUTH_TOKEN")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if token == secret.expose() {
+        return Ok(false);
+    }
+    if env.get("https_proxy").and_then(Value::as_str) != Some(&format!("http://{}", config.listen))
+        || env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str)
+            != Some(config.ca_cert_path.as_str())
+    {
+        bail!("Claude Code settings do not point at this local proxy");
+    }
+    let digest = sha256_bytes(token.as_bytes());
+    if !store
+        .unambiguous_grants()
+        .iter()
+        .any(|(granted, provider)| *granted == digest && *provider == active.id)
+    {
+        bail!("the Claude Code token is not the migrated key of the active provider");
+    }
+    env.insert(
+        "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+        Value::String(secret.expose().to_string()),
+    );
+    if fs::read(&paths.settings_path).ok().as_deref() != Some(original.as_slice()) {
+        bail!("Claude Code settings changed meanwhile");
+    }
+    private_file::backup(&paths.settings_path, &timestamp())?;
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(settings))?;
+    bytes.push(b'\n');
+    private_file::write(&paths.settings_path, &bytes)?;
+    Ok(true)
+}
+
+// ------------------------------------------------------------------ Recovery
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Caller {
+    Cli,
+    Proxy,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Recovery {
+    pub(crate) message: Option<String>,
+    pub(crate) pending_journal: bool,
+    pub(crate) settings_pending: bool,
+    /// The store and config disagree after an unreadable journal: provider
+    /// and profile writers refuse until `init`.
+    pub(crate) refuse_writes: bool,
+}
+
+fn quarantine_journal(paths: &StorePaths) -> Result<()> {
+    let target = paths
+        .dir
+        .join(format!("{JOURNAL_FILE}.corrupt-{}", timestamp()));
+    fs::rename(&paths.journal, &target).context("failed to set the provider journal aside")
+}
+
+fn consistent(paths: &StorePaths, listen: Option<SocketAddr>) -> bool {
+    let Loaded::Ok(store, _) = load(&paths.store, listen) else {
+        return true;
+    };
+    let current = read_config(paths)
+        .ok()
+        .flatten()
+        .and_then(|config| config.providers.claude);
+    match (current, store.last_projection.claude.as_ref()) {
+        (None, None) => true,
+        (Some(current), Some(last)) => {
+            current.base_url == last.base_url && current.api_key == last.api_key.expose()
+        }
+        _ => false,
+    }
+}
+
+/// Finishes or undoes an interrupted commit (§1.6). Runs first in every
+/// locked writer and at proxy startup.
+pub(crate) fn recover(
+    paths: &StorePaths,
+    caller: Caller,
+    listen: Option<SocketAddr>,
+) -> Result<Recovery> {
+    let bin = bin();
+    let mut recovery = Recovery::default();
+    let raw = match private_file::read(&paths.journal, MAX_JOURNAL_BYTES) {
+        private_file::PrivateRead::Missing => return Ok(recovery),
+        private_file::PrivateRead::Unreadable(reason) => {
+            bail!("the provider journal is unreadable ({reason})")
+        }
+        private_file::PrivateRead::Bytes { bytes, .. } => bytes,
+    };
+    let unreadable = |recovery: &mut Recovery| -> Result<()> {
+        quarantine_journal(paths)?;
+        recovery.pending_journal = true;
+        recovery.message = Some(format!(
+            "an interrupted operation left an unreadable journal; run `{bin} init …` to reconcile"
+        ));
+        recovery.refuse_writes = !consistent(paths, listen);
+        Ok(())
+    };
+    let journal: Journal = match serde_json::from_slice::<Value>(&raw)
+        .ok()
+        .filter(|value| value.get("schema").and_then(Value::as_u64) == Some(1))
+        .and_then(|value| serde_json::from_value(value).ok())
+    {
+        Some(journal) => journal,
+        None => {
+            unreadable(&mut recovery)?;
+            return Ok(recovery);
+        }
+    };
+    let op = journal.op.name();
+    let loaded = load(&paths.store, listen);
+    let (store, digest) = match &loaded {
+        Loaded::Ok(store, digest) => (store, digest.clone()),
+        Loaded::Missing if journal.op == Op::Create => {
+            remove_journal(paths)?;
+            recovery.message = Some("migration was interrupted; restarted".to_string());
+            return Ok(recovery);
+        }
+        _ => {
+            // R7: something else changed the store.
+            unreadable(&mut recovery)?;
+            return Ok(recovery);
+        }
+    };
+    if journal.store_id != store.store_id {
+        quarantine_journal(paths)?;
+        recovery.message = Some("discarded a journal for a replaced store".to_string());
+        return Ok(recovery);
+    }
+    let config_digest = file_digest(&paths.config)?;
+    let target_config_digest = journal
+        .config_target
+        .as_ref()
+        .map(|value| config_value_bytes(value).map(|bytes| sha256_hex(&bytes)))
+        .transpose()?;
+    if journal.op.config_only() {
+        if digest != journal.target_store_sha256 {
+            unreadable(&mut recovery)?;
+        } else if config_digest == journal.config_prev_sha256 {
+            remove_journal(paths)?;
+            recovery.message = Some(format!(
+                "previous {op} was interrupted before saving; nothing changed — rerun it"
+            ));
+        } else if config_digest.is_some() && config_digest == target_config_digest {
+            remove_journal(paths)?;
+            recovery.message = Some(format!("previous {op} had completed"));
+        } else {
+            remove_journal(paths)?;
+        }
+        return Ok(recovery);
+    }
+    if journal.from_store_sha256.as_deref() == Some(digest.as_str()) {
+        remove_journal(paths)?;
+        recovery.message = Some(format!(
+            "previous {op} was interrupted before saving; nothing changed"
+        ));
+        return Ok(recovery);
+    }
+    if digest != journal.target_store_sha256 || store.revision != journal.target_revision {
+        unreadable(&mut recovery)?;
+        return Ok(recovery);
+    }
+    // The store is the target: finish config, then the settings step.
+    let finished = format!("finished interrupted {op} (revision {})", store.revision);
+    if let Some(value) = &journal.config_target {
+        if config_digest == journal.config_prev_sha256 {
+            private_file::write(&paths.config, &config_value_bytes(value)?)?;
+        } else if config_digest != target_config_digest {
+            // R8: a third-party edit; the import check runs next.
+            remove_journal(paths)?;
+            return Ok(recovery);
+        }
+    }
+    if journal.settings_step == SettingsStep::WriteLocalSecret {
+        if caller == Caller::Proxy {
+            recovery.pending_journal = true;
+            recovery.settings_pending = true;
+            return Ok(recovery);
+        }
+        let config = match &journal.config_target {
+            Some(value) => serde_json::from_value(value.clone())?,
+            None => read_config(paths)?.context("config.json is missing")?,
+        };
+        if let Err(error) = run_settings_step(journal.op, store, &config) {
+            remove_journal(paths)?;
+            recovery.settings_pending = true;
+            recovery.message = Some(format!(
+                "saved, but Claude Code settings were not updated ({error:#}); rerun `{bin} init …`"
+            ));
+            return Ok(recovery);
+        }
+    }
+    remove_journal(paths)?;
+    recovery.message = Some(finished);
+    Ok(recovery)
+}
+
+// ------------------------------------------------------------------ Migration and import
+
+/// `legacy_claude_proxy_configured`, through [`claude_paths`] (the same
+/// file outside an isolated environment, where alone it is consulted).
+fn legacy_settings_present() -> bool {
+    let Ok(paths) = claude_paths() else {
+        return false;
+    };
+    let Ok(settings) = load_json_object(&paths.settings_path) else {
+        return false;
+    };
+    let Some(env) = settings.get("env").and_then(Value::as_object) else {
+        return false;
+    };
+    [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NODE_EXTRA_CA_CERTS",
+    ]
+    .into_iter()
+    .any(|key| {
+        env.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    })
+}
+
+/// A new store from a legacy `config.json` Claude route (§1.10), or `None`
+/// when there is none (or its URL does not normalize).
+pub(crate) fn migrated_store(config: &AppConfig) -> (Option<Store>, Option<String>) {
+    let (route, recorded) = match &config.providers.claude {
+        Some(route) => (route.clone(), true),
+        None if config.providers.is_empty()
+            && !environment_scope::isolated()
+            && legacy_settings_present() =>
+        {
+            (
+                ProviderCredential {
+                    base_url: config.base_url.clone(),
+                    api_key: config.api_key.clone(),
+                },
+                false,
+            )
+        }
+        None => return (None, None),
+    };
+    let Ok(base_url) = normalize_base_url(&route.base_url) else {
+        return (
+            None,
+            Some(format!(
+                "warning: the Claude route {} is not a valid base URL; providers were not migrated",
+                route.base_url
+            )),
+        );
+    };
+    if validate_api_key(&route.api_key).is_err()
+        || route.api_key.trim() != route.api_key
+        || route.api_key.len() > MAX_CREDENTIAL_BYTES
+    {
+        return (
+            None,
+            Some(
+                "warning: the Claude key in config.json is invalid; providers were not migrated"
+                    .to_string(),
+            ),
+        );
+    }
+    let mut store = Store::new_empty();
+    store.ensure_local_secret();
+    let provider = store.new_provider(
+        &host_name(&base_url),
+        Template::Custom,
+        &base_url,
+        &route.api_key,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+        Source::one_click(&base_url),
+    );
+    let provider_id = provider.id.clone();
+    let profile = store.add_provider_with_profile(provider);
+    store.active.claude = Some(profile);
+    let warning = store.grant(&provider_id, "migration");
+    store.last_projection.claude = recorded.then(|| Projection {
+        base_url: route.base_url.clone(),
+        api_key: Secret::new(route.api_key.clone()),
+    });
+    (Some(store), warning)
+}
+
+pub(crate) enum Mismatch {
+    None,
+    Imported(String),
+    Notice(String),
+}
+
+/// §1.8: compares `config.json`'s Claude route with the last projection;
+/// imports a key-only change on the active one-click slot. The caller holds
+/// both locks.
+pub(crate) fn check_projection(
+    paths: &StorePaths,
+    store: &Store,
+    digest: &str,
+    config: &AppConfig,
+    listen: Option<SocketAddr>,
+) -> Result<Mismatch> {
+    let Some(current) = &config.providers.claude else {
+        return Ok(Mismatch::None);
+    };
+    let last = store.last_projection.claude.as_ref();
+    if last.is_some_and(|last| {
+        last.base_url == current.base_url && last.api_key.expose() == current.api_key
+    }) {
+        return Ok(Mismatch::None);
+    }
+    let notice = || {
+        Mismatch::Notice(format!(
+            "检测到本版本之外的修改: config.json names {}; to use it run `{} init --base-url {} --api-key <key>`",
+            current.base_url,
+            bin(),
+            current.base_url
+        ))
+    };
+    let Some(last) = last else {
+        return Ok(notice());
+    };
+    let Some(active) = store.active_provider() else {
+        return Ok(notice());
+    };
+    let importable = current.base_url == last.base_url
+        && active.template == Template::Custom
+        && active.source.slot() == Some(current.base_url.as_str())
+        && active.credential.expose() == last.api_key.expose()
+        && store
+            .local_secret
+            .as_ref()
+            .is_none_or(|secret| secret.expose() != current.api_key)
+        && validate_api_key(&current.api_key).is_ok()
+        && current.api_key.trim() == current.api_key
+        && current.api_key.len() <= MAX_CREDENTIAL_BYTES;
+    if !importable {
+        return Ok(notice());
+    }
+    let mut next = store.clone();
+    let id = active.id.clone();
+    let name = active.name.clone();
+    if let Some(provider) = next.providers.iter_mut().find(|p| p.id == id) {
+        provider.credential = Secret::new(current.api_key.clone());
+        provider.updated_at = now();
+    }
+    next.legacy_grants.retain(|grant| grant.provider != id);
+    let mut warnings = Vec::new();
+    if let Some(warning) = next.grant(&id, "import") {
+        warnings.push(warning);
+    }
+    if let Some(grant) = next
+        .legacy_grants
+        .iter_mut()
+        .find(|grant| grant.provider == id)
+    {
+        grant.reason = "import".to_string();
+    }
+    let outcome = commit(
+        paths,
+        Some((store, digest)),
+        Op::Import,
+        next,
+        None,
+        SettingsStep::None,
+        listen,
+    )?;
+    for warning in warnings.into_iter().chain(outcome.warnings) {
+        eprintln!("warning: {warning}");
+    }
+    Ok(Mismatch::Imported(format!(
+        "检测到本版本之外的修改: imported the new key for {name}"
+    )))
+}
+
+/// Quarantines a corrupt store as `providers.json.corrupt-<ts>` (private).
+pub(crate) fn quarantine_store(paths: &StorePaths) -> Result<PathBuf> {
+    let target = paths
+        .dir
+        .join(format!("{STORE_FILE}.corrupt-{}", timestamp()));
+    private_file::copy(&paths.store, &target)?;
+    fs::remove_file(&paths.store).context("failed to set the corrupt provider store aside")?;
+    Ok(target)
+}
+
+#[cfg(test)]
+#[path = "provider_store_tests.rs"]
+mod tests;

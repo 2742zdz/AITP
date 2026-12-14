@@ -44,6 +44,9 @@ rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Constant-time comparison of the local secret digest (already in the
+# lock file through hkdf and p256).
+subtle = "2.6"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
