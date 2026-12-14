@@ -3331,10 +3331,16 @@ mod tests {
             ],
             reset: false,
         };
+        // POSIX sh closes and reopens the quote; PowerShell doubles it.
+        let quoted = if cfg!(windows) {
+            "'a b''c'"
+        } else {
+            "'a b'\\''c'"
+        };
         assert_eq!(
             edit_command("c_000000000001", &input),
             format!(
-                "{} profile edit c_000000000001 --haiku x-2 --opus 'a b'\\''c' --fable - --sonnet inherit --passthrough off",
+                "{} profile edit c_000000000001 --haiku x-2 --opus {quoted} --fable - --sonnet inherit --passthrough off",
                 bin()
             )
         );

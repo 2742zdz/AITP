@@ -3499,3 +3499,30 @@ fn schema2_tiers_name_their_model() {
         .remove("model");
     assert!(matches!(classify(&bytes(&v1), None), Loaded::Ok(..)));
 }
+
+/// Confirm round: `/v1/models` goes to the default tier's provider even
+/// when that tier forwards nothing; its address is always compared.
+#[test]
+fn the_models_destination_is_always_compared() {
+    let base: Store = serde_json::from_value(valid_store_json()).unwrap();
+    let store = with_b(&base, false);
+    let b = store.providers[1].id.clone();
+    let strict = mapped(&store, |profile| {
+        profile.passthrough = false;
+        for slot in [
+            &mut profile.tiers.opus,
+            &mut profile.tiers.sonnet,
+            &mut profile.tiers.haiku,
+            &mut profile.tiers.fable,
+        ] {
+            *slot = Some(tier(&b, Some("kimi-x")));
+        }
+    });
+    strict.validate(None).unwrap();
+    let mut moved = strict.clone();
+    moved.providers[0].base_url = format!("{URL_A}/other");
+    assert!(needs_route_confirmation(Some(&strict), &moved));
+    let mut egress = strict.clone();
+    egress.providers[0].egress = EgressSetting::parse("direct").unwrap();
+    assert!(needs_route_confirmation(Some(&strict), &egress));
+}

@@ -1943,3 +1943,55 @@ fn cross_provider_changes_are_refused_by_the_page() {
     );
     assert_eq!(reply.status, 200, "{}", reply.text());
 }
+
+/// Stage 3b-1 confirm round: a strict profile whose default tier forwards
+/// nothing (no model, passthrough off) and whose family tiers all go to
+/// another provider still sends `/v1/models` to its default provider, so
+/// the page refuses changing that provider's address or egress.
+#[test]
+fn a_default_provider_that_only_serves_models_is_still_a_destination() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    for (name, path) in [("B", "b"), ("C", "c")] {
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            &format!("{}/{path}", gw.url),
+            "--api-key",
+            OTHER_KEY,
+            "--name",
+            name,
+        ]);
+    }
+    let path = sandbox.aitp_dir().join("providers.json");
+    let mut store = sandbox.store();
+    let b = store["providers"][1]["id"].as_str().unwrap().to_string();
+    let c = store["providers"][2]["id"].as_str().unwrap().to_string();
+    store["schema"] = 2.into();
+    for profile in store["profiles"].as_array_mut().unwrap() {
+        profile["passthrough"] = true.into();
+    }
+    let profile = &mut store["profiles"][1];
+    profile["passthrough"] = false.into();
+    for tier in ["opus", "sonnet", "haiku", "fable"] {
+        profile["tiers"][tier] = json!({"provider": c, "model": "kimi-x"});
+    }
+    let b_profile = profile["id"].as_str().unwrap().to_string();
+    std::fs::write(&path, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+    sandbox.run(&["profile", "use", &b_profile, "--yes"]);
+    let mut ui = sandbox.ui();
+    ui.login();
+    let bytes = std::fs::read(&path).unwrap();
+    let edit = format!("/api/providers/{b}/edit");
+    for body in [
+        json!({"baseline": ui.baseline(), "base_url": format!("{}/b2", gw.url), "credential": null}),
+        json!({"baseline": ui.baseline(), "credential": null, "egress": {"mode": "direct"}}),
+    ] {
+        let reply = ui.post(&edit, &body);
+        assert_eq!(reply.status, 409, "{}", reply.text());
+        assert_eq!(reply.json()["error"], "route_confirmation");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+}

@@ -716,6 +716,9 @@ pub(crate) struct Destination {
 pub(crate) struct Destinations {
     /// The tiers send to more than one provider.
     cross: bool,
+    /// Where `/v1/models` goes (the default tier's provider), independent
+    /// of whether any tier forwards.
+    models: Destination,
     /// In [`MapTier::ALL`] order; `None`: the tier is refused locally.
     tiers: Vec<Option<Destination>>,
 }
@@ -935,6 +938,9 @@ impl Store {
             .collect();
         Some(Destinations {
             cross: profile.is_cross_provider(),
+            // `/v1/models` goes to the default tier's provider whatever the
+            // tiers forward: always compared.
+            models: self.destination(&mapping.default.provider),
             tiers,
         })
     }
