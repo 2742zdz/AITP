@@ -202,7 +202,11 @@ impl Writer {
         let config_target = (target != self.config).then_some(&target);
         // The first Claude provider of a Codex-only setup also points Claude
         // Code at the proxy with the new secret, as init would.
-        let first = self.store.local_secret.is_none() && next.local_secret.is_some();
+        // Only when the new provider is also selected (`--use`): adding an
+        // entry never takes over another Claude Code configuration.
+        let first = self.store.local_secret.is_none()
+            && next.local_secret.is_some()
+            && next.active.claude.is_some();
         let current = (!self.digest.is_empty()).then_some((&*self.store, self.digest.as_str()));
         let outcome = store::commit(
             &self.paths,

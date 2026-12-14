@@ -2609,6 +2609,51 @@ mod profiles {
         assert_projection(&sandbox);
     }
 
+    /// Review round 2, item 10: adding a provider without `--use` never
+    /// touches a Claude Code configuration that points elsewhere.
+    #[test]
+    fn adding_without_use_leaves_the_claude_settings_alone() {
+        let sandbox = Sandbox::new();
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        let claude = sandbox.home.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let settings = br#"{"env":{"ANTHROPIC_BASE_URL":"https://other.example","ANTHROPIC_AUTH_TOKEN":"TEST_ONLY_OTHER"}}"#;
+        std::fs::write(claude.join("settings.json"), settings).unwrap();
+        std::fs::write(sandbox.home.join(".claude.json"), b"{}").unwrap();
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+            "--name",
+            "A",
+        ]);
+        assert_eq!(
+            std::fs::read(claude.join("settings.json")).unwrap(),
+            settings
+        );
+        assert_eq!(
+            std::fs::read(sandbox.home.join(".claude.json")).unwrap(),
+            b"{}"
+        );
+        let store = sandbox.store();
+        assert!(
+            store["local_secret"]
+                .as_str()
+                .unwrap()
+                .starts_with("aitp-local-")
+        );
+        assert!(store["active"]["claude"].is_null());
+    }
+
     #[test]
     fn init_codex_and_upstream_proxy_preserve_projection_under_lock() {
         let sandbox = Sandbox::new();
