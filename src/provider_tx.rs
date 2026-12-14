@@ -4,6 +4,8 @@
 //! holds the locks, renders the errors in its own words and reports.
 
 use super::*;
+use crate::model_map::decide::{ProfileError, check_profile};
+use crate::model_map::{MappingProfile, Tier as MapTier, TierTarget};
 use crate::provider_profiles::bin;
 use crate::provider_store::{
     self as store, AuthStyle, CommitOutcome, EgressSetting, OFFICIAL_BASE_URL, Op, Secret,
@@ -63,6 +65,15 @@ pub(crate) enum TxError {
     EgressKeepWithoutProxy,
     // Remove only.
     ActiveProvider(String),
+    // Profile edit only.
+    ProfileMissing,
+    /// `inherit` (remove the override) on the default tier.
+    DefaultInherit,
+    /// Removing the override of a tier on another provider changes where
+    /// that tier sends; only `--reset` does that (with confirmation).
+    CrossProviderRemove(MapTier),
+    /// A model name or the combination of tiers is not valid.
+    Mapping(ProfileError),
 }
 
 impl TxError {
@@ -105,6 +116,15 @@ impl TxError {
             Self::ActiveProvider(name) => format!(
                 "{name} is used by the active profile; switch to another profile first"
             ),
+            Self::ProfileMissing => "no such profile".to_string(),
+            Self::DefaultInherit => {
+                "the default tier has no override to remove; use `--default -` to send names as they are".to_string()
+            }
+            Self::CrossProviderRemove(tier) => format!(
+                "the {} tier sends to another provider; removing its override would change where it sends (use `--reset` for the whole profile)",
+                tier.label()
+            ),
+            Self::Mapping(error) => format!("{error}"),
         }
     }
 }
@@ -399,16 +419,148 @@ pub(crate) fn remove(current: &Store, provider_id: &str) -> Result<Store, TxErro
     let Some(provider) = current.provider(provider_id) else {
         return Err(TxError::ProviderMissing);
     };
-    if current.active_provider_id() == Some(provider.id.as_str()) {
+    // Any tier of the active profile (§2.7).
+    if current
+        .active_profile()
+        .is_some_and(|profile| profile.uses(&provider.id))
+    {
         return Err(TxError::ActiveProvider(provider.name.clone()));
     }
     let mut next = current.clone();
     next.providers.retain(|p| p.id != provider_id);
-    next.profiles
-        .retain(|profile| profile.tiers.default.provider != provider_id);
+    next.profiles.retain(|profile| !profile.uses(provider_id));
     next.legacy_grants
         .retain(|grant| grant.provider != provider_id);
     Ok(next)
+}
+
+/// The profiles `provider rm` removes with the provider: every profile any
+/// of whose tiers sends to it (names, in store order).
+pub(crate) fn cascaded_profiles(current: &Store, provider_id: &str) -> Vec<String> {
+    current
+        .profiles_using(provider_id)
+        .into_iter()
+        .map(|profile| profile.name.clone())
+        .collect()
+}
+
+/// One tier's change in a profile edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TierEdit {
+    /// `{"op":"set","model":…}` / `--<tier> <model>` or `-` (`None`: send
+    /// the requested name). The tier keeps its provider; a family tier
+    /// without an override gets one on the default tier's provider.
+    Set(Option<String>),
+    /// `{"op":"remove"}` / `--<tier> inherit`: no override (the default
+    /// tier's provider, the requested name).
+    Remove,
+}
+
+/// A profile edit; absent fields keep what is stored.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProfileEditInput {
+    pub(crate) passthrough: Option<bool>,
+    pub(crate) tiers: Vec<(MapTier, TierEdit)>,
+    /// Back to one provider (the default tier's), nothing mapped,
+    /// passthrough on; applied before nothing else (exclusive).
+    pub(crate) reset: bool,
+}
+
+/// What a profile edit commits.
+pub(crate) enum ProfileEditPlan {
+    /// The result, normalized (§2.3 folding), is what is stored.
+    Unchanged,
+    Commit(Box<Store>),
+}
+
+/// Edits the mapping of profile `profile_id`. Providers come only from the
+/// store: an edit never moves a tier to another provider; it may keep one
+/// that is already there, but never removes it (only `reset` does).
+pub(crate) fn edit_profile(
+    current: &Store,
+    profile_id: &str,
+    input: &ProfileEditInput,
+) -> Result<ProfileEditPlan, TxError> {
+    let Some(profile) = current.profile(profile_id) else {
+        return Err(TxError::ProfileMissing);
+    };
+    let before = profile.mapping();
+    let mut mapping = if input.reset {
+        MappingProfile::single(before.default.provider.clone())
+    } else {
+        before.clone()
+    };
+    if let Some(passthrough) = input.passthrough {
+        mapping.passthrough = passthrough;
+    }
+    for (tier, edit) in &input.tiers {
+        let default_provider = mapping.default.provider.clone();
+        let slot = match tier {
+            MapTier::Default => {
+                match edit {
+                    TierEdit::Set(model) => mapping.default.model = model.clone(),
+                    TierEdit::Remove => return Err(TxError::DefaultInherit),
+                }
+                continue;
+            }
+            MapTier::Opus => &mut mapping.opus,
+            MapTier::Sonnet => &mut mapping.sonnet,
+            MapTier::Haiku => &mut mapping.haiku,
+            MapTier::Fable => &mut mapping.fable,
+        };
+        match edit {
+            TierEdit::Set(model) => {
+                let provider = slot
+                    .as_ref()
+                    .map_or(default_provider, |target| target.provider.clone());
+                *slot = Some(TierTarget {
+                    provider,
+                    model: model.clone(),
+                });
+            }
+            TierEdit::Remove => {
+                if slot
+                    .as_ref()
+                    .is_some_and(|target| target.provider != default_provider)
+                {
+                    return Err(TxError::CrossProviderRemove(*tier));
+                }
+                *slot = None;
+            }
+        }
+    }
+    check_profile(&mapping).map_err(TxError::Mapping)?;
+    if mapping.folded() == before.folded() {
+        return Ok(ProfileEditPlan::Unchanged);
+    }
+    let mut next = current.clone();
+    let edited = next
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.id == profile_id)
+        .expect("the profile exists");
+    edited.set_mapping(&mapping.folded());
+    let mut checked = next.clone();
+    checked.revision = checked.revision.max(1);
+    checked.validate(None).map_err(TxError::Invalid)?;
+    Ok(ProfileEditPlan::Commit(Box::new(next)))
+}
+
+/// Whether committing `next` over `current` writes the first schema 2
+/// store: the store on disk is schema 1 (or missing) and `next` is not
+/// (§2.4). Such a commit needs the running proxy's capabilities first.
+pub(crate) fn is_schema_upgrade(current: Option<&Store>, next: &Store) -> bool {
+    current.map_or(store::SCHEMA_V1, |store| store.schema) < store::SCHEMA_V2
+        && next.written_schema() >= store::SCHEMA_V2
+}
+
+/// Whether a commit may write the first schema 2 store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Upgrade {
+    /// Refused (the caller has not asked the running proxy).
+    Refuse,
+    /// The caller checked the running proxy's capabilities (§2.4).
+    Checked,
 }
 
 /// `profile use`: nothing to commit when the profile is already selected.
@@ -428,9 +580,15 @@ pub(crate) fn use_profile(current: &Store, profile_id: &str) -> UsePlan {
 
 // ------------------------------------------------------------------ Commit
 
+/// The error of a commit that would write the first schema 2 store without
+/// the capabilities check.
+pub(crate) const SCHEMA_UPGRADE_UNCHECKED: &str =
+    "refusing to write the first schema 2 store without checking the running proxy";
+
 /// Commits `next` with config.json's Claude route following the
 /// projection (the caller holds both locks). Nothing is printed: warnings
 /// and a settings step that did not run are in the outcome.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn commit(
     paths: &StorePaths,
     current: Option<(&Store, &str)>,
@@ -439,7 +597,11 @@ pub(crate) fn commit(
     next: Store,
     settings_step: SettingsStep,
     floor_read: store::FloorRead,
+    upgrade: Upgrade,
 ) -> Result<CommitOutcome> {
+    if upgrade == Upgrade::Refuse && is_schema_upgrade(current.map(|(store, _)| store), &next) {
+        bail!(SCHEMA_UPGRADE_UNCHECKED);
+    }
     let mut target = config.clone();
     target.providers.claude = next.projection();
     let config_target = (target != *config).then_some(&target);

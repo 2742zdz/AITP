@@ -10,6 +10,8 @@
 //! Text here takes the program name as a positional argument ([`bin`]).
 
 use crate::brand::BRAND;
+use crate::model_map::plan::{ModelPlan, Operation, RoutePlan, plan as model_plan};
+use crate::model_map::{MappingProfile, Tier as MapTier};
 use crate::provider_store::{
     self as store, AppliedBlock, AuthStyle, FloorCheck, Loaded, Receipt, RefusedBlock, Store,
     StorePaths, Template, Trusted, sha256_bytes, sha256_hex,
@@ -141,6 +143,14 @@ impl std::fmt::Debug for ProviderRoute {
     }
 }
 
+/// The active profile's mapping and the route of every provider its tiers
+/// send to, all from one store.
+pub(crate) struct ActiveMapping {
+    pub(crate) profile_name: String,
+    pub(crate) mapping: MappingProfile,
+    routes: HashMap<String, Arc<ProviderRoute>>,
+}
+
 /// Routes built from one store.
 pub(crate) struct ActiveRoutes {
     pub(crate) status: StoreStatus,
@@ -150,7 +160,10 @@ pub(crate) struct ActiveRoutes {
     /// SHA-256 of that store's bytes.
     pub(crate) digest: Option<String>,
     pub(crate) active_profile: Option<String>,
+    /// The active profile's default tier ("other").
     pub(crate) active: Option<Arc<ProviderRoute>>,
+    /// The active profile's tiers (present exactly when `active` is).
+    pub(crate) mapping: Option<Arc<ActiveMapping>>,
     secret_sha256: Option<[u8; 32]>,
     /// SHA-256 of a provider's credential → that provider's own route: only
     /// valid, unambiguous legacy grants.
@@ -166,6 +179,7 @@ impl ActiveRoutes {
             digest: None,
             active_profile: None,
             active: None,
+            mapping: None,
             secret_sha256: None,
             legacy: HashMap::new(),
         }
@@ -219,10 +233,24 @@ impl ActiveRoutes {
                 ..Self::with_status(status)
             });
         };
-        let active = match store.active_provider_id() {
-            Some(id) => Some(route(id)?),
-            None => None,
-        };
+        let mut mapping = None;
+        let mut active = None;
+        if let Some(profile) = store.active_profile() {
+            let tiers = profile.mapping();
+            let mut routes = HashMap::new();
+            for tier in MapTier::ALL {
+                let provider = tiers.effective(tier).provider;
+                if !routes.contains_key(provider) {
+                    routes.insert(provider.to_string(), route(provider)?);
+                }
+            }
+            active = routes.get(&tiers.default.provider).cloned();
+            mapping = Some(Arc::new(ActiveMapping {
+                profile_name: profile.name.clone(),
+                mapping: tiers,
+                routes,
+            }));
+        }
         let mut legacy = HashMap::new();
         for (digest, provider) in store.unambiguous_grants() {
             legacy.insert(digest, route(provider)?);
@@ -238,6 +266,7 @@ impl ActiveRoutes {
             digest: None,
             active_profile: None,
             active,
+            mapping,
             secret_sha256: Some(sha256_bytes(secret.expose().as_bytes())),
             legacy,
         })
@@ -265,10 +294,16 @@ impl ActiveRoutes {
     }
 
     pub(crate) fn describe(&self) -> String {
+        let mapped = match &self.mapping {
+            Some(active) if !active.mapping.is_trivial() => {
+                format!(", model mapping on, {} provider(s)", active.routes.len())
+            }
+            _ => String::new(),
+        };
         let active = self
             .active
             .as_ref()
-            .map(|route| format!(" ({}, {})", route.name, route.base_url))
+            .map(|route| format!(" ({}, {}{mapped})", route.name, route.base_url))
             .unwrap_or_default();
         format!(
             "{} revision {}{active}; {} legacy grant(s)",
@@ -554,6 +589,20 @@ impl ProfileRuntime {
             user: self.user.clone(),
             applied: self.snapshot().applied(),
             last_refused: ledger.last_refused.clone(),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&response).unwrap_or_default();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    /// The capabilities path's answer (§2.4): the store schemas this proxy
+    /// reads, its user and its run.
+    pub(crate) fn capabilities_body(&self) -> Vec<u8> {
+        let response = store::Capabilities {
+            capabilities: store::CAPABILITIES_VERSION,
+            store_schemas: vec![store::SCHEMA_V1, store::SCHEMA_V2],
+            user: self.user.clone(),
+            run_id: self.run_id.clone(),
         };
         let mut bytes = serde_json::to_vec_pretty(&response).unwrap_or_default();
         bytes.push(b'\n');
@@ -932,13 +981,152 @@ impl ProfileRuntime {
 pub(crate) enum MainDecision {
     /// Profiles never enabled: today's behavior.
     Preserve,
-    Forward(Arc<ProviderRoute>),
+    /// The credential is accepted; [`Grant::pin`] fixes the request's plan.
+    Forward(Grant),
     /// Answered locally, never forwarded.
     Reply {
         status: u16,
         body: Vec<u8>,
         kind: &'static str,
     },
+}
+
+/// An accepted request, tied to the one snapshot its credential was checked
+/// against: the active profile's routes, or a legacy grant's own route.
+pub(crate) struct Grant {
+    routes: Arc<ActiveRoutes>,
+    /// A legacy grant: its provider, never mapped.
+    legacy: Option<Arc<ProviderRoute>>,
+}
+
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Grant")
+            .field("revision", &self.routes.revision)
+            .field("legacy", &self.legacy.is_some())
+            .finish()
+    }
+}
+
+/// The fixed plan of one forwarded request (§4.3): the provider's route
+/// and the exact body (one [`RoutePlan`]) and the URL, all from one
+/// snapshot, held until the response ends or is cancelled.
+pub(crate) struct Pinned {
+    pub(crate) plan: RoutePlan<Arc<ProviderRoute>>,
+    pub(crate) url: url::Url,
+    /// Keeps the snapshot the plan came from.
+    _routes: Arc<ActiveRoutes>,
+}
+
+impl Pinned {
+    pub(crate) fn route(&self) -> &Arc<ProviderRoute> {
+        self.plan.route()
+    }
+
+    pub(crate) fn model_plan(&self) -> &ModelPlan {
+        self.plan.plan()
+    }
+}
+
+/// Why a granted request is answered locally (no provider sees it).
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    /// The normalized method and path are not forwarded (a reason code).
+    Path(&'static str),
+    /// The mapping refused the request: 400 with `x-should-retry: false`.
+    Mapping { body: Vec<u8>, kind: &'static str },
+}
+
+impl Grant {
+    /// Tests: the grant of the local secret on `routes`.
+    #[cfg(test)]
+    pub(crate) fn of_active(routes: Arc<ActiveRoutes>) -> Self {
+        Self {
+            routes,
+            legacy: None,
+        }
+    }
+
+    /// Builds the request's plan from this grant's snapshot: the operation
+    /// from the normalized method and path the request is forwarded by,
+    /// then the tier and the body (only a mapping profile reads it), then
+    /// the URL of the chosen provider. Any failure answers locally.
+    pub(crate) fn pin(
+        self,
+        method: &str,
+        target: &str,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+    ) -> Result<Pinned, Refusal> {
+        // The request's own buffer, moved without a copy.
+        let body = bytes::Bytes::from(body);
+        let upstream = |route: &ProviderRoute| {
+            crate::local_proxy::provider_upstream(&route.base_url, method, target)
+                .map_err(Refusal::Path)
+        };
+        if let Some(route) = self.legacy {
+            let (url, _) = upstream(&route)?;
+            let plan = ModelPlan::unmapped(route.provider_id.clone(), &body)
+                .pin(|_| Some(route))
+                .ok_or(Refusal::Path("missing_route"))?;
+            return Ok(Pinned {
+                plan,
+                url,
+                _routes: self.routes,
+            });
+        }
+        let Some(active) = self.routes.mapping.clone() else {
+            return Err(Refusal::Path("no_active_profile"));
+        };
+        let default = active
+            .routes
+            .get(&active.mapping.default.provider)
+            .cloned()
+            .ok_or(Refusal::Path("no_active_profile"))?;
+        let (default_url, operation) = upstream(&default)?;
+        let encodings = header_values(headers, "content-encoding");
+        let plan = model_plan(
+            &active.mapping,
+            operation,
+            encodings.iter().map(|value| value.as_bytes()),
+            &body,
+        )
+        .map_err(|rejection| Refusal::Mapping {
+            body: rejection.body(bin(), &active.profile_name),
+            kind: rejection.kind(),
+        })?
+        // The route from the same snapshot as the profile.
+        .pin(|provider| active.routes.get(provider).cloned())
+        .ok_or(Refusal::Path("missing_route"))?;
+        let url = if Arc::ptr_eq(plan.route(), &default) {
+            default_url
+        } else {
+            // The same request kind below the chosen provider's base path.
+            let (url, chosen) = upstream(plan.route())?;
+            if chosen != operation {
+                return Err(Refusal::Path("operation_changed"));
+            }
+            url
+        };
+        Ok(Pinned {
+            plan,
+            url,
+            _routes: self.routes,
+        })
+    }
+}
+
+/// The operation of a normalized relative path (`provider_upstream`).
+pub(crate) fn operation_of(method: &str, relative: &str) -> Option<Operation> {
+    match (method, relative) {
+        ("POST", "/v1/messages") => Some(Operation::Messages),
+        ("POST", "/v1/messages/count_tokens") => Some(Operation::CountTokens),
+        ("GET" | "HEAD", path) if path == "/v1/models" || path.starts_with("/v1/models/") => {
+            Some(Operation::Models)
+        }
+        _ => None,
+    }
 }
 
 fn anthropic_error(error_type: &str, message: &str) -> Vec<u8> {
@@ -1085,12 +1273,18 @@ impl ProfileRuntime {
         if !from_api_key
             && let Some(secret) = routes.secret_sha256.as_ref()
             && bool::from(secret.ct_eq(&digest))
-            && let Some(active) = routes.active.as_ref()
+            && routes.active.is_some()
         {
-            return MainDecision::Forward(Arc::clone(active));
+            return MainDecision::Forward(Grant {
+                routes: Arc::clone(&routes),
+                legacy: None,
+            });
         }
         if let Some(route) = routes.legacy.get(&digest) {
-            return MainDecision::Forward(Arc::clone(route));
+            return MainDecision::Forward(Grant {
+                legacy: Some(Arc::clone(route)),
+                routes: Arc::clone(&routes),
+            });
         }
         // Unknown credential: a possible cause, by the shape Claude Code
         // 2.1.326 gives each variable.

@@ -608,8 +608,12 @@ fn tx_error(failure: &TxError) -> Response {
         TxError::ActiveProvider(_) => (
             409,
             "provider_active",
-            "正在使用的服务商不能删除；先切换到其他配置",
+            "正在使用的配置用到了这个服务商，不能删除；先切换到其他配置",
         ),
+        TxError::ProfileMissing => (404, "profile_missing", "配置不存在（可能已被删除）"),
+        TxError::DefaultInherit | TxError::CrossProviderRemove(_) | TxError::Mapping(_) => {
+            (400, "mapping_invalid", "模型映射无效")
+        }
     };
     error(status, code, message)
 }
@@ -669,6 +673,19 @@ async fn write(
                 )
             }
             Plan::Commit(op, next) => {
+                // Tiers on several providers (§5): the page cannot confirm
+                // a change of where the active profile sends yet; the
+                // command line can (`profile use <name> --yes`).
+                if store::needs_route_confirmation(
+                    classified.current().map(|(store, _)| store),
+                    &next,
+                ) {
+                    return Err(Failed::Response(error(
+                        409,
+                        "route_confirmation",
+                        "此修改会改变正在使用的配置把请求发往哪些服务商（该配置的档位分属多个服务商）。网页暂不支持确认，请在命令行运行 aitp profile use <配置名> --yes",
+                    )));
+                }
                 let outcome = tx::commit(
                     &paths,
                     classified.current(),
@@ -678,6 +695,8 @@ async fn write(
                     SettingsStep::None,
                     // Nothing repaired; an unreadable receipt refuses.
                     store::FloorRead::Inspect,
+                    // The page's writes never map models (stage 3b-2).
+                    tx::Upgrade::Refuse,
                 )
                 .map_err(|error| {
                     let text = format!("{error:#}");

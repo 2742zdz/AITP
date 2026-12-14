@@ -8,6 +8,7 @@
 //! the committed store, and report what applies.
 
 use super::*;
+use crate::model_map::Tier as MapTier;
 use crate::provider_profiles::{
     ActiveRoutes, ProfileRuntime, StartupState, StoreSource, StoreStatus, bin,
 };
@@ -25,7 +26,9 @@ Provider profiles (Claude Code):
                      [--egress inherit|system|direct|http://host:port] [--use]
   {bin} provider rm <id|name>                                      # remove a provider that is not in use
   {bin} profile list [--json]                                      # list profiles; * marks the active one
-  {bin} profile use <id|name> [--adopt-restored]                   # switch Claude Code to a profile
+  {bin} profile use <id|name> [--adopt-restored] [--yes]           # switch Claude Code to a profile
+  {bin} profile edit <id|name> [--opus|--sonnet|--haiku|--fable|--default <model>|-|inherit]
+                     [--passthrough on|off] [--reset] [--yes]      # model names a profile sends (- keeps the name)
   {bin} ui [--no-open]                                             # open the local management page";
 
 /// The usage tail printed after the unchanged usage text.
@@ -46,6 +49,13 @@ pub(crate) enum ProfileCommand {
     ProfileUse {
         reference: String,
         adopt_restored: bool,
+        /// Confirms a change of where tiers on several providers send (§5).
+        yes: bool,
+    },
+    ProfileEdit {
+        reference: String,
+        input: tx::ProfileEditInput,
+        yes: bool,
     },
     /// `ui`: the local management page.
     Ui {
@@ -99,15 +109,35 @@ pub(crate) fn parse(group: &str, args: &[String]) -> Result<ProfileCommand> {
         ("provider", ["list", rest @ ..]) => Ok(ProfileCommand::ProviderList { json: json(rest)? }),
         ("profile", ["list", rest @ ..]) => Ok(ProfileCommand::ProfileList { json: json(rest)? }),
         ("provider", ["rm", reference]) => Ok(ProfileCommand::ProviderRm(reference.to_string())),
-        ("profile", ["use", reference]) => Ok(ProfileCommand::ProfileUse {
-            reference: reference.to_string(),
-            adopt_restored: false,
-        }),
-        ("profile", ["use", reference, "--adopt-restored"])
-        | ("profile", ["use", "--adopt-restored", reference]) => Ok(ProfileCommand::ProfileUse {
-            reference: reference.to_string(),
-            adopt_restored: true,
-        }),
+        ("profile", ["use", rest @ ..]) => {
+            let mut reference = None;
+            let (mut adopt_restored, mut yes) = (false, false);
+            for word in rest {
+                match *word {
+                    "--adopt-restored" if !adopt_restored => adopt_restored = true,
+                    "--yes" if !yes => yes = true,
+                    other if !other.starts_with("--") && reference.is_none() => {
+                        reference = Some(other.to_string())
+                    }
+                    _ => bail!(
+                        "Unexpected argument for `{} profile use`\n{}",
+                        bin(),
+                        usage()
+                    ),
+                }
+            }
+            let Some(reference) = reference else {
+                bail!("Missing profile for `{} profile use`\n{}", bin(), usage());
+            };
+            Ok(ProfileCommand::ProfileUse {
+                reference,
+                adopt_restored,
+                yes,
+            })
+        }
+        ("profile", ["edit", rest @ ..]) => {
+            parse_edit(rest).map_err(|error| anyhow::anyhow!("{error}\n{}", usage()))
+        }
         ("provider", ["add", rest @ ..]) => {
             let mut parsed = AddArgs::default();
             let mut words = rest.iter();
@@ -141,6 +171,79 @@ pub(crate) fn parse(group: &str, args: &[String]) -> Result<ProfileCommand> {
         }
         _ => bail!("Unknown `{} {group}` command\n{}", bin(), usage()),
     }
+}
+
+/// Parses the words after `profile edit`.
+fn parse_edit(words: &[&str]) -> Result<ProfileCommand> {
+    let bin = bin();
+    let mut reference = None;
+    let mut input = tx::ProfileEditInput::default();
+    let mut yes = false;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let mut value = |name: &str| -> Result<String> {
+            words
+                .next()
+                .map(|value| value.to_string())
+                .with_context(|| format!("Missing value for {name}"))
+        };
+        let tier = match *word {
+            "--opus" => Some(MapTier::Opus),
+            "--sonnet" => Some(MapTier::Sonnet),
+            "--haiku" => Some(MapTier::Haiku),
+            "--fable" => Some(MapTier::Fable),
+            "--default" => Some(MapTier::Default),
+            _ => None,
+        };
+        if let Some(tier) = tier {
+            if input.tiers.iter().any(|(seen, _)| *seen == tier) {
+                bail!("{word} is given twice");
+            }
+            let model = value(word)?;
+            let edit = match model.as_str() {
+                "-" => tx::TierEdit::Set(None),
+                // `--default inherit` is refused with the profile (exit 2).
+                "inherit" => tx::TierEdit::Remove,
+                // Checked with the whole profile (exit 2).
+                _ => tx::TierEdit::Set(Some(model)),
+            };
+            input.tiers.push((tier, edit));
+            continue;
+        }
+        match *word {
+            "--passthrough" if input.passthrough.is_none() => {
+                input.passthrough = Some(match value("--passthrough")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => bail!("--passthrough takes on or off"),
+                })
+            }
+            "--reset" if !input.reset => input.reset = true,
+            "--yes" if !yes => yes = true,
+            other if !other.starts_with("--") && reference.is_none() => {
+                reference = Some(other.to_string())
+            }
+            // Only the option's name.
+            other => bail!(
+                "Unexpected argument for `{bin} profile edit`: {}",
+                other.split('=').next().unwrap_or_default()
+            ),
+        }
+    }
+    let Some(reference) = reference else {
+        bail!("Missing profile for `{bin} profile edit`");
+    };
+    if input.reset && (input.passthrough.is_some() || !input.tiers.is_empty()) {
+        bail!("--reset cannot be combined with other changes");
+    }
+    if !input.reset && input.passthrough.is_none() && input.tiers.is_empty() {
+        bail!("nothing to change: give a tier, --passthrough or --reset");
+    }
+    Ok(ProfileCommand::ProfileEdit {
+        reference,
+        input,
+        yes,
+    })
 }
 
 /// Prints `message`, flushes, and exits with `code` (2 validation, 3 not
@@ -276,6 +379,17 @@ impl Writer {
 
     /// Commits `next`; config.json's Claude route follows the projection.
     fn commit(&self, op: Op, next: Store) -> Result<store::CommitOutcome> {
+        self.commit_with(op, next, tx::Upgrade::Refuse)
+    }
+
+    /// [`Self::commit`]; `upgrade` tells whether the capabilities check for
+    /// a first schema 2 store ran (§2.4).
+    fn commit_with(
+        &self,
+        op: Op,
+        next: Store,
+        upgrade: tx::Upgrade,
+    ) -> Result<store::CommitOutcome> {
         // The first Claude provider of a Codex-only setup also points Claude
         // Code at the proxy with the new secret, as init would.
         // Only when the new provider is also selected (`--use`): adding an
@@ -299,6 +413,7 @@ impl Writer {
                 SettingsStep::None
             },
             store::FloorRead::Repair,
+            upgrade,
         )
         .map_err(|error| {
             if error.to_string().contains("refusing to save an invalid") {
@@ -555,7 +670,22 @@ impl InitSession {
         };
         let profile = next.slot_profile(&provider_id);
         next.active.claude = Some(profile.clone());
-        let profile_name = next.profile(&profile).expect("profile").name.clone();
+        let mut profile_name = next.profile(&profile).expect("profile").name.clone();
+        // §5: init cannot ask (installers run it); a profile whose tiers
+        // are on several providers is not enabled by it. The key is still
+        // updated; the current choice stays.
+        if store::needs_route_confirmation(current.as_ref().map(|(store, _)| &**store), &next) {
+            let kept = current
+                .as_ref()
+                .and_then(|(store, _)| store.active.claude.clone());
+            println!(
+                "配置 {profile_name} 的档位分属多个服务商，init 不会启用它，保持当前选择；确认后运行：{bin} profile use {profile} --yes"
+            );
+            next.active.claude = kept.clone();
+            profile_name = kept
+                .and_then(|id| next.profile(&id).map(|profile| profile.name.clone()))
+                .unwrap_or_else(|| "无".to_string());
+        }
         // Validated now, before anything (the running proxy included) is
         // touched: the commit would refuse it after the proxy was stopped.
         let mut candidate = next.clone();
@@ -636,7 +766,13 @@ pub(crate) fn run(command: ProfileCommand) -> Result<()> {
         ProfileCommand::ProfileUse {
             reference,
             adopt_restored,
-        } => use_profile(&reference, adopt_restored),
+            yes,
+        } => use_profile(&reference, adopt_restored, yes),
+        ProfileCommand::ProfileEdit {
+            reference,
+            input,
+            yes,
+        } => edit_profile(&reference, &input, yes),
         ProfileCommand::Ui { no_open } => crate::ui::run(no_open),
     }
 }
@@ -719,6 +855,7 @@ fn list(providers: bool, json: bool) -> Result<()> {
                     "profiles": profiles,
                     "key": last4(&provider.credential),
                     "active": store.active_provider_id() == Some(provider.id.as_str()),
+                    "tiers": tier_refs(&store, &provider.id),
                 })
             })
             .collect();
@@ -769,6 +906,9 @@ fn list(providers: bool, json: bool) -> Result<()> {
                 "active": store.active.claude.as_deref() == Some(profile.id.as_str()),
                 "provider": provider.map(|p| p.name.clone()),
                 "url": provider.map(|p| p.base_url.clone()),
+                "passthrough": profile.passthrough,
+                "tiers": tiers_json(&store, profile),
+                "preview": preview_json(profile),
             })
         })
         .collect();
@@ -782,7 +922,7 @@ fn list(providers: bool, json: bool) -> Result<()> {
         return Ok(());
     }
     println!("  ID              NAME                 PROVIDER             URL");
-    for row in &rows {
+    for (row, profile) in rows.iter().zip(&store.profiles) {
         let text = |key: &str| row[key].as_str().unwrap_or_default().to_string();
         println!(
             "{} {:<15} {:<20} {:<20} {}",
@@ -792,6 +932,12 @@ fn list(providers: bool, json: bool) -> Result<()> {
             text("provider"),
             text("url")
         );
+        // A profile that maps: where each tier sends.
+        if !profile.is_trivial() {
+            for line in store::describe_tiers(&store, profile) {
+                println!("      {line}");
+            }
+        }
     }
     println!("{}", saved_line(&store, &digest, config.as_ref()));
     if let Some(notice) = config
@@ -816,6 +962,79 @@ fn list(providers: bool, json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// `[{profile, tier}]`: every tier that sends to `provider_id` (a family
+/// tier without an override sends to the default tier's provider).
+fn tier_refs(store: &Store, provider_id: &str) -> Vec<Value> {
+    let mut refs = Vec::new();
+    for profile in &store.profiles {
+        let mapping = profile.mapping();
+        for tier in MapTier::ALL {
+            if mapping.effective(tier).provider == provider_id {
+                refs.push(serde_json::json!({"profile": profile.name, "tier": tier.key()}));
+            }
+        }
+    }
+    refs
+}
+
+/// Each tier of `profile`: its provider, the model it sends (`null`: the
+/// requested name) and whether it is an override.
+fn tiers_json(store: &Store, profile: &store::Profile) -> Value {
+    let mapping = profile.mapping();
+    let mut tiers = serde_json::Map::new();
+    for tier in MapTier::ALL {
+        let effective = mapping.effective(tier);
+        tiers.insert(
+            tier.key().to_string(),
+            serde_json::json!({
+                "provider": effective.provider,
+                "provider_name": store.provider(effective.provider).map(|p| p.name.clone()),
+                "model": effective.model,
+                "override": tier != MapTier::Default && mapping.tier(tier).is_some(),
+            }),
+        );
+    }
+    Value::Object(tiers)
+}
+
+/// Names the saved-profile preview shows (§7.1, from §10).
+pub(crate) const PREVIEW_NAMES: [&str; 6] = [
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-haiku-4-5-20251001",
+    "claude-fable-5-2",
+    "other-model-name",
+];
+
+/// What the proxy does with each preview name under `profile` (the same
+/// decision requests get).
+fn preview_json(profile: &store::Profile) -> Vec<Value> {
+    let mapping = profile.mapping();
+    PREVIEW_NAMES
+        .iter()
+        .map(
+            |name| match crate::model_map::plan::preview(&mapping, name) {
+                Ok(preview) => serde_json::json!({
+                    "model": name,
+                    "tier": preview.tier.key(),
+                    "provider": preview.provider,
+                    "sent": preview.model,
+                    "rule": match preview.rule {
+                        crate::model_map::decide::Rule::Mapped => "mapped",
+                        crate::model_map::decide::Rule::AlreadyTarget => "already_target",
+                        crate::model_map::decide::Rule::Passthrough => "passthrough",
+                    },
+                }),
+                Err(rejection) => serde_json::json!({
+                    "model": name,
+                    "refused": rejection.kind(),
+                }),
+            },
+        )
+        .collect()
 }
 
 fn read_api_key(args: &AddArgs) -> Result<Secret> {
@@ -883,6 +1102,14 @@ fn remove(reference: &str) -> Result<()> {
     };
     let next = tx::remove(&writer.store, &provider.id)
         .unwrap_or_else(|error| exit_with(2, &error.cli_message()));
+    let cascaded = tx::cascaded_profiles(&writer.store, &provider.id);
+    if !cascaded.is_empty() {
+        println!(
+            "also removing the profiles that use {}: {}",
+            provider.name,
+            cascaded.join(", ")
+        );
+    }
     let outcome = writer.commit(Op::ProviderRm, next)?;
     drop(writer);
     drop(_initialization_lock);
@@ -903,7 +1130,44 @@ fn remove(reference: &str) -> Result<()> {
     Ok(())
 }
 
-fn use_profile(reference: &str, adopt_restored: bool) -> Result<()> {
+/// §5: a change of where the active profile sends, when its tiers (before
+/// or after) are on several providers, is confirmed before the commit:
+/// `--yes`, or a question on an interactive terminal. Without either the
+/// current choice stays and the explicit command is printed (`false`).
+fn confirm_route_change(current: &Store, next: &Store, yes: bool, command: &str) -> bool {
+    println!("此操作会改变 Claude Code 请求按档位发往的服务商：");
+    println!("  之前：");
+    for line in store::describe_active_tiers(current) {
+        println!("    {line}");
+    }
+    println!("  之后：");
+    for line in store::describe_active_tiers(next) {
+        println!("    {line}");
+    }
+    println!(
+        "每个请求按它的模型名发往对应档的服务商：主对话（完整对话、system、tools；`/model` 切换主模型后整段对话随之改发）、子代理（其提示和工具结果，可能含文件内容）、count_tokens（messages 与 tools）。不承诺任何缓存；跨服务商复用 thinking 签名未经验证，上游报错原样返回，绝不换服务商重试。"
+    );
+    if yes {
+        return true;
+    }
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        print!("继续？[y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_ok()
+            && matches!(answer.trim(), "y" | "Y" | "yes" | "YES")
+        {
+            return true;
+        }
+        println!("未修改，保持当前选择。");
+        return false;
+    }
+    println!("未修改，保持当前选择。确认后运行：{command} --yes");
+    false
+}
+
+fn use_profile(reference: &str, adopt_restored: bool, yes: bool) -> Result<()> {
     let _initialization_lock = lock_initialization()?;
     let writer = Writer::open_with(adopt_restored)?;
     let profile = match writer.store.find_profile(reference) {
@@ -918,9 +1182,9 @@ fn use_profile(reference: &str, adopt_restored: bool) -> Result<()> {
         return adopt(
             writer,
             _initialization_lock,
-            &profile.id,
-            &profile.name,
+            (&profile.id, &profile.name),
             kind,
+            yes,
         );
     }
     if adopt_restored {
@@ -931,9 +1195,9 @@ fn use_profile(reference: &str, adopt_restored: bool) -> Result<()> {
         return adopt(
             writer,
             _initialization_lock,
-            &profile.id,
-            &profile.name,
+            (&profile.id, &profile.name),
             "requested",
+            yes,
         );
     }
     if writer.store.active.claude.as_deref() == Some(profile.id.as_str()) {
@@ -952,6 +1216,18 @@ fn use_profile(reference: &str, adopt_restored: bool) -> Result<()> {
     let tx::UsePlan::Switch(next) = tx::use_profile(&writer.store, &profile.id) else {
         unreachable!("an already selected profile returned above");
     };
+    if store::needs_route_confirmation(Some(&writer.store), &next)
+        && !confirm_route_change(
+            &writer.store,
+            &next,
+            yes,
+            &format!("{} profile use {}", bin(), profile.id),
+        )
+    {
+        drop(writer);
+        drop(_initialization_lock);
+        exit_with(3, "未切换（需要确认）");
+    }
     let outcome = writer.commit(Op::Switch, *next)?;
     drop(writer);
     drop(_initialization_lock);
@@ -961,15 +1237,130 @@ fn use_profile(reference: &str, adopt_restored: bool) -> Result<()> {
     Ok(())
 }
 
+/// `profile edit` (§7.2): the model names a profile sends and
+/// `passthrough`. Saved as a pure mapping change (`switch`, no config or
+/// settings step); a first schema 2 store asks the running proxy first and
+/// waits for it after (§2.4).
+fn edit_profile(reference: &str, input: &tx::ProfileEditInput, yes: bool) -> Result<()> {
+    let bin = bin();
+    let initialization_lock = lock_initialization()?;
+    let writer = Writer::open()?;
+    let profile = match writer.store.find_profile(reference) {
+        Ok(profile) => profile.clone(),
+        Err(ids) if ids.is_empty() => exit_with(2, &format!("no profile {reference}")),
+        Err(ids) => exit_with(
+            2,
+            &format!("{reference} matches several profiles: {}", ids.join(", ")),
+        ),
+    };
+    let next = match tx::edit_profile(&writer.store, &profile.id, input) {
+        Ok(tx::ProfileEditPlan::Commit(next)) => *next,
+        Ok(tx::ProfileEditPlan::Unchanged) => {
+            println!(
+                "{}：未改变（revision {}）",
+                profile.name, writer.store.revision
+            );
+            return Ok(());
+        }
+        Err(error) => exit_with(2, &error.cli_message()),
+    };
+    if store::needs_route_confirmation(Some(&writer.store), &next) {
+        let mut command = format!("{bin} profile edit {}", profile.id);
+        if input.reset {
+            command.push_str(" --reset");
+        }
+        if !confirm_route_change(&writer.store, &next, yes, &command) {
+            drop(writer);
+            drop(initialization_lock);
+            exit_with(3, "未修改（需要确认）");
+        }
+    }
+    let upgrade = tx::is_schema_upgrade(Some(&writer.store), &next);
+    if upgrade {
+        // §2.4: an older proxy refuses the whole store and keeps serving the
+        // old revision; ask before the first schema 2 store is written.
+        match probe_capabilities(&writer.config) {
+            Capability::Supported | Capability::NotRunning => {}
+            Capability::Undeclared => {
+                drop(writer);
+                drop(initialization_lock);
+                exit_with(
+                    3,
+                    &format!(
+                        "未保存：运行中的代理（该监听器）未声明支持 schema 2，先运行 `{bin} restart`"
+                    ),
+                );
+            }
+            Capability::Refused(reason) => {
+                drop(writer);
+                drop(initialization_lock);
+                exit_with(3, &format!("未保存：{reason}"));
+            }
+        }
+    }
+    let active = writer.store.active.claude.as_deref() == Some(profile.id.as_str());
+    let outcome = writer.commit_with(
+        Op::Switch,
+        next,
+        if upgrade {
+            tx::Upgrade::Checked
+        } else {
+            tx::Upgrade::Refuse
+        },
+    )?;
+    drop(writer);
+    drop(initialization_lock);
+    let target = Target::of(&outcome);
+    if !active && !upgrade {
+        // Not in the active route: nothing for the proxy to apply now.
+        println!(
+            "{}：修改已保存（revision {}）",
+            profile.name, target.revision
+        );
+        return Ok(());
+    }
+    finish(edit_line(&profile.name, &target, &wait_applied(&target)));
+    Ok(())
+}
+
+/// The result line of `profile edit` (§7.1 outcomes; never the switch text).
+pub(crate) fn edit_line(name: &str, target: &Target, waited: &Waited) -> ResultLine {
+    let revision = target.revision;
+    match waited {
+        Waited::Applied => {
+            ResultLine::ok(format!("{name}：修改已保存，已生效（revision {revision}）"))
+        }
+        Waited::NotRunning => ResultLine::ok(format!(
+            "{name}：仅保存（revision {revision}，代理未运行），启动后生效"
+        )),
+        Waited::Superseded {
+            revision: current, ..
+        } => ResultLine {
+            text: format!(
+                "{name}：revision {revision} 已被更新的修订取代（当前 revision {current}）"
+            ),
+            code: 3,
+        },
+        other => ResultLine {
+            text: format!(
+                "{name}：已保存（revision {revision}），未确认生效：{}；运行 `{} doctor` 查看",
+                waited_reason(other),
+                bin()
+            ),
+            code: 3,
+        },
+    }
+}
+
 /// `profile use --adopt-restored` (§2.5): the restored store on disk
 /// becomes the truth, above the floor, without its legacy grants, and with
 /// a new local secret unless its secret is the trusted one.
 fn adopt(
     writer: Writer,
     initialization_lock: fs::File,
-    profile_id: &str,
-    profile_name: &str,
+    (profile_id, profile_name): (&str, &str),
     kind: &str,
+    yes: bool,
 ) -> Result<()> {
     let floor = store::read_floor(&writer.paths);
     let settings = store::claude_paths()
@@ -993,6 +1384,18 @@ fn adopt(
         && next.local_secret.as_ref().map(store::secret_digest) == trusted_secret;
     if !keeps_secret {
         next.local_secret = Some(store::new_local_secret());
+    }
+    if store::needs_route_confirmation(Some(&writer.store), &next)
+        && !confirm_route_change(
+            &writer.store,
+            &next,
+            yes,
+            &format!("{} profile use {profile_id} --adopt-restored", bin()),
+        )
+    {
+        drop(writer);
+        drop(initialization_lock);
+        exit_with(3, "未采用（需要确认）");
     }
     let mut target_config = writer.config.clone();
     target_config.providers.claude = next.projection();
@@ -1281,14 +1684,20 @@ pub(crate) fn ca_file_ok(path: &Path) -> std::result::Result<(), String> {
 /// The state path's token from this environment's CA key (a file only this
 /// user can read; read only when it is a regular file of bounded size).
 fn state_token(config: &AppConfig) -> std::result::Result<String, String> {
-    let path = Path::new(&config.ca_key_path);
-    ca_file_ok(path)?;
-    fs::read_to_string(path)
-        .map(|key| crate::local_proxy::state_token(&key))
+    path_token(config, &crate::local_proxy::state_path())
+}
+
+/// The token of the local-only path `path` (state or capabilities), bound
+/// to that path.
+fn path_token(config: &AppConfig, path: &str) -> std::result::Result<String, String> {
+    let key_path = Path::new(&config.ca_key_path);
+    ca_file_ok(key_path)?;
+    fs::read_to_string(key_path)
+        .map(|key| crate::local_proxy::local_path_token(path, &key))
         .map_err(|error| {
             format!(
                 "the configured CA file {} cannot be read ({error})",
-                path.display()
+                key_path.display()
             )
         })
 }
@@ -1303,8 +1712,35 @@ pub(crate) fn probe_state(config: &AppConfig) -> Probe {
 
 /// [`probe_state`] whose every step ends by `deadline`.
 pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant) -> Probe {
+    match probe_local_path(config, deadline, &crate::local_proxy::state_path()) {
+        Raw::NotRunning => Probe::NotRunning,
+        Raw::Foreign(detail) => Probe::Foreign(detail),
+        Raw::Error(detail) => Probe::Error(detail),
+        Raw::Answer(200, body) => match store::StateResponse::parse(&body) {
+            Some(state) => Probe::State(Box::new(state)),
+            None => Probe::Error("the state response is not valid".to_string()),
+        },
+        Raw::Answer(..) => Probe::Unsupported,
+    }
+}
+
+/// What one local-only path answered.
+enum Raw {
+    /// Only a refused TCP connection.
+    NotRunning,
+    Foreign(String),
+    Error(String),
+    /// This environment's proxy answered with this status and body.
+    Answer(u16, Vec<u8>),
+}
+
+/// `GET <path>` through CONNECT `api.anthropic.com:443` and TLS verified
+/// against this environment's CA (the configured address, this
+/// environment's CA only, the target host name), every step bounded by
+/// `deadline`.
+fn probe_local_path(config: &AppConfig, deadline: std::time::Instant, path: &str) -> Raw {
     let Ok(address) = config.listen.parse::<SocketAddr>() else {
-        return Probe::Error(format!("invalid proxy address {}", config.listen));
+        return Raw::Error(format!("invalid proxy address {}", config.listen));
     };
     let bound =
         |step: Duration| step.min(deadline.saturating_duration_since(std::time::Instant::now()));
@@ -1313,7 +1749,7 @@ pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant
         .build()
     {
         Ok(runtime) => runtime,
-        Err(error) => return Probe::Error(error.to_string()),
+        Err(error) => return Raw::Error(error.to_string()),
     };
     runtime.block_on(async {
         let step = Duration::from_secs(2);
@@ -1328,15 +1764,15 @@ pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant
         {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {
-                return Probe::NotRunning;
+                return Raw::NotRunning;
             }
-            Ok(Err(error)) => return Probe::Error(format!("connect: {error}")),
-            Err(_) => return Probe::Error("connect timed out".to_string()),
+            Ok(Err(error)) => return Raw::Error(format!("connect: {error}")),
+            Err(_) => return Raw::Error("connect timed out".to_string()),
         };
         let connect =
             format!("CONNECT {ANTHROPIC_HOST}:443 HTTP/1.1\r\nHost: {ANTHROPIC_HOST}:443\r\n\r\n");
         if let Err(error) = stream.write_all(connect.as_bytes()).await {
-            return Probe::Error(format!("CONNECT: {error}"));
+            return Raw::Error(format!("CONNECT: {error}"));
         }
         let mut head = Vec::new();
         let answered = timeout(bound(step), async {
@@ -1348,20 +1784,20 @@ pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant
         .await;
         match answered {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => return Probe::Foreign(format!("no CONNECT answer ({error})")),
-            Err(_) => return Probe::Error("CONNECT answer timed out".to_string()),
+            Ok(Err(error)) => return Raw::Foreign(format!("no CONNECT answer ({error})")),
+            Err(_) => return Raw::Error("CONNECT answer timed out".to_string()),
         }
         match http_status_code(&String::from_utf8_lossy(&head)) {
             Ok(200) => {}
-            Ok(status) => return Probe::Foreign(format!("CONNECT answered HTTP {status}")),
-            Err(error) => return Probe::Foreign(format!("{error:#}")),
+            Ok(status) => return Raw::Foreign(format!("CONNECT answered HTTP {status}")),
+            Err(error) => return Raw::Foreign(format!("{error:#}")),
         }
         if let Err(reason) = ca_file_ok(Path::new(&config.ca_cert_path)) {
-            return Probe::Error(reason);
+            return Raw::Error(reason);
         }
         let roots = match load_ca_root_store(Path::new(&config.ca_cert_path)) {
             Ok(roots) => roots,
-            Err(error) => return Probe::Error(format!("{error:#}")),
+            Err(error) => return Raw::Error(format!("{error:#}")),
         };
         let tls_config = match rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -1369,10 +1805,10 @@ pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant
         .with_safe_default_protocol_versions()
         {
             Ok(builder) => builder.with_root_certificates(roots).with_no_client_auth(),
-            Err(error) => return Probe::Error(error.to_string()),
+            Err(error) => return Raw::Error(error.to_string()),
         };
         let Ok(name) = rustls::pki_types::ServerName::try_from(ANTHROPIC_HOST.to_string()) else {
-            return Probe::Error("server name".to_string());
+            return Raw::Error("server name".to_string());
         };
         let mut tls = match timeout(
             bound(step),
@@ -1382,23 +1818,22 @@ pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant
         {
             Ok(Ok(tls)) => tls,
             Ok(Err(error)) => {
-                return Probe::Foreign(format!(
+                return Raw::Foreign(format!(
                     "TLS not verified against this environment's CA ({error})"
                 ));
             }
-            Err(_) => return Probe::Error("TLS handshake timed out".to_string()),
+            Err(_) => return Raw::Error("TLS handshake timed out".to_string()),
         };
-        let token = match state_token(config) {
+        let token = match path_token(config, path) {
             Ok(token) => token,
-            Err(reason) => return Probe::Error(reason),
+            Err(reason) => return Raw::Error(reason),
         };
         let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {ANTHROPIC_HOST}\r\n{}: {token}\r\nConnection: close\r\n\r\n",
-            crate::local_proxy::state_path(),
+            "GET {path} HTTP/1.1\r\nHost: {ANTHROPIC_HOST}\r\n{}: {token}\r\nConnection: close\r\n\r\n",
             crate::local_proxy::STATE_TOKEN_HEADER
         );
         if let Err(error) = tls.write_all(request.as_bytes()).await {
-            return Probe::Error(format!("state request: {error}"));
+            return Raw::Error(format!("request: {error}"));
         }
         let mut response = Vec::new();
         let read = timeout(bound(step), async {
@@ -1410,21 +1845,79 @@ pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant
             Ok(Ok(_)) => {}
             // A peer closing TLS without close_notify still delivered the body.
             Ok(Err(error)) if error.kind() == ErrorKind::UnexpectedEof => {}
-            Ok(Err(error)) => return Probe::Error(format!("state response: {error}")),
-            Err(_) => return Probe::Error("state response timed out".to_string()),
+            Ok(Err(error)) => return Raw::Error(format!("response: {error}")),
+            Err(_) => return Raw::Error("response timed out".to_string()),
         }
         let Some(end) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
-            return Probe::Error("state response has no header end".to_string());
+            return Raw::Error("response has no header end".to_string());
         };
         match http_status_code(&String::from_utf8_lossy(&response[..end])) {
-            Ok(200) => match store::StateResponse::parse(&response[end + 4..]) {
-                Some(state) => Probe::State(Box::new(state)),
-                None => Probe::Error("the state response is not valid".to_string()),
-            },
-            Ok(_) => Probe::Unsupported,
-            Err(error) => Probe::Error(format!("{error:#}")),
+            Ok(status) => Raw::Answer(status, response[end + 4..].to_vec()),
+            Err(error) => Raw::Error(format!("{error:#}")),
         }
     })
+}
+
+/// The capabilities check before the first schema 2 store is written
+/// (§2.4).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Capability {
+    /// This environment's proxy, as this user, reads schema 2.
+    Supported,
+    /// Only a refused TCP connection: saved only, applied at the next start.
+    NotRunning,
+    /// 204: the listener has not declared that it reads schema 2 (an older
+    /// version, or profiles off).
+    Undeclared,
+    /// Anything else: refused, with the reason.
+    Refused(String),
+}
+
+/// Asks the running proxy which store schemas it reads (§2.4).
+pub(crate) fn probe_capabilities(config: &AppConfig) -> Capability {
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    if let Err(reason) = ca_file_ok(Path::new(&config.ca_cert_path)) {
+        return Capability::Refused(reason);
+    }
+    capability_of(
+        probe_local_path(config, deadline, &crate::local_proxy::capabilities_path()),
+        &store::current_user(),
+    )
+}
+
+fn capability_of(raw: Raw, user: &str) -> Capability {
+    match raw {
+        Raw::NotRunning => Capability::NotRunning,
+        Raw::Foreign(detail) => Capability::Refused(format!(
+            "the listener is not this environment's proxy ({detail})"
+        )),
+        Raw::Error(detail) => {
+            Capability::Refused(format!("the proxy cannot be checked ({detail})"))
+        }
+        Raw::Answer(204, _) => Capability::Undeclared,
+        Raw::Answer(200, body) => match store::Capabilities::parse(&body) {
+            Err(reason) => Capability::Refused(format!(
+                "the proxy's capabilities answer is not understood ({reason})"
+            )),
+            Ok(capabilities) if !capabilities.store_schemas.contains(&store::SCHEMA_V2) => {
+                Capability::Refused("the running proxy does not read schema 2".to_string())
+            }
+            Ok(capabilities)
+                if capabilities.user != user
+                    && capabilities.user != "unknown"
+                    && user != "unknown" =>
+            {
+                Capability::Refused(format!(
+                    "the background proxy runs as another account ({}); it cannot read providers.json",
+                    capabilities.user
+                ))
+            }
+            Ok(_) => Capability::Supported,
+        },
+        Raw::Answer(status, _) => Capability::Refused(format!(
+            "the proxy answered the capabilities check with HTTP {status}"
+        )),
+    }
 }
 
 /// A line to print and the exit code it implies.
@@ -1816,6 +2309,54 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
             if let Some(kind) = store::restored_kind(&paths, store, digest) {
                 report.error("provider store", store::restored_message(kind));
             }
+            report.ok("store schema", format!("schema {} on disk", store.schema));
+            let mapped: Vec<&str> = store
+                .schema2_profiles()
+                .iter()
+                .map(|profile| profile.name.as_str())
+                .collect();
+            if !mapped.is_empty() {
+                report.ok(
+                    "store schema",
+                    format!(
+                        "schema 2 is needed by: {}; before going back to a version without model mapping, run `{bin} profile edit <name> --reset` for each",
+                        mapped.join(", ")
+                    ),
+                );
+            }
+            // What the receipt says about exactly the store on disk (§2.4):
+            // a refusal of these bytes, these bytes applied, or neither.
+            if let Ok(Some(receipt)) =
+                store::read_receipt_with(&paths, private_file::Repair::Inspect)
+            {
+                match saved_status(&receipt, store, digest) {
+                    SavedStatus::Refused => report.error(
+                        "saved revision",
+                        format!(
+                            "the proxy refused this save: it does not read schema {}; run `{bin} restart`",
+                            store.schema
+                        ),
+                    ),
+                    SavedStatus::Applied => report.ok(
+                        "saved revision",
+                        format!("revision {} is applied", store.revision),
+                    ),
+                    SavedStatus::Unconfirmed => report.ok(
+                        "saved revision",
+                        format!(
+                            "revision {} is not confirmed by the applied record",
+                            store.revision
+                        ),
+                    ),
+                }
+            }
+            if let Some(profile) = store.active_profile()
+                && !profile.is_trivial()
+            {
+                for line in settings_model_hints(&profile.mapping()) {
+                    report.warn("model setting", line);
+                }
+            }
             // Persisted evidence: what the proxy last recorded as applied,
             // and each provider's egress (without proxy credentials).
             match store::read_receipt_with(&paths, private_file::Repair::Inspect) {
@@ -2008,6 +2549,94 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
             );
         }
     }
+}
+
+/// What the receipt on disk says about the store on disk (§2.4, offline
+/// saves): only an exact match counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedStatus {
+    /// The last refusal is `future_schema` of exactly these bytes.
+    Refused,
+    /// The applied triple is exactly this store.
+    Applied,
+    /// Anything else: a missing, stale or older receipt proves nothing.
+    Unconfirmed,
+}
+
+pub(crate) fn saved_status(receipt: &store::Receipt, store: &Store, digest: &str) -> SavedStatus {
+    let refused = receipt.last_refused.as_ref().is_some_and(|refused| {
+        refused.reason == "future_schema" && refused.store_sha256.as_deref() == Some(digest)
+    });
+    let applied = receipt.applied.store_id.as_deref() == Some(store.store_id.as_str())
+        && receipt.applied.revision == store.revision
+        && receipt.applied.store_sha256.as_deref() == Some(digest);
+    if refused {
+        SavedStatus::Refused
+    } else if applied {
+        SavedStatus::Applied
+    } else {
+        SavedStatus::Unconfirmed
+    }
+}
+
+/// The Claude settings variables that choose a model name (§7.1).
+const MODEL_VARIABLES: [&str; 8] = [
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_DEFAULT_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+];
+
+/// Hints for model variables in the Claude settings under a mapping
+/// profile (only hints; the settings are never changed): a Claude family
+/// name gets none, a configured target name is sent as it is to that
+/// tier's destination, any other name is handled as "other".
+fn settings_model_hints(mapping: &crate::model_map::MappingProfile) -> Vec<String> {
+    let Ok(paths) = store::claude_paths() else {
+        return Vec::new();
+    };
+    let Ok(settings) = load_json_object(&paths.settings_path) else {
+        return Vec::new();
+    };
+    let Some(env) = settings.get("env").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    model_hints(env, mapping)
+}
+
+fn model_hints(
+    env: &serde_json::Map<String, Value>,
+    mapping: &crate::model_map::MappingProfile,
+) -> Vec<String> {
+    use crate::model_map::classify::{Class, classify};
+    let mut hints = Vec::new();
+    for variable in MODEL_VARIABLES {
+        let Some(value) = env.get(variable).and_then(Value::as_str) else {
+            continue;
+        };
+        if value.is_empty() || crate::model_map::decide::check_requested(value).is_err() {
+            continue;
+        }
+        match classify(mapping, value) {
+            Class::Family { .. } => {}
+            Class::AlreadyTarget { tiers } => {
+                if let Some(tier) = tiers.into_iter().flatten().next() {
+                    hints.push(format!(
+                        "{variable} names a model a tier sends; it is sent as it is to the {} tier's provider",
+                        tier.label()
+                    ));
+                }
+            }
+            Class::Other { .. } => hints.push(format!(
+                "{variable} is not a Claude model name; it is handled as \"other\" (the default tier)"
+            )),
+        }
+    }
+    hints
 }
 
 /// Keys of an instance's providers that uninstall recognizes in Claude
@@ -2276,8 +2905,263 @@ mod tests {
             let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
             assert!(matches!(
                 parse("profile", &args).unwrap(),
-                ProfileCommand::ProfileUse { reference, adopt_restored: true } if reference == "A"
+                ProfileCommand::ProfileUse { reference, adopt_restored: true, yes: false } if reference == "A"
             ));
         }
+    }
+
+    /// §2.4: each row of the capabilities table; only a refused connection
+    /// is "saved only", and 204 is "not declared".
+    #[test]
+    fn capability_table() {
+        let user = "uid:1";
+        let answer = |body: &str| Raw::Answer(200, body.as_bytes().to_vec());
+        assert_eq!(capability_of(Raw::NotRunning, user), Capability::NotRunning);
+        assert_eq!(
+            capability_of(Raw::Answer(204, Vec::new()), user),
+            Capability::Undeclared
+        );
+        assert_eq!(
+            capability_of(
+                answer(r#"{"capabilities":1,"store_schemas":[1,2],"user":"uid:1","run_id":"r"}"#),
+                user
+            ),
+            Capability::Supported
+        );
+        // Windows reports `unknown`: never a mismatch.
+        assert_eq!(
+            capability_of(
+                answer(r#"{"capabilities":1,"store_schemas":[1,2],"user":"unknown","run_id":"r"}"#),
+                user
+            ),
+            Capability::Supported
+        );
+        let refused = |raw: Raw| match capability_of(raw, user) {
+            Capability::Refused(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            refused(answer(
+                r#"{"capabilities":1,"store_schemas":[1,2],"user":"uid:2","run_id":"r"}"#
+            ))
+            .contains("another account")
+        );
+        assert!(
+            refused(answer(
+                r#"{"capabilities":1,"store_schemas":[1],"user":"uid:1","run_id":"r"}"#
+            ))
+            .contains("does not read schema 2")
+        );
+        assert!(
+            refused(answer(
+                r#"{"capabilities":2,"store_schemas":[1,2,3],"user":"uid:1","run_id":"r","more":1}"#
+            ))
+            .contains("unknown_version")
+        );
+        assert!(
+            refused(answer(
+                r#"{"capabilities":1,"store_schemas":[1,2],"user":"uid:1","run_id":"r","x":1}"#
+            ))
+            .contains("malformed")
+        );
+        assert!(refused(answer("not json")).contains("malformed"));
+        assert!(refused(Raw::Answer(404, Vec::new())).contains("HTTP 404"));
+        assert!(refused(Raw::Foreign("TLS".into())).contains("not this environment's proxy"));
+        assert!(refused(Raw::Error("connect timed out".into())).contains("timed out"));
+    }
+
+    /// §7.1/§2.4: the outcomes of `profile edit` (never the switch text).
+    #[test]
+    fn edit_result_lines() {
+        let line = edit_line("A", &target(), &Waited::Applied);
+        assert_eq!(
+            (line.code, line.text.as_str()),
+            (0, "A：修改已保存，已生效（revision 5）")
+        );
+        let line = edit_line("A", &target(), &Waited::NotRunning);
+        assert_eq!(line.code, 0);
+        assert!(line.text.contains("仅保存"), "{}", line.text);
+        let line = edit_line(
+            "A",
+            &target(),
+            &Waited::Superseded {
+                revision: 6,
+                active_profile: None,
+            },
+        );
+        assert_eq!(line.code, 3);
+        assert!(line.text.contains("已被更新的修订取代"), "{}", line.text);
+        for waited in [
+            Waited::Refused("future_schema".into()),
+            Waited::TimedOut(None),
+            Waited::Foreign("x".into()),
+            Waited::UserMismatch("uid:2".into()),
+            Waited::Unconfirmed("x".into()),
+        ] {
+            let line = edit_line("A", &target(), &waited);
+            assert_eq!(line.code, 3, "{waited:?}");
+            assert!(line.text.contains("未确认生效"), "{}", line.text);
+            assert!(line.text.contains("doctor"), "{}", line.text);
+            assert!(!line.text.contains("已切换到"), "{}", line.text);
+        }
+    }
+
+    /// §8.2 offline saves: the receipt confirms a refusal or an apply only
+    /// for exactly the bytes on disk; an old refusal (other digest) is
+    /// "unconfirmed", never "refused".
+    #[test]
+    fn offline_save_confirmation() {
+        let mut store = Store::new_empty();
+        store.revision = 5;
+        let receipt = |applied: (&str, u64, &str), refused: Option<(&str, &str)>| store::Receipt {
+            schema: 1,
+            run_id: "r".into(),
+            pid: 1,
+            listen: "127.0.0.1:1".into(),
+            user: "uid:1".into(),
+            applied: store::AppliedBlock {
+                store_id: Some(applied.0.to_string()),
+                revision: applied.1,
+                store_sha256: Some(applied.2.to_string()),
+                active_profile: None,
+                status: "active".into(),
+            },
+            trusted: None,
+            last_refused: refused.map(|(reason, digest)| RefusedBlock {
+                store_id: None,
+                revision: None,
+                store_sha256: Some(digest.to_string()),
+                reason: reason.to_string(),
+            }),
+            pending_journal: false,
+            written_at: String::new(),
+        };
+        let id = store.store_id.clone();
+        // A new proxy started after the offline save applied it.
+        assert_eq!(
+            saved_status(&receipt((&id, 5, "d5"), None), &store, "d5"),
+            SavedStatus::Applied
+        );
+        // An old proxy refused exactly these bytes.
+        assert_eq!(
+            saved_status(
+                &receipt((&id, 4, "d4"), Some(("future_schema", "d5"))),
+                &store,
+                "d5"
+            ),
+            SavedStatus::Refused
+        );
+        // A stale refusal of other bytes, or another reason: unconfirmed.
+        assert_eq!(
+            saved_status(
+                &receipt((&id, 4, "d4"), Some(("future_schema", "d3"))),
+                &store,
+                "d5"
+            ),
+            SavedStatus::Unconfirmed
+        );
+        assert_eq!(
+            saved_status(
+                &receipt((&id, 4, "d4"), Some(("corrupt", "d5"))),
+                &store,
+                "d5"
+            ),
+            SavedStatus::Unconfirmed
+        );
+        assert_eq!(
+            saved_status(&receipt((&id, 5, "dX"), None), &store, "d5"),
+            SavedStatus::Unconfirmed
+        );
+    }
+
+    /// §7.1: settings model variables are only classified.
+    #[test]
+    fn settings_model_variable_hints() {
+        let mut mapping = crate::model_map::MappingProfile::single("p_000000000001");
+        mapping.opus = Some(crate::model_map::TierTarget::new(
+            "p_000000000001",
+            Some("glm-5"),
+        ));
+        let env: serde_json::Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "ANTHROPIC_MODEL": "claude-opus-5-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-5",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "foo",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME": "display only",
+            "ANTHROPIC_DEFAULT_MODEL": "",
+        }))
+        .unwrap();
+        let hints = model_hints(&env, &mapping);
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        assert!(
+            hints[0].starts_with("ANTHROPIC_DEFAULT_SONNET_MODEL")
+                || hints[1].starts_with("ANTHROPIC_DEFAULT_SONNET_MODEL")
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.starts_with("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+                    && hint.contains("Opus tier"))
+        );
+        assert!(hints.iter().any(|hint| hint.contains("\"other\"")));
+    }
+
+    #[test]
+    fn profile_edit_parses() {
+        let parse_words = |words: &[&str]| {
+            let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            parse("profile", &args)
+        };
+        let ProfileCommand::ProfileEdit {
+            reference,
+            input,
+            yes,
+        } = parse_words(&[
+            "edit",
+            "A",
+            "--opus",
+            "glm-5",
+            "--haiku",
+            "-",
+            "--fable",
+            "inherit",
+            "--passthrough",
+            "off",
+            "--yes",
+        ])
+        .unwrap()
+        else {
+            panic!("not an edit");
+        };
+        assert_eq!(reference, "A");
+        assert!(yes);
+        assert_eq!(input.passthrough, Some(false));
+        assert_eq!(
+            input.tiers,
+            [
+                (MapTier::Opus, tx::TierEdit::Set(Some("glm-5".into()))),
+                (MapTier::Haiku, tx::TierEdit::Set(None)),
+                (MapTier::Fable, tx::TierEdit::Remove),
+            ]
+        );
+        for words in [
+            &["edit", "A"][..],
+            &["edit", "--opus", "x"],
+            &["edit", "A", "--opus"],
+            &["edit", "A", "--opus", "x", "--opus", "y"],
+            &["edit", "A", "--reset", "--opus", "x"],
+            &["edit", "A", "--passthrough", "maybe"],
+            &["edit", "A", "--default-provider", "B"],
+            &["edit", "A", "B", "--reset"],
+        ] {
+            assert!(parse_words(words).is_err(), "{words:?}");
+        }
+        assert!(matches!(
+            parse_words(&["use", "--yes", "A"]).unwrap(),
+            ProfileCommand::ProfileUse {
+                yes: true,
+                adopt_restored: false,
+                ..
+            }
+        ));
     }
 }

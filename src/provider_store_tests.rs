@@ -194,8 +194,13 @@ fn valid_store_json() -> Value {
 #[test]
 fn schema_detected_before_strict_parse() {
     assert!(matches!(
+        classify(br#"{"schema":3,"x":1}"#, None),
+        Loaded::FutureSchema(3)
+    ));
+    // Schema 2 is read now, strictly.
+    assert!(matches!(
         classify(br#"{"schema":2,"x":1}"#, None),
-        Loaded::FutureSchema(2)
+        Loaded::Corrupt(reason) if reason.starts_with("shape")
     ));
     assert!(matches!(
         classify(br#"{"schema":"1"}"#, None),
@@ -2584,5 +2589,674 @@ fn own_directories_narrowing_and_its_warnings() {
     assert!(
         warnings[0].contains(&missing.display().to_string()),
         "{warnings:?}"
+    );
+}
+
+// ------------------------------------------------------------------ Schema 2 (model mapping)
+
+use crate::model_map::Tier as MapTier;
+use crate::provider_tx::{self as tx, ProfileEditInput, ProfileEditPlan, TierEdit};
+
+/// `store` with the active profile's mapping changed by `change`.
+fn mapped(store: &Store, change: impl FnOnce(&mut Profile)) -> Store {
+    let mut next = store.clone();
+    let id = next.active.claude.clone().unwrap();
+    change(
+        next.profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)
+            .unwrap(),
+    );
+    next
+}
+
+fn tier(provider: &str, model: Option<&str>) -> Tier {
+    Tier {
+        provider: provider.to_string(),
+        model: model.map(str::to_string),
+    }
+}
+
+fn edit(store: &Store, profile: &str, input: ProfileEditInput) -> Store {
+    match tx::edit_profile(store, profile, &input) {
+        Ok(ProfileEditPlan::Commit(next)) => *next,
+        Ok(ProfileEditPlan::Unchanged) => panic!("unchanged"),
+        Err(error) => panic!("{}", error.cli_message()),
+    }
+}
+
+fn set(tier: MapTier, model: Option<&str>) -> ProfileEditInput {
+    ProfileEditInput {
+        tiers: vec![(tier, TierEdit::Set(model.map(str::to_string)))],
+        ..ProfileEditInput::default()
+    }
+}
+
+/// A valid store with A active (one-click), B added, and A's profile
+/// mapping Opus to glm-5 (schema 2).
+fn schema2_store() -> Store {
+    let base: Store = serde_json::from_value(valid_store_json()).unwrap();
+    let store = with_b(&base, false);
+    let id = store.active.claude.clone().unwrap();
+    edit(&store, &id, set(MapTier::Opus, Some("glm-5")))
+}
+
+fn shape(loaded: &Loaded) -> bool {
+    matches!(loaded, Loaded::Corrupt(reason) if reason.starts_with("shape"))
+}
+
+/// §8.2: the strict decode matrix. Schema 1 keeps every rule it had
+/// (new tiers, `passthrough`, a model, duplicates refused); schema 2
+/// requires `passthrough` and refuses an explicit `null` tier; schema 3 is
+/// the future.
+#[test]
+fn schema2_strict_decode_matrix() {
+    let v1 = valid_store_json();
+    let provider = v1["providers"][0]["id"].as_str().unwrap().to_string();
+    let bytes = |value: &Value| serde_json::to_vec(value).unwrap();
+    assert!(matches!(classify(&bytes(&v1), None), Loaded::Ok(..)));
+
+    let mut opus = v1.clone();
+    opus["profiles"][0]["tiers"]["opus"] =
+        serde_json::json!({"provider": provider, "model": "glm-5"});
+    assert!(shape(&classify(&bytes(&opus), None)));
+    let mut passthrough = v1.clone();
+    passthrough["profiles"][0]["passthrough"] = Value::Bool(true);
+    assert!(shape(&classify(&bytes(&passthrough), None)));
+    let mut model = v1.clone();
+    model["profiles"][0]["tiers"]["default"]["model"] = "glm-5".into();
+    assert!(matches!(
+        classify(&bytes(&model), None),
+        Loaded::Corrupt(reason) if reason.contains("not supported in schema 1")
+    ));
+    let text = String::from_utf8(bytes(&v1)).unwrap();
+    let duplicate = text.replacen(
+        "\"tiers\":{\"default\":",
+        &format!(
+            "\"tiers\":{{\"default\":{{\"provider\":\"{provider}\",\"model\":null}},\"default\":"
+        ),
+        1,
+    );
+    assert_ne!(duplicate, text);
+    assert!(shape(&classify(duplicate.as_bytes(), None)));
+
+    let v2 = serde_json::to_value(schema2_store()).unwrap();
+    assert_eq!(v2["schema"], 2);
+    assert_eq!(v2["profiles"][0]["passthrough"], true);
+    assert_eq!(v2["profiles"][0]["tiers"]["opus"]["model"], "glm-5");
+    assert!(v2["profiles"][0]["tiers"].get("sonnet").is_none());
+    assert!(matches!(classify(&bytes(&v2), None), Loaded::Ok(..)));
+    let mut missing = v2.clone();
+    missing["profiles"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("passthrough");
+    assert!(shape(&classify(&bytes(&missing), None)));
+    let mut null_tier = v2.clone();
+    null_tier["profiles"][0]["tiers"]["haiku"] = Value::Null;
+    assert!(shape(&classify(&bytes(&null_tier), None)));
+    let mut unknown_tier = v2.clone();
+    unknown_tier["profiles"][0]["tiers"]["sonnet_1m"] =
+        serde_json::json!({"provider": provider, "model": null});
+    assert!(shape(&classify(&bytes(&unknown_tier), None)));
+    let text = String::from_utf8(bytes(&v2)).unwrap();
+    let duplicate = text.replacen(
+        "\"passthrough\":true",
+        "\"passthrough\":true,\"passthrough\":false",
+        1,
+    );
+    assert_ne!(duplicate, text);
+    assert!(shape(&classify(duplicate.as_bytes(), None)));
+    let mut dangling = v2.clone();
+    dangling["profiles"][0]["tiers"]["opus"]["provider"] = "p_000000000000".into();
+    assert!(matches!(
+        classify(&bytes(&dangling), None),
+        Loaded::Corrupt(reason) if reason.contains("a tier names a missing provider")
+    ));
+    let mut future = v2.clone();
+    future["schema"] = 3.into();
+    assert!(matches!(
+        classify(&bytes(&future), None),
+        Loaded::FutureSchema(3)
+    ));
+}
+
+/// §2.3: a store whose profiles all fit schema 1 is written exactly as
+/// before (no `passthrough`, only `default`), after folding overrides that
+/// change nothing; each blocking condition alone keeps schema 2.
+#[test]
+fn schema1_written_when_every_profile_fits() {
+    let base: Store = serde_json::from_value(valid_store_json()).unwrap();
+    let base = with_b(&base, false);
+    let a = base.providers[0].id.clone();
+    let b = base.providers[1].id.clone();
+    let plain = base.to_bytes().unwrap();
+    let text = String::from_utf8(plain.clone()).unwrap();
+    assert!(text.contains("\"schema\": 1"), "{text}");
+    assert!(!text.contains("passthrough"), "{text}");
+    let value: Value = serde_json::from_slice(&plain).unwrap();
+    for profile in value["profiles"].as_array().unwrap() {
+        let keys: Vec<&String> = profile.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["id", "name", "source", "tiers"]);
+        assert_eq!(profile["tiers"].as_object().unwrap().len(), 1);
+    }
+    // The byte layout of a schema 1 file round-trips unchanged.
+    let Loaded::Ok(read, _) = classify(&plain, None) else {
+        panic!("schema 1 not read");
+    };
+    assert_eq!(read.to_bytes().unwrap(), plain);
+
+    // An override that changes nothing folds away.
+    let folded = mapped(&base, |profile| profile.tiers.haiku = Some(tier(&a, None)));
+    assert_eq!(folded.written_schema(), 1);
+    assert_eq!(folded.to_bytes().unwrap(), plain);
+    // Each blocking condition alone.
+    let blocking = [
+        mapped(&base, |profile| profile.passthrough = false),
+        mapped(&base, |profile| {
+            profile.tiers.opus = Some(tier(&a, Some("glm-5")))
+        }),
+        mapped(&base, |profile| {
+            profile.tiers.default.model = Some("glm-4.6".into())
+        }),
+        mapped(&base, |profile| profile.tiers.fable = Some(tier(&b, None))),
+    ];
+    for store in &blocking {
+        assert_eq!(store.written_schema(), 2);
+        assert_eq!(store.schema2_profiles().len(), 1);
+        let bytes = store.to_bytes().unwrap();
+        let Loaded::Ok(read, _) = classify(&bytes, None) else {
+            panic!("schema 2 not read");
+        };
+        assert_eq!(read.schema, 2);
+        assert_eq!(read.to_bytes().unwrap(), bytes, "schema 2 round-trips");
+        assert_eq!(
+            read.profiles,
+            store
+                .profiles
+                .iter()
+                .map(Profile::folded)
+                .collect::<Vec<_>>()
+        );
+    }
+    // A schema 2 file whose profiles fit schema 1 reads fine and is written
+    // as schema 1 by the next commit.
+    let mut v2 = serde_json::to_value(&blocking[0]).unwrap();
+    v2["profiles"][0]["passthrough"] = Value::Bool(true);
+    let Loaded::Ok(read, _) = classify(&serde_json::to_vec(&v2).unwrap(), None) else {
+        panic!("trivial schema 2 not read");
+    };
+    assert_eq!((read.schema, read.written_schema()), (2, 1));
+}
+
+/// `--reset` resets one profile only; the store goes back to schema 1 only
+/// when no other profile needs schema 2; inherit, conflicts and invalid
+/// names are refused; an edit that changes nothing is `Unchanged`.
+#[test]
+fn profile_edit_rules_and_reset() {
+    let base: Store = serde_json::from_value(valid_store_json()).unwrap();
+    let mut store = with_b(&base, false);
+    let (pa, pb) = (store.profiles[0].id.clone(), store.profiles[1].id.clone());
+    let b = store.providers[1].id.clone();
+    store = edit(&store, &pa, set(MapTier::Opus, Some("glm-5")));
+    store = edit(&store, &pb, set(MapTier::Haiku, Some("glm-4.5-air")));
+    assert_eq!(store.written_schema(), 2);
+    let reset = ProfileEditInput {
+        reset: true,
+        ..ProfileEditInput::default()
+    };
+    let one = edit(&store, &pa, reset.clone());
+    assert!(one.profile(&pa).unwrap().is_trivial());
+    assert_eq!(one.profile(&pb).unwrap(), store.profile(&pb).unwrap());
+    assert_eq!(one.written_schema(), 2);
+    let both = edit(&one, &pb, reset.clone());
+    assert_eq!(both.written_schema(), 1);
+    assert!(matches!(
+        tx::edit_profile(&both, &pb, &reset),
+        Ok(ProfileEditPlan::Unchanged)
+    ));
+    // `-` on a tier without an override, or the same model again: unchanged.
+    assert!(matches!(
+        tx::edit_profile(&both, &pa, &set(MapTier::Sonnet, None)),
+        Ok(ProfileEditPlan::Unchanged)
+    ));
+    assert!(matches!(
+        tx::edit_profile(&store, &pa, &set(MapTier::Opus, Some("glm-5"))),
+        Ok(ProfileEditPlan::Unchanged)
+    ));
+    let off = ProfileEditInput {
+        passthrough: Some(false),
+        ..ProfileEditInput::default()
+    };
+    assert!(!edit(&both, &pa, off).profile(&pa).unwrap().passthrough);
+    // Refusals.
+    let refused = |store: &Store, input: ProfileEditInput| {
+        tx::edit_profile(store, &pa, &input)
+            .err()
+            .map(|error| error.cli_message())
+            .unwrap_or_default()
+    };
+    let inherit = |tier| ProfileEditInput {
+        tiers: vec![(tier, TierEdit::Remove)],
+        ..ProfileEditInput::default()
+    };
+    assert!(refused(&store, inherit(MapTier::Default)).contains("default tier"));
+    assert!(refused(&store, set(MapTier::Opus, Some(" glm-5"))).contains("whitespace"));
+    assert!(refused(&store, set(MapTier::Opus, Some(""))).contains("empty"));
+    // A tier on another provider (only a hand-edited store has one): its
+    // model may change, its override is never removed by inherit.
+    let cross = mapped(&store, |profile| {
+        profile.tiers.haiku = Some(tier(&b, Some("x-1")))
+    });
+    assert!(refused(&cross, inherit(MapTier::Haiku)).contains("another provider"));
+    let renamed = edit(&cross, &pa, set(MapTier::Haiku, Some("x-2")));
+    assert_eq!(
+        renamed.profile(&pa).unwrap().tiers.haiku,
+        Some(tier(&b, Some("x-2")))
+    );
+    // The same non-family target on two providers is refused.
+    assert!(refused(&cross, set(MapTier::Opus, Some("x-1"))).contains("different providers"));
+    // ... and a store that holds one does not load.
+    let conflicting = mapped(&cross, |profile| {
+        profile.tiers.opus = Some(tier(&profile.tiers.default.provider.clone(), Some("x-1")))
+    });
+    assert!(conflicting.validate(None).is_err());
+    // Removing an override on the default provider is fine.
+    let removed = edit(&store, &pa, inherit(MapTier::Opus));
+    assert!(removed.profile(&pa).unwrap().is_trivial());
+}
+
+/// §2.7: `provider rm` refuses a provider any tier of the active profile
+/// uses, and removes every other profile that uses it (listed first).
+#[test]
+fn provider_rm_checks_every_tier() {
+    let base: Store = serde_json::from_value(valid_store_json()).unwrap();
+    let store = with_b(&base, false);
+    let (a, b) = (store.providers[0].id.clone(), store.providers[1].id.clone());
+    let cross = mapped(&store, |profile| profile.tiers.haiku = Some(tier(&b, None)));
+    assert!(matches!(
+        tx::remove(&cross, &b),
+        Err(tx::TxError::ActiveProvider(_))
+    ));
+    // B's own profile active, A's (cross) profile not: removing B cascades
+    // A's profile too; removing A is refused only while A is used actively.
+    let mut switched = cross.clone();
+    switched.active.claude = Some(cross.profiles[1].id.clone());
+    assert_eq!(
+        tx::cascaded_profiles(&switched, &a),
+        [cross.profiles[0].name.clone()]
+    );
+    let next = tx::remove(&switched, &a).unwrap();
+    assert!(next.profiles.iter().all(|profile| !profile.uses(&a)));
+    switched.active.claude = None;
+    let names = tx::cascaded_profiles(&switched, &b);
+    assert_eq!(names.len(), 2, "{names:?}");
+    let next = tx::remove(&switched, &b).unwrap();
+    assert!(next.profiles.is_empty());
+    next.validate(None).unwrap();
+}
+
+/// §5: which changes need the cross-provider confirmation, from any entry.
+#[test]
+fn route_confirmation_triggers() {
+    let base: Store = serde_json::from_value(valid_store_json()).unwrap();
+    let store = with_b(&base, false);
+    let (pa, pb) = (store.profiles[0].id.clone(), store.profiles[1].id.clone());
+    let b = store.providers[1].id.clone();
+    let confirm = |before: &Store, after: &Store| needs_route_confirmation(Some(before), after);
+    // Single-provider changes keep stage 2's behavior.
+    let mut on_b = store.clone();
+    on_b.active.claude = Some(pb.clone());
+    assert!(!confirm(&store, &on_b));
+    assert!(!confirm(
+        &store,
+        &edit(&store, &pa, set(MapTier::Opus, Some("glm-5")))
+    ));
+    // A cross-provider profile enabled (from B): confirm.
+    let mut cross = mapped(&store, |profile| {
+        profile.tiers.haiku = Some(tier(&b, Some("x-1")))
+    });
+    cross.active.claude = Some(pb.clone());
+    let mut enabled = cross.clone();
+    enabled.active.claude = Some(pa.clone());
+    assert!(confirm(&cross, &enabled));
+    // Enabled already, nothing moves (a key change): no confirmation.
+    let mut key = enabled.clone();
+    key.providers[1].credential = Secret::new("sk-test-B-0002");
+    assert!(!confirm(&enabled, &key));
+    // A non-family target moving from B's tier to the default tier on A.
+    let moved = edit(
+        &edit(&enabled, &pa, set(MapTier::Haiku, Some("x-2"))),
+        &pa,
+        set(MapTier::Default, Some("x-1")),
+    );
+    assert!(confirm(&enabled, &moved));
+    // `--reset` takes Haiku back to A: confirm (the same profile was cross).
+    let reset = edit(
+        &enabled,
+        &pa,
+        ProfileEditInput {
+            reset: true,
+            ..ProfileEditInput::default()
+        },
+    );
+    assert!(confirm(&enabled, &reset));
+    // The same origin with another path prefix is another recipient.
+    let mut prefix = enabled.clone();
+    prefix.providers[1].base_url = format!("{URL_B}/other");
+    assert!(confirm(&enabled, &prefix));
+    // Another egress too.
+    let mut egress = enabled.clone();
+    egress.providers[1].egress = EgressSetting::parse("direct").unwrap();
+    assert!(confirm(&enabled, &egress));
+    // A change to the inactive cross profile, or switching from it to a
+    // single-provider profile: no confirmation.
+    assert!(!confirm(
+        &cross,
+        &edit(&cross, &pa, set(MapTier::Haiku, Some("x-3")))
+    ));
+    assert!(!confirm(&enabled, &{
+        let mut away = enabled.clone();
+        away.active.claude = Some(pb.clone());
+        away
+    }));
+    // A first store (nothing before) with a cross profile active: confirm.
+    assert!(needs_route_confirmation(None, &enabled));
+}
+
+/// §2.4: the first schema 2 store is never written without the
+/// capabilities check; schema 2 → 2 and 2 → 1 need none.
+#[test]
+fn first_schema2_commit_needs_the_capabilities_check() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let config = env.config();
+    let profile = store.active.claude.clone().unwrap();
+    let next = edit(&store, &profile, set(MapTier::Opus, Some("glm-5")));
+    assert!(tx::is_schema_upgrade(Some(&store), &next));
+    assert!(tx::is_schema_upgrade(None, &next));
+    let before = fs::read(&env.paths.store).unwrap();
+    let error = tx::commit(
+        &env.paths,
+        Some((&store, &digest)),
+        &config,
+        Op::Switch,
+        next.clone(),
+        SettingsStep::None,
+        FloorRead::Repair,
+        tx::Upgrade::Refuse,
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("schema 2"), "{error:#}");
+    assert_eq!(fs::read(&env.paths.store).unwrap(), before);
+    assert!(!env.journal_exists());
+    let outcome = tx::commit(
+        &env.paths,
+        Some((&store, &digest)),
+        &config,
+        Op::Switch,
+        next,
+        SettingsStep::None,
+        FloorRead::Repair,
+        tx::Upgrade::Checked,
+    )
+    .unwrap();
+    // A pure mapping change: config.json untouched, journal gone.
+    assert!(env.config() == config);
+    let (two, digest) = env.loaded();
+    assert_eq!((two.schema, two.revision), (2, outcome.revision));
+    let more = edit(&two, &profile, set(MapTier::Haiku, Some("glm-4.5-air")));
+    assert!(!tx::is_schema_upgrade(Some(&two), &more));
+    let back = edit(
+        &two,
+        &profile,
+        ProfileEditInput {
+            reset: true,
+            ..ProfileEditInput::default()
+        },
+    );
+    assert!(!tx::is_schema_upgrade(Some(&two), &back));
+    tx::commit(
+        &env.paths,
+        Some((&two, &digest)),
+        &config,
+        Op::Switch,
+        back,
+        SettingsStep::None,
+        FloorRead::Repair,
+        tx::Upgrade::Refuse,
+    )
+    .unwrap();
+    assert_eq!(env.loaded().0.schema, 1);
+}
+
+/// §2.2: a valid schema 1 file with other whitespace and key order, and a
+/// receipt naming exactly its bytes: read as the floor (no "restored"),
+/// never rewritten by reading; the next commit writes the usual bytes with
+/// the next revision.
+#[test]
+fn schema1_whitespace_and_key_order_matches_the_floor() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let canonical = fs::read(&env.paths.store).unwrap();
+    let value: Value = serde_json::from_slice(&canonical).unwrap();
+    // serde_json's map sorts keys; compact output: other order, no spaces.
+    let variant = serde_json::to_vec(&value).unwrap();
+    assert_ne!(variant, canonical);
+    private_file::write(&env.paths.store, &variant).unwrap();
+    let (read, digest) = env.loaded();
+    assert_eq!(digest, sha256_hex(&variant));
+    let floor = Trusted::of(&read, &digest);
+    assert_eq!(
+        check_floor(&read, &digest, Some(&floor), None),
+        FloorCheck::Accept
+    );
+    // The proxy applies it and records exactly these bytes as the floor.
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    assert_eq!(receipt(&env).trusted.unwrap(), floor);
+    let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+    assert_eq!(prepared.restored, None);
+    assert_eq!(
+        fs::read(&env.paths.store).unwrap(),
+        variant,
+        "never rewritten"
+    );
+    let _ = store;
+    let outcome = commit_next(&env, read.clone());
+    assert_eq!(outcome.revision, read.revision + 1);
+    let (after, _) = env.loaded();
+    assert_eq!(
+        fs::read(&env.paths.store).unwrap(),
+        after.to_bytes().unwrap()
+    );
+}
+
+/// A mapping commit (`switch`, no config or settings step) that stops
+/// after `step`.
+fn crashed_edit(env: &Env, next: Store, step: Step) -> String {
+    let (store, digest) = env.loaded();
+    crash_after(Some(step));
+    let result = commit(
+        &env.paths,
+        Some((&store, &digest)),
+        Op::Switch,
+        next,
+        None,
+        SettingsStep::None,
+        env.listen(),
+    );
+    crash_after(None);
+    assert!(result.is_err(), "{step:?}");
+    assert!(env.journal_exists());
+    digest
+}
+
+/// §2.5: the three crash points of a schema 2 commit, each recovered by
+/// this version: journal only (nothing changed), store written (finished),
+/// store written with config.json still old (`profile use` on a schema 2
+/// store: config.json is finished).
+#[test]
+fn schema2_crash_points_recover() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let profile = store.active.claude.clone().unwrap();
+    let mapped = edit(&store, &profile, set(MapTier::Opus, Some("glm-5")));
+    // 1: only the journal (the first schema 2 store).
+    let before = fs::read(&env.paths.store).unwrap();
+    crashed_edit(&env, mapped.clone(), Step::Journal);
+    let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+    assert!(
+        prepared
+            .notices
+            .iter()
+            .any(|n| n.contains("nothing changed")),
+        "{:?}",
+        prepared.notices
+    );
+    assert_eq!(fs::read(&env.paths.store).unwrap(), before);
+    assert!(!env.journal_exists());
+    assert_eq!(env.loaded().1, digest);
+    // 2: the store was written.
+    crashed_edit(&env, mapped, Step::Store);
+    let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+    assert!(
+        prepared
+            .notices
+            .iter()
+            .any(|n| n.starts_with("finished interrupted switch")),
+        "{:?}",
+        prepared.notices
+    );
+    let (two, _) = env.loaded();
+    assert_eq!(two.schema, 2);
+    assert_eq!(
+        two.active_profile().unwrap().tiers.opus,
+        Some(tier(&two.providers[0].id, Some("glm-5")))
+    );
+    assert!(!env.journal_exists());
+    // 3: `profile use` on the schema 2 store, interrupted after the store
+    // was written and before config.json.
+    let (digest_before, config_before, target) = crashed_switch(&env, Step::Store);
+    assert_eq!(env.config_digest(), config_before);
+    let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+    assert!(
+        prepared
+            .notices
+            .iter()
+            .any(|n| n.starts_with("finished interrupted switch")),
+        "{:?}",
+        prepared.notices
+    );
+    assert!(env.config() == target);
+    let (three, digest) = env.loaded();
+    assert_ne!(digest, digest_before);
+    assert_eq!(three.schema, 2, "the mapping of the other profile stays");
+    assert_eq!(three.active_provider().unwrap().name, "B");
+}
+
+/// §2.6 with schema 2 stores: the floor sequence is unchanged (no schema
+/// in the floor): a lower revision, the same revision with other bytes
+/// (whitespace only), another id unless adopted from exactly the floor;
+/// an adoption not yet confirmed survives a profile edit and a reset.
+#[test]
+fn schema2_floor_sequence() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let profile = store.active.claude.clone().unwrap();
+    commit_next(
+        &env,
+        edit(&store, &profile, set(MapTier::Opus, Some("glm-5"))),
+    );
+    let (two, digest) = env.loaded();
+    let floor = Trusted::of(&two, &digest);
+    assert_eq!(
+        check_floor(&two, &digest, Some(&floor), None),
+        FloorCheck::Accept
+    );
+    let mut older = two.clone();
+    older.revision -= 1;
+    assert_eq!(
+        check_floor(&older, "x", Some(&floor), None),
+        FloorCheck::Restored("revision_regressed")
+    );
+    let bytes = fs::read(&env.paths.store).unwrap();
+    let mut spaced = bytes.clone();
+    spaced.push(b'\n');
+    assert_eq!(
+        check_floor(&two, &sha256_hex(&spaced), Some(&floor), None),
+        FloorCheck::Restored("digest_conflict")
+    );
+    let mut foreign = two.clone();
+    foreign.store_id = Uuid::new_v4().to_string();
+    assert_eq!(
+        check_floor(&foreign, "f", Some(&floor), None),
+        FloorCheck::Restored("store_replaced")
+    );
+    foreign.adopted_from = Some(floor.adopted_from());
+    assert_eq!(
+        check_floor(&foreign, "f", Some(&floor), None),
+        FloorCheck::Accept
+    );
+    // An adoption the floor does not confirm yet (no receipt here) is kept
+    // through an edit and a reset.
+    let mut adopted = two.clone();
+    adopted.adopted_from = Some(AdoptedFrom {
+        store_id: Uuid::new_v4().to_string(),
+        revision: 7,
+        digest: "d".repeat(64),
+    });
+    private_file::write(&env.paths.store, &adopted.to_bytes().unwrap()).unwrap();
+    let (adopted, _) = env.loaded();
+    commit_next(
+        &env,
+        edit(&adopted, &profile, set(MapTier::Haiku, Some("glm-4.5-air"))),
+    );
+    let (after_edit, _) = env.loaded();
+    assert_eq!(after_edit.adopted_from, adopted.adopted_from);
+    commit_next(
+        &env,
+        edit(
+            &after_edit,
+            &profile,
+            ProfileEditInput {
+                reset: true,
+                ..ProfileEditInput::default()
+            },
+        ),
+    );
+    let (after_reset, _) = env.loaded();
+    assert_eq!(after_reset.schema, 1);
+    assert_eq!(after_reset.adopted_from, adopted.adopted_from);
+}
+
+/// The running proxy applies a schema 2 store (the poller), and refuses
+/// none of it; the receipt stays schema 1.
+#[test]
+fn the_poller_applies_a_schema2_store() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    let profile = store.active.claude.clone().unwrap();
+    let outcome = commit_next(
+        &env,
+        edit(&store, &profile, set(MapTier::Opus, Some("glm-5"))),
+    );
+    runtime.poll_once();
+    let receipt = receipt(&env);
+    assert_eq!(receipt.schema, 1);
+    assert_eq!(receipt.applied.revision, outcome.revision);
+    assert_eq!(
+        receipt.applied.store_sha256.as_deref(),
+        Some(outcome.digest.as_str())
+    );
+    assert!(receipt.last_refused.is_none());
+    let routes = runtime.snapshot();
+    let mapping = routes.mapping.as_ref().unwrap();
+    assert_eq!(
+        mapping.mapping.opus.as_ref().unwrap().model.as_deref(),
+        Some("glm-5")
     );
 }

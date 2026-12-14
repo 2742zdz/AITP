@@ -1129,16 +1129,10 @@ async fn a_failed_provider_request_never_logs_the_query() {
         headers: Vec::new(),
         body: Vec::new(),
     };
-    let route = state
-        .profiles
-        .as_ref()
-        .unwrap()
-        .snapshot()
-        .active
-        .clone()
-        .unwrap();
+    let grant =
+        crate::provider_profiles::Grant::of_active(state.profiles.as_ref().unwrap().snapshot());
     let mut sink = Vec::new();
-    let error = forward_to_provider(&state, &mut sink, request, true, route)
+    let error = forward_to_provider(&state, &mut sink, request, true, grant)
         .await
         .unwrap_err();
     let text = format!("{error:#}");
@@ -1685,4 +1679,595 @@ async fn a_refusal_is_final_only_without_a_write_in_progress() {
             "{transient}: {elapsed:?}"
         );
     }
+}
+
+// ------------------------------------------------------------------ Model mapping (stage 3b)
+
+use crate::provider_store::Tier as StoreTier;
+
+/// A store with providers A (active profile) and B: A's profile maps Opus
+/// to `glm-5` on A and Haiku to `kimi-x` on B (a tier on another provider,
+/// which only a hand-edited store holds), passthrough as given.
+fn mapping_store(a: &str, b: &str, passthrough: bool) -> (Store, String, String) {
+    let mut store = new_store();
+    let (pa, profile_a) = provider(
+        &mut store,
+        "A",
+        a,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    let (pb, profile_b) = provider(
+        &mut store,
+        "B",
+        b,
+        KEY_B,
+        AuthStyle::XApiKey,
+        EgressSetting::inherit(),
+    );
+    let profile = store
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.id == profile_a)
+        .unwrap();
+    profile.passthrough = passthrough;
+    profile.tiers.opus = Some(StoreTier {
+        provider: pa.clone(),
+        model: Some("glm-5".into()),
+    });
+    profile.tiers.haiku = Some(StoreTier {
+        provider: pb,
+        model: Some("kimi-x".into()),
+    });
+    store.active.claude = Some(profile_a.clone());
+    store.validate(None).unwrap();
+    (store, profile_a, profile_b)
+}
+
+fn mapped_request(secret: &str, path: &str, extra: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {secret}\r\nanthropic-beta: oauth-2025-04-20\r\nContent-Type: application/json\r\nConnection: close\r\n"
+    )
+    .into_bytes();
+    for (name, value) in extra {
+        request.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    request.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    request.extend_from_slice(body);
+    request
+}
+
+/// [`send`] with raw request bytes.
+async fn send_bytes(state: Arc<State>, request: Vec<u8>) -> String {
+    let mut tls = tls_to(state, EntryPoint::Main).await;
+    tls.write_all(&request).await.unwrap();
+    let mut response = Vec::new();
+    let _ = timeout(Duration::from_secs(10), tls.read_to_end(&mut response)).await;
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+/// §8.2 ingress: Messages and count_tokens get only the top-level `model`
+/// token replaced (the expected bytes are written by hand); a family tier
+/// without a mapping is sent as it is; a tier on B goes to B with B's auth;
+/// the request headers are the same rules as without mapping.
+#[tokio::test]
+async fn mapping_renames_only_the_top_level_model_on_both_operations() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let (store, _, _) = mapping_store(&a.url, &b.url, true);
+    let state = profile_state(&store, &default.url);
+    let secret = secret(&store);
+    let prefix = br#"{"max_tokens":8, "model" :"#;
+    let suffix = br#" ,"messages":[{"model":"claude-opus-5-5","content":"x"}],"n":1e2}"#;
+    let body = [prefix.as_slice(), br#""claude-opus-5-5""#, suffix].concat();
+    let expected = [prefix.as_slice(), br#""glm-5""#, suffix].concat();
+    for path in [
+        "/v1/messages?beta=true",
+        "/v1/messages/count_tokens?beta=true",
+    ] {
+        let response = send_bytes(
+            Arc::clone(&state),
+            mapped_request(&secret, path, &[], &body),
+        )
+        .await;
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    }
+    let seen = a.requests();
+    assert_eq!(seen.len(), 2);
+    for (request, path) in seen
+        .iter()
+        .zip(["/v1/messages", "/v1/messages/count_tokens"])
+    {
+        assert_eq!(request.body, expected);
+        assert_eq!(request.target, format!("{path}?beta=true"));
+        assert_eq!(header(request, "authorization"), [bearer(KEY_A)]);
+        assert_eq!(
+            header(request, "content-length"),
+            [expected.len().to_string()]
+        );
+    }
+    // Sonnet has no mapping and passthrough is on: the exact bytes.
+    let sonnet = br#"{"model":"claude-sonnet-5-5","messages":[]}"#;
+    send_bytes(
+        Arc::clone(&state),
+        mapped_request(&secret, "/v1/messages", &[], sonnet),
+    )
+    .await;
+    assert_eq!(a.requests()[2].body, sonnet);
+    // Haiku (the quota probe's name) goes to B, renamed, with B's auth.
+    let haiku = br#"{"model":"claude-haiku-4-5-20251001","max_tokens":1}"#;
+    let response = send_bytes(
+        Arc::clone(&state),
+        mapped_request(&secret, "/v1/messages", &[], haiku),
+    )
+    .await;
+    assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
+    let [to_b] = b.requests().try_into().unwrap();
+    assert_eq!(to_b.body, br#"{"model":"kimi-x","max_tokens":1}"#);
+    assert_eq!(header(&to_b, "x-api-key"), [KEY_B]);
+    assert!(header(&to_b, "authorization").is_empty());
+    // A name some tier already sends goes to that tier's provider as is.
+    let target = br#"{"model":"kimi-x"}"#;
+    send_bytes(
+        Arc::clone(&state),
+        mapped_request(&secret, "/v1/messages", &[], target),
+    )
+    .await;
+    assert_eq!(b.requests()[1].body, target);
+    assert!(default.requests().is_empty());
+    assert_secret_stays(&[&a, &b, &default], &secret);
+}
+
+/// §8.2: every local refusal answers 400 `invalid_request_error` with
+/// `x-should-retry: false` and the profile's name, and neither provider
+/// sees a request.
+#[tokio::test]
+async fn mapping_refusals_are_local_and_reach_no_provider() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let (store, _, _) = mapping_store(&a.url, &b.url, false);
+    let state = profile_state(&store, &default.url);
+    let secret = secret(&store);
+    let deep = format!(
+        r#"{{"model":"claude-opus-5-5","x":{}1{}}}"#,
+        "[".repeat(128),
+        "]".repeat(128)
+    );
+    type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, Vec<u8>);
+    let cases: Vec<Case> = vec![
+        (
+            "mapping_not_mapped",
+            vec![],
+            br#"{"model":"claude-sonnet-5-5"}"#.to_vec(),
+        ),
+        ("mapping_not_mapped", vec![], br#"{"model":"foo"}"#.to_vec()),
+        ("mapping_not_json", vec![], b"{not json".to_vec()),
+        ("mapping_not_object", vec![], b"[1]".to_vec()),
+        (
+            "mapping_invalid_utf8",
+            vec![],
+            b"{\"model\":\"\xff\"}".to_vec(),
+        ),
+        (
+            "mapping_missing_model",
+            vec![],
+            br#"{"max_tokens":1}"#.to_vec(),
+        ),
+        (
+            "mapping_duplicate_model",
+            vec![],
+            br#"{"model":"claude-opus-5-5","model":"claude-opus-5-5"}"#.to_vec(),
+        ),
+        ("mapping_invalid_model", vec![], br#"{"model":""}"#.to_vec()),
+        ("mapping_invalid_model", vec![], br#"{"model":7}"#.to_vec()),
+        ("mapping_too_deep", vec![], deep.into_bytes()),
+        (
+            "mapping_content_encoding",
+            vec![("Content-Encoding", "gzip")],
+            br#"{"model":"claude-opus-5-5"}"#.to_vec(),
+        ),
+        (
+            "mapping_content_encoding",
+            vec![
+                ("Content-Encoding", "identity"),
+                ("Content-Encoding", "identity, br"),
+            ],
+            br#"{"model":"claude-opus-5-5"}"#.to_vec(),
+        ),
+    ];
+    for (kind, headers, body) in cases {
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let response = send_bytes(
+                Arc::clone(&state),
+                mapped_request(&secret, path, &headers, &body),
+            )
+            .await;
+            assert_eq!(status(&response), 400, "{kind}: {response}");
+            assert!(
+                response
+                    .to_ascii_lowercase()
+                    .contains("x-should-retry: false"),
+                "{kind}: {response}"
+            );
+            assert!(response.contains("invalid_request_error"), "{response}");
+            assert!(response.contains("profile \\\"A\\\""), "{kind}: {response}");
+            let _ = kind;
+        }
+    }
+    assert!(a.requests().is_empty() && b.requests().is_empty());
+    assert!(default.requests().is_empty());
+    // identity (any case, empty list elements) is no encoding.
+    let response = send_bytes(
+        Arc::clone(&state),
+        mapped_request(
+            &secret,
+            "/v1/messages",
+            &[("Content-Encoding", "Identity,, identity")],
+            br#"{"model":"claude-opus-5-5"}"#,
+        ),
+    )
+    .await;
+    assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    assert_eq!(a.requests()[0].body, br#"{"model":"glm-5"}"#);
+}
+
+/// §2.7/§4.3: a legacy grant gets its own trivial plan (never mapped, the
+/// body never read); `/v1/models` goes to the default tier unread.
+#[tokio::test]
+async fn legacy_grants_and_models_are_never_mapped() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let (mut store, _, _) = mapping_store(&a.url, &b.url, false);
+    let pb = store.providers[1].id.clone();
+    grant(&mut store, &pb, KEY_B);
+    let state = profile_state(&store, &default.url);
+    let body = b"{not json, never read";
+    let mut request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: {KEY_B}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    let response = send_bytes(Arc::clone(&state), request).await;
+    assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
+    assert_eq!(b.requests()[0].body, body);
+    let secret = secret(&store);
+    let response = send(
+        Arc::clone(&state),
+        EntryPoint::Main,
+        format!(
+            "GET /v1/models?limit=5 HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    assert_eq!(a.requests()[0].target, "/v1/models?limit=5");
+    assert!(default.requests().is_empty());
+}
+
+/// The off state and a trivial profile never read the body: invalid JSON
+/// and an encoded body go out byte for byte (profiles never enabled: the
+/// default route; a trivial profile: its provider).
+#[tokio::test]
+async fn preserve_and_trivial_profiles_never_parse_the_body() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let body = "{not json \u{1F600}";
+    let state = with_routes(
+        base_state(&default.url, None),
+        ActiveRoutes::with_status(StoreStatus::Inactive),
+        None,
+    );
+    let response = send(
+        Arc::clone(&state),
+        EntryPoint::Main,
+        messages(&[("Content-Encoding", "gzip")], body),
+    )
+    .await;
+    assert_eq!(status(&response), 200, "{response}");
+    assert_eq!(default.requests()[0].body, body.as_bytes());
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let state = profile_state(&store, &default.url);
+    let secret = secret(&store);
+    send(
+        Arc::clone(&state),
+        EntryPoint::Main,
+        messages(
+            &[
+                ("Authorization", &bearer(&secret)),
+                ("Content-Encoding", "gzip"),
+            ],
+            body,
+        ),
+    )
+    .await;
+    assert_eq!(a.requests()[0].body, body.as_bytes());
+    assert_eq!(header(&a.requests()[0], "content-encoding"), ["gzip"]);
+}
+
+/// §4.3 "a switch during classification": the plan comes from the
+/// snapshot the credential was checked against, whatever is applied by the
+/// time the body is read.
+#[tokio::test]
+async fn the_plan_uses_the_snapshot_of_the_decision() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let (store, _, profile_b) = mapping_store(&a.url, &b.url, true);
+    let state = profile_state(&store, &default.url);
+    let runtime = state.profiles.as_ref().unwrap();
+    let secret = secret(&store);
+    let headers = vec![("Authorization".to_string(), bearer(&secret))];
+    let crate::provider_profiles::MainDecision::Forward(grant) = runtime.decide(&headers) else {
+        panic!("not granted");
+    };
+    let mut on_b = store.clone();
+    on_b.active.claude = Some(profile_b);
+    on_b.revision = 2;
+    runtime.replace_routes(ActiveRoutes::from_store(&on_b, false).unwrap());
+    let pinned = grant
+        .pin(
+            "POST",
+            "/v1/messages",
+            &headers,
+            br#"{"model":"claude-opus-5-5"}"#.to_vec(),
+        )
+        .unwrap();
+    assert_eq!(pinned.route().name, "A");
+    assert_eq!(pinned.model_plan().body().as_ref(), br#"{"model":"glm-5"}"#);
+    // The next decision sees B (trivial: the body is not read).
+    let crate::provider_profiles::MainDecision::Forward(grant) = runtime.decide(&headers) else {
+        panic!("not granted");
+    };
+    let pinned = grant
+        .pin("POST", "/v1/messages", &headers, b"{not json".to_vec())
+        .unwrap();
+    assert_eq!(pinned.route().name, "B");
+    assert_eq!(pinned.model_plan().body().as_ref(), b"{not json");
+}
+
+/// A streaming gateway that waits `delay` before answering (so a switch
+/// can land before the first event), then sends `chunks` events.
+async fn delayed_mock(name: &'static str, delay: Duration, chunks: usize) -> Mock {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                while let Ok(request) = read_http_request(&mut reader).await {
+                    recorded.lock().unwrap().push(request);
+                    tokio::time::sleep(delay).await;
+                    let writer = reader.get_mut();
+                    if writer
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    for index in 0..chunks {
+                        let data = format!("data: {name}{index}\n\n");
+                        let chunk = format!("{:x}\r\n{data}\r\n", data.len());
+                        if writer.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let _ = writer.flush().await;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    if writer.write_all(b"0\r\n\r\n").await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Mock { url, seen }
+}
+
+async fn wait_for_requests(mock: &Mock, count: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while mock.requests().len() < count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never got {count}",
+            mock.url
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// §4.3 on one keep-alive connection: a switch before the first event and
+/// one in the middle of a stream never touch the request in flight (its
+/// provider and its renamed body were fixed at selection); each next
+/// request plans again.
+#[tokio::test]
+async fn mapped_streams_stay_pinned_across_switches() {
+    let delay = Duration::from_millis(400);
+    let (a, b, default) = (
+        delayed_mock("A", delay, 4).await,
+        delayed_mock("B", delay, 4).await,
+        mock("D").await,
+    );
+    let (store, profile_a, profile_b) = mapping_store(&a.url, &b.url, true);
+    // B's own profile maps Opus to another name.
+    let mut on_b = store.clone();
+    let pb = on_b.providers[1].id.clone();
+    let profile = on_b
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.id == profile_b)
+        .unwrap();
+    profile.tiers.opus = Some(StoreTier {
+        provider: pb,
+        model: Some("kimi-k3".into()),
+    });
+    on_b.active.claude = Some(profile_b);
+    on_b.revision = 2;
+    let mut back = store.clone();
+    back.active.claude = Some(profile_a);
+    back.revision = 3;
+    let state = profile_state(&store, &default.url);
+    let runtime = state.profiles.as_ref().unwrap();
+    let secret = secret(&store);
+    let body = br#"{"model":"claude-opus-5-5","stream":true}"#;
+    let request = |close: bool| {
+        let mut bytes = mapped_request(&secret, "/v1/messages?beta=true", &[], body);
+        if !close {
+            let text = String::from_utf8(bytes).unwrap();
+            bytes = text
+                .replacen("Connection: close", "Connection: keep-alive", 1)
+                .into_bytes();
+        }
+        bytes
+    };
+    let mut tls = tls_to(Arc::clone(&state), EntryPoint::Main).await;
+    // 1: A has the request, nothing answered yet; the switch lands now.
+    tls.write_all(&request(false)).await.unwrap();
+    wait_for_requests(&a, 1).await;
+    runtime.replace_routes(ActiveRoutes::from_store(&on_b, false).unwrap());
+    let mut seen = Vec::new();
+    read_until(&mut tls, &mut seen, b"data: A3").await;
+    read_until(&mut tls, &mut seen, b"0\r\n\r\n").await;
+    assert!(!String::from_utf8_lossy(&seen).contains("data: B"));
+    assert_eq!(a.requests()[0].body, br#"{"model":"glm-5","stream":true}"#);
+    // 2: the next request on the connection goes to B under B's mapping; a
+    // switch back lands in the middle of its stream.
+    tls.write_all(&request(false)).await.unwrap();
+    let mut seen = Vec::new();
+    read_until(&mut tls, &mut seen, b"data: B1").await;
+    runtime.replace_routes(ActiveRoutes::from_store(&back, false).unwrap());
+    read_until(&mut tls, &mut seen, b"data: B3").await;
+    read_until(&mut tls, &mut seen, b"0\r\n\r\n").await;
+    assert!(!String::from_utf8_lossy(&seen).contains("data: A"));
+    let [to_b] = b.requests().try_into().unwrap();
+    assert_eq!(to_b.body, br#"{"model":"kimi-k3","stream":true}"#);
+    assert_eq!(header(&to_b, "x-api-key"), [KEY_B]);
+    // 3: and the one after goes back to A.
+    tls.write_all(&request(true)).await.unwrap();
+    let mut rest = Vec::new();
+    let _ = timeout(Duration::from_secs(10), tls.read_to_end(&mut rest)).await;
+    assert!(String::from_utf8_lossy(&rest).contains("data: A3"));
+    assert_eq!(a.requests().len(), 2);
+    assert_eq!(a.requests()[1].body, br#"{"model":"glm-5","stream":true}"#);
+    assert_secret_stays(&[&a, &b, &default], &secret);
+}
+
+/// §4.3: a request the client cancels mid-stream is never sent again, and
+/// nothing is retried on another provider.
+#[tokio::test]
+async fn a_cancelled_mapped_request_is_never_resent() {
+    let (a, b, default) = (slow_mock("A", 20).await, mock("B").await, mock("D").await);
+    let (store, _, _) = mapping_store(&a.url, &b.url, true);
+    let state = profile_state(&store, &default.url);
+    let secret = secret(&store);
+    let mut tls = tls_to(Arc::clone(&state), EntryPoint::Main).await;
+    tls.write_all(&mapped_request(
+        &secret,
+        "/v1/messages",
+        &[],
+        br#"{"model":"claude-opus-5-5"}"#,
+    ))
+    .await
+    .unwrap();
+    let mut seen = Vec::new();
+    read_until(&mut tls, &mut seen, b"data: A1").await;
+    drop(tls);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(a.requests().len(), 1);
+    assert!(b.requests().is_empty() && default.requests().is_empty());
+}
+
+/// §2.4: the capabilities path answers this environment's CLI over the
+/// verified TLS with the store schemas, the user and the run; with
+/// profiles off it is the 204 fallback; nothing listening is "not
+/// running"; another CA is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn capabilities_path_and_probe() {
+    use crate::provider_cli::{Capability, probe_capabilities};
+    let default = mock("D").await;
+    let (store, _, _) = mapping_store("http://127.0.0.1:9", "http://127.0.0.1:9/b", true);
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca();
+    let ca_path = dir.path().join("ca.crt");
+    std::fs::write(&ca_path, &ca.0).unwrap();
+    let mut on = State::new(config_with_ca(
+        &default.url,
+        None,
+        ca.clone(),
+        "127.0.0.1:0",
+    ))
+    .unwrap();
+    on.profiles = Some(Arc::new(ProfileRuntime::new(
+        ActiveRoutes::from_store(&store, false).unwrap(),
+        None,
+    )));
+    let on = Arc::new(on);
+    let body = on.profiles.as_ref().unwrap().capabilities_body();
+    let parsed = crate::provider_store::Capabilities::parse(&body).unwrap();
+    assert_eq!(parsed.capabilities, 1);
+    assert_eq!(parsed.store_schemas, [1, 2]);
+    assert_eq!(parsed.user, crate::provider_store::current_user());
+    assert_eq!(parsed.run_id, on.profiles.as_ref().unwrap().run_id());
+    let address = serve(Arc::clone(&on)).await;
+    let config = probe_config(&address, &ca_path);
+    let probed = tokio::task::spawn_blocking(move || probe_capabilities(&config))
+        .await
+        .unwrap();
+    assert_eq!(probed, Capability::Supported);
+    // Profiles off on a listener with this CA: 204.
+    let off = State::new(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
+    let address = serve(Arc::new(off)).await;
+    let config = probe_config(&address, &ca_path);
+    let probed = tokio::task::spawn_blocking(move || probe_capabilities(&config))
+        .await
+        .unwrap();
+    assert_eq!(probed, Capability::Undeclared);
+    // Another CA: refused.
+    let mut forged = base_state(&default.url, None);
+    forged.profiles = Some(Arc::new(ProfileRuntime::new(
+        ActiveRoutes::from_store(&store, false).unwrap(),
+        None,
+    )));
+    let address = serve(Arc::new(forged)).await;
+    let config = probe_config(&address, &ca_path);
+    let probed = tokio::task::spawn_blocking(move || probe_capabilities(&config))
+        .await
+        .unwrap();
+    assert!(matches!(probed, Capability::Refused(_)), "{probed:?}");
+    // Nothing listening: the only "not running".
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    let config = probe_config(&address, &ca_path);
+    let probed = tokio::task::spawn_blocking(move || probe_capabilities(&config))
+        .await
+        .unwrap();
+    assert_eq!(probed, Capability::NotRunning);
+    assert!(default.requests().is_empty());
+}
+
+#[test]
+fn capabilities_path_is_204_fallback_when_off() {
+    let request = IncomingRequest {
+        method: "GET".into(),
+        target: "/.well-known/ktest-local-proxy/capabilities".into(),
+        http_version: "HTTP/1.1".into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    assert!(local_sidecar_response(&request).is_none());
+    assert!(!is_forwarded_anthropic_path(
+        "/.well-known/ktest-local-proxy/capabilities"
+    ));
 }

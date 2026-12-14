@@ -154,15 +154,18 @@ aitp provider add --base-url <地址> --api-key <Key> [--name <名称>] \
 aitp provider add --template official --api-key-stdin --egress <出口> [--use]
 aitp provider rm <id|名称>
 aitp profile list [--json]
-aitp profile use <id|名称> [--adopt-restored]
+aitp profile use <id|名称> [--adopt-restored] [--yes]
+aitp profile edit <id|名称> [--opus|--sonnet|--haiku|--fable|--default <模型>|-|inherit] \
+    [--passthrough on|off] [--reset] [--yes]   # 模型映射（见下文）
 aitp ui [--no-open]                            # 本机管理页（127.0.0.1）
 ```
 
 `aitp ui` 打开一个本机网页，用来添加、编辑、测试、删除服务商和切换配置。它是一个
 单独的短时进程（按 Ctrl-C 结束，30 分钟没有操作也会退出），会打印地址和一次性登录码，
 并通过只有你能读的文件打开浏览器。它从不修改 Claude Code 的设置：添加服务商不会自动
-选中；切换配置要求 Claude Code 已经接入（一键命令或 `aitp init`）。模型按 Claude Code
-选择的原样发送。它能防什么见 `SECURITY.md`。
+选中；切换配置要求 Claude Code 已经接入（一键命令或 `aitp init`）。网页暂不能编辑模型
+映射（用 `aitp profile edit`），需要下文“跨服务商确认”的修改也会被它拒绝。它能防什么见
+`SECURITY.md`。
 
 - Claude Code 的设置里不再保存服务商 Key：`init` 写入一个随机的本机密钥
   （`aitp-local-…`）作为 `CLAUDE_CODE_OAUTH_TOKEN`。代理只接受以
@@ -181,6 +184,37 @@ aitp ui [--no-open]                            # 本机管理页（127.0.0.1）
   密钥和旧授权就是那份备份里的。
 - Key 和本机密钥存在哪里、权限如何、Key 泄露时怎么办，见 [SECURITY.md](SECURITY.md)。
   更多细节（升级时已打开的会话、Claude Desktop 等）见英文版 README。
+
+**模型映射。** 默认原样转发 Claude Code 的模型请求体。启用模型映射后，需要改名时，AITP 只替换 /v1/messages 和 /v1/messages/count_tokens 请求体顶层的 model 字符串，其余请求体字节保持原样。认证头的处理见上文。
+
+- 每个配置有五档：Opus、Sonnet、Haiku、Fable 和“其他”（`--default`）。按请求体顶层的
+  `model` 选档：Claude 家族名（`claude-opus-5-5`、`claude-haiku-4-5-20251001` 等，
+  不区分 ASCII 大小写）归对应档；已是某档目标名的，原样发往那一档的服务商；其余归“其他”。
+  请求头不参与。
+- `--<档> <模型>` 改发这个名字；`-` 保留原名；`inherit` 删除家族档的覆盖。没有设置模型的
+  家族档不会继承“其他”档的模型。
+- `--passthrough on`（默认）时，没有映射的名字原样发送；`off` 时这类请求在本机返回
+  400（带 `x-should-retry: false`），读不了的请求体（不是 JSON、`Content-Encoding` 不是
+  identity、超过 64 MiB 或嵌套超过 128 层）也一样。这些请求不会发给任何服务商。
+- 其他一律不改：Claude Code 仍按它以为的 Claude 模型设定 `max_tokens`、effort 和 beta，
+  服务商的拒绝原样返回（不重试，也不换服务商）。需要别的取值时，用 Claude Code 自己的
+  `ANTHROPIC_DEFAULT_*_MODEL`；AITP 从不为映射写设置（`aitp doctor` 只做提示）。只有端到端
+  验证过的目标才会写进 [docs/compatibility.md](docs/compatibility.md)。
+- `/v1/models` 原样发往“其他”档的服务商。每个请求在响应结束前都按它得到的那份计划
+  （服务商和请求体）发送。
+- 有映射的存储写成 `providers.json` schema 2；没有映射的仍按原格式写成 schema 1。第一次
+  写 schema 2 前，`profile edit` 先询问运行中的代理是否支持 schema 2：旧代理（没有应答）
+  会被拒绝并提示 `aitp restart`；代理未运行时结果是“仅保存”。`aitp doctor` 会显示 schema
+  以及哪些配置需要 schema 2。
+- 档位分属多个服务商的配置可以保存并会按档路由，但目前没有创建入口。启用这样的配置、
+  或改变正在使用的这类配置的发送目的地（包括 `--reset`、修改服务商地址的路径或出口）时，
+  终端里会先询问；其他情况必须带 `--yes`，否则保持当前选择（一键 `init` 也是如此）。
+
+**回退到没有模型映射的版本（0.2.x）。** 先用**新**程序运行任一写命令或 `aitp restart`
+（完成未结束的操作），对 `aitp doctor` 在 “store schema” 下列出的每个配置运行
+`aitp profile edit <名称> --reset`，再用 `aitp doctor` 确认存储是 schema 1 且没有待恢复
+的操作，然后替换程序。旧程序会整体拒绝 schema 2 的存储（正在运行的旧代理继续使用上次应用
+的存储；重新启动后返回 503）。
 
 **回退到 0.1.x。** 0.1.x 不认识本机密钥，会把它当作 Key 转发（401）。重新运行一键
 命令不能回退：它安装的是最新发布版（而且 Gateway 生成的命令里可能带有只能用一次的
