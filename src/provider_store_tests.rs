@@ -1556,3 +1556,401 @@ fn init_migrates_inside_its_own_operation() {
     assert_eq!(env.settings_token(), store.local_secret.unwrap().expose());
     assert_eq!(store.legacy_grants.len(), 1);
 }
+
+// ------------------------------------------------------------------ Runtime: poller, receipt, floor (B2)
+
+use crate::provider_profiles::{
+    ActiveRoutes, FAST_PATH_BLIND, ProfileRuntime, StartupState, StoreSource, StoreStatus,
+};
+
+/// A runtime over `env`'s store as the proxy builds it at startup (the
+/// store on disk accepted, its floor recorded), with the receipt written.
+fn runtime(env: &Env) -> ProfileRuntime {
+    let (store, digest) = env.loaded();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::from_loaded(&store, &digest, true).unwrap(),
+            trusted: Some(Trusted::of(&store, &digest)),
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    runtime
+}
+
+fn receipt(env: &Env) -> Receipt {
+    read_receipt(&env.paths).unwrap().unwrap()
+}
+
+fn commit_next(env: &Env, next: Store) -> CommitOutcome {
+    let (store, digest) = env.loaded();
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    commit(
+        &env.paths,
+        Some((&store, &digest)),
+        Op::Switch,
+        next,
+        Some(&target),
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap()
+}
+
+/// The full table of §2.5 for a store against a floor.
+#[test]
+fn floor_check_table() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let floor = Trusted::of(&store, &digest);
+    assert_eq!(
+        check_floor(&store, &digest, Some(&floor), None),
+        FloorCheck::Accept
+    );
+    let mut later = store.clone();
+    later.revision += 1;
+    assert_eq!(
+        check_floor(&later, "x", Some(&floor), None),
+        FloorCheck::Accept
+    );
+    assert_eq!(
+        check_floor(&store, "other", Some(&floor), None),
+        FloorCheck::Restored("digest_conflict")
+    );
+    let mut older = store.clone();
+    older.revision = 0;
+    assert_eq!(
+        check_floor(&older, &digest, Some(&floor), None),
+        FloorCheck::Restored("revision_regressed")
+    );
+    let mut foreign = store.clone();
+    foreign.store_id = Uuid::new_v4().to_string();
+    foreign.revision = 99;
+    assert_eq!(
+        check_floor(&foreign, "f", Some(&floor), None),
+        FloorCheck::Restored("store_replaced")
+    );
+    // Adopted from exactly this floor: accepted; from anything else: not.
+    foreign.adopted_from = Some(floor.adopted_from());
+    assert_eq!(
+        check_floor(&foreign, "f", Some(&floor), None),
+        FloorCheck::Accept
+    );
+    foreign.adopted_from.as_mut().unwrap().revision += 1;
+    assert_eq!(
+        check_floor(&foreign, "f", Some(&floor), None),
+        FloorCheck::Restored("store_replaced")
+    );
+    // No floor: the settings token is the trusted record.
+    let secret = sha256_bytes(store.local_secret.as_ref().unwrap().expose().as_bytes());
+    assert_eq!(
+        check_floor(&store, &digest, None, Some(secret)),
+        FloorCheck::Accept
+    );
+    assert_eq!(
+        check_floor(&store, &digest, None, Some([7; 32])),
+        FloorCheck::Restored("store_replaced")
+    );
+    assert_eq!(check_floor(&store, &digest, None, None), FloorCheck::Accept);
+}
+
+/// §8.2: a later revision is applied by the poller and the floor moves;
+/// the same revision with other bytes is refused, the routes are kept, and
+/// writers refuse until `--adopt-restored`.
+#[test]
+fn same_revision_different_digest_conflict() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    let outcome = commit_next(&env, with_b(&store, true));
+    runtime.poll_once();
+    let applied = receipt(&env).applied;
+    assert_eq!(applied.revision, 2);
+    assert_eq!(
+        applied.store_sha256.as_deref(),
+        Some(outcome.digest.as_str())
+    );
+    assert_eq!(receipt(&env).trusted.unwrap().revision, 2);
+    // Same revision, other bytes (a hand edit or a restore).
+    let (mut conflicting, _) = env.loaded();
+    conflicting.providers[1].name = "B2".to_string();
+    private_file::write(&env.paths.store, &conflicting.to_bytes().unwrap()).unwrap();
+    runtime.poll_once();
+    let after = receipt(&env);
+    assert_eq!(after.applied, applied, "routes kept");
+    let refused = after.last_refused.unwrap();
+    assert_eq!(refused.reason, "digest_conflict");
+    assert_eq!(refused.revision, Some(2));
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+    // Writers refuse; an ordinary commit never heals it.
+    let (disk, digest) = env.loaded();
+    assert_eq!(
+        restored_kind(&env.paths, &disk, &digest),
+        Some("digest_conflict")
+    );
+    let error = commit(
+        &env.paths,
+        Some((&disk, &digest)),
+        Op::Switch,
+        disk.clone(),
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("--adopt-restored"), "{error:#}");
+}
+
+/// §8.2: the poller writes only the receipt (never the store, the
+/// journal, config.json or the settings).
+#[test]
+fn poller_never_writes_store_or_config() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let runtime = runtime(&env);
+    let snapshot = |env: &Env| -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
+        let mut files = Vec::new();
+        for dir in [&env.paths.dir, &env.claude] {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == APPLIED_FILE {
+                    continue;
+                }
+                let metadata = entry.metadata().unwrap();
+                files.push((
+                    name,
+                    fs::read(entry.path()).unwrap(),
+                    metadata.modified().unwrap(),
+                ));
+            }
+        }
+        files.sort();
+        files
+    };
+    let before = snapshot(&env);
+    for _ in 0..3 {
+        runtime.poll_once();
+    }
+    assert_eq!(snapshot(&env), before);
+    commit_next(&env, with_b(&store, true));
+    let before = snapshot(&env);
+    for _ in 0..3 {
+        runtime.poll_once();
+    }
+    assert_eq!(snapshot(&env), before);
+    assert_eq!(receipt(&env).applied.revision, 2);
+}
+
+/// §8.2: a change the metadata fast path cannot see (fast path blinded)
+/// is applied by the forced recheck, well within the 8 s wait budget.
+#[test]
+fn wait_budget_exceeds_forced_recheck() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    FAST_PATH_BLIND.store(true, std::sync::atomic::Ordering::SeqCst);
+    struct Unblind;
+    impl Drop for Unblind {
+        fn drop(&mut self) {
+            FAST_PATH_BLIND.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _unblind = Unblind;
+    let started = std::time::Instant::now();
+    let outcome = commit_next(&env, with_b(&store, true));
+    loop {
+        runtime.poll_once();
+        let applied = receipt(&env).applied;
+        if applied.store_sha256.as_deref() == Some(outcome.digest.as_str()) {
+            break;
+        }
+        assert!(
+            started.elapsed() < crate::provider_cli::WAIT_BUDGET - Duration::from_millis(500),
+            "not applied within the wait budget"
+        );
+        std::thread::sleep(crate::provider_profiles::POLL_INTERVAL);
+    }
+    assert!(
+        started.elapsed() >= Duration::from_secs(3),
+        "fast path was not blinded"
+    );
+}
+
+/// §2.5 at runtime: a store adopted from the current floor is accepted
+/// (the floor moves to it); a forged `adopted_from` is refused.
+#[test]
+fn adopted_from_must_name_the_floor() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    let floor = Trusted::of(&store, &digest);
+    // A foreign store claiming another floor.
+    let mut forged = Store::new_empty();
+    forged.revision = 5;
+    forged.ensure_local_secret();
+    let mut fake = floor.adopted_from();
+    fake.digest = "0".repeat(64);
+    forged.adopted_from = Some(fake);
+    private_file::write(&env.paths.store, &forged.to_bytes().unwrap()).unwrap();
+    runtime.poll_once();
+    let after = receipt(&env);
+    assert_eq!(after.last_refused.unwrap().reason, "store_replaced");
+    assert_eq!(
+        after.applied.store_id.as_deref(),
+        Some(store.store_id.as_str())
+    );
+    assert_eq!(after.trusted, Some(floor.clone()));
+    // Adopted from the floor: applied, and the floor follows.
+    forged.adopted_from = Some(floor.adopted_from());
+    let bytes = forged.to_bytes().unwrap();
+    private_file::write(&env.paths.store, &bytes).unwrap();
+    runtime.poll_once();
+    let after = receipt(&env);
+    assert_eq!(
+        after.applied.store_id.as_deref(),
+        Some(forged.store_id.as_str())
+    );
+    assert_eq!(after.trusted.unwrap().store_id, forged.store_id);
+    assert!(after.last_refused.is_none());
+    assert_eq!(runtime.snapshot().status, StoreStatus::NoActiveProfile);
+}
+
+/// A proxy that started without a store (Unknown) moves to Active when a
+/// store appears, and to Broken when an unreadable one does.
+#[test]
+fn unknown_moves_when_a_store_appears() {
+    let env = Env::new();
+    let paths = StorePaths::for_dir(&env.paths.dir);
+    let source = || StoreSource {
+        paths: StorePaths::for_dir(&env.paths.dir),
+        listen: env.listen(),
+        settings_path: Some(env.settings_path()),
+    };
+    let unknown = || StartupState {
+        routes: ActiveRoutes::with_status(StoreStatus::Unknown),
+        trusted: None,
+        last_refused: None,
+        pending_journal: false,
+    };
+    let runtime = ProfileRuntime::started(unknown(), None, Some(source()));
+    runtime.bound(LISTEN);
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Unknown);
+    fs::write(&paths.store, b"{not json").unwrap();
+    runtime.poll_once();
+    assert_eq!(
+        runtime.snapshot().status,
+        StoreStatus::Broken("corrupt".to_string())
+    );
+    let runtime = ProfileRuntime::started(unknown(), None, Some(source()));
+    runtime.bound(LISTEN);
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+    assert_eq!(receipt(&env).trusted.unwrap().store_id, store.store_id);
+}
+
+/// A never-enabled proxy (Inactive, nothing applied) writes no receipt:
+/// the receipt is itself evidence that profiles were enabled.
+#[test]
+fn inactive_writes_no_receipt() {
+    let env = Env::new();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::with_status(StoreStatus::Inactive),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    runtime.poll_once();
+    assert!(!env.paths.dir.join(APPLIED_FILE).exists());
+    assert!(never_enabled(&env.paths));
+}
+
+/// `--adopt-restored` commits above the floor, keeps `adopted_from`, and
+/// the next ordinary commit removes it.
+#[test]
+fn adopt_commit_keeps_adopted_from_until_the_next_commit() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let floor = Trusted::of(&store, &digest);
+    let mut next = store.clone();
+    next.revision = 7;
+    next.adopted_from = Some(floor.adopted_from());
+    let outcome = commit(
+        &env.paths,
+        Some((&store, &digest)),
+        Op::Adopt,
+        next,
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    assert_eq!(outcome.revision, 8);
+    let (adopted, _) = env.loaded();
+    assert_eq!(adopted.adopted_from, Some(floor.adopted_from()));
+    commit_next(&env, adopted.clone());
+    assert_eq!(env.loaded().0.adopted_from, None);
+    assert_eq!(env.loaded().0.revision, 9);
+}
+
+/// init with profiles on keeps the user's model choices in the settings
+/// and rewrites only the keys this program manages.
+#[test]
+fn init_settings_keep_the_users_model_choices() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let settings = serde_json::json!({"env": {
+        "ANTHROPIC_MODEL": "claude-user-choice",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "opus-user",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku (user)",
+        "ANTHROPIC_SMALL_FAST_MODEL": "fast-user",
+        "CLAUDE_CODE_SUBAGENT_MODEL": "sub-user",
+        "ANTHROPIC_API_KEY": "sk-should-go",
+        "ANTHROPIC_BASE_URL": "https://should.go",
+        "UNRELATED": "keep",
+    }});
+    fs::write(env.settings_path(), serde_json::to_vec(&settings).unwrap()).unwrap();
+    write_init_settings(&store, &env.config()).unwrap();
+    let written: Value = serde_json::from_slice(&fs::read(env.settings_path()).unwrap()).unwrap();
+    let written = &written["env"];
+    assert_eq!(written["ANTHROPIC_MODEL"], "claude-user-choice");
+    assert_eq!(written["ANTHROPIC_DEFAULT_OPUS_MODEL"], "opus-user");
+    assert_eq!(
+        written["ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"],
+        "Haiku (user)"
+    );
+    assert_eq!(written["ANTHROPIC_SMALL_FAST_MODEL"], "fast-user");
+    assert_eq!(written["CLAUDE_CODE_SUBAGENT_MODEL"], "sub-user");
+    assert_eq!(written["UNRELATED"], "keep");
+    assert!(written.get("ANTHROPIC_API_KEY").is_none());
+    assert!(written.get("ANTHROPIC_BASE_URL").is_none());
+    assert_eq!(
+        written["CLAUDE_CODE_OAUTH_TOKEN"],
+        store.local_secret.as_ref().unwrap().expose()
+    );
+}

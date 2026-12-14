@@ -107,9 +107,23 @@ fn secret(store: &Store) -> String {
 }
 
 fn base_state(default_url: &str, desktop_root: Option<&std::path::Path>) -> State {
-    let (ca_cert_pem, ca_key_pem) = test_ca();
-    State::new(Config {
-        listen: "127.0.0.1:0".into(),
+    State::new(config_with_ca(
+        default_url,
+        desktop_root,
+        test_ca(),
+        "127.0.0.1:0",
+    ))
+    .unwrap()
+}
+
+fn config_with_ca(
+    default_url: &str,
+    desktop_root: Option<&std::path::Path>,
+    (ca_cert_pem, ca_key_pem): (String, String),
+    listen: &str,
+) -> Config {
+    Config {
+        listen: listen.to_string(),
         base_url: default_url.to_string(),
         api_key: "MOCK_DEFAULT_ROUTE_KEY".into(),
         claude: None,
@@ -122,8 +136,7 @@ fn base_state(default_url: &str, desktop_root: Option<&std::path::Path>) -> Stat
         gateway_state_dir: None,
         desktop_config_root: desktop_root.map(std::path::Path::to_path_buf),
         upstream_proxy: Some("direct".into()),
-    })
-    .unwrap()
+    }
 }
 
 fn with_routes(
@@ -131,10 +144,7 @@ fn with_routes(
     routes: ActiveRoutes,
     desktop_block: Option<String>,
 ) -> Arc<State> {
-    state.profiles = Some(Arc::new(ProfileRuntime {
-        routes,
-        desktop_block,
-    }));
+    state.profiles = Some(Arc::new(ProfileRuntime::new(routes, desktop_block)));
     Arc::new(state)
 }
 
@@ -620,6 +630,11 @@ async fn no_active_profile_and_broken_never_preserve() {
         .await;
         assert_eq!(status(&response), 503, "{response}");
         assert!(response.contains(text), "{response}");
+        // Claude Code shows a local 503 at once instead of retrying it.
+        assert!(
+            response.contains("\r\nx-should-retry: false\r\n"),
+            "{response}"
+        );
     }
     assert!(default.requests().is_empty(), "never Preserve");
     // Inactive (never enabled) keeps today's Preserve exactly.
@@ -761,7 +776,6 @@ async fn sidecars_unchanged_including_capture_side_calls() {
         ("GET", "/api/oauth/profile"),
         ("POST", "/api/event_logging/v2/batch"),
         ("GET", "/api/directory/server-urls"),
-        ("GET", "/.well-known/ktest-local-proxy/state"),
     ] {
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
@@ -1115,7 +1129,7 @@ async fn a_failed_provider_request_never_logs_the_query() {
         .profiles
         .as_ref()
         .unwrap()
-        .routes
+        .snapshot()
         .active
         .clone()
         .unwrap();
@@ -1135,4 +1149,342 @@ async fn a_failed_provider_request_never_logs_the_query() {
         .to_string()
         .contains("http://h/v1/models)")
     );
+}
+
+// ------------------------------------------------------------------ B2: hot switch, state path
+
+/// A gateway that streams each response in `chunks` chunked pieces, 150 ms
+/// apart, and records the requests (keep-alive).
+async fn slow_mock(name: &'static str, chunks: usize) -> Mock {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                while let Ok(request) = read_http_request(&mut reader).await {
+                    recorded.lock().unwrap().push(request);
+                    let writer = reader.get_mut();
+                    if writer
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    for index in 0..chunks {
+                        let data = format!("data: {name}{index}\n\n");
+                        let chunk = format!("{:x}\r\n{data}\r\n", data.len());
+                        if writer.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let _ = writer.flush().await;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    if writer.write_all(b"0\r\n\r\n").await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Mock { url, seen }
+}
+
+async fn tls_to(
+    state: Arc<State>,
+    entry: EntryPoint,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(&state.ca_cert_pem)) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.unwrap();
+        let _ = handle_client_on(state, stream, peer, entry).await;
+    });
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    let name = rustls::pki_types::ServerName::try_from("api.anthropic.com").unwrap();
+    connector.connect(name, stream).await.unwrap()
+}
+
+/// Reads until `needle` is in the bytes read so far.
+async fn read_until<R: AsyncRead + Unpin>(reader: &mut R, seen: &mut Vec<u8>, needle: &[u8]) {
+    let mut buffer = [0u8; 4096];
+    while !seen.windows(needle.len()).any(|window| window == needle) {
+        let read = timeout(Duration::from_secs(10), reader.read(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            read > 0,
+            "closed before {:?}",
+            String::from_utf8_lossy(needle)
+        );
+        seen.extend_from_slice(&buffer[..read]);
+    }
+}
+
+/// §8.3 `switch_mid_stream_and_keepalive_reselect`: a switch while A is
+/// streaming never touches that stream (its route is pinned at selection);
+/// the next request on the same keep-alive connection selects B.
+#[tokio::test]
+async fn switch_mid_stream_and_keepalive_reselect() {
+    let (a, b, default) = (slow_mock("A", 6).await, mock("B").await, mock("D").await);
+    let mut store = new_store();
+    let (_, profile_a) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    let (_, profile_b) = provider(
+        &mut store,
+        "B",
+        &b.url,
+        KEY_B,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile_a);
+    let state = profile_state(&store, &default.url);
+    let mut on_b = store.clone();
+    on_b.active.claude = Some(profile_b);
+    on_b.revision = 2;
+    let secret = secret(&store);
+    let mut tls = tls_to(Arc::clone(&state), EntryPoint::Main).await;
+    let request = |close: bool| {
+        format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {secret}\r\nanthropic-beta: oauth-2025-04-20\r\nContent-Type: application/json\r\nConnection: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+            if close { "close" } else { "keep-alive" }
+        )
+    };
+    tls.write_all(request(false).as_bytes()).await.unwrap();
+    let mut seen = Vec::new();
+    read_until(&mut tls, &mut seen, b"data: A1").await;
+    // The switch lands while A is still streaming.
+    state
+        .profiles
+        .as_ref()
+        .unwrap()
+        .replace_routes(ActiveRoutes::from_store(&on_b, false).unwrap());
+    read_until(&mut tls, &mut seen, b"data: A5").await;
+    read_until(&mut tls, &mut seen, b"0\r\n\r\n").await;
+    let first = String::from_utf8_lossy(&seen).into_owned();
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    for index in 0..6 {
+        assert!(first.contains(&format!("data: A{index}")), "{first}");
+    }
+    // Same connection: the next request selects again.
+    tls.write_all(request(true).as_bytes()).await.unwrap();
+    let mut second = Vec::new();
+    let _ = timeout(Duration::from_secs(10), tls.read_to_end(&mut second)).await;
+    let second = String::from_utf8_lossy(&second).into_owned();
+    assert!(second.contains(r#"{"gw":"B"}"#), "{second}");
+    let [to_a] = a.requests().try_into().unwrap();
+    assert_eq!(header(&to_a, "authorization"), [bearer(KEY_A)]);
+    let [to_b] = b.requests().try_into().unwrap();
+    assert_eq!(header(&to_b, "authorization"), [bearer(KEY_B)]);
+    assert_secret_stays(&[&a, &b, &default], &secret);
+}
+
+/// §8.2 `receipt_only_after_bind_and_identifies_run` (the bind half): a
+/// proxy that cannot bind writes no receipt.
+#[tokio::test]
+async fn a_failed_bind_writes_no_receipt() {
+    let default = mock("D").await;
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = occupied.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        "http://127.0.0.1:9",
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let paths = crate::provider_store::StorePaths::for_dir(dir.path());
+    let runtime = ProfileRuntime::started(
+        crate::provider_profiles::StartupState {
+            routes: ActiveRoutes::from_store(&store, false).unwrap(),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(crate::provider_profiles::StoreSource {
+            paths,
+            listen: None,
+            settings_path: None,
+        }),
+    );
+    let error = run_with_profiles(
+        config_with_ca(&default.url, None, test_ca(), &listen),
+        Some(runtime),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("failed to bind"), "{error:#}");
+    assert!(!dir.path().join("providers.applied.json").exists());
+    drop(occupied);
+}
+
+fn probe_config(listen: &str, ca_path: &std::path::Path) -> crate::AppConfig {
+    crate::AppConfig {
+        version: crate::CONFIG_VERSION.get(),
+        base_url: "http://127.0.0.1:9".into(),
+        api_key: "unused".into(),
+        listen: listen.to_string(),
+        ca_cert_path: ca_path.display().to_string(),
+        ca_key_path: String::new(),
+        chatgpt_chat_passthrough: true,
+        desktop_browser_use: true,
+        upstream_proxy: None,
+        providers: Default::default(),
+    }
+}
+
+async fn serve(state: Arc<State>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                return;
+            };
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _ = handle_client_on(state, stream, peer, EntryPoint::Main).await;
+            });
+        }
+    });
+    address
+}
+
+/// §8.2 `run_id_only_over_verified_tls`: the CLI's probe gets the run id
+/// only from a listener holding this environment's CA; a listener with
+/// another CA that serves a well-formed state body is a foreign listener.
+/// The plaintext certificate-control reply is unchanged by profiles.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_id_only_over_verified_tls() {
+    let default = mock("D").await;
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        "http://127.0.0.1:9",
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca();
+    let ca_path = dir.path().join("ca.crt");
+    std::fs::write(&ca_path, &ca.0).unwrap();
+    let mut state = State::new(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
+    state.profiles = Some(Arc::new(ProfileRuntime::new(
+        ActiveRoutes::from_store(&store, false).unwrap(),
+        None,
+    )));
+    let state = Arc::new(state);
+    let run_id = state.profiles.as_ref().unwrap().run_id().to_string();
+    let address = serve(Arc::clone(&state)).await;
+    let config = probe_config(&address, &ca_path);
+    let probe = tokio::task::spawn_blocking(move || crate::provider_cli::probe_state(&config))
+        .await
+        .unwrap();
+    let crate::provider_cli::Probe::State(receipt) = probe else {
+        panic!("{probe:?}")
+    };
+    assert_eq!(receipt.run_id, run_id);
+    assert_eq!(receipt.applied.status, "active");
+    // Another CA, the same well-formed answer: refused at TLS.
+    let mut forged = base_state(&default.url, None);
+    forged.profiles = Some(Arc::new(ProfileRuntime::new(
+        ActiveRoutes::from_store(&store, false).unwrap(),
+        None,
+    )));
+    let forged_address = serve(Arc::new(forged)).await;
+    let config = probe_config(&forged_address, &ca_path);
+    let probe = tokio::task::spawn_blocking(move || crate::provider_cli::probe_state(&config))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&probe, crate::provider_cli::Probe::Foreign(_)),
+        "{probe:?}"
+    );
+    // Nothing listening.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_address = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    let config = probe_config(&closed_address, &ca_path);
+    let probe = tokio::task::spawn_blocking(move || crate::provider_cli::probe_state(&config))
+        .await
+        .unwrap();
+    assert!(
+        matches!(probe, crate::provider_cli::Probe::NotRunning),
+        "{probe:?}"
+    );
+    // The plaintext certificate-control reply, profiles off and on, from
+    // the same proxy state.
+    let control = |state: Arc<State>| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let _ = handle_client_on(state, stream, peer, EntryPoint::Main).await;
+        });
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let host = CERTIFICATE_CONTROL_HOST.get();
+        stream
+            .write_all(
+                format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = timeout(Duration::from_secs(5), stream.read_to_end(&mut reply)).await;
+        let _ = task.await;
+        reply
+    };
+    // (Leaf keys derive from the CA key: two states from one CA answer the
+    // same bytes.)
+    let off = State::new(config_with_ca(
+        &default.url,
+        None,
+        (state.ca_cert_pem.clone(), state.ca_key_pem.to_string()),
+        "127.0.0.1:0",
+    ))
+    .unwrap();
+    let with_profiles = control(Arc::clone(&state)).await;
+    let without = control(Arc::new(off)).await;
+    assert_eq!(with_profiles, without);
+    assert!(String::from_utf8_lossy(&with_profiles).starts_with("HTTP/1.1 200"));
 }

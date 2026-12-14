@@ -3,14 +3,17 @@
 //! `config.json` writers, the proxy startup (recovery, migration, import,
 //! settings migration), the launcher secret and the doctor lines.
 //!
-//! B1: a switch is applied by restarting the managed proxy; the proxy
-//! builds its routes once at startup.
+//! A saved change reaches a running proxy through its read-only poller;
+//! the commands wait (bounded) for the proxy's authenticated state to show
+//! the committed store, and report what applies.
 
 use super::*;
-use crate::provider_profiles::{ActiveRoutes, ProfileRuntime, StoreStatus, bin};
+use crate::provider_profiles::{
+    ActiveRoutes, ProfileRuntime, StartupState, StoreSource, StoreStatus, bin,
+};
 use crate::provider_store::{
-    self as store, AuthStyle, EgressSetting, Loaded, OFFICIAL_BASE_URL, Op, Secret, SettingsStep,
-    Source, Store, StorePaths, Template,
+    self as store, AuthStyle, EgressSetting, FloorCheck, Loaded, OFFICIAL_BASE_URL, Op, Receipt,
+    RefusedBlock, Secret, SettingsStep, Source, Store, StorePaths, Template, Trusted,
 };
 
 const PROFILE_USAGE_TAIL: &str = "\
@@ -21,7 +24,7 @@ Provider profiles (Claude Code):
                      [--egress inherit|system|direct|http://host:port] [--use]
   {bin} provider rm <id|name>                                      # remove a provider that is not in use
   {bin} profile list [--json]                                      # list profiles; * marks the active one
-  {bin} profile use <id|name>                                      # switch Claude Code to a profile";
+  {bin} profile use <id|name> [--adopt-restored]                   # switch Claude Code to a profile";
 
 /// The usage tail printed after the unchanged usage text.
 pub(crate) fn usage_tail() -> String {
@@ -30,11 +33,18 @@ pub(crate) fn usage_tail() -> String {
 
 #[derive(Debug)]
 pub(crate) enum ProfileCommand {
-    ProviderList { json: bool },
+    ProviderList {
+        json: bool,
+    },
     ProviderAdd(AddArgs),
     ProviderRm(String),
-    ProfileList { json: bool },
-    ProfileUse(String),
+    ProfileList {
+        json: bool,
+    },
+    ProfileUse {
+        reference: String,
+        adopt_restored: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -68,7 +78,15 @@ pub(crate) fn parse(group: &str, args: &[String]) -> Result<ProfileCommand> {
         ("provider", ["list", rest @ ..]) => Ok(ProfileCommand::ProviderList { json: json(rest)? }),
         ("profile", ["list", rest @ ..]) => Ok(ProfileCommand::ProfileList { json: json(rest)? }),
         ("provider", ["rm", reference]) => Ok(ProfileCommand::ProviderRm(reference.to_string())),
-        ("profile", ["use", reference]) => Ok(ProfileCommand::ProfileUse(reference.to_string())),
+        ("profile", ["use", reference]) => Ok(ProfileCommand::ProfileUse {
+            reference: reference.to_string(),
+            adopt_restored: false,
+        }),
+        ("profile", ["use", reference, "--adopt-restored"])
+        | ("profile", ["use", "--adopt-restored", reference]) => Ok(ProfileCommand::ProfileUse {
+            reference: reference.to_string(),
+            adopt_restored: true,
+        }),
         ("provider", ["add", rest @ ..]) => {
             let mut parsed = AddArgs::default();
             let mut words = rest.iter();
@@ -147,11 +165,18 @@ struct Writer {
     config: AppConfig,
     store: Box<Store>,
     digest: String,
+    /// The store on disk looks restored (§2.5); only `--adopt-restored`
+    /// opens it.
+    restored: Option<&'static str>,
 }
 
 impl Writer {
     /// The caller holds the initialization lock.
     fn open() -> Result<Self> {
+        Self::open_with(false)
+    }
+
+    fn open_with(adopt_restored: bool) -> Result<Self> {
         let bin = bin();
         let paths = StorePaths::current()?;
         let providers_lock = store::lock_providers(&paths)?;
@@ -180,13 +205,33 @@ impl Writer {
                 "providers.json is missing but provider profiles were enabled here; rerun `{bin} init …`"
             ),
         };
+        let restored = if digest.is_empty() {
+            None
+        } else {
+            store::restored_kind(&paths, &store, &digest)
+        };
+        if let Some(kind) = restored
+            && !adopt_restored
+        {
+            bail!(store::restored_message(kind));
+        }
         Ok(Self {
             paths,
             _providers_lock: providers_lock,
             config,
             store,
             digest,
+            restored,
         })
+    }
+
+    /// The on-disk store as the proxy reports it.
+    fn target(&self) -> Target {
+        Target {
+            store_id: self.store.store_id.clone(),
+            revision: self.store.revision,
+            digest: self.digest.clone(),
+        }
     }
 
     fn listen(&self) -> Option<SocketAddr> {
@@ -311,9 +356,10 @@ impl ConfigWriter {
         // config.json's Claude route stays the store's projection (unless a
         // reconcile is pending, which only init resolves).
         let mut config = config.clone();
-        if let Some((store, _)) = loaded.store()
+        if let Some((store, digest)) = loaded.store()
             && store.local_secret.is_some()
             && !self.paths.dir.join(store::RECONCILE_FILE).exists()
+            && store::restored_kind(&self.paths, store, digest).is_none()
         {
             config.providers.claude = store.projection();
         }
@@ -336,6 +382,8 @@ pub(crate) struct InitSession {
     profile_name: String,
     /// No local secret existed before this init (judged before migration).
     first_secret: bool,
+    /// The recorded floor a rebuilt store is adopted from.
+    floor: Option<Trusted>,
 }
 
 impl InitSession {
@@ -349,7 +397,7 @@ impl InitSession {
 
 pub(crate) struct InitCommitted {
     name: String,
-    revision: u64,
+    target: Target,
 }
 
 impl InitSession {
@@ -390,11 +438,27 @@ impl InitSession {
             Loaded::Missing => None,
             other => bail!(load_failure(&other).unwrap_or_default()),
         };
+        // init never adopts a restored store (O2).
+        if let Some((store, digest)) = &current
+            && let Some(kind) = store::restored_kind(&paths, store, digest)
+        {
+            bail!(store::restored_message(kind));
+        }
         let mut next = current
             .as_ref()
             .map(|(store, _)| (**store).clone())
             .or(migrated)
             .unwrap_or_else(Store::new_empty);
+        // A store rebuilt where one was applied before: the running proxy
+        // and the next start accept it as adopted from the recorded floor.
+        let floor = if current.is_none() {
+            store::read_floor(&paths)
+        } else {
+            None
+        };
+        if let Some(floor) = &floor {
+            next.adopted_from = Some(floor.adopted_from());
+        }
         if next
             .local_secret
             .as_ref()
@@ -459,6 +523,7 @@ impl InitSession {
             current,
             next,
             profile_name,
+            floor,
         })
     }
 
@@ -466,6 +531,11 @@ impl InitSession {
     /// the Claude settings with the local secret.
     pub(crate) fn commit(self, config: &AppConfig) -> Result<InitCommitted> {
         let listen = config.listen.parse().ok();
+        let secret_sha256 = self
+            .next
+            .local_secret
+            .as_ref()
+            .map(|secret| store::sha256_hex(secret.expose().as_bytes()));
         let outcome = store::commit(
             &self.paths,
             self.current
@@ -483,27 +553,39 @@ impl InitSession {
         report_settings_error(outcome.settings_error.as_deref());
         // init reconciles the store and config.json.
         store::clear_reconcile(&self.paths)?;
+        if let Some(floor) = &self.floor {
+            // The recorded floor moves to the rebuilt store (only while it
+            // still records the floor this store was adopted from).
+            store::advance_floor(
+                &self.paths,
+                floor,
+                Trusted {
+                    store_id: outcome.store_id.clone(),
+                    revision: outcome.revision,
+                    store_sha256: outcome.digest.clone(),
+                    secret_sha256,
+                },
+            )?;
+        }
         Ok(InitCommitted {
             name: self.profile_name,
-            revision: outcome.revision,
+            target: Target::of(&outcome),
         })
     }
 }
 
-/// The result line of `init` (printed after the proxy start, also with
-/// `--brief`), then the management hint.
-pub(crate) fn report_init(committed: &InitCommitted, applied: &Applied) {
-    let InitCommitted { name, revision } = committed;
-    match applied {
-        Applied::Restarted => println!("已切换到 {name}（revision {revision}，代理已生效）"),
-        Applied::NotRunning => {
-            println!("已在磁盘选中 {name}（revision {revision}）；代理未运行，启动后生效")
-        }
-        Applied::Failed(reason) => println!(
-            "已保存（revision {revision}），但代理未确认生效：{reason}；见 `{} logs`",
-            bin()
-        ),
+impl InitCommitted {
+    /// Waits for the running proxy to apply this init (bounded).
+    pub(crate) fn wait(&self) -> Waited {
+        wait_applied(&self.target)
     }
+}
+
+/// The result line of `init` (printed once the result is final, also with
+/// `--brief`), then the management hint. init always exits 0.
+pub(crate) fn report_init(committed: &InitCommitted, waited: &Waited) {
+    let line = result_line(&committed.name, &committed.target, waited);
+    println!("{}", line.text);
     if !brief_output() {
         println!("管理服务商：运行 {} profile list", bin());
     }
@@ -517,7 +599,10 @@ pub(crate) fn run(command: ProfileCommand) -> Result<()> {
         ProfileCommand::ProfileList { json } => list(false, json),
         ProfileCommand::ProviderAdd(args) => add(args),
         ProfileCommand::ProviderRm(reference) => remove(&reference),
-        ProfileCommand::ProfileUse(reference) => use_profile(&reference),
+        ProfileCommand::ProfileUse {
+            reference,
+            adopt_restored,
+        } => use_profile(&reference, adopt_restored),
     }
 }
 
@@ -532,21 +617,35 @@ fn last4(secret: &Secret) -> String {
     format!("****{tail}")
 }
 
-fn saved_line(store: &Store) -> String {
-    let running = configured_local_proxy_reachable();
-    format!(
-        "saved: revision {}; proxy: {}",
-        store.revision,
-        if running {
-            "running (it applies the store it loaded at its last start)"
-        } else {
-            "not running"
+/// Saved vs applied: the store on disk and what the running proxy reports
+/// over its authenticated state path.
+fn saved_line(store: &Store, digest: &str, config: Option<&AppConfig>) -> String {
+    let proxy = match config.map(probe_state) {
+        None | Some(Probe::NotRunning) => "not running".to_string(),
+        Some(Probe::State(receipt)) => {
+            let applied = &receipt.applied;
+            let same = applied.store_id.as_deref() == Some(store.store_id.as_str())
+                && applied.revision == store.revision
+                && applied.store_sha256.as_deref() == Some(digest);
+            let mut text = if same {
+                format!("applied (revision {})", applied.revision)
+            } else {
+                format!("applies revision {} ({})", applied.revision, applied.status)
+            };
+            if let Some(refused) = &receipt.last_refused {
+                text.push_str(&format!("; refused {}", refused.reason));
+            }
+            text
         }
-    )
+        Some(Probe::Unsupported) => "running (does not report what it applies)".to_string(),
+        Some(Probe::Foreign(detail)) => format!("another program listens ({detail})"),
+        Some(Probe::Error(detail)) => format!("state unknown ({detail})"),
+    };
+    format!("saved: revision {}; proxy: {proxy}", store.revision)
 }
 
 /// Read-only: no lock, no recovery; a store that cannot be read is an error.
-fn read_only_store() -> Result<(StorePaths, Option<AppConfig>, Box<Store>)> {
+fn read_only_store() -> Result<(StorePaths, Option<AppConfig>, Box<Store>, String)> {
     let bin = bin();
     let paths = StorePaths::current()?;
     let config = store::read_config(&paths).ok().flatten();
@@ -555,13 +654,14 @@ fn read_only_store() -> Result<(StorePaths, Option<AppConfig>, Box<Store>)> {
         bail!(message);
     }
     match loaded {
-        Loaded::Ok(store, _) => Ok((paths, config, store)),
+        Loaded::Ok(store, digest) => Ok((paths, config, store, digest)),
         _ => bail!("no providers are saved yet; run `{bin} init` first"),
     }
 }
 
 fn list(providers: bool, json: bool) -> Result<()> {
-    let (_paths, config, store) = read_only_store()?;
+    let (paths, config, store, digest) = read_only_store()?;
+    let restored = store::restored_kind(&paths, &store, &digest);
     if providers {
         let rows: Vec<Value> = store
             .providers
@@ -614,7 +714,10 @@ fn list(providers: bool, json: bool) -> Result<()> {
                 text("key")
             );
         }
-        println!("{}", saved_line(&store));
+        println!("{}", saved_line(&store, &digest, config.as_ref()));
+        if let Some(kind) = restored {
+            println!("{}", store::restored_message(kind));
+        }
         if let Some(notice) = config
             .as_ref()
             .and_then(|config| mismatch_notice(&store, config))
@@ -658,7 +761,10 @@ fn list(providers: bool, json: bool) -> Result<()> {
             text("url")
         );
     }
-    println!("{}", saved_line(&store));
+    println!("{}", saved_line(&store, &digest, config.as_ref()));
+    if let Some(kind) = restored {
+        println!("{}", store::restored_message(kind));
+    }
     if let Some(notice) = config
         .as_ref()
         .and_then(|config| mismatch_notice(&store, config))
@@ -814,13 +920,15 @@ fn add(args: AddArgs) -> Result<()> {
     drop(_initialization_lock);
     if args.activate {
         println!("下一次请求会把已有的对话历史发给新服务商，prompt 缓存会重新建立，可能多花钱。");
-        apply_and_report(&profile_name, outcome.revision);
+        let target = Target::of(&outcome);
+        finish(result_line(&profile_name, &target, &wait_applied(&target)));
     } else {
+        // The running proxy picks the change up by itself (a grant this
+        // key made ambiguous stops working there within seconds).
         println!(
             "saved provider {name} (revision {}); switch with `{bin} profile use {name}`",
             outcome.revision
         );
-        restart_quietly(outcome.revision);
     }
     Ok(())
 }
@@ -854,27 +962,26 @@ fn remove(reference: &str) -> Result<()> {
     let outcome = writer.commit(Op::ProviderRm, next)?;
     drop(writer);
     drop(_initialization_lock);
-    println!(
-        "removed provider {} (revision {})",
-        provider.name, outcome.revision
-    );
-    // Its legacy grant stops working once the proxy reloads the store.
-    match restart_proxy_for_profiles() {
-        Applied::Failed(reason) => exit_with(
-            3,
-            &format!(
-                "已保存（revision {}），但代理未确认生效：{reason}；见 `{} logs`",
-                outcome.revision,
-                bin()
-            ),
-        ),
-        _ => Ok(()),
-    }
+    // Its legacy grant stops working once the proxy applies the store.
+    let target = Target::of(&outcome);
+    let line = match wait_applied(&target) {
+        Waited::Applied => ResultLine::ok(format!(
+            "removed provider {} (revision {}，代理已生效)",
+            provider.name, target.revision
+        )),
+        Waited::NotRunning => ResultLine::ok(format!(
+            "removed provider {} (revision {})；代理未运行",
+            provider.name, target.revision
+        )),
+        other => result_line(&provider.name, &target, &other),
+    };
+    finish(line);
+    Ok(())
 }
 
-fn use_profile(reference: &str) -> Result<()> {
+fn use_profile(reference: &str, adopt_restored: bool) -> Result<()> {
     let _initialization_lock = lock_initialization()?;
-    let writer = Writer::open()?;
+    let writer = Writer::open_with(adopt_restored)?;
     let profile = match writer.store.find_profile(reference) {
         Ok(profile) => profile.clone(),
         Err(ids) if ids.is_empty() => exit_with(2, &format!("no profile {reference}")),
@@ -883,32 +990,30 @@ fn use_profile(reference: &str) -> Result<()> {
             &format!("{reference} matches several profiles: {}", ids.join(", ")),
         ),
     };
+    if let Some(kind) = writer.restored {
+        return adopt(
+            writer,
+            _initialization_lock,
+            &profile.id,
+            &profile.name,
+            kind,
+        );
+    }
+    if adopt_restored {
+        println!("providers.json does not look restored; switching normally");
+    }
     if writer.store.active.claude.as_deref() == Some(profile.id.as_str()) {
-        // Already selected: without a receipt (B2) the running proxy may
-        // still hold an older store, so it reloads the saved one.
-        let revision = writer.store.revision;
+        // Already selected (no commit): what the proxy applies is compared
+        // with the full triple on disk.
+        let target = writer.target();
         drop(writer);
         drop(_initialization_lock);
-        match restart_proxy_for_profiles() {
-            Applied::Restarted => {
-                println!(
-                    "{} 已是当前配置，代理已重新加载（revision {revision}）",
-                    profile.name
-                )
-            }
-            Applied::NotRunning => println!(
-                "{} 已在磁盘选中（revision {revision}）；代理未运行",
-                profile.name
-            ),
-            Applied::Failed(reason) => exit_with(
-                3,
-                &format!(
-                    "{} 已在磁盘选中（revision {revision}），但代理未确认生效：{reason}；见 `{} logs`",
-                    profile.name,
-                    bin()
-                ),
-            ),
-        }
+        finish(already_active_line(
+            &profile.name,
+            &profile.id,
+            &target,
+            &wait_applied(&target),
+        ));
         return Ok(());
     }
     let mut next = (*writer.store).clone();
@@ -917,58 +1022,528 @@ fn use_profile(reference: &str) -> Result<()> {
     drop(writer);
     drop(_initialization_lock);
     println!("下一次请求会把已有的对话历史发给新服务商，prompt 缓存会重新建立，可能多花钱。");
-    apply_and_report(&profile.name, outcome.revision);
+    let target = Target::of(&outcome);
+    finish(result_line(&profile.name, &target, &wait_applied(&target)));
     Ok(())
 }
 
-/// How a saved change reached the proxy (B1: by restarting it).
-pub(crate) enum Applied {
-    Restarted,
-    NotRunning,
-    Failed(String),
-}
-
-fn apply_and_report(name: &str, revision: u64) {
-    match restart_proxy_for_profiles() {
-        Applied::Restarted => {
-            println!(
-                "已切换到 {name}（已重启代理，revision {revision}；重启会中断正在输出的回答）"
-            );
-        }
-        Applied::NotRunning => {
-            println!("已在磁盘选中 {name}（revision {revision}）；代理未运行，启动后生效");
-        }
-        Applied::Failed(reason) => exit_with(
-            3,
-            &format!(
-                "已保存（revision {revision}），但代理未确认生效：{reason}；见 `{} logs`",
-                bin()
-            ),
-        ),
+/// `profile use --adopt-restored` (§2.5): the restored store on disk
+/// becomes the truth, above the floor, without its legacy grants, and with
+/// a new local secret unless its secret is the trusted one.
+fn adopt(
+    writer: Writer,
+    initialization_lock: fs::File,
+    profile_id: &str,
+    profile_name: &str,
+    kind: &str,
+) -> Result<()> {
+    let floor = store::read_floor(&writer.paths);
+    let settings = store::claude_paths()
+        .ok()
+        .and_then(|paths| store::settings_secret_sha256(&paths.settings_path));
+    let trusted_secret = floor
+        .as_ref()
+        .and_then(|floor| floor.secret_sha256.clone())
+        .or_else(|| settings.map(|digest| store::sha256_hex(&digest)));
+    let mut next = (*writer.store).clone();
+    next.revision = floor
+        .as_ref()
+        .filter(|floor| floor.store_id == next.store_id)
+        .map_or(next.revision, |floor| floor.revision.max(next.revision));
+    next.legacy_grants.clear();
+    next.adopted_from = floor.as_ref().map(Trusted::adopted_from);
+    next.active.claude = Some(profile_id.to_string());
+    let keeps_secret = trusted_secret.is_some()
+        && next
+            .local_secret
+            .as_ref()
+            .map(|secret| store::sha256_hex(secret.expose().as_bytes()))
+            == trusted_secret;
+    if !keeps_secret {
+        next.local_secret = Some(store::new_local_secret());
     }
-}
-
-/// A saved change that is not a switch: the running proxy reloads the
-/// store (a removed or ambiguous grant stops working); not applied is 3.
-fn restart_quietly(revision: u64) {
-    if let Applied::Failed(reason) = restart_proxy_for_profiles() {
+    let secret_sha256 = next
+        .local_secret
+        .as_ref()
+        .map(|secret| store::sha256_hex(secret.expose().as_bytes()));
+    let mut target_config = writer.config.clone();
+    target_config.providers.claude = next.projection();
+    let config_target = (target_config != writer.config).then_some(&target_config);
+    let outcome = store::commit(
+        &writer.paths,
+        Some((&writer.store, &writer.digest)),
+        Op::Adopt,
+        next,
+        config_target,
+        if keeps_secret {
+            SettingsStep::None
+        } else {
+            SettingsStep::WriteLocalSecret
+        },
+        writer.listen(),
+    )?;
+    for warning in &outcome.warnings {
+        println!("warning: {warning}");
+    }
+    if let Some(floor) = &floor {
+        store::advance_floor(
+            &writer.paths,
+            floor,
+            Trusted {
+                store_id: outcome.store_id.clone(),
+                revision: outcome.revision,
+                store_sha256: outcome.digest.clone(),
+                secret_sha256,
+            },
+        )?;
+    }
+    drop(writer);
+    drop(initialization_lock);
+    println!(
+        "adopted the restored providers.json ({kind}) as revision {}; legacy grants were cleared{}",
+        outcome.revision,
+        if keeps_secret {
+            ""
+        } else {
+            "; a new local secret was issued"
+        }
+    );
+    let target = Target::of(&outcome);
+    let line = result_line(profile_name, &target, &wait_applied(&target));
+    if let Some(error) = &outcome.settings_error {
+        // The store is committed; Claude Code still holds the old secret.
+        println!("{}", line.text);
         exit_with(
             3,
             &format!(
-                "已保存（revision {revision}），但代理未确认生效：{reason}；见 `{} logs`",
+                "Claude Code settings were not updated ({error}); rerun `{} init …`",
                 bin()
             ),
         );
+    }
+    finish(line);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ Applied state
+
+/// The committed store a command waits for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub(crate) store_id: String,
+    pub(crate) revision: u64,
+    pub(crate) digest: String,
+}
+
+impl Target {
+    fn of(outcome: &store::CommitOutcome) -> Self {
+        Self {
+            store_id: outcome.store_id.clone(),
+            revision: outcome.revision,
+            digest: outcome.digest.clone(),
+        }
+    }
+
+    fn matches(&self, applied: &store::AppliedBlock) -> bool {
+        applied.store_id.as_deref() == Some(self.store_id.as_str())
+            && applied.revision == self.revision
+            && applied.store_sha256.as_deref() == Some(self.digest.as_str())
+    }
+
+    fn refused(&self, refused: Option<&RefusedBlock>) -> Option<String> {
+        let refused = refused?;
+        (refused
+            .store_id
+            .as_deref()
+            .is_none_or(|id| id == self.store_id)
+            && refused
+                .revision
+                .is_none_or(|revision| revision == self.revision)
+            && refused.store_sha256.as_deref() == Some(self.digest.as_str()))
+        .then(|| refused.reason.clone())
+    }
+}
+
+/// What the authenticated local-only state path answered.
+#[derive(Debug)]
+pub(crate) enum Probe {
+    /// Nothing listens on the configured address.
+    NotRunning,
+    /// Something listens, but not this environment's proxy (no CONNECT, or
+    /// TLS not verified against this environment's CA).
+    Foreign(String),
+    /// This environment's proxy, without a state path (an older version).
+    Unsupported,
+    /// A transient failure (try again within the budget).
+    Error(String),
+    State(Box<Receipt>),
+}
+
+/// The outcome of [`wait_applied`] (§2.4).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Waited {
+    Applied,
+    NotRunning,
+    Superseded {
+        revision: u64,
+        active_profile: Option<String>,
+    },
+    Refused(String),
+    TimedOut(Option<store::AppliedBlock>),
+    Foreign(String),
+    UserMismatch(String),
+    Unconfirmed(String),
+}
+
+/// One probe judged against `target`; `None` while it is still pending.
+pub(crate) fn judge(probe: &Probe, target: &Target, user: &str) -> Option<Waited> {
+    match probe {
+        Probe::NotRunning => Some(Waited::NotRunning),
+        Probe::Foreign(detail) => Some(Waited::Foreign(detail.clone())),
+        Probe::Unsupported => Some(Waited::Unconfirmed(format!(
+            "the running proxy does not report what it applies (an older version?); restart it (`{} restart`)",
+            bin()
+        ))),
+        Probe::Error(_) => None,
+        Probe::State(receipt) => {
+            if receipt.user != user && receipt.user != "unknown" && user != "unknown" {
+                return Some(Waited::UserMismatch(receipt.user.clone()));
+            }
+            let applied = &receipt.applied;
+            if target.matches(applied) {
+                return Some(Waited::Applied);
+            }
+            if applied.store_id.as_deref() == Some(target.store_id.as_str())
+                && applied.revision > target.revision
+            {
+                return Some(Waited::Superseded {
+                    revision: applied.revision,
+                    active_profile: applied.active_profile.clone(),
+                });
+            }
+            target
+                .refused(receipt.last_refused.as_ref())
+                .map(Waited::Refused)
+        }
+    }
+}
+
+/// Total wait: more than the poller's forced recheck, a receipt write and
+/// one probe.
+pub(crate) const WAIT_BUDGET: Duration = Duration::from_secs(8);
+const PROBE_EVERY: Duration = Duration::from_millis(200);
+/// A refusal is reported after it holds this long (a store adopted with a
+/// new secret is refused until its settings are written).
+const REFUSAL_SETTLE: Duration = Duration::from_secs(1);
+
+/// Probes the authenticated state path every 200 ms until the proxy shows
+/// `target`, a later revision, a refusal, or the budget ends.
+pub(crate) fn wait_applied(target: &Target) -> Waited {
+    let Ok(Some(config)) = StorePaths::current().and_then(|paths| store::read_config(&paths))
+    else {
+        return Waited::NotRunning;
+    };
+    let user = store::current_user();
+    let deadline = std::time::Instant::now() + WAIT_BUDGET;
+    let mut refused_since: Option<(std::time::Instant, String)> = None;
+    let mut last_applied = None;
+    loop {
+        let probe = probe_state(&config);
+        if let Probe::State(receipt) = &probe {
+            last_applied = Some(receipt.applied.clone());
+        }
+        match judge(&probe, target, &user) {
+            Some(Waited::Refused(reason)) => {
+                let since = refused_since
+                    .get_or_insert_with(|| (std::time::Instant::now(), reason.clone()));
+                if since.0.elapsed() >= REFUSAL_SETTLE {
+                    return Waited::Refused(reason);
+                }
+            }
+            Some(waited) => return waited,
+            None => refused_since = None,
+        }
+        if std::time::Instant::now() >= deadline {
+            return match refused_since {
+                Some((_, reason)) => Waited::Refused(reason),
+                None => Waited::TimedOut(last_applied),
+            };
+        }
+        std::thread::sleep(PROBE_EVERY);
+    }
+}
+
+/// `GET /.well-known/{bin}-local-proxy/state` through CONNECT
+/// `api.anthropic.com:443` and TLS verified against this environment's CA:
+/// only a listener holding this environment's CA key can answer.
+pub(crate) fn probe_state(config: &AppConfig) -> Probe {
+    let Ok(address) = config.listen.parse::<SocketAddr>() else {
+        return Probe::NotRunning;
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return Probe::Error(error.to_string()),
+    };
+    runtime.block_on(async {
+        let step = Duration::from_secs(2);
+        let mut stream = match timeout(step, TokioTcpStream::connect(address)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {
+                return Probe::NotRunning;
+            }
+            Ok(Err(error)) => return Probe::Error(format!("connect: {error}")),
+            Err(_) => return Probe::Error("connect timed out".to_string()),
+        };
+        let connect =
+            format!("CONNECT {ANTHROPIC_HOST}:443 HTTP/1.1\r\nHost: {ANTHROPIC_HOST}:443\r\n\r\n");
+        if let Err(error) = stream.write_all(connect.as_bytes()).await {
+            return Probe::Error(format!("CONNECT: {error}"));
+        }
+        let mut head = Vec::new();
+        let answered = timeout(step, async {
+            while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+                head.push(stream.read_u8().await?);
+            }
+            std::io::Result::Ok(())
+        })
+        .await;
+        match answered {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Probe::Foreign(format!("no CONNECT answer ({error})")),
+            Err(_) => return Probe::Error("CONNECT answer timed out".to_string()),
+        }
+        match http_status_code(&String::from_utf8_lossy(&head)) {
+            Ok(200) => {}
+            Ok(status) => return Probe::Foreign(format!("CONNECT answered HTTP {status}")),
+            Err(error) => return Probe::Foreign(format!("{error:#}")),
+        }
+        let roots = match load_ca_root_store(Path::new(&config.ca_cert_path)) {
+            Ok(roots) => roots,
+            Err(error) => return Probe::Error(format!("{error:#}")),
+        };
+        let tls_config = match rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        {
+            Ok(builder) => builder.with_root_certificates(roots).with_no_client_auth(),
+            Err(error) => return Probe::Error(error.to_string()),
+        };
+        let Ok(name) = rustls::pki_types::ServerName::try_from(ANTHROPIC_HOST.to_string()) else {
+            return Probe::Error("server name".to_string());
+        };
+        let mut tls = match timeout(
+            step,
+            TlsConnector::from(Arc::new(tls_config)).connect(name, stream),
+        )
+        .await
+        {
+            Ok(Ok(tls)) => tls,
+            Ok(Err(error)) => {
+                return Probe::Foreign(format!(
+                    "TLS not verified against this environment's CA ({error})"
+                ));
+            }
+            Err(_) => return Probe::Error("TLS handshake timed out".to_string()),
+        };
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: {ANTHROPIC_HOST}\r\nConnection: close\r\n\r\n",
+            crate::local_proxy::state_path()
+        );
+        if let Err(error) = tls.write_all(request.as_bytes()).await {
+            return Probe::Error(format!("state request: {error}"));
+        }
+        let mut response = Vec::new();
+        let read = timeout(step, async {
+            let mut limited = (&mut tls).take(128 * 1024);
+            limited.read_to_end(&mut response).await
+        })
+        .await;
+        match read {
+            Ok(Ok(_)) => {}
+            // A peer closing TLS without close_notify still delivered the body.
+            Ok(Err(error)) if error.kind() == ErrorKind::UnexpectedEof => {}
+            Ok(Err(error)) => return Probe::Error(format!("state response: {error}")),
+            Err(_) => return Probe::Error("state response timed out".to_string()),
+        }
+        let Some(end) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
+            return Probe::Error("state response has no header end".to_string());
+        };
+        match http_status_code(&String::from_utf8_lossy(&response[..end])) {
+            Ok(200) => match Receipt::parse(&response[end + 4..]) {
+                Some(receipt) => Probe::State(Box::new(receipt)),
+                None => Probe::Error("the state response is not a receipt".to_string()),
+            },
+            Ok(_) => Probe::Unsupported,
+            Err(error) => Probe::Error(format!("{error:#}")),
+        }
+    })
+}
+
+/// A line to print and the exit code it implies.
+pub(crate) struct ResultLine {
+    text: String,
+    code: i32,
+}
+
+impl ResultLine {
+    fn ok(text: String) -> Self {
+        Self { text, code: 0 }
+    }
+}
+
+/// Prints the result; exit code 3 when the change is not confirmed.
+fn finish(line: ResultLine) {
+    if line.code == 0 {
+        println!("{}", line.text);
+    } else {
+        exit_with(line.code, &line.text);
+    }
+}
+
+fn not_confirmed(revision: u64, reason: &str) -> ResultLine {
+    ResultLine {
+        text: format!(
+            "已保存（revision {revision}），但代理未确认生效：{reason}；见 `{} logs`",
+            bin()
+        ),
+        code: 3,
+    }
+}
+
+/// The name of profile `id` in the store on disk (else the id).
+fn profile_label(id: Option<&str>) -> String {
+    let Some(id) = id else {
+        return "无".to_string();
+    };
+    StorePaths::current()
+        .ok()
+        .and_then(|paths| match store::load(&paths.store, None) {
+            Loaded::Ok(store, _) => store.profile(id).map(|profile| profile.name.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn waited_reason(waited: &Waited) -> String {
+    match waited {
+        Waited::Refused(reason) => format!("the proxy refused this store ({reason})"),
+        Waited::TimedOut(_) => format!(
+            "the proxy did not apply it within {} s",
+            WAIT_BUDGET.as_secs()
+        ),
+        Waited::Foreign(detail) => {
+            format!("the listener is not this environment's proxy ({detail})")
+        }
+        Waited::UserMismatch(user) => format!(
+            "the background proxy runs as another account ({user}); it cannot read providers.json"
+        ),
+        Waited::Unconfirmed(reason) => reason.clone(),
+        Waited::Applied | Waited::NotRunning | Waited::Superseded { .. } => String::new(),
+    }
+}
+
+/// §2.4 result lines for a committed switch (`init`, `profile use`,
+/// `provider add --use`).
+pub(crate) fn result_line(name: &str, target: &Target, waited: &Waited) -> ResultLine {
+    let revision = target.revision;
+    match waited {
+        Waited::Applied => ResultLine::ok(format!(
+            "已切换到 {name}（revision {revision}，代理已生效）"
+        )),
+        Waited::NotRunning => ResultLine::ok(format!(
+            "已在磁盘选中 {name}（revision {revision}）；代理未运行，启动后生效"
+        )),
+        Waited::Superseded {
+            revision: current,
+            active_profile,
+        } => ResultLine {
+            text: format!(
+                "revision {revision} 已被后续操作取代（当前 revision {current}，配置 {}）",
+                profile_label(active_profile.as_deref())
+            ),
+            code: 3,
+        },
+        other => not_confirmed(revision, &waited_reason(other)),
+    }
+}
+
+/// `profile use X` where X is already selected on disk (§2.4).
+pub(crate) fn already_active_line(
+    name: &str,
+    profile_id: &str,
+    target: &Target,
+    waited: &Waited,
+) -> ResultLine {
+    let revision = target.revision;
+    match waited {
+        Waited::Applied => ResultLine::ok(format!(
+            "{name} 已是当前配置，代理已生效（revision {revision}）"
+        )),
+        Waited::NotRunning => ResultLine::ok(format!(
+            "{name} 已在磁盘选中（revision {revision}）；代理未运行"
+        )),
+        Waited::Superseded {
+            revision: current,
+            active_profile,
+        } if active_profile.as_deref() == Some(profile_id) => ResultLine::ok(format!(
+            "{name} 已是当前配置，代理已生效（revision {current}）"
+        )),
+        Waited::Superseded {
+            revision: current, ..
+        } => ResultLine {
+            text: format!(
+                "{name} 已在磁盘选中（revision {revision}），但代理当前生效的是 revision {current}"
+            ),
+            code: 3,
+        },
+        Waited::TimedOut(Some(applied)) => ResultLine {
+            text: format!(
+                "{name} 已在磁盘选中（revision {revision}），但代理当前生效的是 {}/revision {}/{}",
+                applied.store_id.as_deref().unwrap_or("-"),
+                applied.revision,
+                applied.status
+            ),
+            code: 3,
+        },
+        other => ResultLine {
+            text: format!(
+                "{name} 已在磁盘选中（revision {revision}），但代理当前生效的是：{}",
+                waited_reason(other)
+            ),
+            code: 3,
+        },
     }
 }
 
 // ------------------------------------------------------------------ Proxy startup
 
-/// The store side of the proxy startup: recovery, migration, import and
-/// the settings migration (only when both locks are free), then the routes
-/// of the store on disk. Writes nothing when the locks are busy.
+/// The store side of the proxy startup (§2.3): the trusted records are
+/// read first (the previous receipt's floor, the settings token), then
+/// recovery, migration, import and the settings migration (only when both
+/// locks are free), then the store on disk is checked against the floor.
+/// Writes nothing when the locks are busy.
 pub(crate) fn proxy_startup() -> Result<StartupStore> {
     let paths = StorePaths::current()?;
+    // 1–2: trusted records, before anything is adopted or written.
+    let floor = match store::read_receipt(&paths) {
+        Ok(receipt) => receipt.and_then(|receipt| receipt.trusted),
+        Err(error) => {
+            eprintln!(
+                "provider store: warning: {error:#}; restored-store detection uses the Claude settings only"
+            );
+            None
+        }
+    };
+    let settings_path = store::identity_confirmed(&paths)
+        .then(|| store::claude_paths().ok().map(|paths| paths.settings_path))
+        .flatten();
+    let settings_secret = settings_path
+        .as_deref()
+        .and_then(store::settings_secret_sha256);
     let config = store::read_config(&paths).ok().flatten();
     let listen = listen_of(config.as_ref());
     match store::try_lock_bounded(&paths)? {
@@ -995,8 +1570,9 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
                 eprintln!(
                     "provider store: this process cannot confirm its environment; Claude Code settings are left as they are"
                 );
-            } else if let (Some(config), Loaded::Ok(store, _)) =
+            } else if let (Some(config), Loaded::Ok(store, digest)) =
                 (&prepared.config, &prepared.loaded)
+                && store::check_floor(store, digest, floor.as_ref(), None) == FloorCheck::Accept
             {
                 // A key imported (or migrated earlier) for the active
                 // provider: the settings follow it to the local secret.
@@ -1016,7 +1592,17 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
             bin()
         ),
     }
+    // 3–4: the store on disk against the floor (the settings token only
+    // when no floor is recorded).
     let loaded = store::load(&paths.store, listen);
+    let refused = |kind: &str, store: Option<(&Store, &str)>| RefusedBlock {
+        store_id: store.map(|(store, _)| store.store_id.clone()),
+        revision: store.map(|(store, _)| store.revision),
+        store_sha256: store.map(|(_, digest)| digest.to_string()),
+        reason: kind.to_string(),
+    };
+    let mut trusted = floor.clone();
+    let mut last_refused = None;
     let (routes, store) = match loaded {
         Loaded::Missing => (
             ActiveRoutes::with_status(if store::never_enabled(&paths) {
@@ -1026,32 +1612,64 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
             }),
             None,
         ),
-        Loaded::Ok(store, _) => (
-            ActiveRoutes::from_store(
-                &store,
-                !store::identity_confirmed(&paths) || store::settings_local_token().unwrap_or(true),
-            )?,
-            Some(store),
-        ),
-        other => (
-            ActiveRoutes::with_status(StoreStatus::Broken(
-                other.broken_reason().unwrap_or_default(),
-            )),
-            None,
-        ),
+        Loaded::Ok(store, digest) => {
+            let settings = if floor.is_none() {
+                settings_secret
+            } else {
+                None
+            };
+            match store::check_floor(&store, &digest, floor.as_ref(), settings) {
+                FloorCheck::Accept => {
+                    let routes = ActiveRoutes::from_loaded(
+                        &store,
+                        &digest,
+                        settings_path.as_deref().is_none_or(|path| {
+                            store::settings_has_local_token(path).unwrap_or(true)
+                        }),
+                    )?;
+                    trusted = Some(Trusted::of(&store, &digest));
+                    (routes, Some(store))
+                }
+                FloorCheck::Restored(kind) => {
+                    eprintln!("provider store: {}", store::restored_message(kind));
+                    last_refused = Some(refused(kind, Some((&store, &digest))));
+                    (
+                        ActiveRoutes::with_status(StoreStatus::Broken(
+                            "store_restored".to_string(),
+                        )),
+                        None,
+                    )
+                }
+            }
+        }
+        other => {
+            let reason = other.broken_reason().unwrap_or_default();
+            last_refused = Some(refused(
+                match other {
+                    Loaded::FutureSchema(_) => "future_schema",
+                    Loaded::Unreadable(_) => "unreadable",
+                    _ => "corrupt",
+                },
+                None,
+            ));
+            (ActiveRoutes::with_status(StoreStatus::Broken(reason)), None)
+        }
     };
-    let active = routes
-        .active
-        .as_ref()
-        .map(|route| format!(" ({}, {})", route.name, route.base_url))
-        .unwrap_or_default();
-    eprintln!(
-        "provider store: {} revision {}{active}; {} legacy grant(s)",
-        routes.status.label(),
-        routes.revision,
-        routes.legacy_len()
-    );
-    Ok(StartupStore { routes, store })
+    eprintln!("provider store: {}", routes.describe());
+    Ok(StartupStore {
+        state: StartupState {
+            routes,
+            trusted,
+            last_refused,
+            pending_journal: paths.journal.exists(),
+        },
+        store,
+        source: StoreSource {
+            paths,
+            listen,
+            settings_path,
+        },
+    })
 }
 
 /// Recovery (and migration) under both locks before a managed start reads
@@ -1070,8 +1688,9 @@ pub(crate) fn recover_before_start() -> Result<()> {
 
 /// The store the proxy loaded at startup.
 pub(crate) struct StartupStore {
-    routes: ActiveRoutes,
+    state: StartupState,
     store: Option<Box<Store>>,
+    source: StoreSource,
 }
 
 impl StartupStore {
@@ -1082,10 +1701,7 @@ impl StartupStore {
             self.store.as_deref(),
             claude.map(|route| (route.base_url.as_str(), route.api_key.as_str())),
         );
-        ProfileRuntime {
-            routes: self.routes,
-            desktop_block,
-        }
+        ProfileRuntime::started(self.state, desktop_block, Some(self.source))
     }
 }
 
@@ -1132,8 +1748,71 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
     let config = store::read_config(&paths).ok().flatten();
     let loaded = store::load(&paths.store, listen_of(config.as_ref()));
     match &loaded {
-        Loaded::Ok(store, _) => {
+        Loaded::Ok(store, digest) => {
             report.ok("provider store", format!("revision {}", store.revision));
+            if let Some(kind) = store::restored_kind(&paths, store, digest) {
+                report.error("provider store", store::restored_message(kind));
+            }
+            // Saved vs applied, from the proxy's authenticated state.
+            match config.as_ref().map(probe_state) {
+                Some(Probe::State(receipt)) => {
+                    let applied = &receipt.applied;
+                    let line = format!(
+                        "run {} applies revision {} ({}){}{}",
+                        receipt.run_id,
+                        applied.revision,
+                        applied.status,
+                        receipt
+                            .last_refused
+                            .as_ref()
+                            .map(|refused| format!(
+                                "; refused revision {} ({})",
+                                refused.revision.map_or("?".to_string(), |r| r.to_string()),
+                                refused.reason
+                            ))
+                            .unwrap_or_default(),
+                        if receipt.pending_journal {
+                            "; an interrupted operation is pending"
+                        } else {
+                            ""
+                        }
+                    );
+                    let same = applied.store_id.as_deref() == Some(store.store_id.as_str())
+                        && applied.revision == store.revision
+                        && applied.store_sha256.as_deref() == Some(digest.as_str());
+                    if same {
+                        report.ok("applied by the proxy", line);
+                    } else {
+                        report.warn("applied by the proxy", line);
+                    }
+                    let user = store::current_user();
+                    if receipt.user != user && receipt.user != "unknown" && user != "unknown" {
+                        report.error(
+                            "proxy user",
+                            format!(
+                                "the background proxy runs as another account ({}); it cannot read providers.json",
+                                receipt.user
+                            ),
+                        );
+                    }
+                }
+                Some(Probe::NotRunning) | None => {
+                    report.ok("applied by the proxy", "the proxy is not running")
+                }
+                Some(Probe::Unsupported) => report.warn(
+                    "applied by the proxy",
+                    format!(
+                        "the running proxy does not report its state; restart it (`{bin} restart`)"
+                    ),
+                ),
+                Some(Probe::Foreign(detail)) => report.error(
+                    "applied by the proxy",
+                    format!("the listener is not this environment's proxy ({detail})"),
+                ),
+                Some(Probe::Error(detail)) => {
+                    report.warn("applied by the proxy", format!("state unknown ({detail})"))
+                }
+            }
             let secret = store.local_secret.as_ref().map(Secret::expose);
             match token {
                 Some(token) if Some(token) == secret => {
@@ -1217,7 +1896,11 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
     }
     report.ok(
         "provider switching",
-        format!("applied by restarting the proxy; Claude Desktop follows a switch only after `{bin} restart`"),
+        format!("the running proxy applies a saved change within seconds; Claude Desktop follows a switch only after `{bin} restart`"),
+    );
+    report.ok(
+        "restore detection",
+        "a providers.json older than the applied one is refused; providers.json, providers.applied.json and the Claude settings restored together from one backup are accepted as they are",
     );
     for variable in [
         "ANTHROPIC_API_KEY",
@@ -1252,4 +1935,187 @@ pub(crate) fn instance_claude_keys(dir: &Path) -> Vec<String> {
         }
     }
     keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> Target {
+        Target {
+            store_id: "s1".to_string(),
+            revision: 5,
+            digest: "d5".to_string(),
+        }
+    }
+
+    fn state(store_id: &str, revision: u64, digest: &str, user: &str) -> Probe {
+        Probe::State(Box::new(Receipt {
+            schema: 1,
+            run_id: "r".to_string(),
+            pid: 1,
+            listen: "127.0.0.1:1".to_string(),
+            user: user.to_string(),
+            applied: store::AppliedBlock {
+                store_id: Some(store_id.to_string()),
+                revision,
+                store_sha256: Some(digest.to_string()),
+                active_profile: Some("c_000000000001".to_string()),
+                status: "active".to_string(),
+            },
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+            written_at: String::new(),
+        }))
+    }
+
+    /// §8.2 `a_b_a_between_polls_reports_superseded`: B committed, then A
+    /// before the proxy polled: B's waiter sees a later revision of the
+    /// same store and reports it as superseded (never "B applied", never
+    /// "B was not applied"), exit 3.
+    #[test]
+    fn a_b_a_between_polls_reports_superseded() {
+        let user = "uid:1";
+        let waited = judge(&state("s1", 6, "d6", user), &target(), user).unwrap();
+        assert_eq!(
+            waited,
+            Waited::Superseded {
+                revision: 6,
+                active_profile: Some("c_000000000001".to_string())
+            }
+        );
+        let line = result_line("B", &target(), &waited);
+        assert_eq!(line.code, 3);
+        assert!(
+            line.text
+                .contains("revision 5 已被后续操作取代（当前 revision 6"),
+            "{}",
+            line.text
+        );
+        assert!(!line.text.contains("已切换到"), "{}", line.text);
+        // An older revision or another store is still pending.
+        assert_eq!(judge(&state("s1", 4, "d4", user), &target(), user), None);
+        assert_eq!(judge(&state("s2", 9, "d9", user), &target(), user), None);
+        // Exactly the target triple: applied.
+        assert_eq!(
+            judge(&state("s1", 5, "d5", user), &target(), user),
+            Some(Waited::Applied)
+        );
+        // Same revision, other bytes: never applied.
+        assert_eq!(judge(&state("s1", 5, "dX", user), &target(), user), None);
+        let line = result_line("A", &target(), &Waited::Applied);
+        assert_eq!(
+            (line.code, line.text.as_str()),
+            (0, "已切换到 A（revision 5，代理已生效）")
+        );
+    }
+
+    /// §8.2: the already-active check compares the full triple.
+    #[test]
+    fn already_active_compares_full_triple() {
+        let applied = store::AppliedBlock {
+            store_id: Some("s1".to_string()),
+            revision: 4,
+            store_sha256: Some("d4".to_string()),
+            active_profile: Some("c_000000000001".to_string()),
+            status: "active".to_string(),
+        };
+        let line = already_active_line(
+            "A",
+            "c_000000000001",
+            &target(),
+            &Waited::TimedOut(Some(applied)),
+        );
+        assert_eq!(line.code, 3);
+        assert!(
+            line.text
+                .contains("A 已在磁盘选中（revision 5），但代理当前生效的是 s1/revision 4/active"),
+            "{}",
+            line.text
+        );
+        let line = already_active_line("A", "c_000000000001", &target(), &Waited::Applied);
+        assert_eq!(
+            (line.code, line.text.as_str()),
+            (0, "A 已是当前配置，代理已生效（revision 5）")
+        );
+        let line = already_active_line("A", "c_000000000001", &target(), &Waited::NotRunning);
+        assert_eq!(line.code, 0);
+        assert!(line.text.contains("代理未运行"));
+    }
+
+    /// §8.2: a proxy that runs as another user is reported, never waited
+    /// on as applied.
+    #[test]
+    fn user_identity_mismatch_reported() {
+        let waited = judge(&state("s1", 5, "d5", "uid:4242"), &target(), "uid:1").unwrap();
+        assert_eq!(waited, Waited::UserMismatch("uid:4242".to_string()));
+        let line = result_line("A", &target(), &waited);
+        assert_eq!(line.code, 3);
+        assert!(
+            line.text
+                .contains("the background proxy runs as another account (uid:4242)"),
+            "{}",
+            line.text
+        );
+    }
+
+    #[test]
+    fn refusal_of_the_target_and_other_outcomes() {
+        let user = "uid:1";
+        let Probe::State(mut receipt) = state("s1", 4, "d4", user) else {
+            unreachable!()
+        };
+        receipt.last_refused = Some(RefusedBlock {
+            store_id: Some("s1".to_string()),
+            revision: Some(5),
+            store_sha256: Some("d5".to_string()),
+            reason: "digest_conflict".to_string(),
+        });
+        assert_eq!(
+            judge(&Probe::State(receipt), &target(), user),
+            Some(Waited::Refused("digest_conflict".to_string()))
+        );
+        assert_eq!(
+            judge(&Probe::NotRunning, &target(), user),
+            Some(Waited::NotRunning)
+        );
+        assert_eq!(judge(&Probe::Error("x".into()), &target(), user), None);
+        assert!(matches!(
+            judge(&Probe::Unsupported, &target(), user),
+            Some(Waited::Unconfirmed(_))
+        ));
+        let line = result_line("A", &target(), &Waited::NotRunning);
+        assert_eq!(line.code, 0);
+        assert_eq!(
+            line.text,
+            "已在磁盘选中 A（revision 5）；代理未运行，启动后生效"
+        );
+        for waited in [
+            Waited::Refused("corrupt".into()),
+            Waited::TimedOut(None),
+            Waited::Foreign("x".into()),
+        ] {
+            let line = result_line("A", &target(), &waited);
+            assert_eq!(line.code, 3);
+            assert!(
+                line.text
+                    .starts_with("已保存（revision 5），但代理未确认生效：")
+            );
+        }
+    }
+
+    #[test]
+    fn adopt_restored_parses_in_either_position() {
+        for words in [
+            ["use", "A", "--adopt-restored"],
+            ["use", "--adopt-restored", "A"],
+        ] {
+            let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            assert!(matches!(
+                parse("profile", &args).unwrap(),
+                ProfileCommand::ProfileUse { reference, adopt_restored: true } if reference == "A"
+            ));
+        }
+    }
 }

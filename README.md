@@ -152,7 +152,7 @@ aitp provider add --base-url <url> --api-key <key> [--name <name>] \
 aitp provider add --template official --api-key-stdin --egress <egress> [--use]
 aitp provider rm <id|name>
 aitp profile list [--json]
-aitp profile use <id|name>
+aitp profile use <id|name> [--adopt-restored]
 ```
 
 - Claude Code's settings no longer hold a provider key: `init` writes a
@@ -167,10 +167,36 @@ aitp profile use <id|name>
   credential header is added (`Authorization: Bearer` or `x-api-key`); for an
   `x-api-key` provider only the `oauth-2025-04-20` token is removed from
   `anthropic-beta`.
-- In this version a switch is applied by restarting the proxy (`profile use`
-  does it for the managed service), so a response that is still streaming is
-  cut. Claude Desktop keeps the route it loaded at start and works only with
-  a custom Bearer provider with inherited egress; run `aitp restart` after a
+- A switch is applied by the running proxy, without a restart: it checks
+  `providers.json` every 500 ms (and reads it in full at least every 5 s).
+  Each request keeps the provider it was routed to until its response ends,
+  so a response that is still streaming finishes from the old provider; the
+  next request (also on the same connection) goes to the new one.
+  `profile use`, `provider add --use`, `provider rm` and `init` wait up to
+  8 s for the proxy to confirm the saved change over its local, CA-verified
+  state endpoint, and print `已切换到 <name>` only then (`已在磁盘选中` when
+  the proxy is not running; exit 3 when a running proxy did not confirm it).
+  Changing the listener, the CA or the egress, or the default route while
+  Codex has no route of its own, still restarts the proxy.
+- `aitp init` keeps the model choices in Claude Code's settings
+  (`ANTHROPIC_MODEL`, the `ANTHROPIC_DEFAULT_*_MODEL` tiers and their
+  labels, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`); it
+  rewrites only the keys it manages.
+- `providers.applied.json` records what the proxy applied (ids and
+  digests, no keys). A `providers.json` that is older than the one applied
+  before, has the same revision with other contents, or is another store
+  (for example one restored from a backup) is not used: Claude Code gets a
+  503 with the fix, `aitp doctor` names it, and only `aitp profile use
+  <name> --adopt-restored` accepts it (it drops the old-session grants and
+  issues a new local secret unless the restored one is the current one).
+  `init` never adopts. Restoring `providers.json`, `providers.applied.json`
+  and Claude Code's `settings.json` together from one backup is
+  self-consistent and is accepted as it is.
+- When no profile is selected or the store cannot be used, Claude Code gets
+  a 503 with `x-should-retry: false`, so it shows the message at once
+  instead of retrying.
+- Claude Desktop keeps the route it loaded at start and works only with a
+  custom Bearer provider with inherited egress; run `aitp restart` after a
   switch.
 
 **Upgrading.** The first start of the new proxy moves the Claude route of

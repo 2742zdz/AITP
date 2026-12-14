@@ -38,7 +38,19 @@ its configuration (`~/.aitp/config.json` by default) and, for Claude Code, the
 these files with mode 0600 (readable only by your user). Backups of earlier
 settings (`settings.json.bak-<time>`) may hold an earlier key and may keep
 the permissions the original file had. That is why revoking the key at the
-Gateway matters most. If you think the key was
+Gateway matters most.
+
+With several Claude Code providers (unreleased), the provider keys are in
+`providers.json` (mode 0600; on Windows not yet ACL-hardened) and Claude
+Code's settings hold a random local secret instead of a key; the proxy
+accepts only that secret (and, for sessions opened before the upgrade, the
+key they started with, for its own provider). `providers.applied.json`
+records the newest store the proxy applied: an older or replaced
+`providers.json` (for example from a backup) is refused until
+`aitp profile use <name> --adopt-restored`. Limit: restoring
+`providers.json`, `providers.applied.json` and Claude Code's `settings.json`
+together from one backup is self-consistent and is accepted; the secret and
+the grants accepted are then the ones that backup already held. If you think the key was
 exposed (a shared machine, a backup, a screenshot of a command line):
 
 1. Revoke or rotate the key **at your Gateway**. AITP cannot revoke a key;

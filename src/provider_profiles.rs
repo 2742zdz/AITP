@@ -1,6 +1,8 @@
 //! Provider profiles: the opt-in feature switch, and the routes the local
-//! proxy builds from the provider store at startup (the active profile's
-//! provider, the local secret and the legacy grants), the inbound credential
+//! proxy builds from the provider store (the active profile's provider, the
+//! local secret and the legacy grants), the read-only poller that applies a
+//! saved change while the proxy runs, the receipt
+//! (`providers.applied.json`) and the trusted floor, the inbound credential
 //! check on the Claude Code main entry and the Claude Desktop guard.
 //!
 //! A distribution turns the feature on through `run_with`; with it off
@@ -8,12 +10,18 @@
 //! Text here takes the program name as a positional argument ([`bin`]).
 
 use crate::brand::BRAND;
-use crate::provider_store::{AuthStyle, Store, Template, sha256_bytes};
+use crate::provider_store::{
+    self as store, AppliedBlock, AuthStyle, FloorCheck, Loaded, Receipt, RefusedBlock, Store,
+    StorePaths, Template, Trusted, sha256_bytes, sha256_hex,
+};
 use crate::upstream_proxy::EgressChoice;
 use anyhow::{Result, bail};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -88,6 +96,17 @@ pub(crate) enum StoreStatus {
 }
 
 impl StoreStatus {
+    /// The receipt's `status` value.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Unknown => "unknown",
+            Self::NoActiveProfile => "no_active_profile",
+            Self::Active => "active",
+            Self::Broken(_) => "broken",
+        }
+    }
+
     pub(crate) fn label(&self) -> String {
         match self {
             Self::Inactive => "inactive".to_string(),
@@ -126,6 +145,11 @@ impl std::fmt::Debug for ProviderRoute {
 pub(crate) struct ActiveRoutes {
     pub(crate) status: StoreStatus,
     pub(crate) revision: u64,
+    /// The store these routes come from (`None` without a store).
+    pub(crate) store_id: Option<String>,
+    /// SHA-256 of that store's bytes.
+    pub(crate) digest: Option<String>,
+    pub(crate) active_profile: Option<String>,
     pub(crate) active: Option<Arc<ProviderRoute>>,
     secret_sha256: Option<[u8; 32]>,
     /// SHA-256 of a provider's credential → that provider's own route: only
@@ -138,6 +162,9 @@ impl ActiveRoutes {
         Self {
             status,
             revision: 0,
+            store_id: None,
+            digest: None,
+            active_profile: None,
             active: None,
             secret_sha256: None,
             legacy: HashMap::new(),
@@ -147,7 +174,27 @@ impl ActiveRoutes {
     /// Routes of a loaded store. `settings_local_token` tells whether the
     /// Claude settings carry a token with the local-secret prefix (a store
     /// without a secret is then not proof that profiles were never on).
+    #[cfg(test)]
     pub(crate) fn from_store(store: &Store, settings_local_token: bool) -> Result<Self> {
+        Self::from_loaded(store, "", settings_local_token)
+    }
+
+    /// [`Self::from_store`] for a store read from disk with `digest`.
+    pub(crate) fn from_loaded(
+        store: &Store,
+        digest: &str,
+        settings_local_token: bool,
+    ) -> Result<Self> {
+        let routes = Self::build(store, settings_local_token)?;
+        Ok(Self {
+            store_id: Some(store.store_id.clone()),
+            digest: (!digest.is_empty()).then(|| digest.to_string()),
+            active_profile: store.active.claude.clone(),
+            ..routes
+        })
+    }
+
+    fn build(store: &Store, settings_local_token: bool) -> Result<Self> {
         let route = |id: &str| -> Result<Arc<ProviderRoute>> {
             let provider = store
                 .provider(id)
@@ -187,6 +234,9 @@ impl ActiveRoutes {
                 StoreStatus::NoActiveProfile
             },
             revision: store.revision,
+            store_id: None,
+            digest: None,
+            active_profile: None,
             active,
             secret_sha256: Some(sha256_bytes(secret.expose().as_bytes())),
             legacy,
@@ -196,15 +246,458 @@ impl ActiveRoutes {
     pub(crate) fn legacy_len(&self) -> usize {
         self.legacy.len()
     }
+
+    /// The receipt's `applied` block.
+    pub(crate) fn applied(&self) -> AppliedBlock {
+        AppliedBlock {
+            store_id: self.store_id.clone(),
+            revision: self.revision,
+            store_sha256: self.digest.clone(),
+            active_profile: self.active_profile.clone(),
+            status: self.status.code().to_string(),
+        }
+    }
+
+    fn same_store(&self, store: &Store, digest: &str) -> bool {
+        self.store_id.as_deref() == Some(store.store_id.as_str())
+            && self.revision == store.revision
+            && self.digest.as_deref() == Some(digest)
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        let active = self
+            .active
+            .as_ref()
+            .map(|route| format!(" ({}, {})", route.name, route.base_url))
+            .unwrap_or_default();
+        format!(
+            "{} revision {}{active}; {} legacy grant(s)",
+            self.status.label(),
+            self.revision,
+            self.legacy_len()
+        )
+    }
 }
 
-/// Provider profiles in a running proxy (B1: built once at startup; a
-/// switch restarts the proxy).
+/// Fast-path poll interval: a metadata stamp of `providers.json`.
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// A full read (digest of the bytes) at least this often, so a change that
+/// keeps size and modification time is still seen.
+pub(crate) const FORCED_RECHECK: Duration = Duration::from_secs(5);
+
+/// Where the running proxy reads the store, and how it judges it.
+pub(crate) struct StoreSource {
+    pub(crate) paths: StorePaths,
+    /// The listener (a provider egress may not point at it).
+    pub(crate) listen: Option<SocketAddr>,
+    /// This environment's Claude settings (`None` when it cannot be
+    /// confirmed): a second trusted record of the local secret.
+    pub(crate) settings_path: Option<PathBuf>,
+}
+
+/// File metadata compared on the fast path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn read(path: &std::path::Path) -> Option<Self> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                (
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                )
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) static FAST_PATH_BLIND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What the poller and the receipt carry besides the routes.
+#[derive(Default)]
+struct Ledger {
+    /// The highest store this environment applied (only moves forward).
+    trusted: Option<Trusted>,
+    last_refused: Option<RefusedBlock>,
+    pending_journal: bool,
+    listen: String,
+    stamp: Option<Stamp>,
+    last_full: Option<Instant>,
+    /// A full check on the next tick (after a refusal).
+    recheck: bool,
+    /// The receipt last written (without `written_at`).
+    published: Option<Receipt>,
+    publish_error: bool,
+}
+
+/// Provider profiles in a running proxy: the routes of the applied store,
+/// swapped by the poller. A request takes one snapshot at route selection
+/// and keeps it until its response ends.
 pub(crate) struct ProfileRuntime {
-    pub(crate) routes: ActiveRoutes,
+    routes: RwLock<Arc<ActiveRoutes>>,
     /// Why Claude Desktop requests that carry the route credential are
-    /// refused, if they are.
+    /// refused, if they are (computed once at startup).
     pub(crate) desktop_block: Option<String>,
+    run_id: String,
+    user: String,
+    ledger: Mutex<Ledger>,
+    source: Option<StoreSource>,
+}
+
+/// The startup result the runtime is built from (§2.3).
+pub(crate) struct StartupState {
+    pub(crate) routes: ActiveRoutes,
+    pub(crate) trusted: Option<Trusted>,
+    pub(crate) last_refused: Option<RefusedBlock>,
+    pub(crate) pending_journal: bool,
+}
+
+impl ProfileRuntime {
+    /// A runtime without a store on disk (tests, or a failed startup).
+    pub(crate) fn new(routes: ActiveRoutes, desktop_block: Option<String>) -> Self {
+        Self::started(
+            StartupState {
+                routes,
+                trusted: None,
+                last_refused: None,
+                pending_journal: false,
+            },
+            desktop_block,
+            None,
+        )
+    }
+
+    pub(crate) fn started(
+        startup: StartupState,
+        desktop_block: Option<String>,
+        source: Option<StoreSource>,
+    ) -> Self {
+        Self {
+            routes: RwLock::new(Arc::new(startup.routes)),
+            desktop_block,
+            run_id: uuid::Uuid::new_v4().to_string(),
+            user: store::current_user(),
+            ledger: Mutex::new(Ledger {
+                trusted: startup.trusted,
+                last_refused: startup.last_refused,
+                pending_journal: startup.pending_journal,
+                ..Ledger::default()
+            }),
+            source,
+        }
+    }
+
+    /// The routes in effect now (one snapshot per request).
+    pub(crate) fn snapshot(&self) -> Arc<ActiveRoutes> {
+        Arc::clone(
+            &self
+                .routes
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
+    /// Tests: this run's id.
+    #[cfg(test)]
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// Tests: what the poller does on an accepted store.
+    #[cfg(test)]
+    pub(crate) fn replace_routes(&self, routes: ActiveRoutes) {
+        self.swap(routes);
+    }
+
+    fn swap(&self, routes: ActiveRoutes) {
+        *self
+            .routes
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Arc::new(routes);
+    }
+
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn receipt_with(&self, ledger: &Ledger) -> Receipt {
+        Receipt {
+            schema: 1,
+            run_id: self.run_id.clone(),
+            pid: std::process::id(),
+            listen: ledger.listen.clone(),
+            user: self.user.clone(),
+            applied: self.snapshot().applied(),
+            trusted: ledger.trusted.clone(),
+            last_refused: ledger.last_refused.clone(),
+            pending_journal: ledger.pending_journal,
+            written_at: String::new(),
+        }
+    }
+
+    /// The receipt as served on the authenticated state path.
+    pub(crate) fn state_body(&self) -> Vec<u8> {
+        let mut receipt = self.receipt_with(&self.ledger());
+        receipt.written_at = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        receipt.to_bytes().unwrap_or_default()
+    }
+
+    /// After a successful bind: records the listener, writes the first
+    /// receipt (blocking file I/O).
+    pub(crate) fn bound(&self, listen: &str) {
+        self.ledger().listen = listen.to_string();
+        self.publish();
+    }
+
+    /// One poller tick (blocking file I/O; read-only except the receipt).
+    pub(crate) fn poll_once(&self) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let stamp = Stamp::read(&source.paths.store);
+        let full = {
+            let ledger = self.ledger();
+            #[cfg(test)]
+            let changed =
+                ledger.stamp != stamp && !FAST_PATH_BLIND.load(std::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(test))]
+            let changed = ledger.stamp != stamp;
+            ledger.recheck
+                || changed
+                || ledger
+                    .last_full
+                    .is_none_or(|last| last.elapsed() >= FORCED_RECHECK)
+        };
+        if full {
+            self.full_check(source, stamp);
+        }
+        self.publish();
+    }
+
+    /// Reads the store through one checked handle, digests and classifies
+    /// those bytes, and applies or refuses them (§2.2, §2.5).
+    fn full_check(&self, source: &StoreSource, stamp: Option<Stamp>) {
+        let read = crate::private_file::read(&source.paths.store, store::MAX_STORE_BYTES);
+        let pending_journal = source.paths.journal.exists();
+        let current = self.snapshot();
+        let mut ledger = self.ledger();
+        ledger.stamp = stamp;
+        ledger.last_full = Some(Instant::now());
+        ledger.recheck = false;
+        ledger.pending_journal = pending_journal;
+        let bytes = match read {
+            // Removed after a good apply: the routes stay (startup decides
+            // what a missing store means).
+            crate::private_file::PrivateRead::Missing => return,
+            crate::private_file::PrivateRead::Unreadable(reason) => {
+                self.refuse(&mut ledger, &current, None, "unreadable", &reason);
+                return;
+            }
+            crate::private_file::PrivateRead::Bytes { bytes, .. } => bytes,
+        };
+        let digest = sha256_hex(&bytes);
+        let (store, digest) = match store::classify(&bytes, source.listen) {
+            Loaded::Ok(store, digest) => (store, digest),
+            Loaded::FutureSchema(_) => {
+                self.refuse(
+                    &mut ledger,
+                    &current,
+                    Some((None, digest)),
+                    "future_schema",
+                    "",
+                );
+                return;
+            }
+            other => {
+                let detail = other.describe();
+                self.refuse(
+                    &mut ledger,
+                    &current,
+                    Some((None, digest)),
+                    "corrupt",
+                    &detail,
+                );
+                return;
+            }
+        };
+        if current.same_store(&store, &digest) {
+            return;
+        }
+        // Without a floor (none recorded yet), the settings token is the
+        // second trusted record.
+        let settings = if ledger.trusted.is_none() {
+            source
+                .settings_path
+                .as_deref()
+                .and_then(store::settings_secret_sha256)
+        } else {
+            None
+        };
+        match store::check_floor(&store, &digest, ledger.trusted.as_ref(), settings) {
+            FloorCheck::Restored(kind) => {
+                self.refuse(
+                    &mut ledger,
+                    &current,
+                    Some((Some(&store), digest)),
+                    kind,
+                    "",
+                );
+            }
+            FloorCheck::Accept => {
+                let local = source
+                    .settings_path
+                    .as_deref()
+                    .is_none_or(|path| store::settings_has_local_token(path).unwrap_or(true));
+                match ActiveRoutes::from_loaded(&store, &digest, local) {
+                    Ok(routes) => {
+                        eprintln!("provider store: applied {}", routes.describe());
+                        self.swap(routes);
+                        ledger.trusted = Some(Trusted::of(&store, &digest));
+                        ledger.last_refused = None;
+                    }
+                    Err(error) => {
+                        let detail = format!("{error:#}");
+                        self.refuse(
+                            &mut ledger,
+                            &current,
+                            Some((Some(&store), digest)),
+                            "corrupt",
+                            &detail,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keeps the routes in effect (a proxy with none yet reports the
+    /// store broken) and records the refusal.
+    fn refuse(
+        &self,
+        ledger: &mut Ledger,
+        current: &ActiveRoutes,
+        seen: Option<(Option<&Store>, String)>,
+        reason: &'static str,
+        detail: &str,
+    ) {
+        let (store_id, revision, store_sha256) = match seen {
+            Some((Some(store), digest)) => (
+                Some(store.store_id.clone()),
+                Some(store.revision),
+                Some(digest),
+            ),
+            Some((None, digest)) => (None, None, Some(digest)),
+            None => (None, None, None),
+        };
+        let refused = RefusedBlock {
+            store_id,
+            revision,
+            store_sha256,
+            reason: reason.to_string(),
+        };
+        if ledger.last_refused.as_ref() == Some(&refused) {
+            return;
+        }
+        let detail = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" ({detail})")
+        };
+        eprintln!(
+            "provider store: not applied: {reason}{detail}; keeping {}",
+            current.describe()
+        );
+        ledger.last_refused = Some(refused);
+        ledger.recheck = true;
+        if matches!(current.status, StoreStatus::Unknown) {
+            let broken = match reason {
+                "revision_regressed" | "store_replaced" | "digest_conflict" => "store_restored",
+                other => other,
+            };
+            self.swap(ActiveRoutes::with_status(StoreStatus::Broken(
+                broken.to_string(),
+            )));
+        }
+    }
+
+    /// Writes the receipt when its content changed, or when the file is
+    /// missing or names another run (republish). Never while profiles were
+    /// provably never enabled and nothing was ever applied (the receipt is
+    /// itself evidence that they were).
+    fn publish(&self) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let mut ledger = self.ledger();
+        let content = self.receipt_with(&ledger);
+        if content.applied.status == "inactive" && content.trusted.is_none() {
+            return;
+        }
+        let on_disk = store::read_receipt(&source.paths)
+            .ok()
+            .flatten()
+            .map(|receipt| receipt.run_id);
+        if ledger.published.as_ref() == Some(&content) && on_disk.as_deref() == Some(&self.run_id) {
+            return;
+        }
+        let mut receipt = content.clone();
+        receipt.written_at = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let written = receipt.to_bytes().and_then(|bytes| {
+            crate::private_file::write(&store::receipt_path(&source.paths), &bytes)
+        });
+        match written {
+            Ok(()) => {
+                ledger.published = Some(content);
+                ledger.publish_error = false;
+            }
+            Err(error) => {
+                if !ledger.publish_error {
+                    eprintln!("provider store: could not write the receipt: {error:#}");
+                }
+                ledger.publish_error = true;
+            }
+        }
+    }
+
+    /// Runs the poller until the returned handle is aborted (dropped by
+    /// the listener loop when the proxy stops).
+    pub(crate) fn spawn_poller(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        self.source.as_ref()?;
+        let runtime = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(POLL_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let runtime = Arc::clone(&runtime);
+                let _ = tokio::task::spawn_blocking(move || runtime.poll_once()).await;
+            }
+        }))
+    }
 }
 
 /// What the main entry does with a forwarded Claude request.
@@ -274,7 +767,7 @@ impl ProfileRuntime {
     /// authorization decision and never changes it.
     pub(crate) fn decide(&self, headers: &[(String, String)]) -> MainDecision {
         let bin = bin();
-        let routes = &self.routes;
+        let routes = self.snapshot();
         match &routes.status {
             StoreStatus::Inactive => {
                 // A proxy started before the store existed must not forward a

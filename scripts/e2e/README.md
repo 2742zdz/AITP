@@ -26,7 +26,7 @@ python3 -I scripts/e2e/run_acceptance.py \
   --claude ~/.local/bin/claude
 ```
 
-Options: `--scenarios 1,2,3`, `--switch reinit|profile-use|all`,
+Options: `--scenarios 1,2,3,5`, `--switch reinit|profile-use|all`,
 `--mode background|foreground`, `--strict`, `--keep`, `--evidence-dir NEW_DIR`,
 `--tmp-root DIR` (exec-capable; the harness refuses a `noexec` mount).
 An old binary for the drill: `agh release download v0.1.6 -R 2742zdz/AITP -p aitp-linux-x86_64`.
@@ -50,12 +50,11 @@ when aitp answers `Unknown command: profile` (an exit 1 asking for `aitp init`
 first, before any provider is saved, counts as supported); any other error is
 `FAIL`. With provider profiles the baseline expects the local secret
 (`aitp-local-…`) in settings.json and a 401 (nothing forwarded) for a request
-without a credential. Until the hot switch lands, `profile-use` restarts the
-proxy, so its in-flight stream (and the Claude Code turn streaming during the
-switch) is a known gap (XFAIL when the run shows exactly the restart cut).
-In foreground mode the proxy is the harness's own, so `provider add` and
-`profile use` save the change and exit 3 ("not applied"); the harness then
-restarts its proxy and checks that the next request reaches B.
+without a credential. `profile-use` is a hot switch (the running proxy, also the
+harness's foreground proxy, applies it): its in-flight stream and the Claude
+Code turn streaming during the switch must finish from A. `reinit` without a
+Codex route changes the default route, which still restarts the proxy, so
+its cut stream stays a known gap (XFAIL).
 Use `--strict` as the release gate once `aitp profile use` exists. `XPASS`
 means a known gap now passes: update the expectation.
 
@@ -148,9 +147,11 @@ means a known gap now passes: update the expectation.
      In background mode `init` restarts the proxy; in foreground mode the
      harness restarts it after `init`. Its known gaps are XFAIL.
    - `profile-use`: `aitp provider add --name e2e-b …` + `aitp profile use
-     e2e-b` (the CLI shape planned for the profiles PR; adjust `switch()` when
-     it lands). SKIP while `aitp profile list` is an unknown command. All its
-     checks are hard requirements.
+     e2e-b`, applied by the running proxy without a restart (also the
+     harness's foreground proxy); `profile use` must exit 0 with `已切换到
+     e2e-b`. SKIP while `aitp profile list` is an unknown command. All its
+     checks are hard requirements (the in-flight stream and Claude Code's
+     turn 1 must finish from A).
    With `--claude`, the same with a real Claude Code stream-json session (turn
    1 streams slowly from A during the switch, turn 2 is sent afterwards).
 3. **Rollback drill** (acceptance item 3, needs `--old-aitp`): init with old
@@ -162,6 +163,15 @@ means a known gap now passes: update the expectation.
    the evidence directory and the file changes between steps are listed.
    `store_hooks()` is the place for assertions on the future provider
    catalogue and Codex config.
+5. **Upgrade with a running session** (`upgrade_with_running_session_follows_switch`,
+   needs `--old-aitp` and `--claude`): a Claude Code stream-json session
+   starts on the old binary (turn 1 answered by A with A's key), the new
+   binary re-runs `init` with the same URL and key (`AITP_BINARY_UPDATED=1`,
+   as `setup.sh` does) while the session keeps running: settings.json must
+   hold the local secret and turn 2 is answered by A with A's key (the
+   secret, or the old key through its legacy grant). After `aitp provider
+   add` + `aitp profile use e2e-b`, turn 3 of the same session must be
+   answered by B with B's key and nothing more reaches A.
 
 ## Local-user isolation (acceptance item 2, manual)
 

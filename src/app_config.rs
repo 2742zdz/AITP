@@ -292,9 +292,33 @@ pub(crate) fn proxy_runtime_config_changed(
     previous: Option<&AppConfig>,
     current: &AppConfig,
 ) -> bool {
+    proxy_runtime_config_changed_for(previous, current, crate::provider_profiles::enabled())
+}
+
+pub(crate) fn proxy_runtime_config_changed_for(
+    previous: Option<&AppConfig>,
+    current: &AppConfig,
+    profiles: bool,
+) -> bool {
     let Some(previous) = previous else {
         return true;
     };
+    if profiles {
+        // Provider profiles (§1.7): the Claude route is switched by the
+        // running proxy's poller, so a diff only in `providers.claude` does
+        // not restart it. The default route still does while Codex uses it
+        // (no `providers.codex`), as before.
+        return previous.version != current.version
+            || previous.listen != current.listen
+            || previous.ca_cert_path != current.ca_cert_path
+            || previous.ca_key_path != current.ca_key_path
+            || previous.chatgpt_chat_passthrough != current.chatgpt_chat_passthrough
+            || previous.desktop_browser_use != current.desktop_browser_use
+            || previous.upstream_proxy != current.upstream_proxy
+            || previous.providers.codex != current.providers.codex
+            || ((previous.base_url != current.base_url || previous.api_key != current.api_key)
+                && current.providers.codex.is_none());
+    }
     previous.version != current.version
         || previous.listen != current.listen
         || previous.ca_cert_path != current.ca_cert_path
