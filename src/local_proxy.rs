@@ -2269,15 +2269,42 @@ async fn forward_to_provider<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let path_query = path_query_from_target(&request.target)?;
-    let upstream_url = format!("{}{}", route.base_url, path_query);
+    // The URL the credential is sent to is checked after normalization
+    // (dot segments and their encodings), and exactly that URL is used.
+    let url = match provider_upstream_url(&route.base_url, &request.method, &request.target) {
+        Ok(url) => url,
+        Err(reason) => {
+            if state.verbose {
+                eprintln!(
+                    "provider request refused method={} reason={reason}",
+                    request.method
+                );
+            }
+            let body = serde_json::to_vec(&json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": format!("{} does not forward this request ({reason})", BRAND.binary_name)},
+            }))?;
+            write_static_response(
+                writer,
+                StatusCode::BAD_REQUEST,
+                "application/json",
+                &body,
+                close_after,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let upstream_url = url
+        .as_str()
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_string();
     let method = Method::from_bytes(request.method.as_bytes())
         .with_context(|| format!("unsupported HTTP method {}", request.method))?;
-    let client = state
-        .http
-        .for_url_with(&upstream_url, &route.egress)
-        .await?;
-    let mut builder = client.request(method, &upstream_url);
+    let client = state.http.for_url_with(url.as_str(), &route.egress).await?;
+    let mut builder = client.request(method, url);
     for (name, value) in provider_request_headers(&request.headers, route.auth_style, state.gateway)
     {
         builder = builder.header(name, value);
@@ -2285,7 +2312,13 @@ where
     let (name, value) = provider_credential_header(route.auth_style, &route.credential)?;
     builder = builder.header(name, value);
     let request_method = request.method.clone();
-    let request_target = request.target.clone();
+    // Logs and errors never carry the query.
+    let request_target = request
+        .target
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_string();
     if state.verbose {
         eprintln!(
             "forward request method={} target={} provider={} upstream={} bytes={} close_after={}",
@@ -2321,6 +2354,47 @@ where
     }
     drop(route);
     Ok(())
+}
+
+/// The provider URL for a forwarded Claude request: the base URL joined
+/// with the request target and normalized, accepted only when the final
+/// method and path (below the base path) are a Messages, count_tokens or
+/// Models request. Errors are fixed reason codes.
+fn provider_upstream_url(base_url: &str, method: &str, target: &str) -> Result<Url, &'static str> {
+    let path_query = path_query_from_target(target).map_err(|_| "invalid_target")?;
+    if path_query.contains('#') {
+        return Err("invalid_target");
+    }
+    let base = Url::parse(base_url).map_err(|_| "invalid_base_url")?;
+    let url = Url::parse(&format!("{}{path_query}", base_url.trim_end_matches('/')))
+        .map_err(|_| "invalid_target")?;
+    if url.origin() != base.origin() {
+        return Err("origin_changed");
+    }
+    let base_path = base.path().trim_end_matches('/');
+    let relative = url
+        .path()
+        .strip_prefix(base_path)
+        .filter(|rest| rest.starts_with('/'))
+        .ok_or("outside_base_path")?;
+    let model_id = |id: &str| {
+        !id.is_empty()
+            && id != "."
+            && id != ".."
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:@-[]".contains(&b))
+    };
+    let allowed = match (method, relative) {
+        ("POST", "/v1/messages" | "/v1/messages/count_tokens") => true,
+        ("GET" | "HEAD", "/v1/models") => true,
+        ("GET" | "HEAD", path) => path.strip_prefix("/v1/models/").is_some_and(model_id),
+        _ => false,
+    };
+    if !allowed {
+        return Err("path_not_forwarded");
+    }
+    Ok(url)
 }
 
 /// The one credential header a provider receives.

@@ -997,3 +997,53 @@ async fn egress_modes_and_shared_clients() {
             .is_err()
     );
 }
+
+#[test]
+fn provider_url_is_checked_after_normalization() {
+    let ok = |base: &str, method: &str, target: &str| provider_upstream_url(base, method, target);
+    assert_eq!(
+        ok("https://gw.example/v1x", "POST", "/v1/messages?beta=true")
+            .unwrap()
+            .as_str(),
+        "https://gw.example/v1x/v1/messages?beta=true"
+    );
+    assert!(ok("https://gw.example", "GET", "/v1/models/claude-sonnet-5-5").is_ok());
+    assert!(ok("https://gw.example", "GET", "/v1/models?limit=5").is_ok());
+    for (method, target) in [
+        ("GET", "/v1/models/../../api/oauth/profile"),
+        ("GET", "/v1/models/%2e%2e/%2e%2e/api/oauth/profile"),
+        ("GET", "/v1/models/..%2f..%2fapi"),
+        ("POST", "/v1/models/x/../../../v1/oauth/token"),
+        ("GET", "/v1/messages"),
+        ("DELETE", "/v1/models/x"),
+        ("POST", "/v1/messages/../../api/oauth/usage"),
+    ] {
+        assert!(
+            ok("https://gw.example/base", method, target).is_err(),
+            "{method} {target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn normalized_paths_outside_the_allowlist_never_carry_the_credential() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        &format!("{}/base", a.url),
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let state = profile_state(&store, &default.url);
+    let request = format!(
+        "GET /v1/models/%2e%2e/%2e%2e/api/oauth/profile HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        secret(&store)
+    );
+    let response = send(state, EntryPoint::Main, request).await;
+    assert_eq!(status(&response), 400, "{response}");
+    assert!(a.requests().is_empty() && default.requests().is_empty());
+}
