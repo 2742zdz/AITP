@@ -110,6 +110,7 @@ AITP_BIN=$(abspath "$AITP_BIN")
 W=$(mktemp -d "${TMPDIR:-/tmp}/aitp-demo.XXXXXX")
 W=$(cd "$W" && pwd -P)
 SOCK=aitp-demo-$$
+SOCK_PATH=
 PIDS=()
 CLEANED=0
 
@@ -119,7 +120,9 @@ cleanup() {
 	CLEANED=1
 	set +e
 	trap '' INT TERM
-	env -u TMUX tmux -L "$SOCK" kill-server >/dev/null 2>&1
+	env -u TMUX "${TMUX_BIN:-tmux}" -L "$SOCK" kill-server >/dev/null 2>&1
+	# tmux may leave its socket file behind.
+	case $SOCK_PATH in */"$SOCK") [ -S "$SOCK_PATH" ] && rm -f -- "$SOCK_PATH" ;; esac
 	for pid in "${PIDS[@]+"${PIDS[@]}"}"; do kill "$pid" 2>/dev/null; done
 	for _ in 1 2 3 4 5 6 7 8 9 10; do
 		local alive=0
@@ -290,6 +293,7 @@ RIGHT_COLS=$((COLS * 42 / 100))
 PANE_SHELL=". $(printf %q "$W/env.sh") && exec bash --noprofile --norc -i"
 LEFT=$(tmx new-session -d -P -F '#{pane_id}' -s demo -x "$COLS" -y "$ROWS" -c "$W/demo" "$PANE_SHELL")
 RIGHT=$(tmx split-window -h -P -F '#{pane_id}' -t "$LEFT" -l "$RIGHT_COLS" -c "$W/demo" "$PANE_SHELL")
+SOCK_PATH=$(tmx display -p '#{socket_path}')
 
 type_in() { # pane text: typed like a person, then Enter
 	local pane=$1 text=$2 i
