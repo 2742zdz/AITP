@@ -12,13 +12,18 @@
 # usage: downstream-contract.sh locate <distribution checkout>
 #          prints the distribution's workspace directory (relative path)
 #        downstream-contract.sh run <kernel checkout> <distribution checkout>
+#        downstream-contract.sh report
+#          prints the source-contract pin report of a run; exits 1 if any
 #
 # Environment:
 #   KERNEL_URL       this repository's URL as the distribution's .gitmodules
 #                    lists it (default: https://github.com/$GITHUB_REPOSITORY)
 #   AITP_TEST_FOREIGN_NAMES  the distribution's names (required by its tests)
-#   DOWNSTREAM_OUT   where a regenerated text golden is written on failure
-#                    (default: a new temporary directory)
+#   DOWNSTREAM_OUT   where the source-contract pin report and a regenerated
+#                    text golden are written (default: a new temporary
+#                    directory; set it for `report`)
+#   DOWNSTREAM_PIN_TARGETS  regular expression naming the distribution's
+#                    source-contract test targets (default: source_contract)
 #
 # `run` copies the committed tree of the kernel checkout's HEAD (git archive:
 # no build output, no untracked file) over the submodule directory, then
@@ -31,9 +36,11 @@
 #      change is made in the kernel first, the distribution follows);
 #   3. runs the distribution's kernel name scan over the copy, when it has
 #      one (fails: the public kernel must not name the distribution);
-#   4. `cargo test --locked --no-fail-fast --workspace`, without and with the `contract`
-#      feature. A failure of the distribution's frozen brand text test
-#      writes the regenerated golden file and its diff.
+#   4. `cargo test --locked --no-fail-fast --workspace`, without and with
+#      the `contract` feature. The build and every test target must pass,
+#      except the distribution's source-contract targets: their failures
+#      (code or text moved between kernel files, new user-facing text) go
+#      to the pin report, with a regenerated text golden, for `report`.
 set -euo pipefail
 
 die() {
@@ -82,12 +89,11 @@ summary() {
 # The lines a failed frozen-text test printed after "rendered now:" (one
 # JSON [file, text] pair per line) become the regenerated golden file.
 regenerate_golden() {
-  local log="$1" downstream="$2" workspace="$3" golden out
+  local log="$1" downstream="$2" workspace="$3" golden
   grep -q 'rendered now:$' "$log" || return 0
+  [ ! -f "$OUT/brand_text_golden.txt" ] || return 0
   golden="$(git -C "$downstream" ls-files -- "$workspace" | grep '/brand_text_golden\.txt$' | head -n 1)" || true
-  out="${DOWNSTREAM_OUT:-$(mktemp -d)}"
-  mkdir -p "$out"
-  python3 - "$log" "$out/brand_text_golden.txt" <<'PY'
+  python3 - "$log" "$OUT/brand_text_golden.txt" <<'PY'
 import json, sys
 lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
 start = max(i for i, line in enumerate(lines) if line.endswith("rendered now:")) + 1
@@ -102,22 +108,32 @@ for line in lines[start:]:
     entries.append(line)
 with open(sys.argv[2], "w", encoding="utf-8", newline="\n") as handle:
     handle.write("\n".join(entries) + "\n")
-print(f"{len(entries)} entries")
+print(f"regenerated text golden: {len(entries)} entries")
 PY
-  echo "::group::Regenerated text golden (diff against the distribution's ${golden:-golden file})"
-  if [ -n "$golden" ]; then
-    diff -u "$downstream/$golden" "$out/brand_text_golden.txt" || true
-  fi
-  echo "::endgroup::"
-  local message="the distribution's frozen brand text changed: this kernel commit adds or changes user-facing text. \
-If the change is intended, regenerate the distribution's golden when it moves its kernel submodule: \
-replace ${golden:-the golden file} with the test's 'rendered now:' lines (written to $out/brand_text_golden.txt; \
-the downstream-golden artifact of this run) and check the diff is only the new text."
-  echo "::error::$message"
-  summary "### Frozen brand text changed" "" "$message" "" '```diff' \
-    "$(if [ -n "$golden" ]; then diff -u "$downstream/$golden" "$out/brand_text_golden.txt" || true; fi)" '```'
+  {
+    echo "### Frozen brand text"
+    echo
+    echo "New or moved user-facing kernel text changes the distribution's text golden."
+    echo "If intended: when the distribution moves its kernel submodule, replace"
+    echo "\`${golden:-its brand_text_golden.txt}\` with \`brand_text_golden.txt\` from this run's"
+    echo "\`downstream-golden\` artifact (the test's 'rendered now:' lines) and check the diff is only"
+    echo "the new or moved text. Diff against the distribution's current golden:"
+    echo
+    echo '```diff'
+    if [ -n "$golden" ]; then
+      diff -u --label "current $golden" --label "regenerated" "$downstream/$golden" "$OUT/brand_text_golden.txt" || true
+    fi
+    echo '```'
+    echo
+  } >> "$OUT/source-pins.md"
 }
 
+# Runs the workspace tests. A failure confined to the distribution's
+# source-contract targets (test targets named like DOWNSTREAM_PIN_TARGETS,
+# default `source_contract`: they pin which kernel file holds which code or
+# text, so a kernel refactor that moves code fails them by design) is
+# reported in $OUT/source-pins.md and does not fail the run; a build failure
+# or a failure of any other target does.
 run_tests() {
   local downstream="$1" workspace="$2" label="$3"
   shift 3
@@ -129,15 +145,93 @@ run_tests() {
   local status="${PIPESTATUS[0]}"
   set -e
   echo "::endgroup::"
-  if [ "$status" -ne 0 ]; then
-    regenerate_golden "$log" "$downstream" "$workspace"
-    die "the distribution's tests failed ($label); see the log above"
-  fi
   local ran
-  ran="$(grep -Eo '^test result: ok\. [0-9]+ passed' "$log" | awk '{sum += $4} END {print sum + 0}')"
-  [ "$ran" -gt 0 ] || die "no test ran ($label)"
-  echo "$ran test(s) passed ($label)"
-  summary "- $label: $ran test(s) passed"
+  ran="$(grep -Eo '^test result: (ok|FAILED)\. [0-9]+ passed' "$log" | awk '{sum += $4} END {print sum + 0}')"
+  if [ "$status" -eq 0 ]; then
+    [ "$ran" -gt 0 ] || die "no test ran ($label)"
+    echo "$ran test(s) passed ($label)"
+    summary "- $label: $ran test(s) passed"
+    return 0
+  fi
+  regenerate_golden "$log" "$downstream" "$workspace"
+  if python3 - "$log" "${DOWNSTREAM_PIN_TARGETS:-source_contract}" "$label" "$OUT/source-pins.md" <<'PY'
+import re, sys
+log, pattern, label, report = sys.argv[1:5]
+lines = open(log, encoding="utf-8", errors="replace").read().splitlines()
+pin = re.compile(pattern)
+# Failed targets, as cargo names them for a rerun (one target: "error: test
+# failed, to rerun pass `-p x --test y`"; several: indented after "error: N
+# targets failed:").
+targets = []
+for line in lines:
+    match = re.fullmatch(r"\s*(?:error: test failed, to rerun pass )?`(-p [^`]+)`\s*", line)
+    if match and match.group(1) not in targets:
+        targets.append(match.group(1))
+pins = [t for t in targets if re.search(r"--test \S+$", t) and pin.search(t.split()[-1])]
+others = [t for t in targets if t not in pins]
+# Each pin target's failed tests and their panic messages (shortened).
+sections, current = {}, None
+for line in lines:
+    running = re.match(r"\s+(?:Running (?:unittests )?|Doc-tests )(\S+)", line)
+    if running:
+        current = running.group(1)
+        continue
+    if current and pin.search(current):
+        sections.setdefault(current, []).append(line)
+with open(report, "a", encoding="utf-8") as out:
+    for path, body in sections.items():
+        failed = [m.group(1) for l in body if (m := re.fullmatch(r"test (\S+) \.\.\. FAILED", l))]
+        if not failed:
+            continue
+        out.write(f"### Source-contract pins: `{path}` ({label})\n\n")
+        out.write("Failed: " + ", ".join(f"`{name}`" for name in failed) + "\n\n```\n")
+        for name in failed:
+            try:
+                at = body.index(f"---- {name} stdout ----")
+            except ValueError:
+                continue
+            block = []
+            for l in body[at + 1:]:
+                if l.startswith("---- ") or l == "failures:":
+                    break
+                block.append(l)
+            block = [l for l in block if l.strip()]
+            if len(block) > 12:
+                block = block[:12] + [f"... ({len(block) - 12} more lines)"]
+            out.write(f"{name}:\n" + "\n".join("  " + l for l in block) + "\n")
+        out.write("```\n\n")
+print(f"failed targets ({label}): source-contract pins {pins}, others {others}")
+sys.exit(0 if targets and not others else 1)
+PY
+  then
+    echo "::warning::only the distribution's source-contract pins failed ($label); the other $ran passing test(s) and the build are fine"
+    summary "- $label: build and behavior tests passed ($ran test(s)); source-contract pins failed (see the informational step)"
+    PINS_FAILED=1
+    return 0
+  fi
+  die "the distribution's build or behavior tests failed ($label); see the log above"
+}
+
+# Prints the source-contract pin report of a run and exits 1 when there is
+# one (an informational step: it does not fail the job).
+cmd_report() {
+  local report="$OUT/source-pins.md"
+  if [ ! -s "$report" ]; then
+    echo "the distribution's source-contract pins hold for this kernel"
+    return 0
+  fi
+  local intro="The distribution's source-contract tests pin which kernel file holds which code \
+and user-facing text. A kernel refactor that moves code, or new user-facing text, changes them by \
+design; nothing here is a build or behavior failure (those fail the previous step). If the change \
+is intended, the distribution updates these pins (the found/left values below are what this kernel \
+has now) and its text golden when it moves its kernel submodule."
+  echo "::warning::source-contract pins of the distribution need updating for this kernel (expected on refactors and new text)"
+  echo "$intro"
+  echo
+  cat "$report"
+  summary "## Source-contract pins need updating (informational)" "" "$intro" ""
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+  return 1
 }
 
 cmd_run() {
@@ -226,11 +320,21 @@ PY
   fi
 
   # 4. The workspace tests.
+  PINS_FAILED=0
   run_tests "$downstream" "$workspace" "workspace"
   run_tests "$downstream" "$workspace" "workspace, contract feature" --features contract
+  if [ "$PINS_FAILED" -eq 1 ]; then
+    echo "build and behavior tests passed; source-contract pins need updating (report: $OUT/source-pins.md)"
+  fi
 }
 
+OUT="${DOWNSTREAM_OUT:-$(mktemp -d)}"
+mkdir -p "$OUT"
+
 case "${1:-}" in
+  report)
+    cmd_report
+    ;;
   locate)
     [ "$#" -eq 2 ] || die "usage: $0 locate <distribution checkout>"
     workspace_of "$2"
@@ -240,6 +344,6 @@ case "${1:-}" in
     cmd_run "$2" "$3"
     ;;
   *)
-    die "usage: $0 locate <distribution checkout> | run <kernel checkout> <distribution checkout>"
+    die "usage: $0 locate <distribution checkout> | run <kernel checkout> <distribution checkout> | report"
     ;;
 esac

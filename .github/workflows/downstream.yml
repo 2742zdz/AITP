@@ -7,9 +7,12 @@ name: Downstream contract
 # of main, weekly), so a break shows up here before the distribution moves
 # its submodule.
 #
-# Informational, not a required check: a kernel change may be intended to
-# change what a distribution freezes (new user-facing text changes its text
-# golden), and the distribution follows when it moves its submodule.
+# Informational, not a required check. The job fails on a build failure or
+# a failed behavior test of the distribution. Its source-contract tests
+# (which kernel file holds which code or text; its text golden) are
+# reported in a separate step that never fails the job: a refactor or new
+# user-facing text changes them by design, and the distribution updates
+# them when it moves its submodule.
 #
 # The kernel names no distribution, so the distribution comes from
 # repository variables (Settings > Secrets and variables > Actions >
@@ -77,11 +80,22 @@ jobs:
           shared-key: downstream
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Fails on a build failure or a failed behavior test of the
+      # distribution. Its source-contract pins are reported by the next step.
       - name: Build and test the distribution against this kernel
         run: bash kernel/scripts/downstream-contract.sh run kernel downstream
 
-      - name: Upload the regenerated text golden
-        if: failure() && hashFiles('downstream-out/**') != ''
+      # The distribution's source-contract tests pin which kernel file holds
+      # which code and user-facing text: a refactor that moves code, or new
+      # text, fails them by design and the distribution updates them when it
+      # moves its submodule. Shown as a failed step, never fails the job.
+      - name: Source-contract pins (informational; expected to change on refactors and new text)
+        if: success() || failure()
+        continue-on-error: true
+        run: bash kernel/scripts/downstream-contract.sh report
+
+      - name: Upload the pin report and the regenerated text golden
+        if: (success() || failure()) && hashFiles('downstream-out/**') != ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: downstream-golden
