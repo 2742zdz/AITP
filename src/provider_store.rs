@@ -1316,6 +1316,17 @@ pub(crate) fn write_init_settings(store: &Store, config: &AppConfig) -> Result<(
     private_file::write(&paths.state_path, &bytes)
 }
 
+/// A `no_proxy` entry that sends api.anthropic.com around the proxy.
+fn bypasses_anthropic(entry: &str) -> bool {
+    let entry = entry.trim().to_ascii_lowercase();
+    if entry == "*" {
+        return true;
+    }
+    let domain = entry.trim_start_matches("*.").trim_start_matches('.');
+    !domain.is_empty()
+        && (domain == "api.anthropic.com" || "api.anthropic.com".ends_with(&format!(".{domain}")))
+}
+
 /// Startup settings migration: replaces the token with the local secret
 /// only in settings this listener manages that still carry the active
 /// provider's legacy-granted key. `Ok(true)` when written.
@@ -1345,6 +1356,41 @@ pub(crate) fn migrate_settings_token(store: &Store, config: &AppConfig) -> Resul
         .unwrap_or_default();
     if token == secret.expose() {
         return Ok(false);
+    }
+    // Requests carrying the secret must reach this proxy as api.anthropic.com:
+    // no other API origin, no bypass, no second proxy setting.
+    let proxy_url = format!("http://{}", config.listen);
+    let value = |key: &str| {
+        env.iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+            .filter_map(|(_, value)| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>()
+    };
+    if !value("ANTHROPIC_BASE_URL").is_empty() {
+        bail!(
+            "Claude Code settings set ANTHROPIC_BASE_URL; run `{} init …` to replace them",
+            bin()
+        );
+    }
+    if value("no_proxy")
+        .iter()
+        .any(|list| list.split(',').any(bypasses_anthropic))
+    {
+        bail!(
+            "Claude Code settings bypass the proxy for api.anthropic.com (no_proxy); run `{} init …`",
+            bin()
+        );
+    }
+    if ["https_proxy", "all_proxy"]
+        .iter()
+        .any(|key| value(key).iter().any(|value| *value != proxy_url))
+    {
+        bail!(
+            "Claude Code settings name another proxy; run `{} init …`",
+            bin()
+        );
     }
     if env.get("https_proxy").and_then(Value::as_str) != Some(&format!("http://{}", config.listen))
         || env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str)

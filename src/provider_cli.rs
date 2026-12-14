@@ -883,7 +883,7 @@ fn restart_quietly() {
 /// The store side of the proxy startup: recovery, migration, import and
 /// the settings migration (only when both locks are free), then the routes
 /// of the store on disk. Writes nothing when the locks are busy.
-pub(crate) fn proxy_startup(verbose: bool) -> Result<ProfileRuntime> {
+pub(crate) fn proxy_startup(_verbose: bool) -> Result<ProfileRuntime> {
     let paths = StorePaths::current()?;
     let config = store::read_config(&paths).ok().flatten();
     let listen = listen_of(config.as_ref());
@@ -917,10 +917,9 @@ pub(crate) fn proxy_startup(verbose: bool) -> Result<ProfileRuntime> {
                         eprintln!("provider store: Claude Code settings now use the local secret")
                     }
                     Ok(false) => {}
-                    Err(error) if verbose => {
-                        eprintln!("provider store: settings not migrated: {error:#}")
+                    Err(error) => {
+                        eprintln!("provider store: Claude Code settings not migrated: {error:#}")
                     }
-                    Err(_) => {}
                 }
             }
         }

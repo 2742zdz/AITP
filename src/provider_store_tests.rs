@@ -1181,3 +1181,46 @@ fn proxy_migration_moves_the_settings_in_the_same_journal() {
         env.loaded().0.local_secret.unwrap().expose()
     );
 }
+
+#[test]
+fn settings_that_bypass_the_proxy_are_not_migrated() {
+    // Review B2: the secret is written only where it reaches this proxy.
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let config = env.config();
+    for (key, value) in [
+        ("ANTHROPIC_BASE_URL", "https://elsewhere.example"),
+        ("no_proxy", "localhost,.anthropic.com"),
+        ("NO_PROXY", "*"),
+        ("no_proxy", "api.anthropic.com"),
+        ("HTTPS_PROXY", "http://127.0.0.1:3128"),
+        ("all_proxy", "http://127.0.0.1:3128"),
+    ] {
+        env.write_settings(KEY_A);
+        let path = env.settings_path();
+        let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        settings["env"][key] = value.into();
+        fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let error = migrate_settings_token(&store, &config).unwrap_err();
+        assert!(error.to_string().contains("init"), "{key}: {error}");
+        assert_eq!(env.settings_token(), KEY_A, "{key}");
+    }
+    for entry in [
+        "anthropic.com",
+        "*.anthropic.com",
+        ".anthropic.com",
+        "*",
+        "API.ANTHROPIC.COM",
+    ] {
+        assert!(bypasses_anthropic(entry), "{entry}");
+    }
+    for entry in [
+        "claude.ai",
+        "downloads.claude.ai",
+        "localhost",
+        "",
+        "xanthropic.com",
+    ] {
+        assert!(!bypasses_anthropic(entry), "{entry}");
+    }
+}
