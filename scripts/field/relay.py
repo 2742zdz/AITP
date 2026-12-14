@@ -24,7 +24,8 @@ provider), so a real answer is still streaming when the switch happens.
 
 Logged per request (never a credential, a query string or a body): id,
 method, path, whether the credential matched (and its length + short
-sha256), model, stream flag, the first 60 characters of the last user text
+sha256), model, stream flag, the body's length and SHA-256 (so a model
+rewrite can be checked byte for byte), the first 60 characters of the last user text
 (the run's own prompts), the upstream status, ``first_chunk``, and a
 ``response_end`` line with bytes, SSE events, whether ``message_stop`` was
 seen and whether the stream completed or the peer went away. Listens on
@@ -202,6 +203,9 @@ def make_handler(args, upstream, accept_key, upstream_key, log: Log, counter):
                     "stream": stream,
                     "prompt": last_user_text(body) if body else None,
                     "body_len": len(body),
+                    # A digest of the forwarded body, never the body: shows
+                    # that a rewrite changed nothing but the model token.
+                    "body_sha256": hashlib.sha256(body).hexdigest() if body else None,
                 }
             )
             if not matched:

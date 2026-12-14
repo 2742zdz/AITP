@@ -26,11 +26,31 @@ Auth method / 认证方式:
 | Claude Code | AITP | OS | Auth method | Last verified (UTC) | What was checked |
 | --- | --- | --- | --- | --- | --- |
 | 2.1.326 | 0.1.7 | Linux x86_64 | API key in settings | 2026-12-13 | `aitp init --base-url <relay> --api-key <key>` in a throwaway `HOME`/`CLAUDE_CONFIG_DIR`, then real requests through a local relay: a simple prompt, a multi-turn conversation with tools, MCP tools; the request bodies arrived unchanged |
+| 2.1.347 | main `625b01e` (unreleased) | Linux x86_64 | Local secret; Bearer provider | 2026-12-14 | real `claude` sessions through AITP to Volcengine Ark coding plan (Anthropic-compatible) behind a logging relay: a switch between two providers while an answer streams (by `aitp profile use` and through the `aitp ui` page's API), the streaming answer finished from the first provider and the next turn and a new session went to the second; model mapping verified (every tier renamed, passthrough, strict refusal as a local 400 with no retry, `count_tokens` from `/context`, `--resume`, cancel, tools, two turns, SSE); `claude -p` after the 0.1.7 → new → 0.1.7 → new round trip (mock Gateway) |
+| 2.1.347 | main `625b01e` (unreleased) | macOS 15.8 arm64 | Local secret; Bearer provider | 2026-12-14 | real `claude` (native program, no Node.js) through AITP to Volcengine Ark coding plan behind a logging relay: switch while streaming, by `aitp profile use` and through the `aitp ui` page's API; `claude -p` after the round trip (mock Gateway). Model mapping not checked on this system |
+| 2.1.347 | main `625b01e` (unreleased) | Windows 11 x64 | Local secret; Bearer provider | 2026-12-14 | real `claude` (with Git Bash) through AITP to Volcengine Ark coding plan behind a logging relay: switch while streaming by `aitp profile use`; `claude -p` after the round trip (mock Gateway). The page and model mapping not checked on this system |
 | 2.1.326 | main `df41bb5` (unreleased) | Linux x86_64 | Local secret | 2026-12-14 | real `claude -p` (one turn) through the background proxy (no system service) to the mock Gateway of `scripts/e2e`, in a throwaway `HOME`/`CLAUDE_CONFIG_DIR`; once after `aitp init`, once after rolling back to v0.1.7 (with 0.1.7 serving) and once after upgrading again. Nothing else (tools, `count_tokens`, cancel, a real Gateway) was checked with this version |
 
+## Model mapping targets / 模型映射目标
+
+A target is listed only after a real Claude Code session used it end to end
+through AITP's mapping (tools, two turns, SSE; a single 200 answer does not
+count) and `count_tokens` went through the mapping too; the notes say
+whether that `count_tokens` came from Claude Code or from a raw request.
+
+只有经过 AITP 映射、用真实 Claude Code 端到端跑通（工具、多轮、SSE）、并且
+`count_tokens` 也经过映射的目标才列在这里；备注写明 `count_tokens` 来自 Claude
+Code 还是直接请求。
+
+| Gateway | Target model | Claude Code | AITP | OS | Last verified (UTC) | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Volcengine Ark coding plan (Anthropic-compatible) | `glm-5-4-261123` | 2.1.347 | main `625b01e` | Linux x86_64 | 2026-12-14 | mapping verified; `count_tokens` from Claude Code `/context`; no thinking blocks returned |
+| Volcengine Ark coding plan (Anthropic-compatible) | `doubao-seed-2-1-pro-260628` | 2.1.347 | main `625b01e` | Linux x86_64 | 2026-12-14 | mapping verified; `count_tokens` by a raw request through AITP; thinking blocks returned |
+
 Everything else is **未验证 / not verified** with a real Claude Code:
-Linux aarch64; macOS (x86_64, arm64); Windows (x64, arm64); the
-`x-api-key` provider and the official template on every system.
+Linux aarch64; macOS x86_64; Windows arm64; model mapping on macOS and
+Windows; the `x-api-key` provider and the official template on every
+system.
 
 What CI covers instead, on every pull request: the installers and the
 program's tests on Linux x86_64, on macOS x86_64 and arm64, and on Windows
@@ -39,8 +59,8 @@ aarch64 programs are built and checked by the release workflow, not by
 pull-request CI. None of this uses a real Claude Code.
 
 除上表外，其他组合都**未验证**（没有用真实 Claude Code 跑过）：Linux aarch64；
-macOS（x86_64、arm64）；Windows（x64、arm64）；以及所有系统上的 `x-api-key`
-服务商和官方模板。
+macOS x86_64；Windows arm64；macOS 和 Windows 上的模型映射；以及所有系统上的
+`x-api-key` 服务商和官方模板。
 
 CI 在每个 PR 上做的是：在 Linux x86_64、macOS x86_64 和 arm64、Windows x64
 （Windows PowerShell 5.1 和 PowerShell 7）上运行安装程序和程序本身的测试。Windows
