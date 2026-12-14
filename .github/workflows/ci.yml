@@ -85,7 +85,9 @@ jobs:
         run: |
           node scripts/test_site.js
           (cd site && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
-          test -f site/dist/index.html && test -f site/dist/en/index.html && test -f site/dist/CNAME
+          test -f site/dist/index.html
+          test -f site/dist/en/index.html
+          test -f site/dist/CNAME
           python3 scripts/test_pages_installers.py
 
       # The installers against a fake release server: setup.sh under bash,

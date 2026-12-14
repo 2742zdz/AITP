@@ -2,10 +2,16 @@ name: Pages
 
 # The site https://aitp.lol: the pages built with Astro from site/ (the
 # setup command generator among them) and copies of the latest release's
-# installers (setup.sh, setup.ps1). The installers
-# are taken from the latest published release only after its manifest's
-# signature verifies with a key built into the program and both match the
-# manifest (scripts/pages_installers.py); otherwise nothing is deployed.
+# installers (setup.sh, setup.ps1).
+#
+# The Astro build runs third-party code (the locked npm dependencies), so it
+# runs in a job of its own and hands over only the static pages. A second
+# job, on a fresh runner with the verifier from this commit's checkout,
+# checks and adds the installers and uploads the Pages artifact. The
+# installers are taken from the latest published release only after its
+# manifest's signature verifies with a key built into the program and both
+# match the manifest (scripts/pages_installers.py); otherwise nothing is
+# deployed.
 #
 # Runs when the site changes on main, by hand, and after every successful
 # run of the Release workflow started by hand (a publish run; a preview run
@@ -47,8 +53,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build the site
+  pages:
+    name: Build the pages
     # Only main is deployed; after Release, only a successful run by hand.
     if: >-
       github.ref == 'refs/heads/main' &&
@@ -64,10 +70,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: '3.12'
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -75,8 +77,8 @@ jobs:
       - name: Test the command generator
         run: node scripts/test_site.js
 
-      # The pages, from the committed lockfile, without dependency install
-      # scripts and without Astro's telemetry. Output: site/dist.
+      # From the committed lockfile, without dependency install scripts and
+      # without Astro's telemetry. Output: site/dist.
       - name: Build the pages
         working-directory: site
         env:
@@ -84,13 +86,57 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
-          test -f dist/index.html && test -f dist/en/index.html && test -f dist/CNAME
+          test -f dist/index.html
+          test -f dist/en/index.html
+          test -f dist/CNAME
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pages-dist-${{ github.run_id }}
+          path: site/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    name: Add the installers
+    needs: pages
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'workflow_dispatch'))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # The same commit as the pages job; the verifier and the built-in keys
+      # come from here, never from the pages artifact.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pages-dist-${{ github.run_id }}
+          path: ${{ runner.temp }}/site
+
+      - name: Check the built pages
+        run: |
+          site="$RUNNER_TEMP/site"
           for name in setup.sh setup.ps1; do
-            if [ -e "dist/$name" ]; then
+            if [ -e "$site/$name" ] || [ -L "$site/$name" ]; then
               echo "::error::the built pages carry their own $name" >&2
               exit 1
             fi
           done
+          test -f "$site/index.html"
+          test -f "$site/en/index.html"
+          test -f "$site/CNAME"
 
       # The latest release (the one the installers themselves install from),
       # by its tag, so that a release published meanwhile cannot mix in.
@@ -110,23 +156,25 @@ jobs:
             --pattern setup.sh --pattern setup.ps1
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Check the installers and assemble the site
+      - name: Check the installers and add them to the site
         env:
           TAG: ${{ steps.release.outputs.tag }}
         run: |
           site="$RUNNER_TEMP/site"
-          cp -R site/dist "$site"
           python3 -B scripts/pages_installers.py --release "$RUNNER_TEMP/release" --output "$site" --tag "$TAG"
           (cd "$site" && sha256sum setup.sh setup.ps1) | tee -a "$GITHUB_STEP_SUMMARY"
           echo "Installers of $TAG." >> "$GITHUB_STEP_SUMMARY"
 
-      # The artifact as it is uploaded: /setup.sh and /setup.ps1 must be the
-      # bytes of the release (checked above against the signed manifest) and
-      # match the manifest's size and SHA-256; otherwise nothing is deployed.
-      - name: Check the final artifact's installers
+      # The directory as it is uploaded: the pages are there, and /setup.sh
+      # and /setup.ps1 are the bytes of the release (checked above against
+      # the signed manifest) and match the manifest's size and SHA-256;
+      # otherwise nothing is deployed.
+      - name: Check the final artifact
         run: |
           site="$RUNNER_TEMP/site"
-          test -f "$site/CNAME" && test -f "$site/index.html"
+          test -f "$site/index.html"
+          test -f "$site/en/index.html"
+          test -f "$site/CNAME"
           for name in setup.sh setup.ps1; do
             if [ -L "$site/$name" ] || ! cmp -- "$RUNNER_TEMP/release/$name" "$site/$name"; then
               echo "::error::$name in the site differs from the verified release copy" >&2
@@ -152,7 +200,7 @@ jobs:
 
   deploy:
     name: Deploy
-    needs: build
+    needs: assemble
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:

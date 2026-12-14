@@ -134,6 +134,17 @@
     return base.error ? null : base.url;
   }
 
+  // The link to the page in the other language (`path`: '/' or '/en/'). A
+  // Gateway that a link filled in (and that is still unchanged in the field)
+  // goes along in the fragment, validated again, so the other page shows it
+  // with the same notice; nothing else does (never the key).
+  function languageHref(path, linkUrl) {
+    if (!linkUrl) return path;
+    var base = parseBaseUrl(linkUrl);
+    if (base.error) return path;
+    return path + '#base_url=' + encodeURIComponent(base.url);
+  }
+
   // The later start command for a `--no-start` setup: only what it configured.
   // With separately selected Claude and Codex environments a bare
   // `aitp start` also refreshes Codex's running proxy.
@@ -150,6 +161,7 @@
     buildCommand: buildCommand,
     startCommand: startCommand,
     fragmentBaseUrl: fragmentBaseUrl,
+    languageHref: languageHref,
     SITE_BASE: SITE_BASE,
     GITHUB_BASE: GITHUB_BASE
   };
@@ -292,6 +304,10 @@
     var fromLink = state.linkUrl && !base.error && base.url === state.linkUrl;
     $('url-from-link').textContent = fromLink ? t('from-link').replace('{host}', new URL(base.url).host) : '';
     $('url-from-link').hidden = !fromLink;
+    var languageLinks = document.querySelectorAll('[data-lang-path]');
+    for (var i = 0; i < languageLinks.length; i++) {
+      languageLinks[i].setAttribute('href', languageHref(languageLinks[i].getAttribute('data-lang-path'), fromLink ? base.url : null));
+    }
 
     $('shell-where').textContent = t(state.shell + 'Where');
     $('after-start').hidden = !$('opt-no-start').checked;

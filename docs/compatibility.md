@@ -10,7 +10,7 @@ Unverified combinations are left out rather than guessed.
 
 Auth mode / 认证方式:
 
-- **API key**: a Gateway API key given to `aitp init --base-url ... --api-key ...`
+- **API key**: a Gateway API key given to `aitp init --base-url <url> --api-key <key>`
   (the one-line installer does this). / 交给 `aitp init` 的 Gateway API Key（一键
   安装就是这种）。
 
@@ -18,7 +18,7 @@ Auth mode / 认证方式:
 
 | Claude Code | AITP | OS | Auth mode | Last verified (UTC) | What was checked |
 | --- | --- | --- | --- | --- | --- |
-| 2.1.326 | 0.1.7 | Linux x86_64 | API key | 2026-12-13 | `aitp init --base-url <relay>` in a throwaway `HOME`/`CLAUDE_CONFIG_DIR`, then real requests through a local relay: a simple prompt, a multi-turn conversation with tools, MCP tools; the request bodies arrived unchanged |
+| 2.1.326 | 0.1.7 | Linux x86_64 | API key | 2026-12-13 | `aitp init --base-url <relay> --api-key <key>` in a throwaway `HOME`/`CLAUDE_CONFIG_DIR`, then real requests through a local relay: a simple prompt, a multi-turn conversation with tools, MCP tools; the request bodies arrived unchanged |
 | | | macOS | | | not yet recorded |
 | | | Windows | | | not yet recorded |
 

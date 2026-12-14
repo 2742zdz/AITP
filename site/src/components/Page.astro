@@ -26,7 +26,7 @@ const home = lang === 'zh' ? '/' : '/en/';
       <a href="#privacy">{t.nav.privacy}</a>
     </nav>
     <div class="top-end">
-      <a class="pill" href={t.other.href} hreflang={t.other.hreflang} lang={t.other.hreflang} aria-label={t.other.aria}>{t.other.label}</a>
+      <a class="pill" href={t.other.href} data-lang-path={t.other.href} hreflang={t.other.hreflang} lang={t.other.hreflang} aria-label={t.other.aria}>{t.other.label}</a>
       <a class="pill" href={REPO} rel="noopener noreferrer">GitHub</a>
     </div>
   </div>
@@ -259,7 +259,7 @@ const home = lang === 'zh' ? '/' : '/en/';
       <a href={`${REPO}/blob/main/SECURITY.md`} rel="noopener noreferrer">{t.footer.security}</a>
       <a href={`${REPO}/blob/main/docs/compatibility.md`} rel="noopener noreferrer">{t.footer.compat}</a>
       <a href={`${REPO}/blob/main/LICENSE`} rel="noopener noreferrer">{t.footer.license}</a>
-      <a href={t.other.href} hreflang={t.other.hreflang} lang={t.other.hreflang}>{t.other.label}</a>
+      <a href={t.other.href} data-lang-path={t.other.href} hreflang={t.other.hreflang} lang={t.other.hreflang}>{t.other.label}</a>
     </nav>
   </div>
 </footer>

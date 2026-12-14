@@ -177,3 +177,22 @@ test('the page has every element the generator script looks up', () => {
         assert.ok(page.includes(`id="${match[1]}"`), match[1]);
     }
 });
+
+test('the language link carries only a validated Gateway from a link, never the key', () => {
+    assert.equal(site.languageHref('/en/', null), '/en/');
+    assert.equal(site.languageHref('/', ''), '/');
+    assert.equal(site.languageHref('/en/', 'https://gateway.example.com/'),
+        '/en/#base_url=' + encodeURIComponent('https://gateway.example.com'));
+    // What the other page reads back is the same Gateway.
+    const href = site.languageHref('/', 'https://g.example/a b');
+    assert.equal(site.fragmentBaseUrl(href.slice(href.indexOf('#'))), 'https://g.example/a%20b');
+    for (const bad of ['javascript:alert(1)', 'https://u:p@g.example', 'https://g.example/?api_key=sk-1', 'https://g.example/#k']) {
+        assert.equal(site.languageHref('/en/', bad), '/en/', bad);
+    }
+    // The page sets the links from the Gateway only (no key in any URL).
+    const source = require('node:fs').readFileSync(path.resolve(__dirname, '../site/public/app.js'), 'utf8');
+    const call = source.match(/languageHref\(languageLinks\[i\][^;]*;/)[0];
+    assert.ok(!/key/i.test(call), call);
+    const page = require('node:fs').readFileSync(path.resolve(__dirname, '../site/src/components/Page.astro'), 'utf8');
+    assert.equal((page.match(/data-lang-path=/g) || []).length, 2);
+});
