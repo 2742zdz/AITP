@@ -16,3 +16,4 @@ scripts/setup.ps1 text eol=lf
 *.icns binary
 *.ico binary
 *.png binary
+*.woff2 binary

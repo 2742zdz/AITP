@@ -1,5 +1,7 @@
 # AITP
 
+English | [中文](README.zh-CN.md)
+
 AITP is a local proxy client for Claude Code and Codex. It runs on your
 machine, points the official clients at a local proxy, and forwards their
 traffic to an API relay Gateway that you choose with a base URL and an API
@@ -10,7 +12,7 @@ it installs, and `aitp uninstall` removes them again.
 
 [aitp.lol](https://aitp.lol) generates the command below for your Gateway
 and key (macOS / Linux, or Windows: one line for CMD and PowerShell), in the browser: it sends nothing and
-stores no key (it remembers the Gateway URL and the language). Its `https://aitp.lol/setup.sh` and `https://aitp.lol/setup.ps1`
+stores no key (it remembers only the Gateway URL). Its `https://aitp.lol/setup.sh` and `https://aitp.lol/setup.ps1`
 are copies of the installers of the release that was the latest when the
 site was last built (each successful publish run deploys it again), taken
 only after the release manifest's signature verifies with the keys built
@@ -245,6 +247,15 @@ then publish as in step 2.
 A failed tag run leaves no release or only a draft; delete the draft before
 building the tag again. A published release cannot be changed: fix a problem
 with a new version.
+
+## Security and compatibility
+
+- Report security problems privately: see [SECURITY.md](SECURITY.md).
+- Claude Code versions and systems verified with AITP:
+  [docs/compatibility.md](docs/compatibility.md).
+
+The site [aitp.lol](https://aitp.lol) is built with Astro from `site/`
+(`npm ci && npm run build` there; output `site/dist`, Node 22.23.4 or newer).
 
 ## License
 

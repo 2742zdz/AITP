@@ -1,0 +1,169 @@
+# AITP
+
+[English](README.md) | 中文
+
+AITP 是 Claude Code 和 Codex 的本地代理客户端。它运行在你的电脑上，把官方客户端
+指向本地代理，再把它们的流量转发到你用地址（base URL）和 API Key 指定的 API 中转
+Gateway。AITP 会标记它安装的客户端设置、证书和后台服务，`aitp uninstall` 会把它们
+再删掉。
+
+本文是 [README.md](README.md) 中面向用户部分的中文翻译；构建和发布流程只有英文版。
+两者不一致时以英文版为准。
+
+## 安装
+
+[aitp.lol](https://aitp.lol) 会在浏览器里为你的 Gateway 和 Key 生成下面的命令
+（macOS / Linux，或 Windows：CMD 和 PowerShell 通用的一行）。页面不发送任何数据，
+也不保存 Key（只记住 Gateway 地址）。它提供的 `https://aitp.lol/setup.sh` 和
+`https://aitp.lol/setup.ps1` 是网站最近一次构建时最新发布版的安装程序副本（每次成功
+发布都会重新部署），只有在发布清单的签名能用程序内置的密钥验证通过、两个文件又与
+清单一致时才会复制（`.github/workflows/pages.yml`）。下面的 GitHub 地址同样可用。
+
+Linux 和 macOS（bash；x86_64 和 arm64）：
+
+```sh
+curl -fsSL https://github.com/2742zdz/AITP/releases/latest/download/setup.sh | bash -s -- \
+    --base-url https://gateway.example.com --api-key '<api_key>'
+```
+
+Windows（Windows PowerShell 5.1 或 PowerShell 7；x64 和 arm64），在 CMD 或
+PowerShell 中都是同一行：
+
+```powershell
+powershell -c "irm https://github.com/2742zdz/AITP/releases/latest/download/setup.ps1 | iex; Install-Aitp -BaseUrl 'https://gateway.example.com' -ApiKey '<api_key>'"
+```
+
+通过管道交给 `iex` 时，`setup.ps1` 只定义函数 `Install-Aitp`（不会在会话里留下别的
+东西）；`Install-Aitp` 接受下表中的选项。带参数直接运行时它会立即安装，所以旧写法
+`& ([scriptblock]::Create((irm <url>/setup.ps1))) -BaseUrl '...' -ApiKey '...'`
+仍然可用（参数写成 `-Name value`，不要写成 `-Name:value`）。在双引号里，CMD 会展开
+`%NAME%`（以及 `!NAME!`），外层的 PowerShell 会展开 `$` 和反引号：如果 Key 含有
+``" % ! $ ` `` 中的任何一个，请省略 `-ApiKey`，等安装程序询问时再输入。
+
+安装程序读取最新发布版的 `aitp-manifest.json`，从同一个发布版下载你平台的程序，按
+清单核对大小和 SHA-256 后安装：`~/.local/bin/aitp`，Windows 上是
+`%LOCALAPPDATA%\AITP\bin\aitp.exe`（并加入用户 PATH）。已经是最新版的程序不会重新
+下载；更新的版本会保留。被替换的程序以 `aitp-previous`（`aitp-previous.exe`）的
+名字留在旁边。然后它运行 `aitp init --base-url ... --api-key ...`，配置 Claude
+Code 并启动（或刷新）本地代理服务。再次运行安装程序会更新 AITP 并重新应用给定的
+Gateway。
+
+| bash | PowerShell | |
+| --- | --- | --- |
+| `--base-url URL` | `-BaseUrl URL` | Gateway 地址（必填） |
+| `--api-key KEY` | `-ApiKey KEY` | API Key；省略时以不回显的方式询问 |
+| `--install-dir DIR` | `-InstallDir DIR` | 换一个安装目录（也可用 `AITP_INSTALL_DIR`） |
+| `--no-start` | `-NoStart` | 只配置，不启动本地代理（之后用 `aitp start`） |
+| `--codex` | `-Codex` | 同时配置 Codex（`aitp init-codex`） |
+| `--install-only` | `-InstallOnly` | 只安装或更新程序 |
+| `--verbose` | `-Verbose` | 显示每一步和完整的 `aitp init` 输出（默认只显示简短摘要；警告和错误总会显示） |
+
+Windows 上正在运行的 `aitp.exe` 无法被替换：安装程序会停止正在运行的本地代理，
+替换程序后再启动它们（使用 `-NoStart` 时、以及安装失败时也会这样做）。替换分两次
+重命名（旧程序移开、新程序放到位），不是一个原子操作：如果第二次重命名失败，安装
+程序会把旧程序移回去；如果连这一步也失败（或安装程序在中途被终止），旧程序会以
+`.aitp.replace.*` 的名字留在旁边，错误信息会写明要把哪个文件改回 `aitp.exe`。
+
+之后照常运行 Claude Code（`claude`）即可：`aitp init` 已把它的用户设置
+（`~/.claude/settings.json`）指向本地代理。也可以用 `aitp claude`，它会在代理没有
+运行时先启动代理。Codex 通过 `aitp codex` 走代理。
+
+如果之前有另一个基于同一内核的本地代理程序配置过 Claude Code，以最后运行的配置为准：
+`aitp init` 会接管这些设置，在旁边保留一份副本（`settings.json.bak-<时间>`）并提示
+你。那个程序和它的 CA 仍然保留；要切换回去，重新运行它的配置即可。另一个程序的
+Codex 和编辑器设置仍会被拒绝：请给 Codex 单独设置 `CODEX_HOME`，并且不要使用编辑器
+全局设置的选项。
+
+安装程序从不打印 API Key。它把 Key 作为命令行参数交给 `aitp init`（`aitp init` 只
+接受这种方式），所以在 `aitp init` 运行期间，同一台机器上的其他进程能看到它（在上面
+的一键命令里，它还会留在 shell 历史中：省略 `--api-key` / `-ApiKey` 就会改为询问）。
+
+**信任。** 安装程序信任它下载的内容，因为这些内容通过 HTTPS 来自 GitHub；它按清单
+核对程序，但自己不验证清单的 minisign 签名，`aitp update` 会验证（见下文）。
+aitp.lol 上的副本在发布时已对照签名清单核对过，但它们经由 GitHub Pages 以该域名送达，
+所以你也在信任这个域名的 DNS。要在安装前手工核对一个发布版，见“自己核对密钥”。
+
+卸载 AITP（服务、设置、数据和程序）：
+
+```sh
+aitp uninstall
+```
+
+## 使用
+
+为某个 Gateway 配置 Claude Code（以及单独配置 Codex）：
+
+```sh
+aitp init       --base-url https://gateway.example.com --api-key <api_key>
+aitp init-codex --base-url https://gateway.example.com --api-key <api_key> [--websockets]
+```
+
+然后以用户服务的方式运行本地代理，并通过它启动客户端：
+
+```sh
+aitp start            # 安装并启动用户服务
+aitp status           # 查看服务状态
+aitp claude           # 通过本地代理启动 Claude Code
+aitp codex            # 通过本地代理启动 Codex
+aitp doctor           # 检查代理和客户端配置
+```
+
+其他命令：
+
+```sh
+aitp update                         # 更新程序（签名发布版，见下文）
+aitp upstream-proxy [system|direct|http://host:port]   # AITP 自己使用的代理
+aitp uninstall [--dry-run]          # 删除 AITP 的服务、设置、数据和程序
+aitp --help                         # 全部命令和选项
+```
+
+初始化时使用各提供方专用的 CA 文件；除非你明确选择（`--configure-vscode-editor`；
+Windows 上还有 `--trust-vscode-ca`，它会把本地 CA 加入当前用户的根证书存储），否则
+不改动编辑器设置。
+
+## 更新与签名
+
+`aitp update` 从本仓库的 GitHub Releases 下载 `aitp-manifest.json` 和你平台的
+程序。清单列出每个发布文件的大小和 SHA-256，并用
+[minisign](https://jedisct1.github.io/minisign/) 的旧版 Ed25519 格式签名
+（`minisign -S -l`）。只有清单签名能用程序内置的两把公钥之一验证通过、并且下载的
+文件与清单一致时，程序才接受更新。
+
+| 密钥 | Key ID | 公钥 |
+| --- | --- | --- |
+| Release | `7B8244A1E282487E` | `RWR+SILioUSCe02FjXoH9VHY/swzxXGRUmz3ixLge+R1Q9YhspEvMs8A` |
+| Recovery | `30D8EBD4CDEAE8F0` | `RWTw6OrN1OvYMNRnHzX9mhZugihDvcDXMqqpCGfKAIOxZwUnQU1sba/L` |
+
+- **Release** 密钥为每个发布版签名。它的私钥只由 `Release` 工作流持有，是受保护的
+  `release` 环境的机密（每次发布运行都要经指定的审批人批准）；它不在本仓库里，其他
+  任务和 PR 都读不到。
+- **Recovery** 密钥的私钥由维护者离线保存。当 Release 密钥无法使用（丢失或需要更换）
+  时用它手工签名，并允许之后的版本去掉 Release 密钥。
+
+取舍：能控制维护者 GitHub 账号（因而能批准 `release` 环境）的人，可以发布被已安装
+程序接受的版本。这是为了发布时不需要离线签名步骤而接受的风险；Recovery 密钥不在
+GitHub 能触及的地方。
+
+### 自己核对密钥
+
+```sh
+# 程序构建时内置的密钥（以 src/bin/aitp/brand.rs 为准）
+python3 scripts/release_manifest.py keys --require-real
+
+# 用上面的某把密钥核对下载的发布版
+minisign -V -P RWR+SILioUSCe02FjXoH9VHY/swzxXGRUmz3ixLge+R1Q9YhspEvMs8A \
+    -m aitp-manifest.json -x aitp-manifest.json.minisig
+sha256sum aitp-*        # 与清单比较
+```
+
+Key ID 是公钥经 Base64 解码后，紧跟在 2 字节算法标记 `Ed` 之后的 8 个字节，按小端
+序读成一个数并以十六进制显示（与 minisign 的输出一致）。
+
+## 安全与兼容性
+
+- 安全问题请私下报告，见 [SECURITY.md](SECURITY.md)。
+- 实测过的 Claude Code 版本和系统见 [docs/compatibility.md](docs/compatibility.md)。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

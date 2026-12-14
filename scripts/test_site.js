@@ -1,4 +1,4 @@
-// Tests of the setup command generator (site/app.js): quoting, validation
+// Tests of the setup command generator (site/public/app.js): quoting, validation
 // and the generated commands. Plain Node, no dependencies:
 //   node scripts/test_site.js
 'use strict';
@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const {test} = require('node:test');
 
-const site = require(path.resolve(__dirname, '../site/app.js'));
+const site = require(path.resolve(__dirname, '../site/public/app.js'));
 
 const URL_OK = 'https://gateway.example.com';
 
@@ -146,7 +146,7 @@ test('the base URL from a link fragment, validated', () => {
 });
 
 test('the page sends and stores nothing about the key', () => {
-    const source = require('node:fs').readFileSync(path.resolve(__dirname, '../site/app.js'), 'utf8');
+    const source = require('node:fs').readFileSync(path.resolve(__dirname, '../site/public/app.js'), 'utf8');
     for (const forbidden of ['fetch(', 'XMLHttpRequest', 'sendBeacon', 'WebSocket', 'sessionStorage', 'document.cookie', 'innerHTML', 'eval(']) {
         assert.ok(!source.includes(forbidden), forbidden);
     }
@@ -159,4 +159,40 @@ test('the page sends and stores nothing about the key', () => {
 test('the later start command starts only what the setup configured', () => {
     assert.equal(site.startCommand(false), 'aitp --environment claude start');
     assert.equal(site.startCommand(true), 'aitp start');
+});
+
+test('the page has every element the generator script looks up', () => {
+    const fs = require('node:fs');
+    const source = fs.readFileSync(path.resolve(__dirname, '../site/public/app.js'), 'utf8');
+    const page = fs.readFileSync(path.resolve(__dirname, '../site/src/components/Page.astro'), 'utf8');
+    const ids = new Set([...source.matchAll(/\$\('([\w-]+)'\)/g)].map((match) => match[1]));
+    for (const shell of ['bash', 'windows']) ids.add('tab-' + shell);
+    for (const id of ['opt-codex', 'opt-no-start', 'opt-github']) ids.add(id);
+    assert.ok(ids.size > 20, [...ids].join(' '));
+    for (const id of ids) {
+        assert.ok(page.includes(`id="${id}"`), id);
+    }
+    // Every data-copy button names a status element that exists.
+    for (const match of page.matchAll(/data-status="([\w-]+)"/g)) {
+        assert.ok(page.includes(`id="${match[1]}"`), match[1]);
+    }
+});
+
+test('the language link carries only a validated Gateway from a link, never the key', () => {
+    assert.equal(site.languageHref('/en/', null), '/en/');
+    assert.equal(site.languageHref('/', ''), '/');
+    assert.equal(site.languageHref('/en/', 'https://gateway.example.com/'),
+        '/en/#base_url=' + encodeURIComponent('https://gateway.example.com'));
+    // What the other page reads back is the same Gateway.
+    const href = site.languageHref('/', 'https://g.example/a b');
+    assert.equal(site.fragmentBaseUrl(href.slice(href.indexOf('#'))), 'https://g.example/a%20b');
+    for (const bad of ['javascript:alert(1)', 'https://u:p@g.example', 'https://g.example/?api_key=sk-1', 'https://g.example/#k']) {
+        assert.equal(site.languageHref('/en/', bad), '/en/', bad);
+    }
+    // The page sets the links from the Gateway only (no key in any URL).
+    const source = require('node:fs').readFileSync(path.resolve(__dirname, '../site/public/app.js'), 'utf8');
+    const call = source.match(/languageHref\(languageLinks\[i\][^;]*;/)[0];
+    assert.ok(!/key/i.test(call), call);
+    const page = require('node:fs').readFileSync(path.resolve(__dirname, '../site/src/components/Page.astro'), 'utf8');
+    assert.equal((page.match(/data-lang-path=/g) || []).length, 2);
 });
