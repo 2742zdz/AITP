@@ -4003,6 +4003,89 @@ mod profiles {
         );
     }
 
+    /// Review B2 (should): §8.2 `a_b_a_between_polls_reports_superseded`
+    /// with real writers racing a running proxy. Every waiter reports
+    /// either its own revision applied or that a later one superseded it
+    /// (never "not applied", never "applied" for a revision the proxy did
+    /// not show), and the proxy ends on the last committed profile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn racing_switches_report_applied_or_superseded() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        let name_a = a.url.trim_start_matches("http://").to_string();
+        for _ in 0..3 {
+            let mut children = Vec::new();
+            for target in ["B", name_a.as_str(), "B"] {
+                let log = sandbox.root.join(format!("race-{}.log", uuid_like()));
+                let file = std::fs::File::create(&log).unwrap();
+                let mut command = sandbox.managed(&["profile", "use", target]);
+                command.stdout(file.try_clone().unwrap()).stderr(file);
+                children.push((command.spawn().unwrap(), log));
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            for (mut child, log) in children {
+                let status = child.wait().unwrap();
+                let text = std::fs::read_to_string(&log).unwrap();
+                let applied = text.contains("代理已生效");
+                let superseded = text.contains("已被后续操作取代");
+                assert!(applied || superseded, "{text}");
+                assert_eq!(status.code(), Some(if applied { 0 } else { 3 }), "{text}");
+            }
+        }
+        // The last committed profile is the one in effect.
+        let active = sandbox.store()["active"]["claude"].clone();
+        let state = proxy_state(&sandbox);
+        assert_eq!(state["applied"]["active_profile"], active);
+        let store = sandbox.store();
+        let name = store["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["id"] == active)
+            .unwrap()["name"]
+            .clone();
+        let expected = if name == "B" {
+            r#"{"gw":"B"}"#
+        } else {
+            r#"{"gw":"A"}"#
+        };
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(expected), "{name}: {response}");
+    }
+
+    fn uuid_like() -> String {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
     /// B2: init with a skipped start is still applied by the running
     /// proxy (its poller), and reported as such.
     #[cfg(target_os = "linux")]
