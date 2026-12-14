@@ -27,6 +27,9 @@ fn base32_80(bytes: &[u8; 10]) -> String {
 /// The code as typed or as carried in the fragment, normalized: case and
 /// separators (`-`, spaces) do not matter, and `0`/`1`/`8` read as
 /// `O`/`I`/`B`. `None` unless exactly 16 base32 characters remain.
+/// `normalizeCode` in `assets/app.js` must normalize the same way (the
+/// HMAC proof is keyed by the normalized code).
+#[cfg(test)]
 pub(crate) fn normalize_code(input: &str) -> Option<Zeroizing<String>> {
     if input.len() > 64 {
         return None;
@@ -81,9 +84,18 @@ impl LaunchCode {
     }
 
     /// Constant time over the normalized 16 characters.
+    #[cfg(test)]
     pub(crate) fn matches(&self, candidate: &str) -> bool {
         normalize_code(candidate)
             .is_some_and(|candidate| bool::from(candidate.as_bytes().ct_eq(self.plain.as_bytes())))
+    }
+
+    /// The page proves it knows the code without sending it: HMAC-SHA256
+    /// keyed by the normalized code over a message bound to this process's
+    /// one-time challenge (verified in constant time).
+    pub(crate) fn proven_by(&self, message: &str, proof: &[u8]) -> bool {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.plain.as_bytes());
+        ring::hmac::verify(&key, message.as_bytes(), proof).is_ok()
     }
 }
 
@@ -152,14 +164,25 @@ pub(crate) enum Exchange {
 }
 
 impl AuthState {
-    /// One-time and atomic (the caller holds the lock around this call).
+    /// Tests: an exchange with the code itself.
+    #[cfg(test)]
     pub(crate) fn exchange(&mut self, candidate: &str, now: Instant) -> Exchange {
+        self.exchange_with(|code| code.matches(candidate), now)
+    }
+
+    /// One-time and atomic (the caller holds the lock around this call);
+    /// `proven` decides whether the request knows the code.
+    pub(crate) fn exchange_with(
+        &mut self,
+        proven: impl Fn(&LaunchCode) -> bool,
+        now: Instant,
+    ) -> Exchange {
         match self {
             Self::Waiting(code) if code.expired(now) => {
                 *self = Self::Expired;
                 Exchange::Gone
             }
-            Self::Waiting(code) if code.matches(candidate) => {
+            Self::Waiting(code) if proven(code) => {
                 let session = Session::new();
                 let header = Zeroizing::new(session.header_value().to_string());
                 let seal = Zeroizing::new(session.seal_text().to_string());
@@ -189,14 +212,66 @@ pub(crate) struct ServerKey {
     public_text: String,
 }
 
-/// The message the challenge signs.
-pub(crate) fn hello_message(nonce: &str) -> String {
-    format!("aitp-ui-hello\n{nonce}")
+/// The message the challenge signs: the page's nonce and this process's
+/// one-time challenge.
+pub(crate) fn hello_message(nonce: &str, challenge: &str) -> String {
+    format!("aitp-ui-hello\n{nonce}\n{challenge}")
+}
+
+/// The message the page's code proof covers (HMAC keyed by the code).
+pub(crate) fn code_message(challenge: &str, nonce: &str) -> String {
+    format!("aitp-ui-code\n{challenge}\n{nonce}")
 }
 
 /// The message the exchange signs.
-pub(crate) fn exchange_message(nonce: &str, code: &str, session: &str, seal: &str) -> String {
-    format!("aitp-ui-exchange\n{nonce}\n{code}\n{session}\n{seal}")
+pub(crate) fn exchange_message(nonce: &str, challenge: &str, session: &str, seal: &str) -> String {
+    format!("aitp-ui-exchange\n{nonce}\n{challenge}\n{session}\n{seal}")
+}
+
+/// One-time challenges issued by the hello (bounded, short-lived).
+pub(crate) struct Challenges {
+    issued: std::collections::VecDeque<(String, Instant)>,
+}
+
+/// How long an issued challenge can be used.
+pub(crate) const CHALLENGE_TTL: Duration = Duration::from_secs(120);
+const MAX_CHALLENGES: usize = 32;
+
+impl Challenges {
+    pub(crate) fn new() -> Self {
+        Self {
+            issued: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// A fresh challenge (32 random bytes, base64url).
+    pub(crate) fn issue(&mut self, now: Instant) -> String {
+        use base64::Engine;
+        let challenge =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        self.issued
+            .retain(|(_, at)| now.duration_since(*at) < CHALLENGE_TTL);
+        if self.issued.len() >= MAX_CHALLENGES {
+            self.issued.pop_front();
+        }
+        self.issued.push_back((challenge.clone(), now));
+        challenge
+    }
+
+    /// Consumes `challenge` once; `false` when unknown or expired.
+    pub(crate) fn take(&mut self, challenge: &str, now: Instant) -> bool {
+        let found = self.issued.iter().position(|(issued, at)| {
+            now.duration_since(*at) < CHALLENGE_TTL
+                && bool::from(issued.as_bytes().ct_eq(challenge.as_bytes()))
+        });
+        match found {
+            Some(index) => {
+                self.issued.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// A page nonce: 32 bytes, base64url without padding (43 characters).
@@ -378,23 +453,48 @@ mod tests {
         assert_eq!(public.len(), 65);
         assert_eq!(public[0], 4, "uncompressed");
         let verifying = p256::ecdsa::VerifyingKey::from_sec1_bytes(&public).unwrap();
-        let message = hello_message("n");
+        let message = hello_message("n", "c");
         let signature = decode(&key.sign(&message));
         assert_eq!(signature.len(), 64, "r || s");
         let signature = p256::ecdsa::Signature::from_slice(&signature).unwrap();
         assert!(verifying.verify(message.as_bytes(), &signature).is_ok());
         assert!(
             verifying
-                .verify(hello_message("m").as_bytes(), &signature)
+                .verify(hello_message("m", "c").as_bytes(), &signature)
                 .is_err()
         );
         let other = decode(&ServerKey::new().sign(&message));
         let other = p256::ecdsa::Signature::from_slice(&other).unwrap();
         assert!(verifying.verify(message.as_bytes(), &other).is_err());
-        assert_ne!(hello_message("x"), exchange_message("x", "", "", ""));
+        assert_ne!(hello_message("x", ""), exchange_message("x", "", "", ""));
+        assert_ne!(code_message("x", "y"), hello_message("y", "x"));
         assert!(valid_nonce(&"A".repeat(43)));
         assert!(!valid_nonce(&"A".repeat(42)));
         assert!(!valid_nonce(&"+".repeat(43)));
+    }
+
+    /// The page's code proof (WebCrypto HMAC keyed by the normalized code)
+    /// opens only for this code and this challenge; a challenge works once.
+    #[test]
+    fn the_code_is_proven_without_being_sent_and_challenges_are_one_time() {
+        let code = LaunchCode::new();
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, code.plain.as_bytes());
+        let message = code_message("c", "n");
+        let proof = ring::hmac::sign(&key, message.as_bytes());
+        assert!(code.proven_by(&message, proof.as_ref()));
+        assert!(!code.proven_by(&code_message("d", "n"), proof.as_ref()));
+        assert!(!LaunchCode::new().proven_by(&message, proof.as_ref()));
+        let now = Instant::now();
+        let mut challenges = Challenges::new();
+        let challenge = challenges.issue(now);
+        assert!(challenges.take(&challenge, now));
+        assert!(!challenges.take(&challenge, now), "used once");
+        let late = challenges.issue(now);
+        assert!(!challenges.take(&late, now + CHALLENGE_TTL));
+        for _ in 0..40 {
+            challenges.issue(now);
+        }
+        assert!(challenges.issued.len() <= MAX_CHALLENGES);
     }
 
     #[test]

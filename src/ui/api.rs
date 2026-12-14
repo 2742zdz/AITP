@@ -238,23 +238,39 @@ fn hello(ui: &Arc<Ui>, body: &[u8]) -> Response {
     if !super::auth::valid_nonce(&body.nonce) {
         return Response::status(400);
     }
-    let signature = ui.server_key.sign(&super::auth::hello_message(&body.nonce));
-    Response::json(200, &json!({"ok": true, "signature": signature}))
+    let challenge = ui
+        .challenges
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .issue(Instant::now());
+    let signature = ui
+        .server_key
+        .sign(&super::auth::hello_message(&body.nonce, &challenge));
+    Response::json(
+        200,
+        &json!({"ok": true, "challenge": challenge, "signature": signature}),
+    )
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionBody {
     nonce: String,
-    code: String,
+    challenge: String,
+    /// HMAC-SHA256 keyed by the normalized code over
+    /// `aitp-ui-code \n challenge \n nonce`, base64url: the code itself is
+    /// never sent, so a program that takes the port between the hello and
+    /// this request learns nothing it can use.
+    proof: String,
 }
 
-/// The exchange. A right code always passes; failures (a wrong, used or
-/// expired code, a malformed body) go through the bucket, and an empty
-/// bucket answers them 429. The response is signed (over the page's
-/// nonce, the code as sent, the session and the seal key) so the page
-/// accepts a session only from this process.
+/// The exchange. A right proof always passes; failures (a wrong, used or
+/// expired code, an unknown challenge, a malformed body) go through the
+/// bucket, and an empty bucket answers them 429. The response is signed
+/// (over the page's nonce, the challenge, the session and the seal key) so
+/// the page accepts a session only from this process.
 fn exchange(ui: &Arc<Ui>, body: &[u8]) -> Response {
+    use base64::Engine;
     let failed = |status: u16, code: &str, message: &str| {
         if count_failure(ui) {
             error(status, code, message)
@@ -263,21 +279,34 @@ fn exchange(ui: &Arc<Ui>, body: &[u8]) -> Response {
         }
     };
     let body = match parse_object::<SessionBody>(body) {
-        Ok(body) if super::auth::valid_nonce(&body.nonce) => body,
+        Ok(body) if super::auth::valid_nonce(&body.nonce) && body.challenge.len() <= 64 => body,
         _ => return failed(400, "bad_request", "请求无效"),
     };
+    let Ok(proof) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&body.proof) else {
+        return failed(400, "bad_request", "请求无效");
+    };
+    // One-time: a challenge this process issued and nobody used yet.
+    if !ui
+        .challenges
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(&body.challenge, Instant::now())
+    {
+        return failed(400, "challenge_unknown", "登录请求已过期；重新输入登录码");
+    }
+    let message = super::auth::code_message(&body.challenge, &body.nonce);
     let result = ui
         .auth
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .exchange(&body.code, Instant::now());
+        .exchange_with(|code| code.proven_by(&message, &proof), Instant::now());
     match result {
         Exchange::Ok(session, seal) => {
             ui.remove_launch_file();
             ui.touch();
             let signature = ui.server_key.sign(&super::auth::exchange_message(
                 &body.nonce,
-                &body.code,
+                &body.challenge,
                 &session,
                 &seal,
             ));

@@ -27,6 +27,25 @@ const PROXY_PASSWORD: &str = "SENTINELPROXYPW4411";
 /// A page nonce (32 bytes, base64url).
 const NONCE: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
+/// The exchange body for `code` and an issued `challenge`.
+fn proof_body(code: &str, challenge: &str) -> Value {
+    let normalized: String = code
+        .chars()
+        .filter(|c| *c != '-')
+        .collect::<String>()
+        .to_uppercase();
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, normalized.as_bytes());
+    let tag = ring::hmac::sign(
+        &key,
+        format!("aitp-ui-code\n{challenge}\n{NONCE}").as_bytes(),
+    );
+    json!({
+        "nonce": NONCE,
+        "challenge": challenge,
+        "proof": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref()),
+    })
+}
+
 struct Sandbox {
     _temporary: tempfile::TempDir,
     root: PathBuf,
@@ -342,11 +361,18 @@ impl Ui {
         )
     }
 
+    /// What the page sends: a hello for a one-time challenge, then the
+    /// HMAC of that challenge keyed by the normalized code (never the code).
+    fn exchange_body(&self, code: &str) -> Value {
+        let hello = self.post("/api/hello", &json!({"nonce": NONCE}));
+        assert_eq!(hello.status, 200, "{}", hello.text());
+        let challenge = hello.json()["challenge"].as_str().unwrap().to_string();
+        proof_body(code, &challenge)
+    }
+
     fn login(&mut self) -> Reply {
-        let reply = self.post(
-            "/api/session",
-            &json!({"nonce": NONCE, "code": self.code.clone()}),
-        );
+        let body = self.exchange_body(&self.code.clone());
+        let reply = self.post("/api/session", &body);
         assert_eq!(reply.status, 200, "{}", reply.text());
         self.session = Some(reply.json()["session"].as_str().unwrap().to_string());
         self.seal = Some(reply.json()["seal"].as_str().unwrap().to_string());
@@ -630,12 +656,16 @@ fn launch_code_is_one_time_and_throttled() {
     assert!(!html.contains("<script"));
     // Wrong codes: refused, then throttled (429), never an exit.
     let mut throttled = false;
+    // A wrong code with a real challenge: refused (401).
+    let reply = ui.post("/api/session", &ui.exchange_body("AAAA-AAAA-AAAA-AAAB"));
+    assert_eq!(reply.status, 401, "{}", reply.text());
+    // Wrong or unknown challenges: refused, then throttled (429).
     for _ in 0..40 {
         let reply = ui.post(
             "/api/session",
-            &json!({"nonce": NONCE, "code": "AAAA-AAAA-AAAA-AAAB"}),
+            &proof_body("AAAA-AAAA-AAAA-AAAB", "unknown"),
         );
-        assert!(matches!(reply.status, 401 | 429), "{}", reply.status);
+        assert!(matches!(reply.status, 400 | 429), "{}", reply.status);
         throttled |= reply.status == 429;
     }
     assert!(throttled, "wrong codes are throttled");
@@ -650,7 +680,7 @@ fn launch_code_is_one_time_and_throttled() {
         if ui
             .post(
                 "/api/session",
-                &json!({"nonce": NONCE, "code": "AAAA-AAAA-AAAA-AAAB"}),
+                &proof_body("AAAA-AAAA-AAAA-AAAB", "unknown"),
             )
             .status
             == 429
@@ -663,12 +693,13 @@ fn launch_code_is_one_time_and_throttled() {
     let port = ui.port;
     let code = ui.code.clone();
     let origin = ui.origin();
-    let attempts: Vec<_> = (0..4)
-        .map(|_| {
-            let code = code.clone();
+    let bodies: Vec<Value> = (0..4).map(|_| ui.exchange_body(&code)).collect();
+    let attempts: Vec<_> = bodies
+        .into_iter()
+        .map(|body| {
             let origin = origin.clone();
             std::thread::spawn(move || {
-                let body = json!({"nonce": NONCE, "code": code}).to_string();
+                let body = body.to_string();
                 raw(port, format!("POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).status
             })
         })
@@ -680,10 +711,7 @@ fn launch_code_is_one_time_and_throttled() {
         "{statuses:?}"
     );
     assert!(!dir.exists(), "the launch file is removed on exchange");
-    let reply = ui.post(
-        "/api/session",
-        &json!({"nonce": NONCE, "code": ui.code.clone()}),
-    );
+    let reply = ui.post("/api/session", &ui.exchange_body(&ui.code.clone()));
     assert!(matches!(reply.status, 401 | 429), "{}", reply.status);
     ui.session = None;
 }
@@ -1255,7 +1283,7 @@ fn network_actions_and_redaction_sentinels() {
     replies.push(diagnostics);
     ui.session = None;
     replies.push(ui.get("/api/snapshot"));
-    replies.push(ui.post("/api/session", &json!({"nonce": NONCE, "code": code})));
+    replies.push(ui.post("/api/session", &ui.exchange_body(&code)));
     let sentinels = [
         STORED_KEY,
         OTHER_KEY,
@@ -1529,10 +1557,24 @@ fn the_exchange_is_proven_and_bodies_are_strict() {
     // The challenge: no session, no code.
     let hello = ui.post("/api/hello", &json!({"nonce": NONCE}));
     assert_eq!(hello.status, 200, "{}", hello.text());
+    let challenge = hello.json()["challenge"].as_str().unwrap().to_string();
     assert!(verify(
-        format!("aitp-ui-hello\n{NONCE}"),
+        format!("aitp-ui-hello\n{NONCE}\n{challenge}"),
         hello.json()["signature"].as_str().unwrap()
     ));
+    // The challenge works once: a replay of a used one is refused.
+    let reply = ui.post(
+        "/api/session",
+        &proof_body("AAAA-AAAA-AAAA-AAAB", &challenge),
+    );
+    assert_eq!(reply.status, 401);
+    let reply = ui.post("/api/session", &proof_body(&ui.code.clone(), &challenge));
+    assert_eq!(
+        reply.json()["error"],
+        "challenge_unknown",
+        "{}",
+        reply.text()
+    );
     assert_eq!(
         ui.post("/api/hello", &json!({"nonce": "short"})).status,
         400
@@ -1542,12 +1584,20 @@ fn the_exchange_is_proven_and_bodies_are_strict() {
         400,
         "an array is not an object"
     );
-    let code = ui.code.clone();
-    let reply = ui.login();
+    let body = ui.exchange_body(&ui.code.clone());
+    let challenge = body["challenge"].as_str().unwrap().to_string();
+    let reply = ui.post("/api/session", &body);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    ui.session = Some(reply.json()["session"].as_str().unwrap().to_string());
+    ui.seal = Some(reply.json()["seal"].as_str().unwrap().to_string());
     let data = reply.json();
+    assert!(
+        !body.to_string().contains(&ui.code.replace('-', "")),
+        "the code is never sent"
+    );
     assert!(verify(
         format!(
-            "aitp-ui-exchange\n{NONCE}\n{code}\n{}\n{}",
+            "aitp-ui-exchange\n{NONCE}\n{challenge}\n{}\n{}",
             data["session"].as_str().unwrap(),
             data["seal"].as_str().unwrap()
         ),

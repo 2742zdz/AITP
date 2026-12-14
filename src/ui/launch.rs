@@ -223,41 +223,72 @@ pub(crate) mod macos_acl {
         Writes,
     }
 
+    /// What the ACL of a path says.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Verdict {
+        /// No ALLOW entry for another principal that the rule counts.
+        Clean,
+        /// Such an entry exists.
+        OtherAllow,
+        /// The ACL (or the user's identity) could not be read completely.
+        Unknown,
+    }
+
+    /// `Ok` only for [`Verdict::Clean`].
     pub(crate) fn refuse(path: &Path, rule: Rule) -> Result<()> {
-        let refuse = || {
-            anyhow::anyhow!(
-                "{} has an access list that lets others change it",
+        match check(path, rule) {
+            Verdict::Clean => Ok(()),
+            Verdict::OtherAllow => anyhow::bail!(
+                "{} has an access list entry for another user",
                 path.display()
-            )
+            ),
+            Verdict::Unknown => {
+                anyhow::bail!("the access list of {} cannot be read", path.display())
+            }
+        }
+    }
+
+    fn errno() -> Option<i32> {
+        std::io::Error::last_os_error().raw_os_error()
+    }
+
+    pub(crate) fn check(path: &Path, rule: Rule) -> Verdict {
+        let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+            return Verdict::Unknown;
         };
-        let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| refuse())?;
         let mut user = [0_u8; 16];
         // SAFETY: a 16-byte buffer for the uuid.
         if unsafe { mbr_uid_to_uuid(libc::geteuid(), user.as_mut_ptr()) } != 0 {
-            return Err(refuse());
+            return Verdict::Unknown;
         }
         // SAFETY: a NUL-terminated path; the result is freed by `Owned`.
         let acl = unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) };
         if acl.is_null() {
-            // No extended ACL at all.
-            return match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::ENOENT) => Ok(()),
-                _ => Err(refuse()),
+            // ENOENT: no extended ACL at all; anything else: unknown.
+            return if errno() == Some(libc::ENOENT) {
+                Verdict::Clean
+            } else {
+                Verdict::Unknown
             };
         }
         let acl = Owned(acl);
         let mut which = ACL_FIRST_ENTRY;
         loop {
             let mut entry: AclEntry = std::ptr::null_mut();
-            // SAFETY: a valid ACL; `entry` points into it.
+            // SAFETY: a valid ACL; `entry` points into it. 0 on success,
+            // -1 with EINVAL past the last entry.
             if unsafe { acl_get_entry(acl.0, which, &mut entry) } != 0 {
-                return Ok(());
+                return if errno() == Some(libc::EINVAL) {
+                    Verdict::Clean
+                } else {
+                    Verdict::Unknown
+                };
             }
             which = ACL_NEXT_ENTRY;
             let mut tag = 0;
             // SAFETY: a valid entry.
             if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
-                return Err(refuse());
+                return Verdict::Unknown;
             }
             if tag != ACL_EXTENDED_ALLOW {
                 continue;
@@ -265,9 +296,10 @@ pub(crate) mod macos_acl {
             let mut permset: AclPermset = std::ptr::null_mut();
             // SAFETY: a valid entry.
             if unsafe { acl_get_permset(entry, &mut permset) } != 0 {
-                return Err(refuse());
+                return Verdict::Unknown;
             }
-            let writes = [
+            let mut writes = false;
+            for perm in [
                 ACL_ADD_FILE,
                 ACL_ADD_SUBDIRECTORY,
                 ACL_DELETE,
@@ -276,10 +308,14 @@ pub(crate) mod macos_acl {
                 ACL_WRITE_EXTATTRIBUTES,
                 ACL_WRITE_SECURITY,
                 ACL_CHANGE_OWNER,
-            ]
-            .into_iter()
-            // SAFETY: a valid permset.
-            .any(|perm| unsafe { acl_get_perm_np(permset, perm) } == 1);
+            ] {
+                // SAFETY: a valid permset; 1 set, 0 not set, -1 error.
+                match unsafe { acl_get_perm_np(permset, perm) } {
+                    1 => writes = true,
+                    0 => {}
+                    _ => return Verdict::Unknown,
+                }
+            }
             if rule == Rule::Writes && !writes {
                 continue;
             }
@@ -287,12 +323,12 @@ pub(crate) mod macos_acl {
             // freed by `Owned`.
             let qualifier = Owned(unsafe { acl_get_qualifier(entry) });
             if qualifier.0.is_null() {
-                return Err(refuse());
+                return Verdict::Unknown;
             }
             // SAFETY: a guid_t is 16 bytes.
             let guid = unsafe { std::slice::from_raw_parts(qualifier.0.cast::<u8>(), 16) };
             if guid != user {
-                return Err(refuse());
+                return Verdict::OtherAllow;
             }
         }
     }
@@ -432,7 +468,13 @@ mod tests {
             .skip(1)
             .all(|dir| {
                 let meta = std::fs::symlink_metadata(dir).unwrap();
-                !(meta.uid() == uid && meta.mode() & 0o011 == 0)
+                let closed = meta.uid() == uid && meta.mode() & 0o011 == 0;
+                // As the walk: a shield also has no ALLOW entry for others.
+                #[cfg(target_os = "macos")]
+                let closed = closed
+                    && macos_acl::check(dir, macos_acl::Rule::AnyAllow)
+                        == macos_acl::Verdict::Clean;
+                !closed
             })
     }
 

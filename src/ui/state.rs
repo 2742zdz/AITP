@@ -142,6 +142,19 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
         notice: None,
         receipt,
     };
+    // Routing inputs others could change (the state directory,
+    // config.json, providers.json), checked before any of them is read:
+    // refused, read-only (the page never changes a permission), with the
+    // command that fixes it.
+    for (path, directory) in [
+        (&paths.dir, true),
+        (&paths.config, false),
+        (&paths.store, false),
+    ] {
+        if let Some(repair) = untrusted_writers(path, directory) {
+            return refuse(None, receipt, repair);
+        }
+    }
     let config = match store::read_config(paths) {
         Ok(Some(config)) => config,
         Ok(None) => {
@@ -163,19 +176,20 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
             );
         }
     };
-    // Routing inputs others could change (the state directory,
-    // config.json, providers.json): refused, read-only (the page never
-    // changes a permission), with the command that fixes it.
-    for (path, directory) in [
-        (&paths.dir, true),
-        (&paths.config, false),
-        (&paths.store, false),
-    ] {
-        if let Some(repair) = untrusted_writers(path, directory) {
-            return refuse(Some(config), receipt, repair);
+    let listen = match config.listen.parse::<std::net::SocketAddr>() {
+        Ok(listen) if listen.ip().is_loopback() => Some(listen),
+        _ => {
+            return refuse(
+                Some(config),
+                receipt,
+                repair(
+                    "listen_invalid",
+                    "config.json 里的代理监听地址无效（必须是本机回环地址）",
+                    init_command(),
+                ),
+            );
         }
-    }
-    let listen = config.listen.parse().ok();
+    };
     let loaded = store::inspect(&paths.store, listen);
     let floor = match &receipt {
         ReceiptView::Present(receipt) => receipt.trusted.clone(),
@@ -426,11 +440,7 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
         return Some(repair(
             "symlink",
             "AITP 的数据目录或文件是符号链接：请删除这个链接，换成从可信副本恢复的普通文件或目录",
-            if cfg!(windows) {
-                format!("del \"{shown}\"")
-            } else {
-                format!("rm '{}'", shown.replace('\'', "'\\''"))
-            },
+            link_removal(&meta, &shown),
         ));
     }
     #[cfg(unix)]
@@ -450,8 +460,23 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
         }
         // macOS: an ALLOW entry granting another principal write rights.
         #[cfg(target_os = "macos")]
-        if super::launch::macos_acl::refuse(path, super::launch::macos_acl::Rule::Writes).is_err() {
-            return untrusted(format!("chmod -N {quoted}"));
+        {
+            use super::launch::macos_acl::{Rule, Verdict, check};
+            match check(path, Rule::Writes) {
+                Verdict::Clean => {}
+                Verdict::OtherAllow => {
+                    return untrusted(format!(
+                        "ls -led {quoted}  # 然后对每个其他用户的 allow 项运行 chmod -a# <序号> {quoted}"
+                    ));
+                }
+                Verdict::Unknown => {
+                    return Some(repair(
+                        "permissions_unknown",
+                        "无法检查 AITP 的数据目录或文件的访问控制列表",
+                        format!("ls -led {quoted}"),
+                    ));
+                }
+            }
         }
         None
     }
@@ -461,16 +486,15 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
         match writer_check(path) {
             Ok(WriterCheck::Missing) | Ok(WriterCheck::Fine) => None,
             Ok(WriterCheck::Untrusted {
-                owner,
-                writers,
-                unchecked,
-            }) => untrusted(icacls_hint(
-                &shown,
-                directory,
-                owner.is_some(),
-                &writers,
-                unchecked,
+                unchecked: true, ..
+            }) => Some(repair(
+                "permissions_unknown",
+                "AITP 的数据目录或文件有无法检查的访问项，需要手动处理",
+                format!("icacls \"{shown}\""),
             )),
+            Ok(WriterCheck::Untrusted { owner, writers, .. }) => {
+                untrusted(icacls_hint(&shown, directory, owner.is_some(), &writers))
+            }
             Err(_) => Some(repair(
                 "permissions_unknown",
                 "无法检查 AITP 的数据目录或文件的权限",
@@ -485,31 +509,42 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
     }
 }
 
-/// Windows: drop inherited entries, grant only this user, SYSTEM and
-/// Administrators, remove every other account that may write (explicit
-/// entries survive `/inheritance:r`), and take the ownership back.
+/// The command that removes a link (never its target): `rmdir` for a
+/// Windows directory link, `del` for a file link, `rm` elsewhere.
+fn link_removal(meta: &std::fs::Metadata, shown: &str) -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if meta.file_type().is_symlink_dir() {
+            format!("rmdir \"{shown}\"")
+        } else {
+            format!("del \"{shown}\"")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        format!("rm '{}'", shown.replace('\'', "'\\''"))
+    }
+}
+
+/// Windows: take the ownership back first (granting needs it), then drop
+/// inherited entries, grant only this user, SYSTEM and Administrators, and
+/// remove every other account that may write (explicit entries survive
+/// `/inheritance:r`).
 #[cfg(any(windows, test))]
-fn icacls_hint(
-    path: &str,
-    directory: bool,
-    owner: bool,
-    writers: &[String],
-    unchecked: bool,
-) -> String {
+fn icacls_hint(path: &str, directory: bool, owner: bool, writers: &[String]) -> String {
     let grant = if directory { "(OI)(CI)F" } else { "F" };
-    let mut steps = vec![format!(
+    let mut steps = Vec::new();
+    if owner {
+        steps.push(format!("takeown /f \"{path}\""));
+    }
+    steps.push(format!(
         "icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:{grant}\" \"*S-1-5-18:{grant}\" \"*S-1-5-32-544:{grant}\""
-    )];
+    ));
     if !writers.is_empty() {
         let sids: Vec<String> = writers.iter().map(|sid| format!("*{sid}")).collect();
         steps.push(format!("icacls \"{path}\" /remove {}", sids.join(" ")));
-    }
-    if owner {
-        steps.push(format!("icacls \"{path}\" /setowner \"%USERNAME%\""));
-    }
-    if unchecked {
-        // Entries of other kinds: show them; the user removes them by hand.
-        steps.push(format!("icacls \"{path}\""));
     }
     steps.join(" && ")
 }
@@ -669,53 +704,78 @@ pub(crate) fn settings_status(classified: &Classified) -> Settings {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_icacls_hint_removes_other_writers_and_takes_ownership() {
+    fn the_icacls_hint_takes_ownership_first_and_removes_other_writers() {
         let hint = super::icacls_hint(
             r"C:\Users\u\.aitp\config.json",
             false,
             true,
-            &["S-1-1-0".to_string()],
-            false,
+            &["S-1-1-0".to_string(), "S-1-5-32-545".to_string()],
         );
+        assert!(hint.starts_with("takeown /f "), "{hint}");
+        assert!(hint.contains("&& icacls"), "{hint}");
         assert!(hint.contains("/inheritance:r"), "{hint}");
-        assert!(hint.contains("/remove *S-1-1-0"), "{hint}");
-        assert!(hint.contains("/setowner"), "{hint}");
+        assert!(hint.contains("/remove *S-1-1-0 *S-1-5-32-545"), "{hint}");
         assert!(!hint.contains("(OI)(CI)"), "{hint}");
+        let directory = super::icacls_hint(r"C:\Users\u\.aitp", true, false, &[]);
+        assert!(directory.starts_with("icacls "), "{directory}");
+        assert!(directory.contains("(OI)(CI)F"), "{directory}");
+        assert!(!directory.contains("/remove"), "{directory}");
     }
 
-    /// Windows: the hint, run, makes the check pass.
+    /// The suggested link removal never follows the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_removed_not_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("config.json");
+        std::os::unix::fs::symlink(root.path().join("elsewhere"), &link).unwrap();
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        let shown = link.display().to_string();
+        assert_eq!(super::link_removal(&meta, &shown), format!("rm '{shown}'"));
+    }
+
+    /// Windows: the hint, run, makes the check pass (two explicit writers,
+    /// both removed).
     #[cfg(windows)]
     #[test]
     fn the_icacls_hint_fixes_what_it_reports() {
         use crate::private_file::windows::{WriterCheck, writer_check};
+        use std::os::windows::process::CommandExt;
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("config.json");
         std::fs::write(&file, b"{}").unwrap();
-        let grant = std::process::Command::new("icacls")
-            .arg(&file)
-            .args(["/grant", "*S-1-1-0:M"])
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(grant.success());
+        for grant in ["*S-1-1-0:M", "*S-1-5-32-545:W"] {
+            let status = std::process::Command::new("icacls")
+                .arg(&file)
+                .args(["/grant", grant])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{grant}");
+        }
         let WriterCheck::Untrusted {
             owner,
             writers,
             unchecked,
         } = writer_check(&file).unwrap()
         else {
-            panic!("Everyone may write");
+            panic!("Everyone and Users may write");
         };
         assert!(writers.iter().any(|sid| sid == "S-1-1-0"), "{writers:?}");
+        assert!(
+            writers.iter().any(|sid| sid == "S-1-5-32-545"),
+            "{writers:?}"
+        );
+        assert!(!unchecked);
         let hint = super::icacls_hint(
             &file.display().to_string(),
             false,
             owner.is_some(),
             &writers,
-            unchecked,
         );
         let status = std::process::Command::new("cmd")
-            .args(["/C", &hint])
+            .arg("/C")
+            .raw_arg(&hint)
             .stdout(std::process::Stdio::null())
             .status()
             .unwrap();
@@ -724,6 +784,26 @@ mod tests {
         assert_eq!(
             writer_check(&root.path().join("missing")).unwrap(),
             WriterCheck::Missing
+        );
+    }
+
+    /// Windows: a directory link is removed with rmdir, a file link with del.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_link_is_removed_with_the_matching_command() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = root.path().join(".aitp");
+        if std::os::windows::fs::symlink_dir(&target, &link).is_err() {
+            // Creating links needs developer mode or the privilege.
+            return;
+        }
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        let shown = link.display().to_string();
+        assert_eq!(
+            super::link_removal(&meta, &shown),
+            format!("rmdir \"{shown}\"")
         );
     }
 

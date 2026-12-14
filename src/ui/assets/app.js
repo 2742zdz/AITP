@@ -353,9 +353,30 @@
     input.focus();
   }
 
-  async function login(code) {
-    // 先确认服务端就是本进程（端口可能已被后来的程序占用）：校验它对随机数的签名，
-    // 通过之前不发送登录码。
+  /** 与服务端相同的登录码规范化：大小写、分隔符不计，0/1/8 读作 O/I/B；必须是 16 个 base32 字符。 */
+  function normalizeCode(input) {
+    if (input.length > 64) return null;
+    let code = "";
+    for (const ch of input) {
+      if (ch === "-" || ch === " " || ch === "\t") continue;
+      if (ch === "0") code += "O";
+      else if (ch === "1") code += "I";
+      else if (ch === "8") code += "B";
+      else if (/^[A-Za-z]$/.test(ch)) code += ch.toUpperCase();
+      else if (/^[2-7]$/.test(ch)) code += ch;
+      else return null;
+    }
+    return code.length === 16 ? code : null;
+  }
+
+  async function login(typed) {
+    const code = normalizeCode(typed);
+    if (!code) {
+      showLogin("登录码格式不对（16 个字母或数字，形如 XXXX-XXXX-XXXX-XXXX）。");
+      return;
+    }
+    // 先确认服务端就是本进程（端口可能已被后来的程序占用）：校验它对随机数和一次性挑战的
+    // 签名。登录码本身从不发送：只发送以登录码为密钥、绑定这个挑战的 HMAC。
     const nonce = b64urlEncode(crypto.getRandomValues(new Uint8Array(32)));
     let hello;
     try {
@@ -368,20 +389,29 @@
       showLogin("尝试过于频繁，请稍后再试。");
       return;
     }
-    if (hello.status !== 200 || !hello.data || !(await signedByServer(`aitp-ui-hello\n${nonce}`, hello.data.signature))) {
+    const challenge = hello.data && isStr(hello.data.challenge) && hello.data.challenge.length <= 64 ? hello.data.challenge : null;
+    if (hello.status !== 200 || !challenge || !(await signedByServer(`aitp-ui-hello\n${nonce}\n${challenge}`, hello.data.signature))) {
       goDead("服务端校验失败，请重新运行 aitp ui");
       return;
     }
+    let proof;
+    const keyBytes = new TextEncoder().encode(code);
+    try {
+      const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      proof = b64urlEncode(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`aitp-ui-code\n${challenge}\n${nonce}`))));
+    } finally {
+      keyBytes.fill(0);
+    }
     let result;
     try {
-      result = await call("POST", "/api/session", { nonce, code });
+      result = await call("POST", "/api/session", { nonce, challenge, proof });
     } catch (error) {
       if (error instanceof Dead) return;
       throw error;
     }
     const data = result.data;
     if (result.status === 200 && data && isStr(data.session) && isStr(data.seal)) {
-      const signed = await signedByServer(`aitp-ui-exchange\n${nonce}\n${code}\n${data.session}\n${data.seal}`, data.signature);
+      const signed = await signedByServer(`aitp-ui-exchange\n${nonce}\n${challenge}\n${data.session}\n${data.seal}`, data.signature);
       if (!signed) {
         data.seal = null;
         goDead("服务端校验失败，请重新运行 aitp ui");
@@ -405,6 +435,7 @@
       return;
     }
     const messages = {
+      challenge_unknown: "登录请求已过期；请重新输入登录码。",
       code_refused: "登录码不对。",
       code_gone: "登录码已使用或已过期；重新运行 aitp ui。",
     };
@@ -1060,7 +1091,7 @@
         text: `${label}：${data.disk === "already_selected" ? "已是当前选择" : "已保存"}（r${data.target.revision}）；操作时：${proxyLine(data.proxy, data.observed_revision, data.target.revision)}。现在的状态见顶部状态栏。`,
       };
     }
-    if (result.status === 200) return { kind: "bad", label, revision: null, unknown: true, text: `${label}：结果未知（响应不完整）；写入可能已有结果，当前状态未确认，以页面上的当前状态为准。` };
+    if (result.status === 200) return { kind: "bad", label, revision: null, unknown: true, text: `${label}：结果未知（响应不完整）；写入可能已有结果，以页面上的当前状态为准。` };
     return { kind: "bad", label, revision: null, text: `${label}：${errorText(result)}` };
   }
 
@@ -1341,9 +1372,10 @@
 
       // 按钮状态只在这里算：写令牌、过期、保存中、各自的进行中状态。
       // 换模板：目的地和凭证都重置（不把为一个目的地输入的 Key 带到另一个）。
-      // 写入进行中或等待确认时不能换（对话框实例不能在写入途中改变）。
+      // 写入进行中或写入结果尚未确认时不能换（对话框实例不能在写入途中改变）。
+      const writePending = () => writeHeld() || S.writeReturnedSeq !== null;
       const switchTemplate = (next) => {
-        if (editing || my !== instance || next === template || writeHeld() || saving !== 0 || S.dead) return;
+        if (editing || my !== instance || next === template || writePending() || saving !== 0 || S.dead) return;
         const kept = readDraft();
         kept.url = "";
         kept.credential = "";
@@ -1354,7 +1386,7 @@
 
       dialog.sync = () => {
         if (my !== instance) return;
-        for (const seg of node.querySelectorAll(".seg")) if (!editing) seg.disabled = writeHeld() || S.dead || saving !== 0;
+        for (const seg of node.querySelectorAll(".seg")) if (!editing) seg.disabled = writePending() || S.dead || saving !== 0;
         const blocked = writeHeld() || S.dead || stale || saving !== 0;
         saveButton.disabled = writeHeld() || S.dead || saving !== 0;
         if (testButton) testButton.disabled = blocked || busy.test;
@@ -1381,7 +1413,17 @@
                 // 用户没改过的字段跟随最新数据；改过的才保留。
                 const shown = dtoFields(before);
                 const fresh = dtoFields(latest);
-                for (const field of ["name", "url", "auth", "mode", "keepProxy"]) if (kept[field] === shown[field]) kept[field] = fresh[field];
+                for (const field of ["name", "url", "auth"]) if (kept[field] === shown[field]) kept[field] = fresh[field];
+                // 出口（方式、保留代理、新代理）是一组：改过任何一项就整组保留，否则整组跟随最新数据。
+                const egressEdited = kept.mode !== shown.mode || (kept.mode === "proxy" && (kept.keepProxy !== shown.keepProxy || kept.proxy !== ""));
+                if (!egressEdited) {
+                  kept.mode = fresh.mode;
+                  kept.keepProxy = fresh.keepProxy;
+                  kept.proxy = "";
+                } else if (kept.keepProxy && before.egress.proxy !== latest.egress.proxy) {
+                  // “保留已保存的代理”是对旧代理的选择，不沿用到另一个代理。
+                  kept.keepProxy = false;
+                }
                 changes = [];
                 if (before.base_url !== latest.base_url) changes.push(`地址：${before.base_url} → ${latest.base_url}`);
                 if (before.auth !== latest.auth) changes.push(`认证方式：${before.auth} → ${latest.auth}`);
@@ -1562,10 +1604,10 @@
         }
         dialog.sync();
         if (result.status === 200) {
-          // 200 但响应不完整：写入可能已有结果，当前状态未确认（与切换相同）。
+          // 200 但响应不完整：写入可能已有结果（与切换相同）；是否已确认由顶部横幅说明。
           S.notice = noticeFor(label, result);
           render();
-          showError("结果未知（响应不完整）：写入可能已有结果，当前状态未确认。请先核对页面上的当前状态，再决定是否重试。");
+          showError("结果未知（响应不完整）：写入可能已有结果。请先核对页面上的当前状态，再决定是否重试。");
           return;
         }
         // 未提交：输入保留在这个对话框里，从不自动重试；基线冲突由用户确认后按最新数据再提交。
