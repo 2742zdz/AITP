@@ -14,14 +14,14 @@ library only. Not wired into CI yet.
 ## Run
 
 ```bash
-# Build (no C compiler on the dev host: build in docker, see the aitp-release skill)
-docker run --rm -v "$PWD":/src -v /workspace/extra/cache/rust/aitp-e2e-target:/target \
-  -v $HOME/.cargo:/cargo -v $HOME/.rustup:/rustup -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup \
-  -e PATH=/cargo/bin:/usr/bin:/bin -e CARGO_TARGET_DIR=/target -w /src saiai-client-build:22.04 \
-  cargo build --locked --release --bin aitp
+# Build: `cargo build --locked --release --bin aitp` with the toolchain pinned in
+# rust-toolchain.toml. Without a local C toolchain, build in any container with
+# build-essential and that toolchain, e.g. the official Rust image:
+docker run --rm -v "$PWD":/src -e CARGO_TARGET_DIR=/src/target \
+  -w /src rust:1.97.0-bookworm cargo build --locked --release --bin aitp
 
 python3 -I scripts/e2e/run_acceptance.py \
-  --aitp /workspace/extra/cache/rust/aitp-e2e-target/release/aitp \
+  --aitp target/release/aitp \
   --old-aitp /path/to/aitp-0.1.6 \
   --claude ~/.local/bin/claude
 ```
