@@ -3972,6 +3972,37 @@ mod profiles {
         assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
     }
 
+    /// Review B2 (nit): init refuses a store at the largest revision in its
+    /// preflight, before it touches the settings or their backups.
+    #[test]
+    fn init_refuses_a_revision_that_cannot_advance_before_touching_anything() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let path = sandbox.aitp_dir().join("providers.json");
+        let mut store = sandbox.store();
+        store["revision"] = serde_json::json!(u64::MAX);
+        std::fs::write(&path, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+        let claude = sandbox.home.join(".claude");
+        let before: Vec<_> = std::fs::read_dir(&claude)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let settings = std::fs::read(claude.join("settings.json")).unwrap();
+        let (code, text) =
+            sandbox.exit(&["init", "--base-url", URL_A, "--api-key", "TEST_ONLY_KEY_A2"]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("cannot advance any further"), "{text}");
+        let after: Vec<_> = std::fs::read_dir(&claude)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(before.len(), after.len(), "{after:?}");
+        assert_eq!(
+            std::fs::read(claude.join("settings.json")).unwrap(),
+            settings
+        );
+    }
+
     /// B2: init with a skipped start is still applied by the running
     /// proxy (its poller), and reported as such.
     #[cfg(target_os = "linux")]

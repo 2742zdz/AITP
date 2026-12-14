@@ -541,10 +541,14 @@ impl InitSession {
         // Validated now, before anything (the running proxy included) is
         // touched: the commit would refuse it after the proxy was stopped.
         let mut candidate = next.clone();
+        // The same checked step as the commit: a revision that cannot
+        // advance is refused here, before settings or credentials are
+        // backed up or removed.
         candidate.revision = current
             .as_ref()
             .map_or(0, |(store, _)| store.revision)
-            .saturating_add(1);
+            .checked_add(1)
+            .context("the store revision cannot advance any further")?;
         if let Err(error) = candidate.validate(None) {
             exit_with(2, &format!("{error:#}"));
         }
