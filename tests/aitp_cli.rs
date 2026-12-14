@@ -2851,9 +2851,26 @@ mod profiles {
 
     #[cfg(target_os = "linux")]
     impl Sandbox {
+        /// The managed background process: a `systemctl` that always
+        /// fails comes first on `PATH` (a host's real `systemd --user` is
+        /// never asked to install or start anything), so the program uses
+        /// its pid-file background process.
         fn managed(&self, args: &[&str]) -> Command {
+            use std::os::unix::fs::PermissionsExt;
+            let shim = self.root.join("shim");
+            let systemctl = shim.join("systemctl");
+            if !systemctl.exists() {
+                std::fs::create_dir_all(&shim).unwrap();
+                std::fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
+                std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![shim];
+            paths.extend(std::env::split_paths(&path));
             let mut command = self.command(args);
             command
+                .env("PATH", std::env::join_paths(paths).unwrap())
                 .env_remove("AITP_SKIP_START")
                 .env_remove("DBUS_SESSION_BUS_ADDRESS")
                 .env_remove("XDG_RUNTIME_DIR");
