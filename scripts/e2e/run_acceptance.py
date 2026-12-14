@@ -1415,7 +1415,7 @@ class Run:
                 conn.close()
                 return response.status, data
 
-            # As the page does it: a hello for a one-time challenge, then the
+            # As the page does it: a hello for a short-lived challenge, then the
             # HMAC of the challenge keyed by the normalized code (the code
             # itself is never sent). The harness does not check the ECDSA
             # signatures (the browser script does).

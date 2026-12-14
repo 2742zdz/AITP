@@ -157,7 +157,7 @@ means a known gap now passes: update the expectation.
      opener shims (`xdg-open`/`open` first on PATH only record the launch
      file's path), the harness reads the code from that file and exchanges
      it with the page's `Origin` the way the page does (a hello for a
-     one-time challenge, then an HMAC of it keyed by the code; the code
+     short-lived challenge, then an HMAC of it keyed by the code; the code
      itself is never sent). The switch during the stream is then
      `/api/snapshot` (baseline) + `POST /api/profiles/<id>/use`, which must
      answer `disk=committed`, `proxy=applied`, and A must still be
