@@ -1,0 +1,1138 @@
+//! Provider profiles on the wire: the inbound credential check on the main
+//! entry, the store statuses, outbound headers, legacy grants, the Claude
+//! Desktop guard and per-provider egress. Mock gateways A and B record what
+//! they receive; nothing leaves the machine.
+
+use super::tests::test_ca;
+use super::*;
+use crate::provider_profiles::{ActiveRoutes, ProfileRuntime, StoreStatus};
+use crate::provider_store::{
+    AuthStyle, EgressSetting, LegacyGrant, Source, Store, Template, sha256_hex,
+};
+
+const KEY_A: &str = "sk-test-A-0001";
+const KEY_B: &str = "sk-test-B-0001";
+
+/// A gateway that answers every request 200 and records it.
+struct Mock {
+    url: String,
+    seen: Arc<Mutex<Vec<IncomingRequest>>>,
+}
+
+async fn mock(name: &'static str) -> Mock {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                while let Ok(request) = read_http_request(&mut reader).await {
+                    recorded.lock().unwrap().push(request);
+                    let body = format!("{{\"gw\":\"{name}\"}}");
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if reader
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Mock { url, seen }
+}
+
+impl Mock {
+    fn requests(&self) -> Vec<IncomingRequest> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn provider(
+    store: &mut Store,
+    name: &str,
+    url: &str,
+    key: &str,
+    auth: AuthStyle,
+    egress: EgressSetting,
+) -> (String, String) {
+    let provider = store.new_provider(
+        name,
+        if auth == AuthStyle::SetupToken {
+            Template::Official
+        } else {
+            Template::Custom
+        },
+        url,
+        key,
+        auth,
+        egress,
+        Source::manual(),
+    );
+    let id = provider.id.clone();
+    let profile = store.add_provider_with_profile(provider);
+    (id, profile)
+}
+
+fn grant(store: &mut Store, provider: &str, key: &str) {
+    store.legacy_grants.push(LegacyGrant {
+        provider: provider.to_string(),
+        credential_sha256: sha256_hex(key.as_bytes()),
+        created_at: "t".into(),
+        reason: "migration".into(),
+    });
+}
+
+fn new_store() -> Store {
+    let mut store = Store::new_empty();
+    store.revision = 1;
+    store.ensure_local_secret();
+    store
+}
+
+fn secret(store: &Store) -> String {
+    store.local_secret.as_ref().unwrap().expose().to_string()
+}
+
+fn base_state(default_url: &str, desktop_root: Option<&std::path::Path>) -> State {
+    let (ca_cert_pem, ca_key_pem) = test_ca();
+    State::new(Config {
+        listen: "127.0.0.1:0".into(),
+        base_url: default_url.to_string(),
+        api_key: "MOCK_DEFAULT_ROUTE_KEY".into(),
+        claude: None,
+        codex: None,
+        ca_cert_pem,
+        ca_key_pem,
+        verbose: false,
+        chatgpt_chat_passthrough: false,
+        desktop_browser_use: true,
+        gateway_state_dir: None,
+        desktop_config_root: desktop_root.map(std::path::Path::to_path_buf),
+        upstream_proxy: Some("direct".into()),
+    })
+    .unwrap()
+}
+
+fn with_routes(
+    mut state: State,
+    routes: ActiveRoutes,
+    desktop_block: Option<String>,
+) -> Arc<State> {
+    state.profiles = Some(Arc::new(ProfileRuntime {
+        routes,
+        desktop_block,
+    }));
+    Arc::new(state)
+}
+
+fn profile_state(store: &Store, default_url: &str) -> Arc<State> {
+    store.validate(None).unwrap();
+    with_routes(
+        base_state(default_url, None),
+        ActiveRoutes::from_store(store, false).unwrap(),
+        None,
+    )
+}
+
+/// One request over the managed TLS entry; the full response bytes.
+async fn send(state: Arc<State>, entry: EntryPoint, request: String) -> String {
+    send_to(state, entry, "api.anthropic.com", request).await
+}
+
+async fn send_to(state: Arc<State>, entry: EntryPoint, host: &str, request: String) -> String {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(&state.ca_cert_pem)) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.unwrap();
+        handle_client_on(state, stream, peer, entry).await
+    });
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+    let mut tls = connector.connect(name, stream).await.unwrap();
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let result = timeout(Duration::from_secs(10), tls.read_to_end(&mut response))
+        .await
+        .unwrap();
+    if let Err(error) = result {
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+    let _ = task.await;
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+fn messages(headers: &[(&str, &str)], body: &str) -> String {
+    let mut request = String::from(
+        "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\n",
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    request
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+fn header<'a>(request: &'a IncomingRequest, name: &str) -> Vec<&'a str> {
+    request
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
+/// No captured request carries the local secret anywhere.
+fn assert_secret_stays(mocks: &[&Mock], secret: &str) {
+    for mock in mocks {
+        for request in mock.requests() {
+            assert!(
+                !request
+                    .headers
+                    .iter()
+                    .any(|(_, value)| value.contains(secret))
+                    && !String::from_utf8_lossy(&request.body).contains(secret),
+                "the local secret reached {}",
+                mock.url
+            );
+        }
+    }
+}
+
+fn status(response: &str) -> u16 {
+    response[9..12].parse().unwrap()
+}
+
+#[tokio::test]
+async fn legacy_grant_stays_on_original_provider() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let mut store = new_store();
+    let (pa, _) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    let (_, profile_b) = provider(
+        &mut store,
+        "B",
+        &b.url,
+        KEY_B,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    grant(&mut store, &pa, KEY_A);
+    store.active.claude = Some(profile_b);
+    let state = profile_state(&store, &default.url);
+    let response = send(
+        Arc::clone(&state),
+        EntryPoint::Main,
+        messages(&[("Authorization", &bearer(KEY_A))], "{}"),
+    )
+    .await;
+    assert_eq!(status(&response), 200, "{response}");
+    assert!(response.contains(r#"{"gw":"A"}"#));
+    let response = send(
+        state,
+        EntryPoint::Main,
+        messages(&[("Authorization", &bearer(&secret(&store)))], "{}"),
+    )
+    .await;
+    assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
+    let [to_a] = a.requests().try_into().unwrap();
+    assert_eq!(header(&to_a, "authorization"), [bearer(KEY_A)]);
+    let [to_b] = b.requests().try_into().unwrap();
+    assert_eq!(header(&to_b, "authorization"), [bearer(KEY_B)]);
+    assert!(default.requests().is_empty());
+    assert_secret_stays(&[&a, &b, &default], &secret(&store));
+}
+
+#[tokio::test]
+async fn legacy_grant_of_b_never_reaches_active_a() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let mut store = new_store();
+    let (_, profile_a) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    let (pb, _) = provider(
+        &mut store,
+        "B",
+        &b.url,
+        KEY_B,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    grant(&mut store, &pb, KEY_B);
+    store.active.claude = Some(profile_a);
+    let state = profile_state(&store, &default.url);
+    let response = send(
+        Arc::clone(&state),
+        EntryPoint::Main,
+        messages(&[("Authorization", &bearer(KEY_B))], "{}"),
+    )
+    .await;
+    assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
+    assert!(a.requests().is_empty(), "A must receive nothing");
+    assert_eq!(header(&b.requests()[0], "authorization"), [bearer(KEY_B)]);
+    // A stored credential without a grant is not a pass.
+    let response = send(
+        state,
+        EntryPoint::Main,
+        messages(&[("Authorization", &bearer(KEY_A))], "{}"),
+    )
+    .await;
+    assert_eq!(status(&response), 401, "{response}");
+    assert!(a.requests().is_empty());
+    assert_eq!(b.requests().len(), 1);
+    assert!(default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_grant_invalid_after_key_change_or_delete() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let mut store = new_store();
+    let (pa, _) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    let (_, profile_b) = provider(
+        &mut store,
+        "B",
+        &b.url,
+        KEY_B,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    grant(&mut store, &pa, KEY_A);
+    store.active.claude = Some(profile_b);
+    // init with a new key for A: the old grant no longer matches.
+    let mut changed = store.clone();
+    changed.providers[0].credential = crate::provider_store::Secret::new("sk-test-A-0002");
+    let response = send(
+        profile_state(&changed, &default.url),
+        EntryPoint::Main,
+        messages(&[("Authorization", &bearer(KEY_A))], "{}"),
+    )
+    .await;
+    assert_eq!(status(&response), 401, "{response}");
+    // provider rm A: its grant goes with it.
+    let mut removed = store.clone();
+    removed.providers.retain(|p| p.id != pa);
+    removed.profiles.retain(|p| p.tiers.default.provider != pa);
+    removed.legacy_grants.clear();
+    let response = send(
+        profile_state(&removed, &default.url),
+        EntryPoint::Main,
+        messages(&[("Authorization", &bearer(KEY_A))], "{}"),
+    )
+    .await;
+    assert_eq!(status(&response), 401, "{response}");
+    assert!(a.requests().is_empty() && b.requests().is_empty() && default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn stored_credential_is_not_a_pass() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let state = profile_state(&store, &default.url);
+    for headers in [
+        vec![("Authorization", bearer(KEY_A))],
+        vec![("x-api-key", KEY_A.to_string())],
+    ] {
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let response = send(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            messages(&headers, "{}"),
+        )
+        .await;
+        assert_eq!(status(&response), 401, "{response}");
+    }
+    assert!(a.requests().is_empty() && default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn both_auth_kinds_rejected() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let mut store = new_store();
+    let (pa, profile) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    grant(&mut store, &pa, KEY_A);
+    store.active.claude = Some(profile);
+    let state = profile_state(&store, &default.url);
+    let secret = secret(&store);
+    for headers in [
+        vec![
+            ("Authorization", bearer(&secret)),
+            ("x-api-key", KEY_A.to_string()),
+        ],
+        vec![
+            ("Authorization", bearer(&secret)),
+            ("Authorization", bearer(&secret)),
+        ],
+        vec![
+            ("x-api-key", KEY_A.to_string()),
+            ("X-Api-Key", KEY_A.to_string()),
+        ],
+    ] {
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let response = send(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            messages(&headers, "{}"),
+        )
+        .await;
+        assert_eq!(status(&response), 401, "{response}");
+        assert!(response.contains("重复或冲突"), "{response}");
+    }
+    assert!(a.requests().is_empty() && default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn r1_messages_name_the_variable() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let state = profile_state(&store, &default.url);
+    let unknown = "sk-test-from-the-shell";
+    for (headers, variable) in [
+        (
+            vec![("x-api-key", unknown.to_string())],
+            "ANTHROPIC_API_KEY",
+        ),
+        (
+            vec![("Authorization", bearer(unknown))],
+            "ANTHROPIC_AUTH_TOKEN",
+        ),
+        (
+            vec![
+                ("Authorization", bearer(unknown)),
+                (
+                    "anthropic-beta",
+                    "claude-code-20250219,oauth-2025-04-20".to_string(),
+                ),
+            ],
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ),
+    ] {
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let response = send(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            messages(&headers, "{}"),
+        )
+        .await;
+        assert_eq!(status(&response), 401, "{response}");
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains("content-type: application/json")
+        );
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "authentication_error");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!(
+                "可能被环境变量 {variable} 覆盖，请检查启动 Claude Code 的环境"
+            )),
+            "{message}"
+        );
+        assert!(!message.contains(unknown));
+    }
+    assert!(a.requests().is_empty() && default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn diagnosis_never_changes_authorization() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let mut store = new_store();
+    let (pa, profile) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    grant(&mut store, &pa, KEY_A);
+    store.active.claude = Some(profile);
+    let state = profile_state(&store, &default.url);
+    let secret = secret(&store);
+    // The secret as Bearer is accepted with or without the OAuth beta, and a
+    // granted key in either header kind is accepted.
+    for (headers, expected) in [
+        (vec![("Authorization", bearer(&secret))], 200),
+        (
+            vec![
+                ("Authorization", bearer(&secret)),
+                ("anthropic-beta", "oauth-2025-04-20".into()),
+            ],
+            200,
+        ),
+        (vec![("x-api-key", KEY_A.to_string())], 200),
+        (vec![("Authorization", bearer(KEY_A))], 200),
+        // Controller decision (spec N1): the local secret is accepted only
+        // as a Bearer token.
+        (vec![("x-api-key", secret.clone())], 401),
+    ] {
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let response = send(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            messages(&headers, "{}"),
+        )
+        .await;
+        assert_eq!(status(&response), expected, "{headers:?}: {response}");
+    }
+    assert_eq!(a.requests().len(), 4);
+    for request in a.requests() {
+        assert_eq!(header(&request, "authorization"), [bearer(KEY_A)]);
+        assert!(header(&request, "x-api-key").is_empty());
+    }
+    assert_secret_stays(&[&a, &default], &secret);
+}
+
+#[tokio::test]
+async fn oversize_credential_401() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let long = "k".repeat(4097);
+    let response = send(
+        profile_state(&store, &default.url),
+        EntryPoint::Main,
+        messages(&[("Authorization", &bearer(&long))], "{}"),
+    )
+    .await;
+    assert_eq!(status(&response), 401);
+    assert!(response.contains("过长"), "{response}");
+    assert!(a.requests().is_empty() && default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn no_active_profile_and_broken_never_preserve() {
+    let default = mock("D").await;
+    let mut store = new_store();
+    let (_, _) = provider(
+        &mut store,
+        "A",
+        "http://127.0.0.1:9",
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    let secret = secret(&store);
+    let no_active = ActiveRoutes::from_store(&store, false).unwrap();
+    assert_eq!(no_active.status, StoreStatus::NoActiveProfile);
+    for (routes, text) in [
+        (no_active, "no Claude profile is selected"),
+        (
+            ActiveRoutes::with_status(StoreStatus::Broken("corrupt: syntax".into())),
+            "provider store is unreadable (corrupt: syntax)",
+        ),
+        (
+            ActiveRoutes::with_status(StoreStatus::Unknown),
+            "cannot confirm the provider configuration yet",
+        ),
+    ] {
+        let state = with_routes(base_state(&default.url, None), routes, None);
+        let response = send(
+            state,
+            EntryPoint::Main,
+            messages(&[("Authorization", &bearer(&secret))], "{}"),
+        )
+        .await;
+        assert_eq!(status(&response), 503, "{response}");
+        assert!(response.contains(text), "{response}");
+    }
+    assert!(default.requests().is_empty(), "never Preserve");
+    // Inactive (never enabled) keeps today's Preserve exactly.
+    let state = with_routes(
+        base_state(&default.url, None),
+        ActiveRoutes::with_status(StoreStatus::Inactive),
+        None,
+    );
+    let response = send(
+        state,
+        EntryPoint::Main,
+        messages(&[("Authorization", "Bearer sk-test-client")], "{}"),
+    )
+    .await;
+    assert_eq!(status(&response), 200, "{response}");
+    assert_eq!(
+        header(&default.requests()[0], "authorization"),
+        ["Bearer sk-test-client"]
+    );
+}
+
+#[tokio::test]
+async fn outbound_auth_style_and_beta_rule() {
+    let (bearer_mock, key_mock, default) =
+        (mock("bearer").await, mock("key").await, mock("D").await);
+    let body = r#"{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}"#;
+    for (style, gateway) in [
+        (AuthStyle::Bearer, &bearer_mock),
+        (AuthStyle::XApiKey, &key_mock),
+    ] {
+        let mut store = new_store();
+        let (_, profile) = provider(
+            &mut store,
+            "P",
+            &gateway.url,
+            KEY_A,
+            style,
+            EgressSetting::inherit(),
+        );
+        store.active.claude = Some(profile);
+        let secret = secret(&store);
+        let response = send(
+            profile_state(&store, &default.url),
+            EntryPoint::Main,
+            messages(
+                &[
+                    ("Authorization", &bearer(&secret)),
+                    (
+                        "anthropic-beta",
+                        "claude-code-20250219, oauth-2025-04-20 ,interleaved-thinking-2025-05-14",
+                    ),
+                    ("anthropic-beta", "oauth-2025-04-20"),
+                    ("anthropic-version", "2023-06-01"),
+                    ("Cookie", "session=1"),
+                    ("x-app", "cli"),
+                    ("user-agent", "claude-cli/2.1.326 (external, sdk-cli)"),
+                ],
+                body,
+            ),
+        )
+        .await;
+        assert_eq!(status(&response), 200, "{response}");
+        let [request] = gateway.requests().try_into().unwrap();
+        assert_eq!(sha256_hex(&request.body), sha256_hex(body.as_bytes()));
+        assert!(header(&request, "cookie").is_empty());
+        assert_eq!(header(&request, "anthropic-version"), ["2023-06-01"]);
+        assert_eq!(header(&request, "x-app"), ["cli"]);
+        match style {
+            AuthStyle::Bearer => {
+                assert_eq!(header(&request, "authorization"), [bearer(KEY_A)]);
+                assert!(header(&request, "x-api-key").is_empty());
+                assert_eq!(
+                    header(&request, "anthropic-beta"),
+                    [
+                        "claude-code-20250219, oauth-2025-04-20 ,interleaved-thinking-2025-05-14",
+                        "oauth-2025-04-20"
+                    ]
+                );
+            }
+            _ => {
+                assert_eq!(header(&request, "x-api-key"), [KEY_A]);
+                assert!(header(&request, "authorization").is_empty());
+                // Only the OAuth token goes; an emptied header is dropped.
+                assert_eq!(
+                    header(&request, "anthropic-beta"),
+                    ["claude-code-20250219,interleaved-thinking-2025-05-14"]
+                );
+            }
+        }
+        assert_secret_stays(&[gateway, &default], &secret);
+    }
+    // setup_token (official): Bearer and the beta unchanged.
+    let headers = vec![
+        ("Authorization".to_string(), "Bearer x".to_string()),
+        ("x-api-key".to_string(), "y".to_string()),
+        ("cookie".to_string(), "c=1".to_string()),
+        (
+            "anthropic-beta".to_string(),
+            "oauth-2025-04-20,x".to_string(),
+        ),
+    ];
+    let forwarded = provider_request_headers(
+        &headers,
+        AuthStyle::SetupToken,
+        &crate::gateway_test::TEST_GATEWAY,
+    );
+    assert_eq!(
+        forwarded,
+        vec![(
+            "anthropic-beta".to_string(),
+            "oauth-2025-04-20,x".to_string()
+        )]
+    );
+    let (name, value) =
+        provider_credential_header(AuthStyle::SetupToken, "sk-ant-oat01-test").unwrap();
+    assert_eq!(
+        (name, value.to_str().unwrap()),
+        ("authorization", "Bearer sk-ant-oat01-test")
+    );
+    assert!(value.is_sensitive());
+}
+
+#[tokio::test]
+async fn sidecars_unchanged_including_capture_side_calls() {
+    let default = mock("D").await;
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        "http://127.0.0.1:9",
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    for (method, path) in [
+        ("GET", "/api/claude_code/settings"),
+        ("GET", "/api/claude_code/policy_limits"),
+        ("GET", "/api/oauth/profile"),
+        ("POST", "/api/event_logging/v2/batch"),
+        ("GET", "/api/directory/server-urls"),
+        ("GET", "/.well-known/ktest-local-proxy/state"),
+    ] {
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            secret(&store)
+        );
+        let off = send(
+            Arc::new(base_state(&default.url, None)),
+            EntryPoint::Main,
+            request.clone(),
+        )
+        .await;
+        let on = send(
+            profile_state(&store, &default.url),
+            EntryPoint::Main,
+            request,
+        )
+        .await;
+        assert_eq!(on, off, "{path}");
+    }
+    assert!(default.requests().is_empty());
+}
+
+#[test]
+fn state_path_is_204_fallback_when_off() {
+    let request = IncomingRequest {
+        method: "GET".into(),
+        target: "/.well-known/ktest-local-proxy/state".into(),
+        http_version: "HTTP/1.1".into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    assert!(local_sidecar_response(&request).is_none());
+    assert!(!is_forwarded_anthropic_path(
+        "/.well-known/ktest-local-proxy/state"
+    ));
+}
+
+#[test]
+fn desktop_guard() {
+    use crate::provider_profiles::desktop_block;
+    let mut store = new_store();
+    let (_, a) = provider(
+        &mut store,
+        "A",
+        "https://a.example",
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    provider(
+        &mut store,
+        "P",
+        "https://p.example",
+        "sk-test-P",
+        AuthStyle::Bearer,
+        EgressSetting::parse("http://127.0.0.1:3128").unwrap(),
+    );
+    provider(
+        &mut store,
+        "X",
+        "https://x.example",
+        "sk-test-X",
+        AuthStyle::XApiKey,
+        EgressSetting::inherit(),
+    );
+    provider(
+        &mut store,
+        "O",
+        crate::provider_store::OFFICIAL_BASE_URL,
+        "sk-ant-oat01-test",
+        AuthStyle::SetupToken,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(a);
+    store.validate(None).unwrap();
+    let check = |route: (&str, &str)| desktop_block(Some(&store), Some(route));
+    assert_eq!(check(("https://a.example", KEY_A)), None);
+    assert!(
+        check(("https://p.example", "sk-test-P"))
+            .unwrap()
+            .contains("needs egress")
+    );
+    assert!(
+        check(("https://x.example", "sk-test-X"))
+            .unwrap()
+            .contains("needs auth")
+    );
+    assert!(
+        check((
+            crate::provider_store::OFFICIAL_BASE_URL,
+            "sk-ant-oat01-test"
+        ))
+        .unwrap()
+        .contains("needs auth")
+    );
+    assert!(
+        check(("https://a.example", "sk-test-other"))
+            .unwrap()
+            .contains("unmatched")
+    );
+    // Two providers with the same route: no single match.
+    let mut twins = store.clone();
+    let twin = twins.new_provider(
+        "A2",
+        Template::Custom,
+        "https://a.example",
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+        Source::manual(),
+    );
+    twins.add_provider_with_profile(twin);
+    assert!(
+        desktop_block(Some(&twins), Some(("https://a.example", KEY_A)))
+            .unwrap()
+            .contains("unmatched")
+    );
+    // The store's active provider does not matter, only Desktop's route.
+    let mut other_active = store.clone();
+    other_active.active.claude = Some(other_active.profiles[2].id.clone());
+    assert_eq!(
+        desktop_block(Some(&other_active), Some(("https://a.example", KEY_A))),
+        None
+    );
+    // No store, or profiles never enabled.
+    assert!(desktop_block(None, Some(("https://a.example", KEY_A))).is_some());
+    // Never enabled: Desktop would fall back to another route's key.
+    assert!(desktop_block(None, None).is_some());
+}
+
+#[tokio::test]
+async fn desktop_guard_blocks_the_desktop_entry_without_a_request() {
+    let root = tempfile::tempdir().unwrap();
+    crate::claude_desktop::Identity::prepare(root.path()).unwrap();
+    let (a, default) = (mock("A").await, mock("D").await);
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let state = with_routes(
+        base_state(&default.url, Some(root.path())),
+        ActiveRoutes::from_store(&store, false).unwrap(),
+        Some("Claude Desktop uses the route ktest loaded at start (A), which needs egress".into()),
+    );
+    let response = send(
+        state,
+        EntryPoint::ClaudeDesktop,
+        messages(&[("Authorization", "Bearer anything")], "{}"),
+    )
+    .await;
+    assert_eq!(status(&response), 503, "{response}");
+    assert!(response.contains("desktop_route_unsupported"), "{response}");
+    assert!(a.requests().is_empty() && default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn egress_modes_and_shared_clients() {
+    use crate::upstream_proxy::{EgressChoice, Endpoint, HttpClients, UpstreamProxy};
+    // A plain HTTP proxy that answers every request itself.
+    let proxy = mock("proxy").await;
+    let proxy_endpoint = Endpoint::parse(&proxy.url).unwrap();
+    let clients = HttpClients::new(
+        Arc::new(UpstreamProxy::new(Some("direct"), None, Vec::new()).track_system()),
+        || reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+    );
+    // A non-loopback target goes through the provider's own proxy.
+    let client = clients
+        .for_url_with(
+            "http://gateway.test/v1/messages",
+            &EgressChoice::Proxy(proxy_endpoint.clone()),
+        )
+        .await
+        .unwrap();
+    let response = client
+        .post("http://gateway.test/v1/messages")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let [seen] = proxy.requests().try_into().unwrap();
+    assert_eq!(seen.target, "http://gateway.test/v1/messages");
+    // A loopback target is direct, whatever the provider's proxy.
+    let a = mock("A").await;
+    let url = format!("{}/v1/messages", a.url);
+    for egress in [
+        EgressChoice::Proxy(proxy_endpoint.clone()),
+        EgressChoice::Direct,
+        EgressChoice::Inherit,
+        EgressChoice::System,
+    ] {
+        let client = clients.for_url_with(&url, &egress).await.unwrap();
+        client.post(&url).body("{}").send().await.unwrap();
+    }
+    assert_eq!(a.requests().len(), 4);
+    assert_eq!(proxy.requests().len(), 1);
+    // One client per route: direct (three choices) and the proxy share the
+    // cache; the system policy has its own.
+    assert_eq!(clients.cached_routes(), (2, 1));
+    // This listener is never a provider's proxy.
+    let listener = Endpoint::parse("http://127.0.0.1:41000").unwrap();
+    let looped = HttpClients::new(
+        Arc::new(UpstreamProxy::new(
+            Some("direct"),
+            "127.0.0.1:41000".parse().ok(),
+            Vec::new(),
+        )),
+        reqwest::Client::builder,
+    );
+    assert!(
+        looped
+            .for_url_with("http://gateway.test/", &EgressChoice::Proxy(listener))
+            .await
+            .is_err()
+    );
+    assert!(
+        looped
+            .for_url_with("http://gateway.test/", &EgressChoice::System)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn provider_url_is_checked_after_normalization() {
+    let ok = |base: &str, method: &str, target: &str| provider_upstream_url(base, method, target);
+    assert_eq!(
+        ok("https://gw.example/v1x", "POST", "/v1/messages?beta=true")
+            .unwrap()
+            .as_str(),
+        "https://gw.example/v1x/v1/messages?beta=true"
+    );
+    assert!(ok("https://gw.example", "GET", "/v1/models/claude-sonnet-5-5").is_ok());
+    assert!(ok("https://gw.example", "GET", "/v1/models?limit=5").is_ok());
+    for (method, target) in [
+        ("GET", "/v1/models/../../api/oauth/profile"),
+        ("GET", "/v1/models/%2e%2e/%2e%2e/api/oauth/profile"),
+        ("GET", "/v1/models/..%2f..%2fapi"),
+        ("POST", "/v1/models/x/../../../v1/oauth/token"),
+        ("GET", "/v1/messages"),
+        ("DELETE", "/v1/models/x"),
+        ("POST", "/v1/messages/../../api/oauth/usage"),
+    ] {
+        assert!(
+            ok("https://gw.example/base", method, target).is_err(),
+            "{method} {target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn normalized_paths_outside_the_allowlist_never_carry_the_credential() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        &format!("{}/base", a.url),
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let state = profile_state(&store, &default.url);
+    let request = format!(
+        "GET /v1/models/%2e%2e/%2e%2e/api/oauth/profile HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        secret(&store)
+    );
+    let response = send(state, EntryPoint::Main, request).await;
+    assert_eq!(status(&response), 400, "{response}");
+    assert!(a.requests().is_empty() && default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_proxy_without_profiles_never_forwards_a_local_secret() {
+    // Review B1: settings may publish the secret before the proxy that was
+    // started without a store restarts.
+    let default = mock("D").await;
+    let state = with_routes(
+        base_state(&default.url, None),
+        ActiveRoutes::with_status(StoreStatus::Inactive),
+        None,
+    );
+    for headers in [
+        vec![("Authorization", "Bearer ktest-local-abc")],
+        vec![("x-api-key", "ktest-local-abc")],
+    ] {
+        let response = send(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            messages(&headers, "{}"),
+        )
+        .await;
+        assert_eq!(status(&response), 503, "{response}");
+    }
+    assert!(default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn desktop_model_catalog_is_503_with_the_reason_when_blocked() {
+    // Review B5: the model selector reports the guard, not a 502.
+    let root = tempfile::tempdir().unwrap();
+    let identity = crate::claude_desktop::Identity::prepare(root.path()).unwrap();
+    let (a, default) = (mock("A").await, mock("D").await);
+    let state = with_routes(
+        base_state(&default.url, Some(root.path())),
+        ActiveRoutes::with_status(StoreStatus::Inactive),
+        Some("Claude Desktop uses the route ktest loaded at start (unmatched)".into()),
+    );
+    let request = format!(
+        "GET /api/organizations/{}/model_selector/code HTTP/1.1\r\nHost: claude.ai\r\nCookie: sessionKey={}\r\nConnection: close\r\n\r\n",
+        identity.organization, identity.session
+    );
+    let response = send_to(state, EntryPoint::ClaudeDesktop, "claude.ai", request).await;
+    assert_eq!(status(&response), 503, "{response}");
+    assert!(response.contains("desktop_route_unsupported"), "{response}");
+    assert!(a.requests().is_empty() && default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_provider_request_never_logs_the_query() {
+    // Review round 2, item 11: the client error keeps the full URL.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        &dead,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let state = profile_state(&store, "http://127.0.0.1:1");
+    let request = IncomingRequest {
+        method: "GET".into(),
+        target: "/v1/models?cursor=PRIVATE_MARKER".into(),
+        http_version: "HTTP/1.1".into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let route = state
+        .profiles
+        .as_ref()
+        .unwrap()
+        .routes
+        .active
+        .clone()
+        .unwrap();
+    let mut sink = Vec::new();
+    let error = forward_to_provider(&state, &mut sink, request, true, route)
+        .await
+        .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(!text.contains("PRIVATE_MARKER"), "{text}");
+    assert!(text.contains("request phase failed"), "{text}");
+    assert!(
+        without_query(
+            anyhow::anyhow!("x for url (http://h/v1/models?cursor=SECRET)"),
+            Some("http://h/v1/models?cursor=SECRET"),
+            "http://h/v1/models"
+        )
+        .to_string()
+        .contains("http://h/v1/models)")
+    );
+}

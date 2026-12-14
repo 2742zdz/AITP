@@ -581,6 +581,11 @@ fn read_instance(
         Some(claude) => instance.claude_keys.extend(text(&claude["api_key"])),
         None => instance.claude_keys.extend(text(&config["api_key"])),
     }
+    if crate::provider_profiles::enabled() {
+        instance
+            .claude_keys
+            .extend(crate::provider_cli::instance_claude_keys(&instance.dir));
+    }
     instance
 }
 
@@ -1500,6 +1505,7 @@ pub(crate) fn is_app_home_file(name: &str) -> bool {
         .owned_state_files()
         .iter()
         .any(|file| file.owns(name, infix))
+        || (crate::provider_profiles::enabled() && crate::provider_store::is_store_file(name))
 }
 
 pub(crate) fn is_claude_ca_file(name: &str) -> bool {

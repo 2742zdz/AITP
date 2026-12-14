@@ -119,7 +119,7 @@ impl Endpoint {
 
     /// True when the proxy is this program's listener itself, e.g. an inherited
     /// `HTTPS_PROXY` that the program set for a Claude or Codex child.
-    fn is_listener(&self, listen: Option<SocketAddr>) -> bool {
+    pub(crate) fn is_listener(&self, listen: Option<SocketAddr>) -> bool {
         let Some(listen) = listen else {
             return false;
         };
@@ -199,6 +199,18 @@ impl fmt::Display for Route {
             Route::Proxy(endpoint) => write!(formatter, "via {endpoint}"),
         }
     }
+}
+
+/// Egress of one provider (provider profiles): the global setting
+/// (`Inherit`), the system policy whatever the global setting says
+/// (`System`), no proxy (`Direct`) or a fixed HTTP proxy. Only `Inherit`
+/// follows the brand's upstream-proxy environment variable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EgressChoice {
+    Inherit,
+    System,
+    Direct,
+    Proxy(Endpoint),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,6 +327,12 @@ impl Bypass {
                 }
         })
     }
+}
+
+/// Whether a `NO_PROXY`-style list sends `host:port` around a proxy (the
+/// same rules as the program's own egress: subdomains, globs, ports).
+pub(crate) fn no_proxy_matches(list: &str, host: &str, port: u16) -> bool {
+    Bypass::parse(list.split(','), true).matches(host, port)
 }
 
 /// Splits `host:port`, `[v6]:port` and `[v6]`; bare IPv6 literals and CIDR
@@ -983,10 +1001,15 @@ fn url_target(url: &str) -> Result<(bool, String, u16)> {
 /// route).
 type ConfigureClient = Box<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>;
 
+type ClientCache = Mutex<(u64, HashMap<Route, reqwest::Client>)>;
+
 pub(crate) struct HttpClients {
     upstream: Arc<UpstreamProxy>,
     configure: ConfigureClient,
-    cache: Mutex<(u64, HashMap<Route, reqwest::Client>)>,
+    cache: ClientCache,
+    /// Clients of the tracked system policy (`EgressChoice::System`), by its
+    /// own generation.
+    system_cache: ClientCache,
 }
 
 impl HttpClients {
@@ -998,6 +1021,7 @@ impl HttpClients {
             upstream,
             configure: Box::new(configure),
             cache: Mutex::new((0, HashMap::new())),
+            system_cache: Mutex::new((0, HashMap::new())),
         }
     }
 
@@ -1014,8 +1038,62 @@ impl HttpClients {
         self.client(snapshot.generation(), route)
     }
 
+    /// Client for a request to `url` with a provider's own egress. Every
+    /// choice resolves to a `Route` and shares the per-route client cache.
+    pub(crate) async fn for_url_with(
+        &self,
+        url: &str,
+        egress: &EgressChoice,
+    ) -> Result<reqwest::Client> {
+        let fixed = |route: Route| {
+            let generation = self.upstream.snapshot().generation();
+            self.client(generation, route)
+        };
+        match egress {
+            EgressChoice::Inherit => self.for_url(url).await,
+            EgressChoice::Direct => fixed(Route::Direct),
+            EgressChoice::Proxy(endpoint) => {
+                let (_, host, _) = url_target(url)?;
+                if is_loopback_target(&host) {
+                    return fixed(Route::Direct);
+                }
+                if endpoint.is_listener(self.upstream.listen) {
+                    bail!("the provider's egress proxy is this local proxy itself");
+                }
+                fixed(Route::Proxy(endpoint.clone()))
+            }
+            EgressChoice::System => {
+                let tracker = self
+                    .upstream
+                    .system
+                    .as_ref()
+                    .context("system egress is not tracked by this process")?;
+                let (https, host, port) = url_target(url)?;
+                let snapshot = tracker.snapshot();
+                let route = snapshot.route(https, &host, port).await?;
+                self.client_in(&self.system_cache, snapshot.generation(), route)
+            }
+        }
+    }
+
+    /// Tests: routes with a cached client (configured and system policy).
+    #[cfg(test)]
+    pub(crate) fn cached_routes(&self) -> (usize, usize) {
+        let count = |cache: &ClientCache| cache.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+        (count(&self.cache), count(&self.system_cache))
+    }
+
     fn client(&self, generation: u64, route: Route) -> Result<reqwest::Client> {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.client_in(&self.cache, generation, route)
+    }
+
+    fn client_in(
+        &self,
+        cache: &ClientCache,
+        generation: u64,
+        route: Route,
+    ) -> Result<reqwest::Client> {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         if generation > cache.0 {
             *cache = (generation, HashMap::new());
         }
@@ -1040,6 +1118,10 @@ pub(crate) struct UpstreamProxy {
     prewarm: Vec<(String, u16)>,
     current: RwLock<Arc<Snapshot>>,
     last_inputs: Mutex<Option<Inputs>>,
+    /// `track_system`: the system policy, kept current next to the
+    /// configured one for providers whose egress is `System`. Off (`None`)
+    /// unless provider profiles turn it on.
+    system: Option<Arc<UpstreamProxy>>,
 }
 
 impl UpstreamProxy {
@@ -1075,9 +1157,31 @@ impl UpstreamProxy {
                 listen,
             ))),
             last_inputs: Mutex::new(None),
+            system: None,
         };
         proxy.refresh();
         proxy
+    }
+
+    /// Also tracks the system policy (environment and operating system),
+    /// whatever the configured setting and the brand's variable say.
+    pub(crate) fn track_system(mut self) -> Self {
+        let system = Self {
+            mode: Ok(Mode::System),
+            listen: self.listen,
+            prewarm: Vec::new(),
+            current: RwLock::new(Arc::new(Snapshot::new(
+                0,
+                Policy::Unavailable("not resolved yet".to_string()),
+                "not resolved yet".to_string(),
+                self.listen,
+            ))),
+            last_inputs: Mutex::new(None),
+            system: None,
+        };
+        system.refresh();
+        self.system = Some(Arc::new(system));
+        self
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
@@ -1143,6 +1247,9 @@ impl UpstreamProxy {
                 interval.tick().await;
                 let refreshing = Arc::clone(&proxy);
                 let changed = tokio::task::spawn_blocking(move || {
+                    if let Some(system) = &refreshing.system {
+                        system.refresh();
+                    }
                     let changed = refreshing.refresh();
                     if changed {
                         refreshing.prewarm();

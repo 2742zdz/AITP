@@ -345,6 +345,20 @@ async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
     Ok(body)
 }
 
+/// Provider profiles: the 503 for a Desktop request that needs the route
+/// credential when the startup route cannot be used here.
+type DesktopReply = (StatusCode, Vec<(String, String)>, Vec<u8>);
+
+fn desktop_block(state: &State) -> Option<DesktopReply> {
+    let reason = state.profiles.as_ref()?.desktop_block.as_ref()?;
+    Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        Vec::new(),
+        serde_json::to_vec(&json!({"error":{"type":"desktop_route_unsupported","message":reason}}))
+            .unwrap_or_default(),
+    ))
+}
+
 pub(super) async fn models(state: &State, id: &Identity) -> Result<Vec<Value>> {
     if let Some((at, models)) = MODELS
         .lock()
@@ -353,6 +367,14 @@ pub(super) async fn models(state: &State, id: &Identity) -> Result<Vec<Value>> {
         && at.elapsed() < Duration::from_secs(60)
     {
         return Ok(models.clone());
+    }
+    // Provider profiles: Desktop's startup route may not be usable here.
+    if let Some(reason) = state
+        .profiles
+        .as_ref()
+        .and_then(|profiles| profiles.desktop_block.as_ref())
+    {
+        bail!("{reason}");
     }
     let route = state.route_for_host(ANTHROPIC_HOST);
     let mut target = "/v1/models".to_string();
@@ -598,20 +620,23 @@ pub(super) async fn handle<W: AsyncWrite + Unpin>(
                 Route::Public | Route::Bootstrap => {
                     let bootstrap = fixtures::classify(&request.method, &path, &id.organization)
                         == Route::Bootstrap;
-                    match public(state, request, &path, &id, bootstrap).await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            // Error messages must not include upstream URLs or credentials.
-                            eprintln!(
-                                "Claude Desktop anonymous resource/bootstrap failed ({})",
-                                if bootstrap { "bootstrap" } else { "public" }
-                            );
-                            let _ = e;
-                            reply(
-                                502,
-                                json!({"error":{"type":"desktop_bootstrap_unavailable","message":"Anonymous Desktop resource or Gateway model catalog unavailable"}}),
-                            )
-                        }
+                    match desktop_block(state).filter(|_| bootstrap) {
+                        Some(blocked) => blocked,
+                        None => match public(state, request, &path, &id, bootstrap).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                // Error messages must not include upstream URLs or credentials.
+                                eprintln!(
+                                    "Claude Desktop anonymous resource/bootstrap failed ({})",
+                                    if bootstrap { "bootstrap" } else { "public" }
+                                );
+                                let _ = e;
+                                reply(
+                                    502,
+                                    json!({"error":{"type":"desktop_bootstrap_unavailable","message":"Anonymous Desktop resource or Gateway model catalog unavailable"}}),
+                                )
+                            }
+                        },
                     }
                 }
                 _ => {
@@ -623,10 +648,14 @@ pub(super) async fn handle<W: AsyncWrite + Unpin>(
                     if path == format!("{selector}/code")
                         || path == format!("{selector}_state/code")
                     {
-                        match model_response(state, request, &path, &id, &selector).await {
-                            Ok((s, v)) => reply(s, v),
-                            Err(_) => {
-                                reply(502, json!({"error":"gateway_model_catalog_unavailable"}))
+                        if let Some(blocked) = desktop_block(state) {
+                            blocked
+                        } else {
+                            match model_response(state, request, &path, &id, &selector).await {
+                                Ok((s, v)) => reply(s, v),
+                                Err(_) => {
+                                    reply(502, json!({"error":"gateway_model_catalog_unavailable"}))
+                                }
                             }
                         }
                     } else if path == settings && matches!(request.method.as_str(), "GET" | "PUT") {

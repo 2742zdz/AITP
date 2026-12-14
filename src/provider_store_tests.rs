@@ -1,0 +1,1376 @@
+//! Store, commit, recovery, migration and import tests (provider profiles).
+//! Every test uses its own directories; the Claude directory is set per
+//! thread (`TEST_CLAUDE_DIR`), never through the process environment.
+
+use super::*;
+
+const LISTEN: &str = "127.0.0.1:40001";
+const URL_A: &str = "https://a.example";
+const URL_B: &str = "https://b.example";
+const KEY_A: &str = "sk-test-A-0001";
+const KEY_A2: &str = "sk-test-A-0002";
+const KEY_B: &str = "sk-test-B-0001";
+
+struct Env {
+    _dir: tempfile::TempDir,
+    paths: StorePaths,
+    claude: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let claude = dir.path().join("claude");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&claude).unwrap();
+        TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = Some(claude.clone()));
+        Self {
+            paths: StorePaths::for_dir(&home),
+            claude,
+            _dir: dir,
+        }
+    }
+
+    fn listen(&self) -> Option<SocketAddr> {
+        LISTEN.parse().ok()
+    }
+
+    fn write_config(&self, config: &AppConfig) {
+        private_file::write(&self.paths.config, &config_bytes(config).unwrap()).unwrap();
+    }
+
+    fn config(&self) -> AppConfig {
+        read_config(&self.paths).unwrap().unwrap()
+    }
+
+    fn config_digest(&self) -> String {
+        sha256_hex(&fs::read(&self.paths.config).unwrap())
+    }
+
+    fn loaded(&self) -> (Store, String) {
+        match load(&self.paths.store, self.listen()) {
+            Loaded::Ok(store, digest) => (*store, digest),
+            other => panic!("store not loadable: {}", other.describe()),
+        }
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.claude.join("settings.json")
+    }
+
+    fn write_settings(&self, token: &str) {
+        let settings = serde_json::json!({"env": {
+            "CLAUDE_CODE_OAUTH_TOKEN": token,
+            "https_proxy": format!("http://{LISTEN}"),
+            "NODE_EXTRA_CA_CERTS": "/ca/test-ca.crt",
+        }});
+        fs::write(
+            self.settings_path(),
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn settings_token(&self) -> String {
+        let settings: Value =
+            serde_json::from_slice(&fs::read(self.settings_path()).unwrap()).unwrap();
+        settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn journal_exists(&self) -> bool {
+        self.paths.journal.exists()
+    }
+
+    fn corrupt_journals(&self) -> usize {
+        fs::read_dir(&self.paths.dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{JOURNAL_FILE}.corrupt-"))
+            })
+            .count()
+    }
+
+    /// A migrated store (provider A, its grant) and the config it projects.
+    fn migrated(&self) -> (Store, String) {
+        let config = app_config(Some((URL_A, KEY_A)), None);
+        self.write_config(&config);
+        let (store, warning) = migrated_store(&config);
+        assert!(warning.is_none());
+        let store = store.unwrap();
+        let mut target = config.clone();
+        target.providers.claude = store.projection();
+        commit(
+            &self.paths,
+            None,
+            Op::Create,
+            store,
+            Some(&target),
+            SettingsStep::None,
+            self.listen(),
+        )
+        .unwrap();
+        self.loaded()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = None);
+        crash_after(None);
+    }
+}
+
+fn app_config(claude: Option<(&str, &str)>, codex: Option<(&str, &str)>) -> AppConfig {
+    let route = |(base_url, api_key): (&str, &str)| ProviderCredential {
+        base_url: base_url.to_string(),
+        api_key: api_key.to_string(),
+    };
+    let top = claude
+        .or(codex)
+        .unwrap_or(("https://top.example", "sk-test-top"));
+    AppConfig {
+        version: CONFIG_VERSION.get(),
+        base_url: top.0.to_string(),
+        api_key: top.1.to_string(),
+        listen: LISTEN.to_string(),
+        ca_cert_path: "/ca/test-ca.crt".to_string(),
+        ca_key_path: "/ca/test-ca.key".to_string(),
+        chatgpt_chat_passthrough: true,
+        desktop_browser_use: true,
+        upstream_proxy: None,
+        providers: ProviderCredentials {
+            claude: claude.map(route),
+            codex: codex.map(route),
+        },
+    }
+}
+
+/// `store` with provider B added (manual, Bearer) and activated when asked.
+fn with_b(store: &Store, activate: bool) -> Store {
+    let mut next = store.clone();
+    let provider = next.new_provider(
+        "B",
+        Template::Custom,
+        URL_B,
+        KEY_B,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+        Source::manual(),
+    );
+    let profile = next.add_provider_with_profile(provider);
+    if activate {
+        next.active.claude = Some(profile);
+    }
+    next
+}
+
+fn valid_store_json() -> Value {
+    let mut store = Store::new_empty();
+    store.revision = 1;
+    store.ensure_local_secret();
+    let provider = store.new_provider(
+        "a.example",
+        Template::Custom,
+        URL_A,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+        Source::one_click(URL_A),
+    );
+    let profile = store.add_provider_with_profile(provider);
+    store.active.claude = Some(profile);
+    serde_json::to_value(&store).unwrap()
+}
+
+#[test]
+fn schema_detected_before_strict_parse() {
+    assert!(matches!(
+        classify(br#"{"schema":2,"x":1}"#, None),
+        Loaded::FutureSchema(2)
+    ));
+    assert!(matches!(
+        classify(br#"{"schema":"1"}"#, None),
+        Loaded::Corrupt(_)
+    ));
+    assert!(matches!(classify(br#"{"x":1}"#, None), Loaded::Corrupt(_)));
+    assert!(matches!(classify(b"[1]", None), Loaded::Corrupt(_)));
+}
+
+#[test]
+fn load_classification_matrix() {
+    let env = Env::new();
+    let path = &env.paths.store;
+    assert!(matches!(load(path, None), Loaded::Missing));
+
+    let write = |value: &[u8]| private_file::write(path, value).unwrap();
+    let valid = serde_json::to_vec_pretty(&valid_store_json()).unwrap();
+    write(&valid);
+    assert!(matches!(load(path, None), Loaded::Ok(..)));
+
+    write(b"{");
+    assert!(matches!(load(path, None), Loaded::Corrupt(reason) if reason == "syntax"));
+    let mut unknown = valid_store_json();
+    unknown["extra"] = Value::Bool(true);
+    write(&serde_json::to_vec(&unknown).unwrap());
+    assert!(matches!(load(path, None), Loaded::Corrupt(reason) if reason.starts_with("shape")));
+    let mut dangling = valid_store_json();
+    dangling["profiles"][0]["tiers"]["default"]["provider"] = "p_000000000000".into();
+    write(&serde_json::to_vec(&dangling).unwrap());
+    assert!(matches!(load(path, None), Loaded::Corrupt(reason) if reason.starts_with("invalid")));
+    let mut large = valid.clone();
+    large.extend(std::iter::repeat_n(b' ', MAX_STORE_BYTES));
+    write(&large);
+    assert!(matches!(load(path, None), Loaded::Corrupt(reason) if reason == "too_large"));
+    write(br#"{"schema":7}"#);
+    assert!(matches!(load(path, None), Loaded::FutureSchema(7)));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        write(&valid);
+        let link = env.paths.dir.join("link.json");
+        std::os::unix::fs::symlink(path, &link).unwrap();
+        assert!(matches!(load(&link, None), Loaded::Unreadable(reason) if reason == "symlink"));
+        assert!(matches!(load(&env.paths.dir, None), Loaded::Unreadable(_)));
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // root reads anything: check the owner instead.
+            std::os::unix::fs::chown(path, Some(4242), None).unwrap();
+            assert!(
+                matches!(load(path, None), Loaded::Unreadable(reason) if reason == "foreign_owner")
+            );
+        } else {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(
+                matches!(load(path, None), Loaded::Unreadable(reason) if reason == "permission")
+            );
+        }
+    }
+}
+
+#[test]
+fn validate_official_setup_token_both_ways() {
+    let base: Store = serde_json::from_value(valid_store_json()).unwrap();
+    base.validate(None).unwrap();
+    let edit = |change: &dyn Fn(&mut Provider)| {
+        let mut store = base.clone();
+        change(&mut store.providers[0]);
+        store.validate(None)
+    };
+    let official = |provider: &mut Provider| {
+        provider.template = Template::Official;
+        provider.auth_style = AuthStyle::SetupToken;
+        provider.base_url = OFFICIAL_BASE_URL.to_string();
+        provider.source = Source::manual();
+    };
+    // A store with only the official provider (its profile is one-click).
+    let mut official_store = base.clone();
+    official(&mut official_store.providers[0]);
+    official_store.profiles[0].source = Source::manual();
+    official_store.validate(None).unwrap();
+    let edit_official = |change: &dyn Fn(&mut Provider)| {
+        let mut store = official_store.clone();
+        change(&mut store.providers[0]);
+        store.validate(None)
+    };
+    assert!(edit_official(&|p| p.auth_style = AuthStyle::Bearer).is_err());
+    assert!(edit_official(&|p| p.base_url = URL_B.to_string()).is_err());
+    assert!(edit(&|p| p.auth_style = AuthStyle::SetupToken).is_err());
+    // A custom provider may use the official URL with a real API key.
+    let mut custom_official_url = base.clone();
+    custom_official_url.providers[0].base_url = OFFICIAL_BASE_URL.to_string();
+    custom_official_url.providers[0].auth_style = AuthStyle::XApiKey;
+    custom_official_url.providers[0].source = Source::manual();
+    custom_official_url.profiles[0].source = Source::manual();
+    custom_official_url.validate(None).unwrap();
+    // Egress through this listener and the local secret as a key are refused.
+    assert!(
+        edit(&|p| p.egress = EgressSetting::parse(&format!("http://{LISTEN}")).unwrap()).is_ok()
+    );
+    let mut looped = base.clone();
+    looped.providers[0].egress = EgressSetting::parse(&format!("http://{LISTEN}")).unwrap();
+    assert!(looped.validate(LISTEN.parse().ok()).is_err());
+    let mut secret_key = base.clone();
+    secret_key.providers[0].credential = secret_key.local_secret.clone().unwrap();
+    assert!(secret_key.validate(None).is_err());
+}
+
+#[test]
+fn revision_checked_add_overflow_refused() {
+    let env = Env::new();
+    let (mut store, _) = env.migrated();
+    store.revision = u64::MAX;
+    private_file::write(&env.paths.store, &store.to_bytes().unwrap()).unwrap();
+    let (current, digest) = env.loaded();
+    let before = fs::read(&env.paths.store).unwrap();
+    let error = commit(
+        &env.paths,
+        Some((&current, &digest)),
+        Op::Switch,
+        current.clone(),
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("cannot advance"), "{error}");
+    assert_eq!(fs::read(&env.paths.store).unwrap(), before);
+    assert!(!env.journal_exists());
+}
+
+/// Switches from the migrated store to provider B, crashing after `step`.
+fn crashed_switch(env: &Env, step: Step) -> (String, String, AppConfig) {
+    let (store, digest) = env.loaded();
+    let config_before = env.config_digest();
+    let next = with_b(&store, true);
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    crash_after(Some(step));
+    let result = commit(
+        &env.paths,
+        Some((&store, &digest)),
+        Op::Switch,
+        next,
+        Some(&target),
+        SettingsStep::None,
+        env.listen(),
+    );
+    crash_after(None);
+    assert!(result.is_err(), "{step:?}");
+    assert!(env.journal_exists());
+    (digest, config_before, target)
+}
+
+#[test]
+fn recovery_table_r0_to_r11() {
+    // R0: no journal.
+    let env = Env::new();
+    env.migrated();
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert!(recovery.message.is_none() && !recovery.pending_journal);
+
+    // R1: crash before the store write.
+    let (digest, config_before, _) = crashed_switch(&env, Step::Journal);
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert_eq!(
+        recovery.message.as_deref(),
+        Some("previous switch was interrupted before saving; nothing changed")
+    );
+    assert!(!env.journal_exists());
+    assert_eq!(env.loaded().1, digest);
+    assert_eq!(env.config_digest(), config_before);
+
+    // R2: crash after the store, before config: config finished.
+    let (_, _, target) = crashed_switch(&env, Step::Store);
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert_eq!(
+        recovery.message.as_deref(),
+        Some("finished interrupted switch (revision 2)")
+    );
+    assert!(!env.journal_exists());
+    assert!(env.config() == target);
+
+    // R3 (no settings step): crash after config.
+    let env = Env::new();
+    env.migrated();
+    let (_, _, target) = crashed_switch(&env, Step::Config);
+    let recovery = recover(&env.paths, Caller::Proxy, env.listen()).unwrap();
+    assert_eq!(
+        recovery.message.as_deref(),
+        Some("finished interrupted switch (revision 2)")
+    );
+    assert!(env.config() == target);
+    assert!(!env.journal_exists());
+
+    // R5: an unreadable journal is kept aside; consistent store and config
+    // continue.
+    fs::write(&env.paths.journal, b"not json").unwrap();
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert!(recovery.pending_journal && !recovery.refuse_writes);
+    assert_eq!(
+        recovery.message.as_deref(),
+        Some(
+            "an interrupted operation left an unreadable journal; run `ktest init …` to reconcile"
+        )
+    );
+    assert_eq!(env.corrupt_journals(), 1);
+    assert!(!env.journal_exists());
+    // … and with config.json disagreeing with the store, writers refuse.
+    let mut edited = env.config();
+    edited.providers.claude = Some(ProviderCredential {
+        base_url: "https://elsewhere.example".into(),
+        api_key: "sk-test-other".into(),
+    });
+    env.write_config(&edited);
+    fs::write(&env.paths.journal, br#"{"schema":9}"#).unwrap();
+    assert!(
+        recover(&env.paths, Caller::Cli, env.listen())
+            .unwrap()
+            .refuse_writes
+    );
+
+    // R6: a journal of a replaced store.
+    let env = Env::new();
+    env.migrated();
+    crashed_switch(&env, Step::Journal);
+    let mut journal: Value =
+        serde_json::from_slice(&fs::read(&env.paths.journal).unwrap()).unwrap();
+    journal["store_id"] = Uuid::new_v4().to_string().into();
+    fs::write(&env.paths.journal, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert_eq!(
+        recovery.message.as_deref(),
+        Some("discarded a journal for a replaced store")
+    );
+    assert_eq!(env.corrupt_journals(), 1);
+
+    // R7: the store moved on under the journal (manual edit or restore).
+    let env = Env::new();
+    env.migrated();
+    crashed_switch(&env, Step::Journal);
+    let (mut store, _) = env.loaded();
+    store.revision = 9;
+    private_file::write(&env.paths.store, &store.to_bytes().unwrap()).unwrap();
+    let before = env.config_digest();
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert!(recovery.pending_journal);
+    assert_eq!(env.corrupt_journals(), 1);
+    assert_eq!(env.config_digest(), before);
+
+    // R8: store done, config edited by a third party: not overwritten.
+    let env = Env::new();
+    env.migrated();
+    crashed_switch(&env, Step::Store);
+    let mut third_party = env.config();
+    third_party.upstream_proxy = Some("direct".into());
+    env.write_config(&third_party);
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert!(recovery.message.is_none());
+    assert!(!env.journal_exists());
+    assert!(env.config() == third_party);
+
+    // R9: an interrupted migration with no store restarts.
+    let env = Env::new();
+    let config = app_config(Some((URL_A, KEY_A)), None);
+    env.write_config(&config);
+    let (store, _) = migrated_store(&config);
+    crash_after(Some(Step::Journal));
+    assert!(
+        commit(
+            &env.paths,
+            None,
+            Op::Create,
+            store.unwrap(),
+            Some(&config),
+            SettingsStep::None,
+            env.listen()
+        )
+        .is_err()
+    );
+    crash_after(None);
+    let recovery = recover(&env.paths, Caller::Proxy, env.listen()).unwrap();
+    assert_eq!(
+        recovery.message.as_deref(),
+        Some("migration was interrupted; restarted")
+    );
+    assert!(!env.journal_exists());
+
+    // R10: an I/O failure inside the commit names what happens next.
+    let env = Env::new();
+    env.migrated();
+    let (store, digest) = env.loaded();
+    let next = with_b(&store, true);
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    // The store cannot be replaced (a non-empty directory in its place).
+    let store_bytes_before = fs::read(&env.paths.store).unwrap();
+    fs::remove_file(&env.paths.store).unwrap();
+    fs::create_dir(&env.paths.store).unwrap();
+    fs::write(env.paths.store.join("occupied"), b"").unwrap();
+    let error = commit(
+        &env.paths,
+        Some((&store, &digest)),
+        Op::Switch,
+        next,
+        Some(&target),
+        SettingsStep::None,
+        env.listen(),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        format!("{error:#}")
+            .contains("nothing was rolled back; the next command will finish or undo it"),
+        "{error:#}"
+    );
+    assert!(env.journal_exists());
+    fs::remove_dir_all(&env.paths.store).unwrap();
+    fs::write(&env.paths.store, &store_bytes_before).unwrap();
+    // R11: the next locked command undoes it (the store never changed).
+    let config_before = env.config_digest();
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert_eq!(
+        recovery.message.as_deref(),
+        Some("previous switch was interrupted before saving; nothing changed")
+    );
+    assert_eq!(env.config_digest(), config_before);
+    assert!(!env.journal_exists());
+}
+
+#[test]
+fn settings_step_pending_for_the_proxy_and_finished_by_a_writer() {
+    // R3 with a settings step, and R4.
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    env.write_settings(KEY_A);
+    let config = env.config();
+    crash_after(Some(Step::Config));
+    assert!(
+        commit(
+            &env.paths,
+            Some((&store, &digest)),
+            Op::Init,
+            store.clone(),
+            Some(&config),
+            SettingsStep::WriteLocalSecret,
+            env.listen()
+        )
+        .is_err()
+    );
+    crash_after(None);
+    let recovery = recover(&env.paths, Caller::Proxy, env.listen()).unwrap();
+    assert!(recovery.pending_journal && recovery.settings_pending);
+    assert!(env.journal_exists());
+    assert_eq!(env.settings_token(), KEY_A);
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert_eq!(
+        recovery.message.as_deref(),
+        Some("finished interrupted init (revision 2)")
+    );
+    assert_eq!(
+        env.settings_token(),
+        env.loaded().0.local_secret.unwrap().expose()
+    );
+
+    // R4: the settings step fails; the store and config are saved.
+    let (store, digest) = env.loaded();
+    fs::remove_file(env.settings_path()).unwrap();
+    fs::create_dir(env.settings_path()).unwrap();
+    let outcome = commit(
+        &env.paths,
+        Some((&store, &digest)),
+        Op::Init,
+        store.clone(),
+        Some(&config),
+        SettingsStep::WriteLocalSecret,
+        env.listen(),
+    )
+    .unwrap();
+    assert!(outcome.settings_error.is_some());
+    assert!(!env.journal_exists());
+    let (saved, saved_digest) = env.loaded();
+    assert_eq!(
+        (outcome.store_id, outcome.revision, outcome.digest),
+        (saved.store_id, 3, saved_digest)
+    );
+}
+
+#[test]
+fn first_init_interrupted_between_settings_and_state() {
+    let env = Env::new();
+    let config = app_config(Some((URL_A, KEY_A)), None);
+    env.write_config(&config);
+    let mut store = Store::new_empty();
+    store.ensure_local_secret();
+    let provider = store.new_provider(
+        "a.example",
+        Template::Custom,
+        URL_A,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+        Source::one_click(URL_A),
+    );
+    let profile = store.add_provider_with_profile(provider);
+    store.active.claude = Some(profile);
+    let secret = store.local_secret.clone().unwrap();
+    crash_after(Some(Step::SettingsFile));
+    assert!(
+        commit(
+            &env.paths,
+            None,
+            Op::Init,
+            store,
+            Some(&config),
+            SettingsStep::WriteLocalSecret,
+            env.listen()
+        )
+        .is_err()
+    );
+    crash_after(None);
+    let state = env.claude.join(".claude.json");
+    assert_eq!(env.settings_token(), secret.expose());
+    assert!(!state.exists());
+    // The proxy leaves it pending; the next CLI writer finishes both files.
+    let recovery = recover(&env.paths, Caller::Proxy, env.listen()).unwrap();
+    assert!(recovery.settings_pending && env.journal_exists());
+    recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert!(!env.journal_exists());
+    let state: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert_eq!(state["hasCompletedOnboarding"], true);
+    assert_eq!(env.settings_token(), secret.expose());
+    let settings: Value = serde_json::from_slice(&fs::read(env.settings_path()).unwrap()).unwrap();
+    assert_eq!(settings["env"]["https_proxy"], format!("http://{LISTEN}"));
+}
+
+#[test]
+fn config_only_op_recovery_by_config_digest() {
+    for (step, expected) in [
+        (
+            Step::Journal,
+            Some("previous codex_init was interrupted before saving; nothing changed — rerun it"),
+        ),
+        (Step::Config, Some("previous codex_init had completed")),
+    ] {
+        let env = Env::new();
+        let (store, digest) = env.migrated();
+        let before = env.config();
+        let mut target = before.clone();
+        target.providers.codex = Some(ProviderCredential {
+            base_url: "https://codex.example".into(),
+            api_key: "sk-test-codex".into(),
+        });
+        crash_after(Some(step));
+        assert!(
+            write_config_journaled(&env.paths, Some((&store, &digest)), Op::CodexInit, &target)
+                .is_err()
+        );
+        crash_after(None);
+        let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+        assert_eq!(recovery.message.as_deref(), expected, "{step:?}");
+        assert!(!env.journal_exists());
+        let expected_config = if step == Step::Journal {
+            before
+        } else {
+            target
+        };
+        assert!(env.config() == expected_config);
+    }
+    // Neither digest: a third-party edit; the journal goes, nothing else.
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let mut target = env.config();
+    target.upstream_proxy = Some("direct".into());
+    crash_after(Some(Step::Journal));
+    assert!(
+        write_config_journaled(
+            &env.paths,
+            Some((&store, &digest)),
+            Op::UpstreamProxy,
+            &target
+        )
+        .is_err()
+    );
+    crash_after(None);
+    let mut third_party = env.config();
+    third_party.desktop_browser_use = false;
+    env.write_config(&third_party);
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert!(recovery.message.is_none());
+    assert!(env.config() == third_party);
+    assert!(!env.journal_exists());
+}
+
+#[test]
+fn migration_mapping_and_legacy_grant() {
+    let env = Env::new();
+    let config = app_config(Some(("https://gw.example:8443/v1/", KEY_A)), None);
+    let (store, warning) = migrated_store(&config);
+    assert!(warning.is_none());
+    let store = store.unwrap();
+    let provider = &store.providers[0];
+    assert_eq!(provider.base_url, "https://gw.example:8443/v1");
+    assert_eq!(provider.name, "gw.example:8443");
+    assert_eq!(provider.template, Template::Custom);
+    assert_eq!(provider.auth_style, AuthStyle::Bearer);
+    assert!(provider.egress.is_inherit());
+    assert_eq!(
+        provider.source,
+        Source::one_click("https://gw.example:8443/v1")
+    );
+    assert_eq!(provider.credential.expose(), KEY_A);
+    let profile = store.active_profile().unwrap();
+    assert_eq!(profile.tiers.default.provider, provider.id);
+    assert_eq!(profile.source, provider.source);
+    assert!(
+        store
+            .local_secret
+            .as_ref()
+            .unwrap()
+            .expose()
+            .starts_with("ktest-local-")
+    );
+    assert_eq!(store.legacy_grants.len(), 1);
+    assert_eq!(store.legacy_grants[0].provider, provider.id);
+    assert_eq!(
+        store.legacy_grants[0].credential_sha256,
+        sha256_hex(KEY_A.as_bytes())
+    );
+    assert_eq!(store.legacy_grants[0].reason, "migration");
+    let last = store.last_projection.claude.as_ref().unwrap();
+    assert_eq!(last.base_url, "https://gw.example:8443/v1/");
+    assert_eq!(last.api_key.expose(), KEY_A);
+
+    // Legacy top-level route (settings written by an older init).
+    let mut legacy = app_config(None, None);
+    legacy.base_url = URL_A.to_string();
+    legacy.api_key = KEY_A.to_string();
+    env.write_settings(KEY_A);
+    let (store, _) = migrated_store(&legacy);
+    let store = store.unwrap();
+    assert!(store.last_projection.claude.is_none());
+    assert_eq!(store.providers[0].base_url, URL_A);
+
+    // An invalid URL is not migrated (warning).
+    let (store, warning) = migrated_store(&app_config(Some(("not a url", KEY_A)), None));
+    assert!(store.is_none() && warning.is_some());
+}
+
+#[test]
+fn codex_only_never_enabled() {
+    let env = Env::new();
+    let config = app_config(None, Some(("https://codex.example", "sk-test-codex")));
+    env.write_config(&config);
+    assert!(migrated_store(&config).0.is_none());
+    assert!(never_enabled(&env.paths));
+    // A store without a secret is Inactive only while settings lack one.
+    let mut store = Store::new_empty();
+    store.revision = 1;
+    let routes = crate::provider_profiles::ActiveRoutes::from_store(&store, false).unwrap();
+    assert_eq!(
+        routes.status,
+        crate::provider_profiles::StoreStatus::Inactive
+    );
+    let routes = crate::provider_profiles::ActiveRoutes::from_store(&store, true).unwrap();
+    assert_eq!(
+        routes.status,
+        crate::provider_profiles::StoreStatus::Unknown
+    );
+}
+
+#[test]
+fn import_key_only_change_on_active_slot() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let active = store.active.claude.clone();
+    let mut edited = env.config();
+    edited.providers.claude.as_mut().unwrap().api_key = KEY_A2.to_string();
+    env.write_config(&edited);
+    let mismatch = check_projection(&env.paths, &store, &digest, &edited, env.listen()).unwrap();
+    assert!(
+        matches!(&mismatch, Mismatch::Imported(text) if text.contains("检测到本版本之外的修改"))
+    );
+    let (store, _) = env.loaded();
+    assert_eq!(store.providers[0].credential.expose(), KEY_A2);
+    assert_eq!(store.active.claude, active);
+    assert_eq!(store.legacy_grants.len(), 1);
+    assert_eq!(store.legacy_grants[0].reason, "import");
+    assert_eq!(
+        store.legacy_grants[0].credential_sha256,
+        sha256_hex(KEY_A2.as_bytes())
+    );
+    assert_eq!(
+        store
+            .last_projection
+            .claude
+            .as_ref()
+            .unwrap()
+            .api_key
+            .expose(),
+        KEY_A2
+    );
+    assert!(env.config() == edited);
+}
+
+#[test]
+fn mismatch_other_cases_not_imported() {
+    type Edit = Box<dyn Fn(&Env, &Store) -> AppConfig>;
+    let cases: Vec<Edit> = vec![
+        // Another URL.
+        Box::new(|env, _| {
+            let mut config = env.config();
+            config.providers.claude = Some(ProviderCredential {
+                base_url: URL_B.into(),
+                api_key: KEY_B.into(),
+            });
+            config
+        }),
+        // The local secret as the key.
+        Box::new(|env, store| {
+            let mut config = env.config();
+            config.providers.claude.as_mut().unwrap().api_key =
+                store.local_secret.as_ref().unwrap().expose().to_string();
+            config
+        }),
+    ];
+    for case in cases {
+        let env = Env::new();
+        let (store, digest) = env.migrated();
+        let edited = case(&env, &store);
+        env.write_config(&edited);
+        let before = fs::read(&env.paths.store).unwrap();
+        let mismatch =
+            check_projection(&env.paths, &store, &digest, &edited, env.listen()).unwrap();
+        assert!(matches!(&mismatch, Mismatch::Notice(text) if text.contains("init --base-url")));
+        assert_eq!(fs::read(&env.paths.store).unwrap(), before);
+    }
+    // A manual active provider is never imported into.
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let next = with_b(&store, true);
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    commit(
+        &env.paths,
+        Some((&store, &digest)),
+        Op::Switch,
+        next,
+        Some(&target),
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    let (store, digest) = env.loaded();
+    let mut edited = env.config();
+    edited.providers.claude.as_mut().unwrap().api_key = "sk-test-B-0002".into();
+    env.write_config(&edited);
+    let before = fs::read(&env.paths.store).unwrap();
+    assert!(matches!(
+        check_projection(&env.paths, &store, &digest, &edited, env.listen()).unwrap(),
+        Mismatch::Notice(_)
+    ));
+    assert_eq!(fs::read(&env.paths.store).unwrap(), before);
+    // No last projection but a route in config.json: notice.
+    let mut no_last = store.clone();
+    no_last.last_projection.claude = None;
+    assert!(matches!(
+        check_projection(&env.paths, &no_last, &digest, &edited, env.listen()).unwrap(),
+        Mismatch::Notice(_)
+    ));
+}
+
+#[test]
+fn grant_ambiguity_order_independent() {
+    // Migration or import refuses a grant for a key another provider uses.
+    let (store, _) = migrated_store(&app_config(Some((URL_A, KEY_A)), None));
+    let mut store = store.unwrap();
+    let twin = store.new_provider(
+        "twin",
+        Template::Custom,
+        URL_B,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+        Source::manual(),
+    );
+    let twin_name = twin.name.clone();
+    store.add_provider_with_profile(twin);
+    let a = store.providers[0].id.clone();
+    assert_eq!(
+        store.grant(&a, "import"),
+        Some(ambiguous_grant_warning(&twin_name))
+    );
+    assert!(store.legacy_grants.is_empty());
+
+    // A later provider with the granted key drops the grant (with a warning).
+    let (store, _) = migrated_store(&app_config(Some((URL_A, KEY_A)), None));
+    let mut store = store.unwrap();
+    store.revision = 1;
+    let twin = store.new_provider(
+        "twin",
+        Template::Custom,
+        URL_B,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+        Source::manual(),
+    );
+    store.add_provider_with_profile(twin);
+    assert!(store.unambiguous_grants().is_empty());
+    let warnings = store.drop_invalid_grants();
+    assert_eq!(warnings.len(), 1);
+    assert!(store.legacy_grants.is_empty());
+
+    // Hand-built: A and B share a key, C has its own; grants for A and C.
+    let mut built = Store::new_empty();
+    built.revision = 1;
+    built.ensure_local_secret();
+    let mut ids = Vec::new();
+    for (name, url, key) in [
+        ("A", URL_A, KEY_A),
+        ("B", URL_B, KEY_A),
+        ("C", "https://c.example", KEY_B),
+    ] {
+        let provider = built.new_provider(
+            name,
+            Template::Custom,
+            url,
+            key,
+            AuthStyle::Bearer,
+            EgressSetting::inherit(),
+            Source::manual(),
+        );
+        ids.push(provider.id.clone());
+        built.add_provider_with_profile(provider);
+    }
+    for (index, key) in [(0, KEY_A), (2, KEY_B)] {
+        built.legacy_grants.push(LegacyGrant {
+            provider: ids[index].clone(),
+            credential_sha256: sha256_hex(key.as_bytes()),
+            created_at: "t".into(),
+            reason: "migration".into(),
+        });
+    }
+    let expected = vec![(sha256_bytes(KEY_B.as_bytes()), ids[2].clone())];
+    let grants = |store: &Store| {
+        let mut grants: Vec<([u8; 32], String)> = store
+            .unambiguous_grants()
+            .into_iter()
+            .map(|(digest, id)| (digest, id.to_string()))
+            .collect();
+        grants.sort();
+        grants
+    };
+    // Every order of providers and grants gives the same map.
+    for rotation in 0..3 {
+        for reverse_grants in [false, true] {
+            let mut permuted = built.clone();
+            permuted.providers.rotate_left(rotation);
+            if reverse_grants {
+                permuted.legacy_grants.reverse();
+            }
+            assert_eq!(grants(&permuted), expected, "{rotation} {reverse_grants}");
+            let routes =
+                crate::provider_profiles::ActiveRoutes::from_store(&permuted, false).unwrap();
+            assert_eq!(routes.legacy_len(), 1);
+        }
+    }
+}
+
+#[test]
+fn never_enabled_proof() {
+    let env = Env::new();
+    assert!(never_enabled(&env.paths));
+    for evidence in [
+        STORE_FILE.to_string(),
+        format!("{JOURNAL_FILE}.corrupt-1"),
+        APPLIED_FILE.to_string(),
+        format!("{STORE_FILE}.bak-1"),
+        format!("{STORE_FILE}.corrupt-1"),
+    ] {
+        let path = env.paths.dir.join(&evidence);
+        fs::write(&path, b"{}").unwrap();
+        assert!(!never_enabled(&env.paths), "{evidence}");
+        fs::remove_file(&path).unwrap();
+    }
+    assert!(never_enabled(&env.paths));
+    env.write_settings("ktest-local-abc");
+    assert!(!never_enabled(&env.paths));
+    env.write_settings(KEY_A);
+    assert!(never_enabled(&env.paths));
+    // Unreadable settings: not proven.
+    fs::write(env.settings_path(), b"{").unwrap();
+    assert!(!never_enabled(&env.paths));
+}
+
+#[test]
+fn settings_migration_only_with_a_valid_grant_of_the_active_provider() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let config = env.config();
+    let secret = store.local_secret.clone().unwrap();
+    // Another program's settings, or settings for another listener: kept.
+    env.write_settings(KEY_A);
+    let mut other = config.clone();
+    other.listen = "127.0.0.1:40002".into();
+    assert!(migrate_settings_token(&store, &other).is_err());
+    assert_eq!(env.settings_token(), KEY_A);
+    // An unknown token: kept.
+    env.write_settings("sk-test-unknown");
+    assert!(migrate_settings_token(&store, &config).is_err());
+    assert_eq!(env.settings_token(), "sk-test-unknown");
+    // The granted key of the active provider: replaced, with a private backup.
+    env.write_settings(KEY_A);
+    assert!(migrate_settings_token(&store, &config).unwrap());
+    assert_eq!(env.settings_token(), secret.expose());
+    assert!(!migrate_settings_token(&store, &config).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_private_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    env.migrated();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&env.paths.store), 0o600);
+    assert_eq!(mode(&env.paths.config), 0o600);
+    crashed_switch(&env, Step::Journal);
+    assert_eq!(mode(&env.paths.journal), 0o600);
+    recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    fs::set_permissions(&env.paths.store, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        load(&env.paths.store, env.listen()),
+        Loaded::Ok(..)
+    ));
+    assert_eq!(mode(&env.paths.store), 0o600);
+    fs::write(&env.paths.store, b"{").unwrap();
+    fs::set_permissions(&env.paths.store, fs::Permissions::from_mode(0o644)).unwrap();
+    let quarantined = quarantine_store(&env.paths).unwrap();
+    assert_eq!(mode(&quarantined), 0o600);
+    // init's settings step writes private files.
+    let (store, _) = migrated_store(&app_config(Some((URL_A, KEY_A)), None));
+    write_init_settings(&store.unwrap(), &app_config(Some((URL_A, KEY_A)), None)).unwrap();
+    assert_eq!(mode(&env.settings_path()), 0o600);
+    assert_eq!(mode(&env.claude.join(".claude.json")), 0o600);
+}
+
+#[test]
+fn strict_parse_rejects_duplicates_and_never_quotes_values() {
+    let valid = serde_json::to_string(&valid_store_json()).unwrap();
+    // A duplicated field (a JSON object keeps the last one) is corrupt.
+    let duplicated = valid.replacen("\"revision\":1", "\"revision\":1,\"revision\":2", 1);
+    assert!(
+        matches!(classify(duplicated.as_bytes(), None), Loaded::Corrupt(reason) if reason.starts_with("shape"))
+    );
+    // A secret pasted into an enum field never appears in the reason.
+    let mut pasted = valid_store_json();
+    pasted["providers"][0]["auth_style"] = "sk-test-PASTED-SECRET".into();
+    let Loaded::Corrupt(reason) = classify(&serde_json::to_vec(&pasted).unwrap(), None) else {
+        panic!("expected corrupt");
+    };
+    assert!(!reason.contains("PASTED"), "{reason}");
+    let mut pasted = valid_store_json();
+    pasted["providers"][0]["id"] = "sk-test-PASTED-SECRET".into();
+    let Loaded::Corrupt(reason) = classify(&serde_json::to_vec(&pasted).unwrap(), None) else {
+        panic!("expected corrupt");
+    };
+    assert!(!reason.contains("PASTED"), "{reason}");
+    let mut pasted = valid_store_json();
+    pasted["active"]["claude"] = "sk-test-PASTED-SECRET".into();
+    let Loaded::Corrupt(reason) = classify(&serde_json::to_vec(&pasted).unwrap(), None) else {
+        panic!("expected corrupt");
+    };
+    assert!(!reason.contains("PASTED"), "{reason}");
+}
+
+#[test]
+fn recovery_runs_before_config_is_read() {
+    // Review B6: a key rotation interrupted after the store write must not
+    // be "imported back" from the config.json read before recovery.
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let mut next = store.clone();
+    next.providers[0].credential = Secret::new(KEY_A2);
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    crash_after(Some(Step::Store));
+    assert!(
+        commit(
+            &env.paths,
+            Some((&store, &digest)),
+            Op::Init,
+            next,
+            Some(&target),
+            SettingsStep::None,
+            env.listen()
+        )
+        .is_err()
+    );
+    crash_after(None);
+    let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+    assert!(
+        prepared
+            .notices
+            .iter()
+            .any(|n| n.starts_with("finished interrupted init")),
+        "{:?}",
+        prepared.notices
+    );
+    let (store, _) = env.loaded();
+    assert_eq!(store.providers[0].credential.expose(), KEY_A2);
+    assert!(store.legacy_grants.is_empty(), "no grant for the old key");
+    assert!(prepared.config.unwrap() == target);
+}
+
+#[test]
+fn a_pending_reconcile_holds_until_init() {
+    // Review B7: an unreadable journal with config.json disagreeing keeps
+    // every writer refusing, and nothing is imported, until init clears it.
+    let env = Env::new();
+    env.migrated();
+    let mut edited = env.config();
+    edited.providers.claude.as_mut().unwrap().api_key = KEY_A2.into();
+    env.write_config(&edited);
+    fs::write(&env.paths.journal, b"garbage").unwrap();
+    for round in 0..2 {
+        let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+        assert!(prepared.recovery.refuse_writes, "round {round}");
+        assert_eq!(
+            env.loaded().0.providers[0].credential.expose(),
+            KEY_A,
+            "never imported"
+        );
+        let proxy = prepare(&env.paths, Preparer::Proxy).unwrap();
+        assert!(proxy.recovery.refuse_writes);
+    }
+    clear_reconcile(&env.paths).unwrap();
+    assert!(
+        !prepare(&env.paths, Preparer::Writer)
+            .unwrap()
+            .recovery
+            .refuse_writes
+    );
+}
+
+#[test]
+fn migration_only_with_proof_of_a_legacy_install() {
+    // Review B4: a lost store with evidence that profiles were enabled is
+    // never rebuilt from the config.json projection.
+    for evidence in ["settings", "backup"] {
+        let env = Env::new();
+        env.write_config(&app_config(Some((URL_A, KEY_A)), None));
+        match evidence {
+            "settings" => env.write_settings("ktest-local-abc"),
+            _ => fs::write(env.paths.dir.join(format!("{STORE_FILE}.bak-1")), b"{}").unwrap(),
+        }
+        let prepared = prepare(&env.paths, Preparer::Proxy).unwrap();
+        assert!(matches!(prepared.loaded, Loaded::Missing), "{evidence}");
+        assert!(!env.paths.store.exists());
+    }
+}
+
+#[test]
+fn proxy_migration_moves_the_settings_in_the_same_journal() {
+    // Review deviation 5: the startup migration and the settings token move
+    // are one journaled operation; an interruption is finished by the next
+    // start, not left for a later switch to strand.
+    let env = Env::new();
+    let config = app_config(Some((URL_A, KEY_A)), None);
+    env.write_config(&config);
+    env.write_settings(KEY_A);
+    crash_after(Some(Step::Config));
+    assert!(prepare(&env.paths, Preparer::Proxy).is_err());
+    crash_after(None);
+    assert!(env.journal_exists());
+    assert_eq!(env.settings_token(), KEY_A);
+    prepare(&env.paths, Preparer::Proxy).unwrap();
+    assert!(!env.journal_exists());
+    assert_eq!(
+        env.settings_token(),
+        env.loaded().0.local_secret.unwrap().expose()
+    );
+}
+
+#[test]
+fn settings_that_bypass_the_proxy_are_not_migrated() {
+    // Review B2: the secret is written only where it reaches this proxy.
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let config = env.config();
+    for (key, value) in [
+        ("ANTHROPIC_BASE_URL", "https://elsewhere.example"),
+        ("no_proxy", "localhost,.anthropic.com"),
+        ("NO_PROXY", "*"),
+        ("no_proxy", "api.anthropic.com"),
+        ("HTTPS_PROXY", "http://127.0.0.1:3128"),
+        ("all_proxy", "http://127.0.0.1:3128"),
+    ] {
+        env.write_settings(KEY_A);
+        let path = env.settings_path();
+        let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        settings["env"][key] = value.into();
+        fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let error = migrate_settings_token(&store, &config).unwrap_err();
+        assert!(error.to_string().contains("init"), "{key}: {error}");
+        assert_eq!(env.settings_token(), KEY_A, "{key}");
+    }
+    for entry in [
+        "anthropic.com",
+        "*.anthropic.com",
+        ".anthropic.com",
+        "*",
+        "API.ANTHROPIC.COM",
+    ] {
+        assert!(bypasses_anthropic(entry), "{entry}");
+    }
+    for entry in [
+        "claude.ai",
+        "downloads.claude.ai",
+        "localhost",
+        "",
+        "xanthropic.com",
+    ] {
+        assert!(!bypasses_anthropic(entry), "{entry}");
+    }
+}
+
+#[test]
+fn recovery_writes_only_the_settings_the_operation_targeted() {
+    // Review B11: an interrupted init bound to one Claude directory is not
+    // replayed into another one.
+    let env = Env::new();
+    let config = app_config(Some((URL_A, KEY_A)), None);
+    env.write_config(&config);
+    let (store, _) = migrated_store(&config);
+    crash_after(Some(Step::Config));
+    assert!(
+        commit(
+            &env.paths,
+            None,
+            Op::Init,
+            store.unwrap(),
+            Some(&config),
+            SettingsStep::WriteLocalSecret,
+            env.listen()
+        )
+        .is_err()
+    );
+    crash_after(None);
+    let other = env.paths.dir.join("other-claude");
+    fs::create_dir_all(&other).unwrap();
+    TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = Some(other.clone()));
+    let recovery = recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert!(recovery.settings_pending && env.journal_exists());
+    assert!(!other.join("settings.json").exists());
+    // Back in its own directory, the next writer finishes it.
+    TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = Some(env.claude.clone()));
+    recover(&env.paths, Caller::Cli, env.listen()).unwrap();
+    assert!(!env.journal_exists());
+    assert!(env.settings_path().exists());
+}
+
+#[test]
+fn owned_file_names_and_displayed_urls() {
+    let infix = crate::brand::BRAND.config.temp_file_infix;
+    assert!(is_store_file(&format!(".providers.json.{infix}-12-abc")));
+    assert!(is_store_file("providers.json.bak-1") && is_store_file(RECONCILE_FILE));
+    // A user's file next to the store is not the program's.
+    assert!(!is_store_file(".providers.json.notes"));
+    assert!(!is_store_file("providers.json.mine"));
+    assert_eq!(
+        display_url("https://user:pw@gw.example/v1?key=sk-test-x#f"),
+        "https://gw.example/v1"
+    );
+}
+
+#[test]
+fn the_proxy_start_finishes_a_first_init_without_config() {
+    // Review round 2, item 5: the store is written, config.json is not yet
+    // there; the proxy start (which recovers before reading the config)
+    // writes it from the journal.
+    let env = Env::new();
+    let config = app_config(Some((URL_A, KEY_A)), None);
+    let (store, _) = migrated_store(&config);
+    crash_after(Some(Step::Store));
+    assert!(
+        commit(
+            &env.paths,
+            None,
+            Op::Init,
+            store.unwrap(),
+            Some(&config),
+            SettingsStep::WriteLocalSecret,
+            None
+        )
+        .is_err()
+    );
+    crash_after(None);
+    assert!(!env.paths.config.exists());
+    let prepared = prepare(&env.paths, Preparer::Proxy).unwrap();
+    assert!(prepared.config.unwrap() == config);
+    assert!(env.paths.config.exists());
+}
+
+#[test]
+fn the_reconcile_marker_is_written_before_the_journal_moves() {
+    // Review round 2, item 6: an interruption between the two leaves the
+    // journal (and the marker), never neither.
+    let env = Env::new();
+    env.migrated();
+    let mut edited = env.config();
+    edited.providers.claude.as_mut().unwrap().api_key = KEY_A2.into();
+    env.write_config(&edited);
+    fs::write(&env.paths.journal, b"garbage").unwrap();
+    crash_after(Some(Step::Reconcile));
+    assert!(recover(&env.paths, Caller::Proxy, env.listen()).is_err());
+    crash_after(None);
+    assert!(env.paths.dir.join(RECONCILE_FILE).exists());
+    assert!(env.journal_exists());
+    let prepared = prepare(&env.paths, Preparer::Proxy).unwrap();
+    assert!(prepared.recovery.refuse_writes);
+    assert_eq!(
+        env.loaded().0.providers[0].credential.expose(),
+        KEY_A,
+        "never imported"
+    );
+}
+
+#[test]
+fn an_unconfirmed_environment_never_migrates() {
+    // Review round 2, item 8: a process serving an isolated environment
+    // from its directory (product-dir record, not isolated itself) cannot
+    // prove "never enabled": the store stays missing (Unknown).
+    let env = Env::new();
+    env.write_config(&app_config(Some((URL_A, KEY_A)), None));
+    env.write_settings(KEY_A);
+    fs::write(
+        env.paths.dir.join(environment_scope::PRODUCT_DIR_FILENAME),
+        env.claude.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    assert!(!identity_confirmed(&env.paths));
+    assert!(!never_enabled(&env.paths));
+    let prepared = prepare(&env.paths, Preparer::Proxy).unwrap();
+    assert!(matches!(prepared.loaded, Loaded::Missing));
+    assert_eq!(env.settings_token(), KEY_A);
+}
+
+#[test]
+fn init_migrates_inside_its_own_operation() {
+    // Review round 2, item 9: init's migration is not a separate commit
+    // (an interruption before init's own journal left the settings with
+    // the old key); prepare hands init the migrated store unsaved.
+    let env = Env::new();
+    env.write_config(&app_config(Some((URL_A, KEY_A)), None));
+    env.write_settings(KEY_A);
+    let prepared = prepare(&env.paths, Preparer::Init).unwrap();
+    let migrated = prepared.migrated.expect("migrated store");
+    assert_eq!(migrated.legacy_grants.len(), 1);
+    assert!(!env.paths.store.exists() && !env.journal_exists());
+    // init then commits it with the settings step: one journal.
+    let config = env.config();
+    commit(
+        &env.paths,
+        None,
+        Op::Init,
+        migrated,
+        Some(&config),
+        SettingsStep::WriteLocalSecret,
+        env.listen(),
+    )
+    .unwrap();
+    let (store, _) = env.loaded();
+    assert_eq!(env.settings_token(), store.local_secret.unwrap().expose());
+    assert_eq!(store.legacy_grants.len(), 1);
+}

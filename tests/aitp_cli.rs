@@ -2288,3 +2288,1346 @@ fn foreground_proxy_refuses_non_loopback_before_probing() {
     assert!(text.contains("loopback-only"), "{text}");
     both.sandbox.assert_only_aitp_names();
 }
+
+/// Provider profiles through the real program: `init` dedupe by one-click
+/// slot, `provider` / `profile` commands, the projection into config.json,
+/// locked writers, private files, and (Linux, background process) a switch
+/// applied by restarting the proxy, checked on the wire.
+mod profiles {
+    use super::*;
+    #[cfg(target_os = "linux")]
+    use std::io::BufRead;
+
+    const URL_A: &str = "http://127.0.0.1:9/a";
+    const URL_B: &str = "http://127.0.0.1:9/b";
+
+    impl Sandbox {
+        /// Exit code and all output.
+        fn exit(&self, args: &[&str]) -> (Option<i32>, String) {
+            let log = self.root.join(format!("exit-{}.log", std::process::id()));
+            let file = std::fs::File::create(&log).unwrap();
+            let mut command = self.command(args);
+            command.stdout(file.try_clone().unwrap()).stderr(file);
+            let status = wait_bounded(&mut command);
+            let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
+            std::fs::remove_file(&log).unwrap();
+            self.printed.lock().unwrap().push(text.clone());
+            (status.code(), text)
+        }
+
+        fn aitp_dir(&self) -> PathBuf {
+            self.home.join(".aitp")
+        }
+
+        fn config(&self) -> serde_json::Value {
+            read_json(&self.aitp_dir().join("config.json"))
+        }
+
+        fn store(&self) -> serde_json::Value {
+            read_json(&self.aitp_dir().join("providers.json"))
+        }
+
+        fn token(&self) -> String {
+            read_json(&self.home.join(".claude/settings.json"))["env"]["CLAUDE_CODE_OAUTH_TOKEN"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+
+        fn init(&self, url: &str, key: &str) -> String {
+            self.run(&["init", "--base-url", url, "--api-key", key])
+        }
+    }
+
+    /// config.json's Claude route is exactly the store's active provider.
+    fn assert_projection(sandbox: &Sandbox) {
+        let store = sandbox.store();
+        let config = sandbox.config();
+        let active = store["active"]["claude"].as_str().unwrap();
+        let profile = store["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["id"] == active)
+            .unwrap();
+        let provider = store["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == profile["tiers"]["default"]["provider"])
+            .unwrap();
+        assert_eq!(
+            config["providers"]["claude"]["base_url"],
+            provider["base_url"]
+        );
+        assert_eq!(
+            config["providers"]["claude"]["api_key"],
+            provider["credential"]
+        );
+        assert_eq!(
+            store["last_projection"]["claude"],
+            config["providers"]["claude"]
+        );
+        assert!(!sandbox.aitp_dir().join("providers.journal.json").exists());
+    }
+
+    #[test]
+    fn init_rerun_same_slot_switches_back_and_prints_name() {
+        let sandbox = Sandbox::new();
+        let text = sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        assert!(
+            text.contains("已在磁盘选中 127.0.0.1:9（revision 1）；代理未运行"),
+            "{text}"
+        );
+        assert!(
+            text.contains("管理服务商：运行 aitp profile list"),
+            "{text}"
+        );
+        let secret = sandbox.token();
+        assert!(secret.starts_with("aitp-local-"), "{secret}");
+        sandbox.init(URL_B, "TEST_ONLY_KEY_B1");
+        let text = sandbox.run(&[
+            "init",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            "TEST_ONLY_KEY_A2",
+            "--brief",
+        ]);
+        // The result line also with --brief; the hint only without it.
+        assert!(
+            text.contains("已在磁盘选中 127.0.0.1:9（revision 3）"),
+            "{text}"
+        );
+        assert!(!text.contains("管理服务商"), "{text}");
+        let store = sandbox.store();
+        let providers = store["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 2, "{store}");
+        assert_eq!(providers[0]["credential"], "TEST_ONLY_KEY_A2");
+        assert_eq!(providers[0]["source"]["slot"], URL_A);
+        assert_eq!(providers[1]["name"], "127.0.0.1:9 (2)");
+        // The local secret never changes.
+        assert_eq!(sandbox.token(), secret);
+        assert_projection(&sandbox);
+        let list = sandbox.run(&["profile", "list"]);
+        assert!(list.contains("* c_"), "{list}");
+        assert!(!list.contains("TEST_ONLY_KEY"), "{list}");
+        let list = sandbox.run(&["provider", "list", "--json"]);
+        assert!(!list.contains("TEST_ONLY_KEY_A2"), "{list}");
+        assert!(list.contains("****Y_A2"), "{list}");
+        // A short key is masked completely.
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "kq7z",
+            "--name",
+            "short",
+        ]);
+        let list = sandbox.run(&["provider", "list"]);
+        assert!(!list.contains("kq7z"), "{list}");
+        // The local secret is never accepted as a provider key.
+        let (code, text) = sandbox.exit(&["init", "--base-url", URL_A, "--api-key", &secret]);
+        assert_eq!(code, Some(2), "{text}");
+        sandbox.assert_only_aitp_names();
+    }
+
+    #[test]
+    fn official_requires_egress_and_rejects_auth_override() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let add = |extra: &[&str]| {
+            let mut args = vec!["provider", "add", "--api-key", "TEST_ONLY_SETUP_TOKEN"];
+            args.extend_from_slice(extra);
+            sandbox.exit(&args)
+        };
+        for extra in [
+            &["--template", "official"][..],
+            &[
+                "--template",
+                "official",
+                "--egress",
+                "direct",
+                "--auth",
+                "bearer",
+            ],
+            &[
+                "--template",
+                "official",
+                "--egress",
+                "direct",
+                "--base-url",
+                URL_B,
+            ],
+            &["--base-url", URL_B, "--auth", "setup-token"],
+            &["--base-url", URL_B, "--egress", "socks5://127.0.0.1:1"],
+            &["--base-url", URL_B, "--name", "127.0.0.1:9"],
+        ] {
+            let (code, text) = add(extra);
+            assert_eq!(code, Some(2), "{extra:?}: {text}");
+        }
+        let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        let (code, text) = add(&["--base-url", URL_B, "--egress", &format!("http://{listen}")]);
+        assert_eq!(code, Some(2), "{text}");
+        // A mistyped option never echoes its value.
+        let (code, text) = add(&["--api-key=TEST_ONLY_ECHOED_KEY"]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(!text.contains("ECHOED"), "{text}");
+        let (code, text) = add(&["--template", "official", "--egress", "direct"]);
+        assert_eq!(code, Some(0), "{text}");
+        let store = sandbox.store();
+        let official = &store["providers"][1];
+        assert_eq!(official["template"], "official");
+        assert_eq!(official["auth_style"], "setup_token");
+        assert_eq!(official["base_url"], "https://api.anthropic.com");
+        assert_eq!(official["egress"]["mode"], "direct");
+        // A hand-edited store breaking the rule is refused by every reader.
+        let path = sandbox.aitp_dir().join("providers.json");
+        let mut edited = store.clone();
+        edited["providers"][1]["auth_style"] = "bearer".into();
+        std::fs::write(&path, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+        let (code, text) = sandbox.exit(&["provider", "list"]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("corrupt"), "{text}");
+    }
+
+    #[test]
+    fn projection_never_touches_top_level_or_codex() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        let before = sandbox.config();
+        let text = sandbox.run(&["profile", "use", "B"]);
+        assert!(text.contains("已在磁盘选中 B"), "{text}");
+        let after = sandbox.config();
+        let (mut before_rest, mut after_rest) = (before.clone(), after.clone());
+        before_rest["providers"]["claude"] = serde_json::Value::Null;
+        after_rest["providers"]["claude"] = serde_json::Value::Null;
+        assert_eq!(before_rest, after_rest);
+        assert_eq!(after["providers"]["claude"]["api_key"], "TEST_ONLY_KEY_B1");
+        assert_projection(&sandbox);
+        // Already active: no commit.
+        let revision = sandbox.store()["revision"].clone();
+        let text = sandbox.run(&["profile", "use", "b"]);
+        assert!(text.contains("B 已在磁盘选中"), "{text}");
+        assert_eq!(sandbox.store()["revision"], revision);
+        // provider rm refuses the active provider, then removes another.
+        let (code, text) = sandbox.exit(&["provider", "rm", "B"]);
+        assert_eq!(code, Some(2), "{text}");
+        sandbox.run(&["profile", "use", "127.0.0.1:9"]);
+        sandbox.run(&["provider", "rm", "B"]);
+        assert_eq!(sandbox.store()["providers"].as_array().unwrap().len(), 1);
+        assert_projection(&sandbox);
+    }
+
+    #[test]
+    fn init_top_level_change_matches_017_and_is_never_official() {
+        let sandbox = Sandbox::new();
+        // Codex relies on the default route: init rewrites the top level
+        // exactly as before (the selected Claude route).
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        assert_eq!(sandbox.config()["base_url"], URL_A);
+        sandbox.init(URL_B, "TEST_ONLY_KEY_B1");
+        assert_eq!(sandbox.config()["base_url"], URL_B);
+        assert_eq!(sandbox.config()["api_key"], "TEST_ONLY_KEY_B1");
+        sandbox.init(URL_B, "TEST_ONLY_KEY_B2");
+        assert_eq!(sandbox.config()["api_key"], "TEST_ONLY_KEY_B2");
+        // An official provider in use never reaches the top level.
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--template",
+            "official",
+            "--egress",
+            "direct",
+            "--api-key",
+            "TEST_ONLY_SETUP_TOKEN",
+            "--use",
+        ]);
+        let config = sandbox.config();
+        assert_eq!(config["api_key"], "TEST_ONLY_KEY_B2", "{config}");
+        assert_eq!(
+            config["providers"]["claude"]["api_key"],
+            "TEST_ONLY_SETUP_TOKEN"
+        );
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A3");
+        let config = sandbox.config();
+        assert_eq!(config["api_key"], "TEST_ONLY_KEY_A3");
+        assert_ne!(config["base_url"], "https://api.anthropic.com");
+        assert!(
+            !config.to_string().contains("TEST_ONLY_SETUP_TOKEN")
+                || config["providers"]["claude"]["api_key"] == "TEST_ONLY_SETUP_TOKEN"
+        );
+        assert_projection(&sandbox);
+    }
+
+    /// A Codex-only setup gets its first Claude provider from `provider
+    /// add`, which also points Claude Code at the proxy with a new secret.
+    #[test]
+    fn codex_only_setup_adds_its_first_claude_provider() {
+        let sandbox = Sandbox::new();
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        let codex = sandbox.config()["providers"]["codex"].clone();
+        let text = sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+            "--name",
+            "A",
+            "--use",
+        ]);
+        assert!(text.contains("已在磁盘选中 A"), "{text}");
+        assert!(sandbox.token().starts_with("aitp-local-"));
+        assert_eq!(sandbox.config()["providers"]["codex"], codex);
+        assert_projection(&sandbox);
+    }
+
+    /// Review round 2, item 10: adding a provider without `--use` never
+    /// touches a Claude Code configuration that points elsewhere.
+    #[test]
+    fn adding_without_use_leaves_the_claude_settings_alone() {
+        let sandbox = Sandbox::new();
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        let claude = sandbox.home.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let settings = br#"{"env":{"ANTHROPIC_BASE_URL":"https://other.example","ANTHROPIC_AUTH_TOKEN":"TEST_ONLY_OTHER"}}"#;
+        std::fs::write(claude.join("settings.json"), settings).unwrap();
+        std::fs::write(sandbox.home.join(".claude.json"), b"{}").unwrap();
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+            "--name",
+            "A",
+        ]);
+        assert_eq!(
+            std::fs::read(claude.join("settings.json")).unwrap(),
+            settings
+        );
+        assert_eq!(
+            std::fs::read(sandbox.home.join(".claude.json")).unwrap(),
+            b"{}"
+        );
+        let store = sandbox.store();
+        assert!(
+            store["local_secret"]
+                .as_str()
+                .unwrap()
+                .starts_with("aitp-local-")
+        );
+        assert!(store["active"]["claude"].is_null());
+    }
+
+    /// Review round 3, item 2: the managed start (`aitp start`) also
+    /// recovers the store before it reads config.json.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_managed_start_recovers_before_reading_the_config() {
+        let gateway = gateway("A");
+        let sandbox = Sandbox::new();
+        sandbox.init(&gateway.url, "TEST_ONLY_KEY_A1");
+        let config_path = sandbox.aitp_dir().join("config.json");
+        let config_bytes = std::fs::read(&config_path).unwrap();
+        interrupt_first_init(&sandbox);
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&["start"]);
+        assert_eq!(std::fs::read(&config_path).unwrap(), config_bytes);
+        assert!(!sandbox.aitp_dir().join("providers.journal.json").exists());
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    }
+
+    /// The state of a first init interrupted after the store write: the
+    /// journal names the config.json it was about to write, which is gone.
+    #[cfg(target_os = "linux")]
+    fn interrupt_first_init(sandbox: &Sandbox) {
+        use sha2::Digest;
+        let dir = sandbox.aitp_dir();
+        let config_path = dir.join("config.json");
+        let config_bytes = std::fs::read(&config_path).unwrap();
+        let store_bytes = std::fs::read(dir.join("providers.json")).unwrap();
+        let store = sandbox.store();
+        let hex = |bytes: &[u8]| {
+            sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let journal = serde_json::json!({
+            "schema": 1, "op": "init", "store_id": store["store_id"],
+            "from_revision": 0, "target_revision": store["revision"],
+            "from_store_sha256": null, "target_store_sha256": hex(&store_bytes),
+            "config_prev_sha256": null,
+            "config_target": serde_json::from_slice::<serde_json::Value>(&config_bytes).unwrap(),
+            "settings_step": "none", "started_at": "t", "pid": 1,
+        });
+        std::fs::write(
+            dir.join("providers.journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(&config_path).unwrap();
+    }
+
+    /// Review round 2, item 5: a first init interrupted after the store
+    /// write (config.json not written yet) is finished by the proxy start,
+    /// which recovers before it reads the configuration.
+    #[test]
+    fn the_proxy_start_recovers_before_reading_the_config() {
+        use sha2::Digest;
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let dir = sandbox.aitp_dir();
+        let config_path = dir.join("config.json");
+        let config_bytes = std::fs::read(&config_path).unwrap();
+        let store_bytes = std::fs::read(dir.join("providers.json")).unwrap();
+        let store = sandbox.store();
+        let hex = |bytes: &[u8]| {
+            sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let journal = serde_json::json!({
+            "schema": 1, "op": "init", "store_id": store["store_id"],
+            "from_revision": 0, "target_revision": store["revision"],
+            "from_store_sha256": null, "target_store_sha256": hex(&store_bytes),
+            "config_prev_sha256": null,
+            "config_target": serde_json::from_slice::<serde_json::Value>(&config_bytes).unwrap(),
+            "settings_step": "none", "started_at": "t", "pid": 1,
+        });
+        std::fs::write(
+            dir.join("providers.journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(&config_path).unwrap();
+        let mut proxy = sandbox.command(&[]);
+        proxy.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut proxy = proxy.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !config_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = proxy.kill();
+        let _ = proxy.wait();
+        assert_eq!(std::fs::read(&config_path).unwrap(), config_bytes);
+        assert!(!dir.join("providers.journal.json").exists());
+    }
+
+    /// Review round 2, item 6: a pending reconcile refuses the config
+    /// writers (exit 3), and an explicit init repairs it even when
+    /// config.json is truncated.
+    #[test]
+    fn init_repairs_a_pending_reconcile_with_a_truncated_config() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let dir = sandbox.aitp_dir();
+        std::fs::write(dir.join("providers.journal.json.reconcile"), b"").unwrap();
+        for args in [&["upstream-proxy", "direct"][..], &["profile", "list"][..]] {
+            let (code, text) = sandbox.exit(args);
+            if args[0] == "profile" {
+                assert_eq!(code, Some(0), "read-only: {text}");
+            } else {
+                assert_eq!(code, Some(3), "{args:?}: {text}");
+                assert!(text.contains("init"), "{text}");
+            }
+        }
+        let config = dir.join("config.json");
+        let bytes = std::fs::read(&config).unwrap();
+        std::fs::write(&config, &bytes[..bytes.len() / 2]).unwrap();
+        let text = sandbox.init(URL_A, "TEST_ONLY_KEY_A2");
+        assert!(text.contains("已在磁盘选中"), "{text}");
+        assert!(!dir.join("providers.journal.json.reconcile").exists());
+        assert_eq!(
+            sandbox.config()["providers"]["claude"]["api_key"],
+            "TEST_ONLY_KEY_A2"
+        );
+        sandbox.run(&["upstream-proxy", "direct"]);
+    }
+
+    /// Review round 2, item 7: an operation recovery cannot finish yet (its
+    /// settings are not reachable) is never overwritten by another writer.
+    #[test]
+    fn writers_refuse_while_a_journal_is_pending() {
+        use sha2::Digest;
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let dir = sandbox.aitp_dir();
+        let config_bytes = std::fs::read(dir.join("config.json")).unwrap();
+        let store_bytes = std::fs::read(dir.join("providers.json")).unwrap();
+        let store = sandbox.store();
+        let hex = |bytes: &[u8]| {
+            sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let journal = serde_json::json!({
+            "schema": 1, "op": "init", "store_id": store["store_id"],
+            "from_revision": 0, "target_revision": store["revision"],
+            "from_store_sha256": null, "target_store_sha256": hex(&store_bytes),
+            "config_prev_sha256": hex(&config_bytes),
+            "config_target": serde_json::from_slice::<serde_json::Value>(&config_bytes).unwrap(),
+            "settings_step": "write_local_secret",
+            "settings_path": sandbox.root.join("unreachable/settings.json").to_string_lossy(),
+            "started_at": "t", "pid": 1,
+        });
+        let journal_path = dir.join("providers.journal.json");
+        let journal_bytes = serde_json::to_vec(&journal).unwrap();
+        std::fs::write(&journal_path, &journal_bytes).unwrap();
+        for args in [
+            &["upstream-proxy", "direct"][..],
+            &[
+                "init-codex",
+                "--base-url",
+                URL_B,
+                "--api-key",
+                "TEST_ONLY_CODEX",
+            ][..],
+            &[
+                "provider",
+                "add",
+                "--base-url",
+                URL_B,
+                "--api-key",
+                "TEST_ONLY_KEY_B1",
+            ][..],
+            &["init", "--base-url", URL_A, "--api-key", "TEST_ONLY_KEY_A1"][..],
+        ] {
+            let (code, text) = sandbox.exit(args);
+            assert_eq!(code, Some(3), "{args:?}: {text}");
+            // The message names the target and the way out.
+            assert!(text.contains("unreachable"), "{text}");
+            assert!(
+                text.contains("delete") && text.contains("providers.journal.json"),
+                "{text}"
+            );
+            assert_eq!(
+                std::fs::read(&journal_path).unwrap(),
+                journal_bytes,
+                "{args:?}"
+            );
+        }
+    }
+
+    /// Review round 3, item 3: on a Codex-only setup, `add A` then
+    /// `add B --use` writes the Claude settings (the first activation).
+    #[test]
+    fn the_first_activation_writes_the_settings() {
+        let sandbox = Sandbox::new();
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+            "--name",
+            "A",
+        ]);
+        assert!(!sandbox.home.join(".claude/settings.json").exists());
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+            "--use",
+        ]);
+        let secret = sandbox.store()["local_secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(sandbox.token(), secret);
+        let settings = read_json(&sandbox.home.join(".claude/settings.json"));
+        let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        assert_eq!(settings["env"]["https_proxy"], format!("http://{listen}"));
+        assert_projection(&sandbox);
+    }
+
+    #[test]
+    fn init_codex_and_upstream_proxy_preserve_projection_under_lock() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+            "--use",
+        ]);
+        let claude = sandbox.config()["providers"]["claude"].clone();
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        sandbox.run(&["upstream-proxy", "direct"]);
+        let config = sandbox.config();
+        assert_eq!(config["providers"]["claude"], claude);
+        assert_eq!(config["upstream_proxy"], "direct");
+        assert_projection(&sandbox);
+    }
+
+    #[test]
+    fn concurrent_writers_lock_order() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        for round in 0..3 {
+            let commands: Vec<Vec<&str>> = vec![
+                vec![
+                    "init-codex",
+                    "--base-url",
+                    URL_B,
+                    "--api-key",
+                    "TEST_ONLY_CODEX",
+                ],
+                vec![
+                    "upstream-proxy",
+                    if round % 2 == 0 { "direct" } else { "system" },
+                ],
+                vec!["profile", "use", "B"],
+                vec!["profile", "use", "127.0.0.1:9"],
+                vec!["init", "--base-url", URL_A, "--api-key", "TEST_ONLY_KEY_A1"],
+            ];
+            let mut children: Vec<_> = commands
+                .iter()
+                .map(|args| {
+                    let mut command = sandbox.command(args);
+                    command.stdout(Stdio::null()).stderr(Stdio::null());
+                    (args.clone(), command.spawn().unwrap())
+                })
+                .collect();
+            // The proxy startup takes the same locks (bounded); it runs in
+            // the foreground and is stopped once the writers are done.
+            let mut proxy = sandbox.command(&[]);
+            proxy.stdout(Stdio::null()).stderr(Stdio::null());
+            let mut proxy = proxy.spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            for (args, child) in &mut children {
+                loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        // `profile use` reports 3 when the foreground proxy
+                        // (not the managed service) already listens.
+                        let applied_elsewhere = args[0] == "profile" && status.code() == Some(3);
+                        assert!(status.success() || applied_elsewhere, "{args:?}: {status}");
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{args:?} deadlocked");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            let _ = proxy.kill();
+            let _ = proxy.wait();
+            assert_projection(&sandbox);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_and_unreadable_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        sandbox.init(URL_B, "TEST_ONLY_KEY_B1");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let claude = sandbox.home.join(".claude");
+        for path in [
+            sandbox.aitp_dir().join("providers.json"),
+            sandbox.aitp_dir().join("config.json"),
+            claude.join("settings.json"),
+            sandbox.home.join(".claude.json"),
+        ] {
+            assert_eq!(mode(&path), 0o600, "{}", path.display());
+        }
+        for entry in std::fs::read_dir(&claude).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().contains(".bak-") {
+                assert_eq!(mode(&path), 0o600, "{}", path.display());
+            }
+        }
+        // An unreadable store: init refuses and never quarantines it.
+        let store = sandbox.aitp_dir().join("providers.json");
+        let bytes = std::fs::read(&store).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(&store, Some(4242), None).unwrap();
+        } else {
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let (code, text) =
+            sandbox.exit(&["init", "--base-url", URL_A, "--api-key", "TEST_ONLY_KEY_A9"]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("unreadable"), "{text}");
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), bytes);
+        assert!(
+            !std::fs::read_dir(sandbox.aitp_dir())
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("corrupt"))
+        );
+    }
+
+    // ---------------------------------------------------------------- wire
+
+    #[cfg(target_os = "linux")]
+    /// A recorded request: path and (lower-case name, value) headers.
+    type Seen = (String, Vec<(String, String)>);
+
+    #[cfg(target_os = "linux")]
+    /// A gateway that answers every request 200 and records it.
+    struct Gateway {
+        url: String,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gateway(name: &'static str) -> Gateway {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut reader = std::io::BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                let mut headers = Vec::new();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((key, value)) = header.trim().split_once(':') {
+                        let key = key.trim().to_ascii_lowercase();
+                        if key == "content-length" {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                        headers.push((key, value.trim().to_string()));
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                log.lock().unwrap().push((path, headers));
+                let reply = format!("{{\"gw\":\"{name}\"}}");
+                let _ = reader.get_mut().write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        Gateway { url, seen }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Gateway {
+        fn authorizations(&self) -> Vec<String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, headers)| {
+                    headers
+                        .iter()
+                        .find(|(key, _)| key == "authorization")
+                        .map(|(_, value)| value.clone())
+                        .unwrap_or_default()
+                })
+                .collect()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    /// One HTTPS request through the program's proxy (its own CA).
+    fn through_proxy(sandbox: &Sandbox, host: &str, request: &str) -> String {
+        let config = sandbox.config();
+        let listen = config["listen"].as_str().unwrap();
+        let ca = config["ca_cert_path"].as_str().unwrap();
+        let mut tcp = std::net::TcpStream::connect(listen).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(
+            tcp,
+            "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n"
+        )
+        .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            tcp.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(
+            head.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        let pem = std::fs::read(ca).unwrap();
+        for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connection = rustls::ClientConnection::new(
+            Arc::new(tls_config),
+            rustls::pki_types::ServerName::try_from(host.to_string()).unwrap(),
+        )
+        .unwrap();
+        let mut tls = rustls::StreamOwned::new(connection, tcp);
+        tls.write_all(request.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        let _ = tls.read_to_end(&mut response);
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn claude_request(token: &str) -> String {
+        format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {token}\r\nanthropic-beta: oauth-2025-04-20\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn codex_request() -> String {
+        "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer local-placeholder\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}".to_string()
+    }
+
+    #[cfg(target_os = "linux")]
+    /// The managed background process (no systemd user bus), stopped when
+    /// dropped.
+    struct Background<'a>(&'a Sandbox);
+
+    #[cfg(target_os = "linux")]
+    impl Sandbox {
+        /// The managed background process: a `systemctl` that always
+        /// fails comes first on `PATH` (a host's real `systemd --user` is
+        /// never asked to install or start anything), so the program uses
+        /// its pid-file background process.
+        fn managed(&self, args: &[&str]) -> Command {
+            use std::os::unix::fs::PermissionsExt;
+            let shim = self.root.join("shim");
+            let systemctl = shim.join("systemctl");
+            if !systemctl.exists() {
+                std::fs::create_dir_all(&shim).unwrap();
+                std::fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
+                std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![shim];
+            paths.extend(std::env::split_paths(&path));
+            let mut command = self.command(args);
+            command
+                .env("PATH", std::env::join_paths(paths).unwrap())
+                .env_remove("AITP_SKIP_START")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env_remove("XDG_RUNTIME_DIR");
+            command
+        }
+
+        fn run_managed(&self, args: &[&str]) -> String {
+            let (success, text) = self.output(&mut self.managed(args));
+            assert!(success, "aitp {args:?} failed:\n{text}");
+            text
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Background<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.output(&mut self.0.managed(&["stop"]));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn switch_restarts_and_next_request_reaches_b() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        let text = sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        assert!(text.contains("已切换到 127.0.0.1:"), "{text}");
+        let secret = sandbox.token();
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        let text = sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+            "--use",
+        ]);
+        assert!(text.contains("已切换到 B（已重启代理"), "{text}");
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
+        let name_a = a.url.trim_start_matches("http://").to_string();
+        let text = sandbox.run_managed(&["profile", "use", &name_a]);
+        assert!(text.contains(&format!("已切换到 {name_a}")), "{text}");
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        assert_eq!(
+            a.authorizations(),
+            ["Bearer TEST_ONLY_KEY_A1", "Bearer TEST_ONLY_KEY_A1"]
+        );
+        assert_eq!(b.authorizations(), ["Bearer TEST_ONLY_KEY_B1"]);
+        // The secret never left the machine.
+        for gateway in [&a, &b] {
+            for (_, headers) in gateway.seen.lock().unwrap().iter() {
+                assert!(!headers.iter().any(|(_, value)| value.contains(&secret)));
+            }
+        }
+    }
+
+    /// Review B8: a saved change that the running proxy does not load is
+    /// never reported as applied (start skipped while a proxy listens).
+    #[test]
+    fn a_running_proxy_that_was_not_restarted_is_reported() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        // Something listens on the proxy address: the "old" proxy.
+        let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        let _listener = TcpListener::bind(&listen).unwrap();
+        for args in [
+            vec!["profile", "use", "B"],
+            vec![
+                "provider",
+                "add",
+                "--base-url",
+                "http://127.0.0.1:9/c",
+                "--api-key",
+                "TEST_ONLY_KEY_C1",
+                "--name",
+                "C",
+            ],
+            vec!["profile", "use", "B"],
+        ] {
+            let (code, text) = sandbox.exit(&args);
+            assert_eq!(code, Some(3), "{args:?}: {text}");
+            assert!(text.contains("但代理未确认生效"), "{text}");
+        }
+        // (init moves to a free port when an unmanaged process holds the
+        // old one, as before, so its settings never reach that process.)
+    }
+
+    /// Review B8: init that switches between two profiles with the same
+    /// URL and key (config.json unchanged) still restarts the proxy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn init_restarts_when_only_the_route_changes() {
+        let g = gateway("G");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&["init", "--base-url", &g.url, "--api-key", "TEST_ONLY_KEY_1"]);
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &g.url,
+            "--api-key",
+            "TEST_ONLY_KEY_1",
+            "--name",
+            "X",
+            "--auth",
+            "x-api-key",
+            "--use",
+        ]);
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"G"}"#), "{response}");
+        let text =
+            sandbox.run_managed(&["init", "--base-url", &g.url, "--api-key", "TEST_ONLY_KEY_1"]);
+        assert!(!text.contains("left running"), "{text}");
+        assert!(text.contains("代理已生效"), "{text}");
+        through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        let seen = g.seen.lock().unwrap().clone();
+        let auth = |index: usize| {
+            seen[index]
+                .1
+                .iter()
+                .find(|(k, _)| k == "authorization" || k == "x-api-key")
+                .cloned()
+        };
+        assert_eq!(
+            auth(0),
+            Some(("x-api-key".to_string(), "TEST_ONLY_KEY_1".to_string()))
+        );
+        assert_eq!(
+            auth(1),
+            Some((
+                "authorization".to_string(),
+                "Bearer TEST_ONLY_KEY_1".to_string()
+            ))
+        );
+    }
+
+    /// Review B1: a proxy started before any local secret existed is
+    /// stopped before init publishes one in the settings.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn first_init_stops_the_running_proxy_before_publishing_the_secret() {
+        let (g, codex) = (gateway("G"), gateway("C"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init-codex",
+            "--base-url",
+            &codex.url,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        let text =
+            sandbox.run_managed(&["init", "--base-url", &g.url, "--api-key", "TEST_ONLY_KEY_1"]);
+        let stopped = text.find("background proxy stopped").expect(&text);
+        let configured = text.find("configured Claude Code").expect(&text);
+        assert!(stopped < configured, "{text}");
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"G"}"#), "{response}");
+    }
+
+    /// Review round 2, item 3: init retried after a skipped start reloads
+    /// the running proxy even though the store on disk already matches.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retried_init_reloads_the_proxy() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let mut skipped = sandbox.managed(&[
+            "init",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+        ]);
+        skipped.env("AITP_SKIP_START", "1");
+        let (_, text) = sandbox.output(&mut skipped);
+        assert!(text.contains("但代理未确认生效"), "{text}");
+        let text = sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+        ]);
+        assert!(text.contains("代理已生效"), "{text}");
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
+    }
+
+    /// Review round 2, item 2: a key the store would refuse is refused
+    /// before the running proxy is stopped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_invalid_init_leaves_the_running_proxy_alone() {
+        let codex = gateway("C");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init-codex",
+            "--base-url",
+            &codex.url,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        let long = "k".repeat(4097);
+        let (success, text) = sandbox.output(&mut sandbox.managed(&[
+            "init",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            &long,
+        ]));
+        assert!(!success, "{text}");
+        assert!(!text.contains("stopped"), "{text}");
+        let response = through_proxy(&sandbox, "api.openai.com", &codex_request());
+        assert!(response.contains(r#"{"gw":"C"}"#), "{response}");
+    }
+
+    /// B1: every Claude init change restarts the proxy, so Codex's next
+    /// request on the default route goes where 0.1.7 sends it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_default_route_destination_matches_017() {
+        let (g1, g2, codex) = (gateway("G1"), gateway("G2"), gateway("C"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &g1.url,
+            "--api-key",
+            "TEST_ONLY_KEY_1",
+        ]);
+        let response = through_proxy(&sandbox, "api.openai.com", &codex_request());
+        assert!(response.contains(r#"{"gw":"G1"}"#), "{response}");
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &g2.url,
+            "--api-key",
+            "TEST_ONLY_KEY_2",
+        ]);
+        let response = through_proxy(&sandbox, "api.openai.com", &codex_request());
+        assert!(response.contains(r#"{"gw":"G2"}"#), "{response}");
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &g2.url,
+            "--api-key",
+            "TEST_ONLY_KEY_3",
+        ]);
+        through_proxy(&sandbox, "api.openai.com", &codex_request());
+        assert_eq!(g1.authorizations(), ["Bearer TEST_ONLY_KEY_1"]);
+        assert_eq!(
+            g2.authorizations(),
+            ["Bearer TEST_ONLY_KEY_2", "Bearer TEST_ONLY_KEY_3"]
+        );
+        // With its own route, Codex keeps it across a Claude init.
+        sandbox.run_managed(&[
+            "init-codex",
+            "--base-url",
+            &codex.url,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &g1.url,
+            "--api-key",
+            "TEST_ONLY_KEY_4",
+        ]);
+        let response = through_proxy(&sandbox, "api.openai.com", &codex_request());
+        assert!(response.contains(r#"{"gw":"C"}"#), "{response}");
+        assert_eq!(codex.authorizations(), ["Bearer TEST_ONLY_CODEX"]);
+    }
+
+    /// Upgrade from what 0.1.x writes (a fixture of its files), then the
+    /// rollback round trip: a key-only change made by the old version is
+    /// imported; another URL is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rollback_and_reupgrade() {
+        let (a, other) = (gateway("A"), gateway("O"));
+        let sandbox = Sandbox::new();
+        // Installed by the new version, then "rolled back": 0.1.x init with
+        // the same URL and a new key rewrites config.json and the settings.
+        sandbox.init(&a.url, "TEST_ONLY_KEY_A1");
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            &other.url,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        let codex_before = sandbox.config()["providers"]["codex"].clone();
+        let old_init = |url: &str, key: &str| {
+            let path = sandbox.aitp_dir().join("config.json");
+            let mut config = sandbox.config();
+            config["providers"]["claude"] = serde_json::json!({"base_url": url, "api_key": key});
+            config["base_url"] = url.into();
+            config["api_key"] = key.into();
+            std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+            let settings_path = sandbox.home.join(".claude/settings.json");
+            let mut settings = read_json(&settings_path);
+            settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] = key.into();
+            std::fs::write(
+                &settings_path,
+                serde_json::to_vec_pretty(&settings).unwrap(),
+            )
+            .unwrap();
+        };
+        old_init(&a.url, "TEST_ONLY_KEY_A2");
+        // Re-upgrade: the proxy start imports the key, grants it to the
+        // session that holds it, and moves the settings to the secret.
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&["start"]);
+        let store = sandbox.store();
+        assert_eq!(store["providers"][0]["credential"], "TEST_ONLY_KEY_A2");
+        assert_eq!(store["legacy_grants"][0]["reason"], "import");
+        assert!(sandbox.token().starts_with("aitp-local-"));
+        assert_eq!(sandbox.config()["providers"]["codex"], codex_before);
+        // The session started under the old version still reaches A.
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request("TEST_ONLY_KEY_A2"),
+        );
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        // 0.1.x init with another URL: not imported, a notice, and its
+        // session gets 401 with the init hint; nothing reaches either side.
+        sandbox.run_managed(&["stop"]);
+        old_init(&other.url, "TEST_ONLY_KEY_O1");
+        let text = sandbox.run_managed(&["profile", "list"]);
+        assert!(text.contains("检测到本版本之外的修改"), "{text}");
+        sandbox.run_managed(&["start"]);
+        let seen = (
+            a.seen.lock().unwrap().len(),
+            other.seen.lock().unwrap().len(),
+        );
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request("TEST_ONLY_KEY_O1"),
+        );
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        assert!(response.contains("init"), "{response}");
+        assert_eq!(
+            (
+                a.seen.lock().unwrap().len(),
+                other.seen.lock().unwrap().len()
+            ),
+            seen
+        );
+        assert_eq!(sandbox.store()["providers"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn help_lists_the_profile_commands_after_the_usage() {
+        let sandbox = Sandbox::new();
+        let text = sandbox.run(&["--help"]);
+        let usage_end = text
+            .find("use it only after consenting to this user-wide trust.")
+            .unwrap();
+        let tail = text.find("aitp provider list").unwrap();
+        assert!(tail > usage_end, "{text}");
+        assert!(text.contains("aitp profile use <id|name>"), "{text}");
+    }
+}

@@ -73,6 +73,12 @@ fn install_into(slot: &OnceLock<RuntimeContext>, context: RuntimeContext) -> Res
     Ok(())
 }
 
+/// Tests: whether a context was installed.
+#[cfg(test)]
+pub(crate) fn installed() -> bool {
+    CONTEXT.get().is_some()
+}
+
 /// The released program version.
 pub(crate) fn version() -> &'static str {
     match CONTEXT.get() {

@@ -136,6 +136,66 @@ Initialization uses provider-specific CA files and leaves editor settings
 alone unless you opt in (`--configure-vscode-editor`; on Windows also
 `--trust-vscode-ca`, which adds the local CA to the CurrentUser Root store).
 
+### Several Claude Code providers (unreleased)
+
+AITP keeps a list of Claude Code providers (Anthropic-compatible gateways)
+in `providers.json` next to `config.json`, readable by the current user only
+(on Windows this file is not yet ACL-hardened: the same protection as
+`config.json` today). Each `aitp init` is a one-click slot keyed by its base
+URL: running the same command again updates that slot's key and switches
+back to it; another gateway's command adds a slot and switches to it.
+
+```sh
+aitp provider list [--json]                    # keys are never shown (only ****last4)
+aitp provider add --base-url <url> --api-key <key> [--name <name>] \
+    [--auth bearer|x-api-key] [--egress inherit|system|direct|http://host:port] [--use]
+aitp provider add --template official --api-key-stdin --egress <egress> [--use]
+aitp provider rm <id|name>
+aitp profile list [--json]
+aitp profile use <id|name>
+```
+
+- Claude Code's settings no longer hold a provider key: `init` writes a
+  random local secret (`aitp-local-…`) as `CLAUDE_CODE_OAUTH_TOKEN`. The
+  proxy accepts it only as `Authorization: Bearer`, replaces it with the
+  selected provider's key, and refuses (401) anything else, with a message
+  naming the environment variable that probably overrides the setting
+  (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`;
+  `aitp doctor` lists them).
+- Request bodies are forwarded unchanged. Outbound, the client's
+  `Authorization`, `x-api-key` and cookies are removed and exactly one
+  credential header is added (`Authorization: Bearer` or `x-api-key`); for an
+  `x-api-key` provider only the `oauth-2025-04-20` token is removed from
+  `anthropic-beta`.
+- In this version a switch is applied by restarting the proxy (`profile use`
+  does it for the managed service), so a response that is still streaming is
+  cut. Claude Desktop keeps the route it loaded at start and works only with
+  a custom Bearer provider with inherited egress; run `aitp restart` after a
+  switch.
+
+**Upgrading.** The first start of the new proxy moves the Claude route of
+`config.json` into `providers.json` and replaces the key in Claude Code's
+settings with the local secret. Claude Code sessions that were already open
+keep working: until they read the new setting they hold the old key, which
+the proxy still accepts for the provider it belongs to (a legacy grant) until
+that provider's key changes. Claude Code 2.1.326 was seen to re-read its
+settings within one or two requests; if a session does not follow a switch,
+restart it once.
+
+**Going back to 0.1.x.** 0.1.x does not know the local secret and forwards
+it as a key (401). Close every Claude Code session, stop the proxy with the
+new program (`aitp [--environment claude] stop`; keep the same environment
+selector in every step), copy a verified 0.1.x program over the current one
+(`~/.local/bin/aitp-previous` or the v0.1.7 release asset, checked against its
+`aitp-manifest.json`), then run that program's `init --base-url <url>
+--api-key <key>` for a custom Bearer provider (0.1.x has no official,
+`x-api-key` or per-provider egress; set `aitp upstream-proxy` first if
+needed), check `aitp doctor claude`, and reopen Claude Code. Do not use the
+one-click command for this: it installs the latest release. `providers.json`
+stays; when you upgrade again, a key changed under 0.1.x for the same URL is
+imported automatically, and another URL is reported with the `aitp init`
+command to run.
+
 ## Updates and their signatures
 
 `aitp update` downloads `aitp-manifest.json` and the program for your
