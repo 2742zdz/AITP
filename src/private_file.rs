@@ -286,19 +286,43 @@ thread_local! {
 /// The directory holding private files must be this user's: one owned by
 /// another user is refused; write access for group/others is removed
 /// (with a warning), as for a private file's mode. A missing directory is
-/// fine (it is created by the first writer). Windows: no check here (the
-/// files themselves carry a private DACL and are checked on read).
+/// fine (it is created by the first writer). The directory is opened once
+/// (`O_DIRECTORY|O_NOFOLLOW`: a symbolic link is refused) and owner, mode
+/// and the repair are all on that descriptor, so a rename of the path in
+/// between cannot redirect the change to another object. Windows: no check
+/// here (the files themselves carry a private DACL and are checked on read).
 #[cfg(unix)]
 pub(crate) fn check_directory(directory: &Path) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let metadata = match fs::metadata(directory) {
-        Ok(metadata) => metadata,
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let handle = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory)
+    {
+        Ok(handle) => handle,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        // Linux reports a final symbolic link as ENOTDIR under O_DIRECTORY.
+        Err(error)
+            if is_link_error(&error)
+                || fs::symlink_metadata(directory)
+                    .is_ok_and(|meta| meta.file_type().is_symlink()) =>
+        {
+            bail!(
+                "{} is a symbolic link; keep provider keys in a real directory",
+                directory.display()
+            )
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => {
+            bail!("{} is not a directory", directory.display())
+        }
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("failed to inspect {}", directory.display()));
         }
     };
+    let metadata = handle
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", directory.display()))?;
     if !metadata.is_dir() {
         bail!("{} is not a directory", directory.display());
     }
@@ -310,7 +334,9 @@ pub(crate) fn check_directory(directory: &Path) -> Result<()> {
     }
     if metadata.mode() & 0o022 != 0 {
         let mode = metadata.mode() & 0o7777 & !0o022;
-        fs::set_permissions(directory, fs::Permissions::from_mode(mode))
+        // fchmod on the descriptor checked above.
+        handle
+            .set_permissions(fs::Permissions::from_mode(mode))
             .with_context(|| format!("failed to protect {}", directory.display()))?;
         eprintln!(
             "warning: {} was writable by other users; permissions fixed",
@@ -1114,6 +1140,19 @@ mod tests {
         let file = dir.path().join("file");
         fs::write(&file, b"").unwrap();
         assert!(check_directory(&file).is_err());
+        // A symbolic link to a directory is refused, and its target is not
+        // touched.
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o777)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = check_directory(&link).unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
     }
 }
 
