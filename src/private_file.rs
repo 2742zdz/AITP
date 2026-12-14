@@ -575,9 +575,10 @@ pub(crate) mod windows {
         TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
-        FILE_FLAG_WRITE_THROUGH, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfoEx, SetFileInformationByHandle,
+        CREATE_NEW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+        FILE_DISPOSITION_INFO, FILE_FLAG_WRITE_THROUGH, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfoEx,
+        GetVolumeInformationByHandleW, SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -797,7 +798,7 @@ pub(crate) mod windows {
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                GENERIC_WRITE | DELETE,
+                GENERIC_WRITE | DELETE | READ_CONTROL,
                 0,
                 &attributes,
                 CREATE_NEW,
@@ -813,6 +814,11 @@ pub(crate) mod windows {
         let mut file = unsafe { fs::File::from_raw_handle(handle as RawHandle) };
         after_create(temporary);
         let result = (|| -> Result<()> {
+            // Before the first byte: the volume keeps ACLs and the file has
+            // exactly the descriptor asked for (FAT/exFAT or a redirector
+            // may accept the request and drop it).
+            verify_private_handle(&file)
+                .with_context(|| format!("refusing to write {}", target.display()))?;
             file.write_all(data)
                 .and_then(|_| file.sync_all())
                 .with_context(|| format!("failed to write {}", temporary.display()))?;
@@ -823,6 +829,62 @@ pub(crate) mod windows {
             delete_by_handle(&file);
         }
         result
+    }
+
+    /// FILE_PERSISTENT_ACLS (winnt.h).
+    const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+
+    #[cfg(test)]
+    thread_local! {
+        /// Tests: the volume of a new private file reports no persistent
+        /// ACLs (as FAT/exFAT do).
+        pub(crate) static TEST_NO_PERSISTENT_ACLS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    fn volume_flags(file: &fs::File) -> Result<u32> {
+        #[cfg(test)]
+        if TEST_NO_PERSISTENT_ACLS.with(|flag| flag.get()) {
+            return Ok(0);
+        }
+        let mut flags = 0u32;
+        // SAFETY: an open handle; only the flags are requested.
+        if unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle() as HANDLE,
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            )
+        } == 0
+        {
+            return Err(last_error("GetVolumeInformationByHandleW"));
+        }
+        Ok(flags)
+    }
+
+    /// The new file's volume keeps ACLs, and its descriptor reads back as
+    /// owner = user, protected, one full-access ACE for the user.
+    fn verify_private_handle(file: &fs::File) -> Result<()> {
+        if volume_flags(file)? & FILE_PERSISTENT_ACLS == 0 {
+            bail!(
+                "this drive does not keep file permissions (for example FAT or exFAT); keep the {} files on an NTFS drive",
+                crate::provider_profiles::bin()
+            );
+        }
+        let user = process_user_sid()?;
+        let security = Security::of(file)?;
+        if security.owner_sid()? != user
+            || !security.protected()
+            || security.aces() != Some(vec![(ACCESS_ALLOWED_ACE_TYPE, FILE_ALL_ACCESS, user)])
+        {
+            bail!("the new file did not get the requested private permissions");
+        }
+        Ok(())
     }
 
     fn rename_by_handle(file: &fs::File, target: &Path) -> Result<()> {
@@ -1378,5 +1440,24 @@ pub(crate) mod windows_tests {
         }
         let lock = dir.path().join("providers.lock");
         open_lock(&lock).unwrap();
+    }
+
+    #[test]
+    fn windows_refuses_volume_without_persistent_acls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        write(&path, b"old").unwrap();
+        windows::TEST_NO_PERSISTENT_ACLS.with(|flag| flag.set(true));
+        let result = write(&path, b"SECRET-NEW");
+        windows::TEST_NO_PERSISTENT_ACLS.with(|flag| flag.set(false));
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("does not keep file permissions"), "{error}");
+        // The target is untouched and no temporary file is left.
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("providers.json")]);
     }
 }
