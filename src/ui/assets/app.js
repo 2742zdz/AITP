@@ -158,6 +158,16 @@
     for (const dialog of S.dialogs) dialog.sync();
   }
 
+  /**
+   * 登记一个打开的对话框。同一个 <dialog> 元素上更早的登记（它的关闭事件被新打开的
+   * 对话框抢先，从未派发到自己的处理函数）一并移除，不再收到快照或写令牌通知。
+   */
+  function ownDialog(node, dialog) {
+    for (const other of [...S.dialogs]) if (other.node === node) S.dialogs.delete(other);
+    dialog.node = node;
+    S.dialogs.add(dialog);
+  }
+
   // ---------------------------------------------------------------- 会话与请求
   function clearSecrets(nodes) {
     for (const node of nodes) if (node) node.value = "";
@@ -508,8 +518,15 @@
     }
     // 修复模式：先清空凭证再关掉所有对话框。
     if (snap.mode === "repair") closeAllDialogs();
-    for (const [key, slot] of S.net) if (slot.baseline !== snap.baseline || slot.gen !== S.writeCounter) S.net.delete(key);
-    if (changed || waiting.length) render();
+    // 一次写入（不论结果）之后，旧的连通结果作废：即使快照没有变化，也要重画所有连通标记。
+    let dropped = false;
+    for (const [key, slot] of S.net) {
+      if (slot.baseline !== snap.baseline || slot.gen !== S.writeCounter) {
+        S.net.delete(key);
+        dropped = true;
+      }
+    }
+    if (changed || dropped || waiting.length) render();
     for (const dialog of S.dialogs) dialog.onSnapshot(snap);
     for (const run of waiting) run();
     return true;
@@ -1341,8 +1358,10 @@
           if (node.open) node.close();
         },
       };
-      S.dialogs.add(dialog);
+      ownDialog(node, dialog);
       node.onclose = () => {
+        // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
+        if (node.open) return;
         S.dialogs.delete(dialog);
         const yes = node.returnValue === "ok" && !stale && !S.dead;
         node.returnValue = "";
@@ -1456,8 +1475,10 @@
         if (node.open) node.close();
       },
     };
-    S.dialogs.add(dialog);
+    ownDialog(node, dialog);
     node.onclose = () => {
+      // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
+      if (node.open) return;
       S.dialogs.delete(dialog);
       const confirmed = node.returnValue === "ok" && !stale;
       node.returnValue = "";
@@ -1610,8 +1631,10 @@
         if (node.open) node.close();
       },
     };
-    S.dialogs.add(dialog);
+    ownDialog(node, dialog);
     node.onclose = () => {
+      // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
+      if (node.open) return;
       clearSecrets(secrets);
       secrets = [];
       instance += 1;
@@ -1688,6 +1711,8 @@
       const staleBox = el("div", { class: "form-error", role: "status", hidden: true });
       const where = () => el("div", { class: "detail", text: "按本次 aitp ui 的环境测试，可能与后台代理的出口不同。" });
       const busy = { test: false, models: false };
+      // 对话框里显示的测试/模型结果属于哪一代写入；之后的任何写入都把它们清掉。
+      const shownGen = { test: null, models: null };
 
       // 按钮状态只在这里算：写令牌、过期、保存中、各自的进行中状态。
       // 换模板：目的地和凭证都重置（不把为一个目的地输入的 Key 带到另一个）。
@@ -1777,6 +1802,12 @@
           staleBox.append(icon("alert", "sm"), el("span", { text: "数据已被其他操作改变；保存会被拒绝。核对后可按最新数据继续。" }), adoptButton());
           clear(testSlot);
           clear(modelSlot);
+        }
+        for (const [action, slotNode] of [["test", testSlot], ["models", modelSlot]]) {
+          if (shownGen[action] !== null && shownGen[action] !== S.writeCounter && !busy[action]) {
+            clear(slotNode);
+            shownGen[action] = null;
+          }
         }
         dialog.sync();
       };
@@ -1874,6 +1905,7 @@
           return;
         }
         clear(slotNode);
+        shownGen[action] = S.writeCounter;
         const r = done.result;
         if (r.ok !== true) {
           slotNode.append(el("div", { class: "test-result bad" }, icon("x", "sm"), el("div", {}, el("div", { text: r.failure ? stageText(r.failure) : r.error }), where())));
@@ -2103,8 +2135,10 @@
     let stale = false;
     const lists = new Map(); // provider id -> {baseline, models}
     const dialog = { sync: () => {}, onSnapshot: () => {}, close() { if (node.open) node.close(); } };
-    S.dialogs.add(dialog);
+    ownDialog(node, dialog);
     node.onclose = () => {
+      // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
+      if (node.open) return;
       instance += 1;
       S.dialogs.delete(dialog);
       clear(node);
@@ -2385,8 +2419,10 @@
       ),
     );
     const dialog = { sync() {}, onSnapshot() {}, close() { if (node.open) node.close(); } };
-    S.dialogs.add(dialog);
+    ownDialog(node, dialog);
     node.onclose = () => {
+      // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
+      if (node.open) return;
       S.dialogs.delete(dialog);
       clear(node);
       restoreFocus(trigger);

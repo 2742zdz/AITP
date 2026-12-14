@@ -25,7 +25,8 @@
 //     being the first plus the token; a provider edit's confirmation
 //     resubmitting the validated request; a pulled list dropped when the
 //     data changes; a dialog closed mid-request never confirming; an
-//     unchanged save keeping its wording as history;
+//     unchanged save keeping its wording as history; a refused write with
+//     an unchanged snapshot clearing a cached green test result;
 //   - repair mode starting while a dialog is open: dialog closed, inputs
 //     cleared;
 //   - disconnect: the page goes dead, every input empty and disabled;
@@ -932,6 +933,27 @@ async function chromeSession(page, ws, results, gateway) {
         ws.writeStore(moved);
         await waitFor('the history wording', () => page.evaluate(`document.body.innerText.includes('操作时没有改变，未提交')`), 12000);
         assert.ok(!(await page.evaluate('document.body.innerText')).includes('操作时未使用中的配置'));
+    });
+    // M9. A test result does not outlive a refused write whose snapshot is
+    //     unchanged: no green indicator stays, in the dialog or the table.
+    await check(results, 'chrome', 'a refused write with an unchanged snapshot clears the cached test result', async () => {
+        await page.evaluate(click(byText('.tab', '服务商')));
+        await page.evaluate(click(byText('.rail-item', 'gateway')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
+        await page.evaluate(click('document.getElementById("btn-test")'));
+        await waitFor('the test result', () => page.evaluate(`document.getElementById('dlg-provider').innerText.includes('连接正常')`));
+        const row = `[...document.querySelectorAll('table.data tbody tr')].find((tr) => tr.innerText.includes('gateway')).innerText`;
+        await waitFor('green in the table', () => page.evaluate(`${row}.includes('可用')`));
+        const before = JSON.stringify(ws.store());
+        // A name longer than 64 characters: refused (400), nothing written.
+        await page.evaluate(`(() => { document.getElementById('f-name').value = ${JSON.stringify('n'.repeat(70))}; document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
+        await waitFor('the refusal shown', () => page.evaluate(`document.querySelector('#dlg-provider .form-error[role="alert"]') && !document.querySelector('#dlg-provider .form-error[role="alert"]').hidden`));
+        assert.equal(JSON.stringify(ws.store()), before, 'nothing written');
+        await waitFor('the dialog result cleared', () => page.evaluate(`!document.getElementById('dlg-provider').innerText.includes('连接正常')`));
+        await page.evaluate(click(byText('#dlg-provider button', '取消')));
+        await waitFor('no green in the table', () => page.evaluate(`!${row}.includes('可用') && ${row}.includes('未测试')`));
+        await sleep(5500);
+        assert.ok(await page.evaluate(`!${row}.includes('可用')`), 'a later poll of the same snapshot does not bring it back');
     });
     // 9. Repair mode while the dialog is open: closed, inputs cleared.
     await check(results, 'chrome', 'repair mode closes an open dialog and clears its inputs', async () => {
