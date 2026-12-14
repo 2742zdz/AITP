@@ -2251,6 +2251,21 @@ fn mapping_writes_through_the_page() {
     let profile = &snapshot["profiles"][0];
     assert_eq!(profile["tiers"][1]["forwards"], false);
     assert_eq!(profile["preview"][1]["refused"], "mapping_not_mapped");
+    // `rotated_from` (rotate-secret's record of the replaced secret) is
+    // never shown, and the page has no field that writes it.
+    let marker = "ab".repeat(32);
+    let mut store = sandbox.store();
+    store["rotated_from"] = marker.clone().into();
+    std::fs::write(&path, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+    let reply = ui.get("/api/snapshot");
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(!reply.text().contains(&marker));
+    assert!(!reply.text().contains("rotated_from"));
+    let reply = ui.post(
+        &endpoint,
+        &json!({"baseline": ui.baseline(), "rotated_from": null}),
+    );
+    assert_eq!(reply.status, 400);
     // Settings model hints carry the variable and its handling only: a
     // variable holding a stored key never reaches the page.
     let settings_path = sandbox.home.join(".claude/settings.json");
