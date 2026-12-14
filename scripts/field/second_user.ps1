@@ -183,7 +183,7 @@ try {
     } else {
         "[SKIP] other user: needs a second Windows account (-Hold; see docs/field-acceptance.md, gate 1)"
     }
-    "[SKIP] aitp ui (one-time code, management API): not in this build; re-run after the ui PR merges"
+    "[SKIP] aitp ui (gate 1d): not automated on Windows (the opener is ShellExecuteW and cannot be intercepted; a real browser would open): see docs/field-acceptance.md, gate 1d"
 } finally {
     foreach ($proc in $script:Started) { Stop-Tree $proc "process $($proc.Id)" }
     # Anything still running from the new directory (never another program's process).

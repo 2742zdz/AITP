@@ -23,7 +23,10 @@ With ``--claude`` the driver is a real Claude Code session
 (``claude -p --input-format stream-json``):
 
 1. turn 1 asks for a long answer; it streams from A;
-2. while it streams: ``aitp profile use field-b`` (must confirm ``已切换到``);
+2. while it streams: ``aitp profile use field-b`` (must confirm ``已切换到``),
+   or with ``--switch ui`` the page's API (``POST /api/profiles/<id>/use``
+   in an ``aitp ui`` session opened before the stream; must answer
+   ``disk=committed proxy=applied``);
 3. turn 1 must finish from A (complete stream, Claude Code's result is the
    whole answer), and nothing of turn 1 may reach B;
 4. turn 2 of the same session (sent after ``--settle`` seconds) must be
@@ -196,6 +199,7 @@ class FieldRun:
         self.args = args
         self.cleanup = cleanup
         self.results = e2e.Results()  # replaced once the secrets are read
+        self.ui: dict | None = None
         with e2e.Signals.critical():
             self.base = Path(tempfile.mkdtemp(prefix="aitp-field-", dir=args.tmp_root))
             if args.keep:
@@ -296,29 +300,55 @@ class FieldRun:
         add = self.provider_add_b()
         listing = self.ws.aitp(self.args.aitp, "provider", "list")
         text = add.stdout + add.stderr + listing.stdout + listing.stderr
-        return self.results.check(
+        if not self.results.check(
             name,
             f"provider {SWITCH_TO} saved from standard input; no key in the CLI output",
             add.returncode == 0 and listing.returncode == 0 and self.real_key not in text and self.a_key not in text,
             f"add exit {add.returncode}; list exit {listing.returncode}:\n{listing.stdout.strip()[:600]}",
+        ):
+            return False
+        if self.args.switch == "ui":
+            # Before the stream: no ui start or code exchange during the switch.
+            try:
+                self.ui = e2e.ui_open(self.ws, self.args.aitp, self.cleanup)
+            except RuntimeError as error:
+                self.results.add(name, "aitp ui: page session opened (launch file, code exchange)", "FAIL", str(error))
+                return False
+            self.results.add(name, "aitp ui: page session opened (launch file, code exchange)", "PASS")
+        return True
+
+    def switch(self) -> tuple[tuple[bool, str], float, float]:
+        """((confirmed, evidence), time the switch started, time it returned)."""
+        started = time.time()
+        if self.args.switch == "ui":
+            try:
+                result = (True, e2e.ui_use(self.ui, self.cleanup, SWITCH_TO))
+            except RuntimeError as error:
+                result = (False, str(error))
+            return result, started, time.time()
+        use = self.ws.aitp(self.args.aitp, "profile", "use", SWITCH_TO)
+        return (
+            (use.returncode == 0 and f"已切换到 {SWITCH_TO}" in use.stdout,
+             f"exit {use.returncode}: {(use.stdout + use.stderr).strip()[:300]}"),
+            started,
+            time.time(),
         )
 
-    def switch(self) -> tuple[subprocess.CompletedProcess, float, float]:
-        """(result, time the command started, time it returned)."""
-        started = time.time()
-        use = self.ws.aitp(self.args.aitp, "profile", "use", SWITCH_TO)
-        return use, started, time.time()
-
-    def check_switch(self, name: str, use: subprocess.CompletedProcess, request_id: int, confirmed: float) -> None:
+    def check_switch(self, name: str, use: tuple[bool, str], request_id: int, confirmed: float) -> None:
         """Confirmed while A still streamed: A forwarded content after the
         confirmation (its last delta is later), and ended with message_stop."""
         end = self.relay_a.end_of(request_id) or {}
         last = end.get("last_delta_ts") or 0
+        how = (
+            f"the page's API switch to {SWITCH_TO} confirmed (disk=committed proxy=applied)"
+            if self.args.switch == "ui"
+            else f"`aitp profile use {SWITCH_TO}` confirmed (exit 0, 已切换到)"
+        )
         self.results.check(
             name,
-            f"`aitp profile use {SWITCH_TO}` confirmed (exit 0, 已切换到) while A was still streaming",
-            use.returncode == 0 and f"已切换到 {SWITCH_TO}" in use.stdout and last > confirmed,
-            f"exit {use.returncode}: {(use.stdout + use.stderr).strip()[:300]}\n"
+            f"{how} while A was still streaming",
+            use[0] and last > confirmed,
+            f"{use[1]}\n"
             f"A request #{request_id}: last content delta {last - confirmed:+.2f} s after the confirmation",
         )
 
@@ -568,6 +598,12 @@ def main(argv=None) -> int:
         choices=("background", "foreground"),
         default="background" if e2e.IS_LINUX else "foreground",
     )
+    parser.add_argument(
+        "--switch",
+        choices=("cli", "ui"),
+        default="cli",
+        help="switch with `aitp profile use` (cli) or the page's API in an `aitp ui` session (ui)",
+    )
     parser.add_argument("--event-delay", type=float, default=0.12, help="provider A: seconds after each SSE event")
     parser.add_argument(
         "--settle", type=float, default=3.0, help="turn 2 waits until at least this long after the switch"
@@ -588,6 +624,8 @@ def main(argv=None) -> int:
             if not os.path.isfile(value):
                 parser.error(f"--{attr}: not a file: {value}")
             setattr(args, attr, value)
+    if args.switch == "ui" and e2e.IS_WINDOWS:
+        parser.error("--switch ui: the Windows opener cannot be intercepted (a real browser would open)")
     if args.mode == "background" and not e2e.IS_LINUX:
         parser.error("background mode needs Linux")
     for name in args.pass_env:

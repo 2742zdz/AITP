@@ -1155,6 +1155,108 @@ def answered_with(result: dict | None, text: str) -> bool:
 # --------------------------------------------------------------- scenarios
 
 
+def ui_open(ws: Workspace, aitp: str, cleanup: Cleanup) -> dict:
+    """`aitp ui` with the opener shims, the code from the launch file (the
+    shim records its path) and the session exchange with the page's Origin,
+    as the page does it. Returns what `ui_use` needs."""
+    opened = ws.root / "opened.log"
+    opened.unlink(missing_ok=True)
+    log_path = ws.root / f"ui-{uuid.uuid4().hex[:6]}.log"
+    log = open(log_path, "wb")
+    label = f"aitp ui in {ws.root}"
+    proc = cleanup.spawn(
+        label,
+        [aitp, "ui"],
+        env=ws.env(),
+        cwd=ws.work,
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    )
+    log.close()
+    try:
+        deadline = time.monotonic() + 20
+        port = launch = None
+        while time.monotonic() < deadline and not (port and launch):
+            text = log_path.read_text(errors="replace")
+            if text.startswith("http://127.0.0.1:"):
+                port = int(text.split("\n", 1)[0].rsplit(":", 1)[1].strip("/"))
+            if opened.exists() and opened.read_text().strip():
+                launch = Path(opened.read_text().strip().splitlines()[-1])
+            time.sleep(0.05)
+        if not (port and launch):
+            raise RuntimeError(f"aitp ui did not start: {log_path.read_text(errors='replace')[:300]}")
+        code = launch.read_text().split("#k=", 1)[1].split('"', 1)[0]
+        origin = f"http://127.0.0.1:{port}"
+
+        def api(method: str, path: str, body=None, session=None, timeout=30):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+            headers = {"Host": f"127.0.0.1:{port}"}
+            payload = None
+            if body is not None:
+                payload = json.dumps(body).encode()
+                headers.update({"Origin": origin, "Content-Type": "application/json"})
+            if session:
+                headers["X-AITP-Session"] = session
+            conn.request(method, path, body=payload, headers=headers)
+            response = conn.getresponse()
+            data = json.loads(response.read() or b"null")
+            conn.close()
+            return response.status, data
+
+        # As the page does it: a hello for a short-lived challenge, then the
+        # HMAC of the challenge keyed by the normalized code (the code
+        # itself is never sent). The harness does not check the ECDSA
+        # signatures (the browser script does).
+        import base64
+        import hmac
+
+        def b64url(raw: bytes) -> str:
+            return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+        nonce = b64url(os.urandom(32))
+        status, hello = api("POST", "/api/hello", {"nonce": nonce})
+        if status != 200:
+            raise RuntimeError(f"hello: HTTP {status} {hello}")
+        challenge = hello["challenge"]
+        normalized = code.replace("-", "").upper()
+        proof = b64url(hmac.new(normalized.encode(), f"aitp-ui-code\n{challenge}\n{nonce}".encode(), hashlib.sha256).digest())
+        status, data = api("POST", "/api/session", {"nonce": nonce, "challenge": challenge, "proof": proof})
+        if status != 200:
+            raise RuntimeError(f"session exchange: HTTP {status} {data}")
+        return {"api": api, "session": data["session"], "proc": proc, "label": label}
+    except BaseException:
+        cleanup.stop_group(label, proc)
+        raise
+
+
+def ui_use(prepared: dict, cleanup: Cleanup, profile_name: str) -> str:
+    """`GET /api/snapshot` for the baseline, then `POST
+    /api/profiles/<id>/use`; the ui process is stopped afterwards."""
+    api, session = prepared["api"], prepared["session"]
+    try:
+        status, snap = api("GET", "/api/snapshot", session=session)
+        if status != 200 or snap.get("mode") != "ok":
+            raise RuntimeError(f"snapshot: HTTP {status} mode={snap.get('mode') if snap else None}")
+        target = [p for p in snap["profiles"] if p["name"] == profile_name]
+        if len(target) != 1:
+            raise RuntimeError(f"profile {profile_name} not in the snapshot")
+        status, data = api(
+            "POST",
+            f"/api/profiles/{target[0]['id']}/use",
+            {"baseline": snap["baseline"]},
+            session=session,
+        )
+        if status != 200 or data.get("disk") != "committed" or data.get("proxy") != "applied":
+            raise RuntimeError(f"ui switch: HTTP {status} {data}")
+        return (
+            f"aitp ui: POST /api/profiles/<{profile_name}>/use -> disk={data['disk']} "
+            f"proxy={data['proxy']} revision={data['target']['revision']}"
+        )
+    finally:
+        cleanup.stop_group(prepared["label"], prepared["proc"])
+
+
 class Run:
     def __init__(self, args: argparse.Namespace, cleanup: Cleanup) -> None:
         self.args = args
@@ -1364,9 +1466,7 @@ class Run:
 
     def ui_prepare(self, ws: Workspace) -> dict:
         """Before A's stream starts (so the switch itself is one request):
-        `aitp provider add` for B, then `aitp ui` with the opener shims, the
-        code from the launch file (the shim records its path) and the session
-        exchange with the page's Origin, as the page does it."""
+        `aitp provider add` for B, then the page's session (`ui_open`)."""
         add = ws.aitp(
             self.args.aitp,
             "provider",
@@ -1380,101 +1480,10 @@ class Run:
         )
         if add.returncode != 0:
             raise RuntimeError(f"provider add failed: {add.returncode} {add.stderr.strip()[:200]}")
-        opened = ws.root / "opened.log"
-        opened.unlink(missing_ok=True)
-        log_path = ws.root / f"ui-{uuid.uuid4().hex[:6]}.log"
-        log = open(log_path, "wb")
-        label = f"aitp ui in {ws.root}"
-        proc = self.cleanup.spawn(
-            label,
-            [self.args.aitp, "ui"],
-            env=ws.env(),
-            cwd=ws.work,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-        log.close()
-        try:
-            deadline = time.monotonic() + 20
-            port = launch = None
-            while time.monotonic() < deadline and not (port and launch):
-                text = log_path.read_text(errors="replace")
-                if text.startswith("http://127.0.0.1:"):
-                    port = int(text.split("\n", 1)[0].rsplit(":", 1)[1].strip("/"))
-                if opened.exists() and opened.read_text().strip():
-                    launch = Path(opened.read_text().strip().splitlines()[-1])
-                time.sleep(0.05)
-            if not (port and launch):
-                raise RuntimeError(f"aitp ui did not start: {log_path.read_text(errors='replace')[:300]}")
-            code = launch.read_text().split("#k=", 1)[1].split('"', 1)[0]
-            origin = f"http://127.0.0.1:{port}"
-
-            def api(method: str, path: str, body=None, session=None, timeout=30):
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-                headers = {"Host": f"127.0.0.1:{port}"}
-                payload = None
-                if body is not None:
-                    payload = json.dumps(body).encode()
-                    headers.update({"Origin": origin, "Content-Type": "application/json"})
-                if session:
-                    headers["X-AITP-Session"] = session
-                conn.request(method, path, body=payload, headers=headers)
-                response = conn.getresponse()
-                data = json.loads(response.read() or b"null")
-                conn.close()
-                return response.status, data
-
-            # As the page does it: a hello for a short-lived challenge, then the
-            # HMAC of the challenge keyed by the normalized code (the code
-            # itself is never sent). The harness does not check the ECDSA
-            # signatures (the browser script does).
-            import base64
-            import hmac
-
-            def b64url(raw: bytes) -> str:
-                return base64.urlsafe_b64encode(raw).decode().rstrip("=")
-
-            nonce = b64url(os.urandom(32))
-            status, hello = api("POST", "/api/hello", {"nonce": nonce})
-            if status != 200:
-                raise RuntimeError(f"hello: HTTP {status} {hello}")
-            challenge = hello["challenge"]
-            normalized = code.replace("-", "").upper()
-            proof = b64url(hmac.new(normalized.encode(), f"aitp-ui-code\n{challenge}\n{nonce}".encode(), hashlib.sha256).digest())
-            status, data = api("POST", "/api/session", {"nonce": nonce, "challenge": challenge, "proof": proof})
-            if status != 200:
-                raise RuntimeError(f"session exchange: HTTP {status} {data}")
-            return {"api": api, "session": data["session"], "proc": proc, "label": label}
-        except BaseException:
-            self.cleanup.stop_group(label, proc)
-            raise
+        return ui_open(ws, self.args.aitp, self.cleanup)
 
     def ui_use(self, prepared: dict, profile_name: str) -> str:
-        """`GET /api/snapshot` for the baseline, then `POST
-        /api/profiles/<id>/use`; the ui process is stopped afterwards."""
-        api, session = prepared["api"], prepared["session"]
-        try:
-            status, snap = api("GET", "/api/snapshot", session=session)
-            if status != 200 or snap.get("mode") != "ok":
-                raise RuntimeError(f"snapshot: HTTP {status} mode={snap.get('mode') if snap else None}")
-            target = [p for p in snap["profiles"] if p["name"] == profile_name]
-            if len(target) != 1:
-                raise RuntimeError(f"profile {profile_name} not in the snapshot")
-            status, data = api(
-                "POST",
-                f"/api/profiles/{target[0]['id']}/use",
-                {"baseline": snap["baseline"]},
-                session=session,
-            )
-            if status != 200 or data.get("disk") != "committed" or data.get("proxy") != "applied":
-                raise RuntimeError(f"ui switch: HTTP {status} {data}")
-            return (
-                f"aitp ui: POST /api/profiles/<{profile_name}>/use -> disk={data['disk']} "
-                f"proxy={data['proxy']} revision={data['target']['revision']}"
-            )
-        finally:
-            self.cleanup.stop_group(prepared["label"], prepared["proc"])
+        return ui_use(prepared, self.cleanup, profile_name)
 
     def switch(self, strategy: str, ws: Workspace) -> str:
         """Point Claude Code at B; returns evidence (raises on failure)."""

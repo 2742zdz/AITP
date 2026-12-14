@@ -10,9 +10,9 @@ foreground-proxy drills of macOS and Windows, see gate 4).
 
 | Gate | What | Linux | macOS | Windows | Script |
 | --- | --- | --- | --- | --- | --- |
-| 1 | another local user cannot read the credentials, use the proxy, or use `aitp ui` | automated (container with two accounts) | owner side automated; second account manual | owner side automated; second account manual | `second_user.sh`, `second_user_docker.sh`, `second_user.ps1` |
+| 1 | another local user cannot read the credentials, use the proxy, or use `aitp ui` | automated, `aitp ui` included (container with two accounts) | owner side automated (`aitp ui` included); second account manual | owner side automated (`aitp ui` manual); second account manual | `second_user.sh`, `second_user_docker.sh`, `second_user.ps1` |
 | 2 | `aitp ui` works in Safari and Edge | – | manual (Safari) | manual (Edge) | – |
-| 3 | mid-session switch with real Claude Code | automated | automated without Claude Code (no Node.js there) or with it | automated | `real_switch.py`, `relay.py` |
+| 3 | mid-session switch with real Claude Code, by command line or page | automated (both) | automated (both; Claude Code as the native program) | automated (command line) | `real_switch.py`, `relay.py` |
 | 4 | round trip old → new → old (new key) → new | automated | automated | automated | `rollback_drill.sh`, `rollback_drill.ps1` |
 | 5 | official (setup-token) ⇄ custom | manual, needs the user's setup-token | | | – |
 | 6 | kernel off-state in the downstream product | downstream CI (other repository) | | | – |
@@ -210,25 +210,57 @@ Clean up: exit Claude Code, `kill "$PROXY_PID" "$RELAY_PID"`, check that
 6. Delete the account: `net user fieldother /delete` (and its profile
    folder, if one was created).
 
-### 1d. `aitp ui` (after the `aitp ui` pull request is merged)
+### 1d. `aitp ui`
 
-A checklist to finalize against the merged page (its command line, code
-file location and API paths). On each OS, with the second account of
-1a–1c and the owner in the manual isolated environment above:
+`aitp ui` is a short-lived foreground process of its own (the proxy has no
+page): it listens on `127.0.0.1:<random port>`, makes a one-time code and
+writes it, inside a meta refresh, into a launch file in a new 0700 directory
+under the state directory (`.aitp/ui-launch-*/`), which it hands to the
+platform opener (`xdg-open`, `open`, `ShellExecuteW`). The page exchanges
+the code for a session (`POST /api/hello`, then `POST /api/session` with an
+HMAC of the challenge keyed by the code; the code itself is never sent);
+every other API call needs that session (`X-AITP-Session`).
 
-1. Owner: `"$A" ui --no-open` in the manual isolated environment. Expected: it
-   prints `http://127.0.0.1:<port>` and a one-time code.
-2. Other account: list and read the directory `"$A" ui` created for the
-   code in the owner's state directory. Expected: access denied.
-3. Other account: `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:<port>/`
-   may load the static page; every API call (login with a guessed code, a
-   read of providers, a write) must be refused (4xx) and the owner's
-   `providers.json` must not change.
-4. Other account: `"$A" ui` with the owner's `HOME` and `AITP_HOME`. Expected: it
-   fails (cannot read or create the code), prints no code.
-5. Owner: the page still works after 2–4 (the code was not consumed).
+**Linux and macOS (automated, part of `second_user.sh`).** The script puts
+opener shims first on `PATH` that only record the launch file's path (no
+browser starts) and checks, with the code still unused:
 
-## Gate 2. Browsers (manual, after the `aitp ui` pull request is merged)
+1. the launch directory has mode 700 and the launch file 600 (400 is
+   accepted too);
+2. owner and other user alike, without a session: `GET /api/snapshot`
+   and a write (`POST /api/profiles/<id>/use`), each with no and with a
+   guessed session, get 401; a login with a well-formed guessed code gets
+   401 `code_refused` (`GET /` may load the static page: `[INFO]`);
+3. other user: cannot list the launch directory or read the launch file;
+4. other user: `aitp ui` with the owner's `HOME` and `AITP_HOME` (under a
+   pseudo-terminal, so it would print a code) either fails without a code,
+   or starts its own page, as itself, with its own code: that page's
+   snapshot must be readable and in repair mode with none of the owner's
+   data (no key, key tail, provider name or Gateway address), a write with
+   a well-formed baseline must be refused by the store checks (not by the
+   body checks), and nothing is created in the owner's `.aitp`;
+5. `providers.json` and the active profile and revision are unchanged;
+6. owner: the issued code still logs in and the page reads the store (the
+   code was not consumed by 2–4), the launch file and its directory are gone
+   after the exchange, and the same code is refused a second time
+   (`code_gone`).
+
+On macOS without a second account only the owner side of 1–6 runs
+(`[SKIP] ui (other user)`).
+
+**Windows (manual).** The opener is `ShellExecuteW` and cannot be
+intercepted, so `second_user.ps1` reports `[SKIP]` for 1d. With a second
+account (approval needed, as 1c), in the manual isolated environment: the
+owner runs `& "$A" ui --no-open` in an interactive PowerShell window (it
+prints the address and the code; no launch file). From the other account:
+`curl.exe -s -o NUL -w "%{http_code}" -H "X-AITP-Session: x"
+http://127.0.0.1:<port>/api/snapshot` prints 401, and `& "$A" ui --no-open`
+with the owner's `USERPROFILE`, `LOCALAPPDATA`, `APPDATA` and `AITP_HOME`
+fails or shows a repair-mode page without the owner's data. The owner then
+types the code: it still works. (The launch file's owner-only ACL is not
+checked by hand: Edge consumes and removes it at once.)
+
+## Gate 2. Browsers (manual)
 
 On macOS with Safari and on Windows with Edge, each in the manual isolated
 environment above with a second provider added (`printf '%s\n' <key> |
@@ -271,16 +303,23 @@ provider served each request, with which credential.
    Windows (Claude Code needs Git Bash):
    `set "CLAUDE_CODE_GIT_BASH_PATH=C:\Program Files\Git\bin\bash.exe"` then
    `python -X utf8 -I <abs>\scripts\field\real_switch.py --aitp <abs>\aitp.exe --claude <abs>\claude.exe --pass-env CLAUDE_CODE_GIT_BASH_PATH --key-file … --base-url-file …`
-   Without Claude Code (macOS without Node.js) leave out `--claude`: the
-   same switch with raw requests through the proxy.
+   Claude Code without Node.js (macOS): the native program of the npm
+   package for the platform (`npm pack @anthropic-ai/claude-code-darwin-arm64@<version>`
+   elsewhere, copy `package/claude`). Without `--claude`: the same switch
+   with raw requests through the proxy.
+   `--switch ui` (Linux, macOS) switches through the page instead of the
+   command line: an `aitp ui` session (opener shims, code exchange) is opened
+   before turn 1, and the switch is `POST /api/profiles/<id>/use` with the
+   snapshot's baseline, which must answer `disk=committed proxy=applied`.
 3. Expected (exit 0; 4 on macOS/Windows means everything passed and only
    the process cleanup could not be verified by the platform):
    - `settings.json` holds the local secret; provider B is saved from
      standard input and no key appears in the CLI output;
    - precondition: turn 1 is streaming from A (first event out, not
      finished);
-   - `aitp profile use field-b` prints `已切换到 field-b` (exit 0) while A is
-     still streaming: relay A forwards content deltas after the
+   - `aitp profile use field-b` prints `已切换到 field-b` (exit 0), or with
+     `--switch ui` the page's API answers `disk=committed proxy=applied`,
+     while A is still streaming: relay A forwards content deltas after the
      confirmation (the evidence shows how long after);
    - turn 1 finishes from A: complete stream (`message_stop`), Claude
      Code's result is exactly the numbers 1 to 40; no request of turn 1
@@ -394,16 +433,72 @@ listener or background task, and registration and signing are unchanged.
 Record the CI run URL and its result here; nothing in this repository runs
 it.
 
-## After the `aitp ui` pull request is merged
-
-Run again with a build that contains it: gate 1 (1a–1c plus 1d), gate 2,
-gate 3 (the switch through the page as well as through `aitp profile use`),
-and gate 4 (the `aitp ui` files must not disturb the round trip).
-
 ## Results
 
 Append one section per run: date, commit, machine, OS, program SHA-256,
 Claude Code version, and the `summary:` lines.
+
+### 2026-12-14, main 625b01e (0.2.0 RC readiness: `aitp ui`, model mapping, rotate-secret)
+
+Programs (all answer `aitp 0.1.7`; identified by SHA-256): Linux x86_64
+built here from 625b01e (`cargo build --locked --release`, sha256
+`6ee72165…`); Windows x86_64 cross-built here from 625b01e
+(`x86_64-pc-windows-gnu`, `8beff6b9…`); macOS arm64 = the `aitp-macos-aarch64`
+artifact of `Release` preview run 49387410820, whose head tree is identical
+to 625b01e (`735b6505…`). Old = the v0.1.7 release assets (manifest
+signature verified). Claude Code 2.1.347 (latest that day) everywhere: the
+native program of the npm package for each platform (no Node.js needed,
+also on macOS). Real Gateway: an Anthropic-compatible coding-plan endpoint
+(it maps `claude-*` names itself). Kit: 625b01e plus the kit changes of the
+pull request that adds this section (`second_user.sh` gate 1d,
+`real_switch.py --switch ui`, `relay.py` body digest). Exit codes in
+brackets (4 = passed, cleanup not verifiable on that platform).
+
+| Gate | Linux x86_64 (host; Ubuntu 22.04 container for gate 1) | macOS 15.8.3 arm64 | Windows 11 26200 x64 |
+| --- | --- | --- | --- |
+| 0 mock harness | PASS: `--switch profile-use` 34 [0] (1, 2, 3, 5, `--allow-same-version`); `--switch ui` 10 [0] (scenario 2); Claude Code 2.1.347 | not run | not run |
+| 1a–c second user | PASS 50 [0], two accounts (1d included) | owner side PASS 26 [0] (1d owner side included); second account not run: needs approval | owner side PASS 16 [0]; second account not run: needs approval |
+| 1d `aitp ui` | PASS (in the total above): launch dir 700 / file 600; reads and writes without or with a guessed session and a guessed code all 401 for both users; other user cannot list or read the launch file; its own `aitp ui` with the owner's `HOME` serves a repair-mode page with none of the owner's data and its write is refused by the store checks; the owner's code still works once, then is refused | owner side PASS (in the total above); other user not run: needs approval | not run: opener cannot be intercepted, second account needs approval |
+| 2 browsers | page test (`scripts/ui_browser_test.js`) headless: Chrome 141 + Firefox 144, 26 PASS [0] | Safari not run: needs a person at the Mac | Edge not run: needs a person at the PC |
+| 3 switch, command line | Claude Code PASS 9 [0] | Claude Code PASS 9 [4] | Claude Code PASS 9 [4] |
+| 3 switch, page API (Python client of the page's API, no browser) | Claude Code PASS 10 [0] | Claude Code PASS 10 [4] | not run (opener cannot be intercepted) |
+| 4 round trip | background + `--claude` PASS 44 [0]; foreground PASS 38 [0] | foreground + `--claude` PASS 40 [0] | foreground + `-Claude` PASS 39 [0] |
+| 5 official | not run: needs the user's setup-token | | |
+| 6 off-state | downstream CI (not part of this run) | | |
+
+In gate 3 relay A was still forwarding content 13.9–15.4 s after the switch
+was confirmed (command line and page alike).
+
+Stage ③ model mapping (spec §8.3), Linux, Claude Code 2.1.347, real
+Gateway behind two relays (A, B; each accepts only its own synthetic key):
+
+| Check | Result |
+| --- | --- |
+| C1 rename | PASS: one profile mapping all five tiers (Opus → `glm-5-4-261123`, Sonnet → `doubao-seed-2-1-pro-260628`, Haiku → `claude-sonnet-4-6`, Fable → `claude-opus-4-5`, other → `claude-haiku-4-5`); `claude -p --model opus / sonnet / haiku / fable / <unknown name>` each reached A with the mapped name, 200. `--resume` of a mapped session, a client cancel mid-stream (peer gone, nothing re-sent to A or B), `count_tokens` (raw, and Claude Code's interactive `/context`: 28 `count_tokens` requests, all renamed, 200) PASS. Byte check: a body with an escaped `model` key, a nested `model`, odd spacing, `1e2` and `-0` reached the relay as exactly prefix + new token + suffix (SHA-256 equal). |
+| C1 passthrough | PASS: Sonnet set back to `inherit` with passthrough on: `claude-sonnet-5-5` sent unchanged (not the default tier's model), 200. |
+| C2 targets | PASS for `glm-5-4-261123` and `doubao-seed-2-1-pro-260628`: Claude Code session with the Read tool, two turns, SSE, `MAX_THINKING_TOKENS=2048`; every request renamed, 200, right answers. Thinking blocks came back from `doubao-seed-2-1-pro-260628` (2), none from `glm-5-4-261123`. |
+| C3 cross-provider | PASS (store written by hand, since neither the CLI nor the page creates one): `profile use` of the cross-provider profile without `--yes` and no terminal shows before/after per tier and exits 3 without switching; with `--yes` it switches; Sonnet went to A as `glm-5-4-261123` with A's key and Opus to B as `doubao-seed-2-1-pro-260628` with B's key, one request each. A store where one target name goes to two providers is refused as corrupt (§2.1). Thinking-signature behaviour across providers not tested. |
+| C3 mid-stream switch | PASS: a stream mapped to `glm-5-4-261123` on A kept streaming 25.7 s after `profile use field-b` confirmed, finished complete; the next `messages` and `count_tokens` went to B as B's Opus mapping `doubao-seed-2-1-pro-260628`; nothing new at A. |
+| C4 strict refusal | PASS: passthrough off, Sonnet without a mapping: raw `messages` and `count_tokens` get a local 400 `invalid_request_error` with `x-should-retry: false` and aitp's message; nothing reaches A or B. Claude Code (`-p --model sonnet`) shows the message, exits 1 within 0.3 s, no `api_retry` event (one attempt). |
+| C5 official + mapping | not run: needs the user's setup-token (with gate 5). |
+
+Requests to the real Gateway in this run: about 75, of which about 30 are
+`count_tokens` from one `/context`.
+
+Observations (not failures of a gate):
+
+- Another user's `aitp ui` with the owner's `HOME` is not refused: it
+  starts, prints its own code and serves a repair-mode page (no owner data,
+  writes refused). Its repair hint tells that user to run `sudo chown
+  "$(id -un)" '<owner's .aitp>' && chmod go-w …`, i.e. to take the owner's
+  directory over; the hint fits a directory that should be one's own, not
+  another user's.
+- That repair-mode page answers a write (well-formed request) with 500
+  `unknown` ("本次修改的结果未知；页面会重新读取状态"): the write lock on the
+  owner's directory fails before the repair check. Nothing is written; only
+  the wording is off (the result is known: refused).
+- `.aitp` and `.claude` are now created 0700 on Linux and macOS (the
+  earlier run saw 0755).
 
 ### 2026-12-14, main cef1e1e (stage ①, before `aitp ui`)
 
