@@ -53,6 +53,9 @@ first, before any provider is saved, counts as supported); any other error is
 without a credential. Until the hot switch lands, `profile-use` restarts the
 proxy, so its in-flight stream (and the Claude Code turn streaming during the
 switch) is a known gap (XFAIL when the run shows exactly the restart cut).
+In foreground mode the proxy is the harness's own, so `provider add` and
+`profile use` save the change and exit 3 ("not applied"); the harness then
+restarts its proxy and checks that the next request reaches B.
 Use `--strict` as the release gate once `aitp profile use` exists. `XPASS`
 means a known gap now passes: update the expectation.
 

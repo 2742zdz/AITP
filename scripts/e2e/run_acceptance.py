@@ -1358,12 +1358,18 @@ class Run:
             self.keys["B"],
         )
         use = ws.aitp(self.args.aitp, "profile", "use", "e2e-b")
-        if add.returncode != 0 or use.returncode != 0:
+        # Foreground: the proxy is the harness's, not the managed service, so
+        # aitp saves the provider and the switch and answers 3 ("not applied"); the harness
+        # restarts the proxy it holds, as a user would.
+        accepted = (0, 3) if ws.mode == "foreground" else (0,)
+        if add.returncode not in accepted or use.returncode not in accepted:
             raise RuntimeError(
                 f"profile switch failed: add={add.returncode} {add.stderr.strip()[:200]} "
                 f"use={use.returncode} {use.stderr.strip()[:200]}"
             )
-        return f"aitp provider add + profile use: {use.stdout.strip()[:200]}"
+        if ws.mode == "foreground":
+            ws.restart_foreground(self.args.aitp)
+        return f"aitp provider add + profile use (exit {use.returncode}): {use.stdout.strip()[:200]}"
 
     def scenario_switch(self, strategy: str) -> None:
         name = f"2 switch ({strategy}, {self.args.mode})"
