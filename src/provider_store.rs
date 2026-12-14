@@ -673,29 +673,45 @@ pub(crate) struct Destination {
     egress: Option<EgressSetting>,
 }
 
-/// The active route's destinations ([`Store::active_destinations`]).
+/// The active route's destinations per tier ([`Store::active_destinations`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Destinations {
     /// The tiers send to more than one provider.
     cross: bool,
-    entries: std::collections::BTreeMap<String, Destination>,
+    /// In [`MapTier::ALL`] order.
+    tiers: Vec<Destination>,
 }
 
 /// Whether committing `next` over `current` needs the cross-provider
-/// confirmation (§5): the active route's destinations change, and either
-/// the route after sends tiers to more than one provider (a cross-provider
-/// profile is enabled or changed), or the same profile stays active and
-/// sent to more than one provider before (`--reset` moves a tier back).
-/// Every other change (single-provider routes, switching to a
-/// single-provider profile) keeps the behavior of stage 2.
+/// confirmation (§5): the active route's destinations change (a tier's, or
+/// that of a non-family name either side's tiers send, judged by the same
+/// decision requests get), and either the route after sends tiers to more
+/// than one provider (a cross-provider profile is enabled or changed), or
+/// the same profile stays active and sent to more than one provider before
+/// (`--reset` moves a tier back). Every other change (single-provider
+/// routes, switching to a single-provider profile) keeps the behavior of
+/// stage 2.
 pub(crate) fn needs_route_confirmation(current: Option<&Store>, next: &Store) -> bool {
     let before = current.and_then(Store::active_destinations);
     let after = next.active_destinations();
     let same_profile =
         current.and_then(|store| store.active.claude.as_deref()) == next.active.claude.as_deref();
-    before != after
-        && (after.as_ref().is_some_and(|d| d.cross)
-            || (same_profile && before.as_ref().is_some_and(|d| d.cross)))
+    let cross = after.as_ref().is_some_and(|d| d.cross)
+        || (same_profile && before.as_ref().is_some_and(|d| d.cross));
+    if !cross {
+        return false;
+    }
+    if before != after {
+        return true;
+    }
+    let Some(current) = current else {
+        return false;
+    };
+    let mut names = current.active_target_names();
+    names.extend(next.active_target_names());
+    names
+        .iter()
+        .any(|name| current.name_destination(name) != next.name_destination(name))
 }
 
 /// One line per tier of the active profile: `Opus: provider (url) · model`.
@@ -715,7 +731,14 @@ pub(crate) fn describe_tiers(store: &Store, profile: &Profile) -> Vec<String> {
             let effective = mapping.effective(tier);
             let provider = store
                 .provider(effective.provider)
-                .map(|p| format!("{} ({})", p.name, display_url(&p.base_url)))
+                .map(|p| {
+                    let egress = if p.egress.is_inherit() {
+                        String::new()
+                    } else {
+                        format!(", egress {}", crate::redact::egress(&p.egress))
+                    };
+                    format!("{} ({}{egress})", p.name, display_url(&p.base_url))
+                })
                 .unwrap_or_else(|| effective.provider.to_string());
             let model = match effective.model {
                 Some(model) => model.to_string(),
@@ -849,40 +872,50 @@ impl Store {
             .collect()
     }
 
-    /// Where the active profile sends, per tier and per non-family target
-    /// name (§5); `None` without an active profile.
+    /// Where the active profile sends each tier (§5); `None` without an
+    /// active profile.
     pub(crate) fn active_destinations(&self) -> Option<Destinations> {
         let profile = self.active_profile()?;
         let mapping = profile.mapping();
-        let destination = |provider_id: &str| {
-            let provider = self.provider(provider_id);
-            Destination {
-                provider: provider_id.to_string(),
-                base_url: provider.map(|p| p.base_url.clone()).unwrap_or_default(),
-                egress: provider.map(|p| p.egress.clone()),
-            }
-        };
-        let mut entries = std::collections::BTreeMap::new();
-        for tier in MapTier::ALL {
-            entries.insert(
-                format!("tier:{}", tier.key()),
-                destination(mapping.effective(tier).provider),
-            );
-        }
-        for tier in MapTier::ALL {
-            if let Some(model) = mapping.tier(tier).and_then(|t| t.model.as_deref())
-                && !crate::model_map::classify::is_family_name(model)
-            {
-                entries.insert(
-                    format!("target:{model}"),
-                    destination(mapping.effective(tier).provider),
-                );
-            }
-        }
+        let tiers = MapTier::ALL
+            .into_iter()
+            .map(|tier| self.destination(mapping.effective(tier).provider))
+            .collect();
         Some(Destinations {
             cross: profile.is_cross_provider(),
-            entries,
+            tiers,
         })
+    }
+
+    /// Where the active profile sends a request named `name` (the decision
+    /// requests get); `None` when it is refused locally or nothing is
+    /// active.
+    fn name_destination(&self, name: &str) -> Option<Destination> {
+        let mapping = self.active_profile()?.mapping();
+        let decision = crate::model_map::decide::decide(&mapping, name).ok()?;
+        Some(self.destination(decision.provider))
+    }
+
+    /// The non-family names the active profile's tiers send.
+    fn active_target_names(&self) -> Vec<String> {
+        let Some(profile) = self.active_profile() else {
+            return Vec::new();
+        };
+        profile
+            .tiers
+            .iter()
+            .filter_map(|(_, tier)| tier.model.clone())
+            .filter(|model| !crate::model_map::classify::is_family_name(model))
+            .collect()
+    }
+
+    fn destination(&self, provider_id: &str) -> Destination {
+        let provider = self.provider(provider_id);
+        Destination {
+            provider: provider_id.to_string(),
+            base_url: provider.map(|p| p.base_url.clone()).unwrap_or_default(),
+            egress: provider.map(|p| p.egress.clone()),
+        }
     }
 
     pub(crate) fn ensure_local_secret(&mut self) {

@@ -2849,8 +2849,30 @@ mod profiles {
         let store = sandbox.store();
         assert_eq!(store["active"]["claude"], b_profile);
         assert_eq!(store["providers"][0]["credential"], "TEST_ONLY_KEY_A2");
+        // config.json follows the kept choice (B), not the init arguments.
+        let config = sandbox.config();
+        assert_eq!(config["providers"]["claude"]["base_url"], URL_B);
+        assert_eq!(config["providers"]["claude"]["api_key"], "TEST_ONLY_KEY_B1");
+        assert_eq!(config["base_url"], URL_B);
+        assert_projection(&sandbox);
+        let (_, text) = sandbox.exit(&["doctor"]);
+        assert!(!text.contains("检测到本版本之外的修改"), "{text}");
         let text = sandbox.run(&["profile", "use", a, "--yes"]);
         assert!(text.contains(&format!("已在磁盘选中 {a}")), "{text}");
+        // A restored store (another local secret than the settings hold)
+        // whose active profile is the cross one: adopting it enables that
+        // profile, so it needs the confirmation too.
+        let mut restored = sandbox.store();
+        restored["local_secret"] = format!("aitp-local-{}", "R".repeat(43)).into();
+        std::fs::write(&path, serde_json::to_vec_pretty(&restored).unwrap()).unwrap();
+        let (code, text) = sandbox.exit(&["profile", "use", a, "--adopt-restored"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("--adopt-restored --yes"), "{text}");
+        let text = sandbox.run(&["profile", "use", a, "--adopt-restored", "--yes"]);
+        assert!(
+            text.contains("adopted the restored providers.json"),
+            "{text}"
+        );
         // Its tier on B is never removed by inherit, B is in use, and a
         // reset moves Haiku back to A (confirmed).
         let (code, text) = sandbox.exit(&["profile", "edit", a, "--haiku", "inherit"]);
@@ -3737,7 +3759,7 @@ mod profiles {
         assert!(response.contains("x-should-retry: false"), "{response}");
         assert_eq!(a.bodies.lock().unwrap().len(), 2, "never forwarded");
         let (_, text) = sandbox.output(&mut sandbox.managed(&["doctor"]));
-        assert!(text.contains("is applied"), "{text}");
+        assert!(text.contains("the last record shows revision"), "{text}");
         let text = sandbox.run_managed(&["profile", "edit", &name, "--reset"]);
         assert!(text.contains("已生效"), "{text}");
         assert_eq!(sandbox.store()["schema"], 1);
@@ -3762,7 +3784,7 @@ mod profiles {
         loop {
             let (_, text) = sandbox.output(&mut sandbox.managed(&["doctor"]));
             if text.contains(&format!(
-                "revision {} is applied",
+                "the last record shows revision {} applied",
                 sandbox.store()["revision"]
             )) {
                 break;

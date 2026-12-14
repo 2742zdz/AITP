@@ -200,6 +200,9 @@ fn parse_edit(words: &[&str]) -> Result<ProfileCommand> {
                 bail!("{word} is given twice");
             }
             let model = value(word)?;
+            if model.starts_with("--") {
+                bail!("Missing value for {word}");
+            }
             let edit = match model.as_str() {
                 "-" => tx::TierEdit::Set(None),
                 // `--default inherit` is refused with the profile (exit 2).
@@ -378,18 +381,9 @@ impl Writer {
     }
 
     /// Commits `next`; config.json's Claude route follows the projection.
+    /// Never the first schema 2 store (only `profile edit` writes that,
+    /// after the capabilities check).
     fn commit(&self, op: Op, next: Store) -> Result<store::CommitOutcome> {
-        self.commit_with(op, next, tx::Upgrade::Refuse)
-    }
-
-    /// [`Self::commit`]; `upgrade` tells whether the capabilities check for
-    /// a first schema 2 store ran (§2.4).
-    fn commit_with(
-        &self,
-        op: Op,
-        next: Store,
-        upgrade: tx::Upgrade,
-    ) -> Result<store::CommitOutcome> {
         // The first Claude provider of a Codex-only setup also points Claude
         // Code at the proxy with the new secret, as init would.
         // Only when the new provider is also selected (`--use`): adding an
@@ -413,7 +407,7 @@ impl Writer {
                 SettingsStep::None
             },
             store::FloorRead::Repair,
-            upgrade,
+            tx::Upgrade::Refuse,
         )
         .map_err(|error| {
             if error.to_string().contains("refusing to save an invalid") {
@@ -545,6 +539,9 @@ pub(crate) struct InitSession {
     profile_name: String,
     /// No local secret existed before this init (judged before migration).
     first_secret: bool,
+    /// The slot's profile needed the cross-provider confirmation: the
+    /// current choice stayed, and config.json follows it, not the slot.
+    kept_selection: bool,
 }
 
 impl InitSession {
@@ -671,6 +668,7 @@ impl InitSession {
         let profile = next.slot_profile(&provider_id);
         next.active.claude = Some(profile.clone());
         let mut profile_name = next.profile(&profile).expect("profile").name.clone();
+        let mut kept_selection = false;
         // §5: init cannot ask (installers run it); a profile whose tiers
         // are on several providers is not enabled by it. The key is still
         // updated; the current choice stays.
@@ -682,6 +680,7 @@ impl InitSession {
                 "配置 {profile_name} 的档位分属多个服务商，init 不会启用它，保持当前选择；确认后运行：{bin} profile use {profile} --yes"
             );
             next.active.claude = kept.clone();
+            kept_selection = true;
             profile_name = kept
                 .and_then(|id| next.profile(&id).map(|profile| profile.name.clone()))
                 .unwrap_or_else(|| "无".to_string());
@@ -707,6 +706,7 @@ impl InitSession {
             current,
             next,
             profile_name,
+            kept_selection,
         })
     }
 
@@ -714,6 +714,17 @@ impl InitSession {
     /// the Claude settings with the local secret.
     pub(crate) fn commit(self, config: &AppConfig) -> Result<InitCommitted> {
         let listen = config.listen.parse().ok();
+        // The current choice stayed (§5): config.json's Claude route and the
+        // default route are the selected provider's, as for any selection.
+        let mut config = config.clone();
+        if self.kept_selection {
+            config.providers.claude = self.next.projection();
+            if let Some(route) = &config.providers.claude {
+                config.base_url = route.base_url.clone();
+                config.api_key = route.api_key.clone();
+            }
+        }
+        let config = &config;
         let outcome = store::commit(
             &self.paths,
             self.current
@@ -1265,10 +1276,7 @@ fn edit_profile(reference: &str, input: &tx::ProfileEditInput, yes: bool) -> Res
         Err(error) => exit_with(2, &error.cli_message()),
     };
     if store::needs_route_confirmation(Some(&writer.store), &next) {
-        let mut command = format!("{bin} profile edit {}", profile.id);
-        if input.reset {
-            command.push_str(" --reset");
-        }
+        let command = edit_command(&profile.id, input);
         if !confirm_route_change(&writer.store, &next, yes, &command) {
             drop(writer);
             drop(initialization_lock);
@@ -1299,15 +1307,26 @@ fn edit_profile(reference: &str, input: &tx::ProfileEditInput, yes: bool) -> Res
         }
     }
     let active = writer.store.active.claude.as_deref() == Some(profile.id.as_str());
-    let outcome = writer.commit_with(
-        Op::Switch,
+    let outcome = tx::commit_mapping(
+        &writer.paths,
+        (&writer.store, &writer.digest),
         next,
+        writer.listen(),
         if upgrade {
             tx::Upgrade::Checked
         } else {
             tx::Upgrade::Refuse
         },
-    )?;
+    )
+    .map_err(|error| {
+        if error.to_string().contains("refusing to save an invalid") {
+            exit_with(2, &format!("{error:#}"));
+        }
+        error
+    })?;
+    for warning in &outcome.warnings {
+        println!("warning: {warning}");
+    }
     drop(writer);
     drop(initialization_lock);
     let target = Target::of(&outcome);
@@ -1321,6 +1340,41 @@ fn edit_profile(reference: &str, input: &tx::ProfileEditInput, yes: bool) -> Res
     }
     finish(edit_line(&profile.name, &target, &wait_applied(&target)));
     Ok(())
+}
+
+/// The `profile edit` command that repeats `input` (printed for `--yes`).
+fn edit_command(profile: &str, input: &tx::ProfileEditInput) -> String {
+    let quote = |word: &str| {
+        if !word.is_empty()
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:@/[]-".contains(&b))
+        {
+            word.to_string()
+        } else {
+            format!("'{}'", word.replace('\'', "'\\''"))
+        }
+    };
+    let mut command = format!("{} profile edit {}", bin(), quote(profile));
+    if input.reset {
+        command.push_str(" --reset");
+    }
+    for (tier, edit) in &input.tiers {
+        let value = match edit {
+            tx::TierEdit::Set(Some(model)) => quote(model),
+            tx::TierEdit::Set(None) => "-".to_string(),
+            tx::TierEdit::Remove => "inherit".to_string(),
+        };
+        command.push_str(&format!(" --{} {value}", tier.key()));
+    }
+    if let Some(passthrough) = input.passthrough {
+        command.push_str(if passthrough {
+            " --passthrough on"
+        } else {
+            " --passthrough off"
+        });
+    }
+    command
 }
 
 /// The result line of `profile edit` (§7.1 outcomes; never the switch text).
@@ -1385,7 +1439,10 @@ fn adopt(
     if !keeps_secret {
         next.local_secret = Some(store::new_local_secret());
     }
-    if store::needs_route_confirmation(Some(&writer.store), &next)
+    // A restored store is not what the proxy routes by: what it would
+    // enable is judged against an unknown route (§5).
+    let before = writer.restored.is_none().then_some(&*writer.store);
+    if store::needs_route_confirmation(before, &next)
         && !confirm_route_change(
             &writer.store,
             &next,
@@ -2315,7 +2372,14 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
                 .iter()
                 .map(|profile| profile.name.as_str())
                 .collect();
-            if !mapped.is_empty() {
+            if mapped.is_empty() && store.schema >= store::SCHEMA_V2 {
+                report.ok(
+                    "store schema",
+                    format!(
+                        "no profile needs schema 2; `{bin} profile edit <name> --reset` writes the store as schema 1"
+                    ),
+                );
+            } else if !mapped.is_empty() {
                 report.ok(
                     "store schema",
                     format!(
@@ -2326,29 +2390,32 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
             }
             // What the receipt says about exactly the store on disk (§2.4):
             // a refusal of these bytes, these bytes applied, or neither.
-            if let Ok(Some(receipt)) =
-                store::read_receipt_with(&paths, private_file::Repair::Inspect)
-            {
-                match saved_status(&receipt, store, digest) {
-                    SavedStatus::Refused => report.error(
-                        "saved revision",
-                        format!(
-                            "the proxy refused this save: it does not read schema {}; run `{bin} restart`",
-                            store.schema
-                        ),
+            // What runs now is the live check below ("applied by the proxy").
+            let receipt = store::read_receipt_with(&paths, private_file::Repair::Inspect)
+                .ok()
+                .flatten();
+            match receipt.as_ref().map(|receipt| saved_status(receipt, store, digest)) {
+                Some(SavedStatus::Refused) => report.error(
+                    "saved revision",
+                    format!(
+                        "the last record shows the proxy refused this save (it does not read schema {}); run `{bin} restart`",
+                        store.schema
                     ),
-                    SavedStatus::Applied => report.ok(
-                        "saved revision",
-                        format!("revision {} is applied", store.revision),
+                ),
+                Some(SavedStatus::Applied) => report.ok(
+                    "saved revision",
+                    format!(
+                        "the last record shows revision {} applied",
+                        store.revision
                     ),
-                    SavedStatus::Unconfirmed => report.ok(
-                        "saved revision",
-                        format!(
-                            "revision {} is not confirmed by the applied record",
-                            store.revision
-                        ),
+                ),
+                Some(SavedStatus::Unconfirmed) | None => report.ok(
+                    "saved revision",
+                    format!(
+                        "revision {} is not confirmed by the applied record",
+                        store.revision
                     ),
-                }
+                ),
             }
             if let Some(profile) = store.active_profile()
                 && !profile.is_trivial()
@@ -3152,6 +3219,7 @@ mod tests {
             &["edit", "A", "--passthrough", "maybe"],
             &["edit", "A", "--default-provider", "B"],
             &["edit", "A", "B", "--reset"],
+            &["edit", "A", "--opus", "--reset"],
         ] {
             assert!(parse_words(words).is_err(), "{words:?}");
         }
@@ -3163,5 +3231,26 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn the_printed_edit_command_repeats_the_edit() {
+        let input = tx::ProfileEditInput {
+            passthrough: Some(false),
+            tiers: vec![
+                (MapTier::Haiku, tx::TierEdit::Set(Some("x-2".into()))),
+                (MapTier::Opus, tx::TierEdit::Set(Some("a b'c".into()))),
+                (MapTier::Fable, tx::TierEdit::Set(None)),
+                (MapTier::Sonnet, tx::TierEdit::Remove),
+            ],
+            reset: false,
+        };
+        assert_eq!(
+            edit_command("c_000000000001", &input),
+            format!(
+                "{} profile edit c_000000000001 --haiku x-2 --opus 'a b'\\''c' --fable - --sonnet inherit --passthrough off",
+                bin()
+            )
+        );
     }
 }

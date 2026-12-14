@@ -2787,6 +2787,118 @@ fn schema1_written_when_every_profile_fits() {
         panic!("trivial schema 2 not read");
     };
     assert_eq!((read.schema, read.written_schema()), (2, 1));
+    // `--reset` on it is a commit (written back as schema 1), not
+    // "unchanged".
+    let id = read.profiles[0].id.clone();
+    let reset = ProfileEditInput {
+        reset: true,
+        ..ProfileEditInput::default()
+    };
+    let Ok(ProfileEditPlan::Commit(next)) = tx::edit_profile(&read, &id, &reset) else {
+        panic!("a reset of a trivial schema 2 store must commit");
+    };
+    assert_eq!(next.written_schema(), 1);
+}
+
+/// The schema 1 bytes, written out by hand in the layout of the version
+/// before model mapping (field order, indentation, `"model": null`).
+#[test]
+fn schema1_golden_bytes() {
+    let at = "2026-01-01T00:00:00Z".to_string();
+    let mut store = Store::new_empty();
+    store.store_id = "11111111-1111-4111-8111-111111111111".to_string();
+    store.revision = 3;
+    store.local_secret = Some(Secret::new(format!("aitp-local-{}", "s".repeat(43))));
+    store.providers.push(Provider {
+        id: "p_000000000001".into(),
+        name: "a.example".into(),
+        protocol: "anthropic".into(),
+        template: Template::Custom,
+        base_url: URL_A.into(),
+        credential: Secret::new(KEY_A),
+        auth_style: AuthStyle::Bearer,
+        egress: EgressSetting::inherit(),
+        source: Source::one_click(URL_A),
+        created_at: at.clone(),
+        updated_at: at,
+    });
+    store.profiles.push(Profile {
+        id: "c_000000000001".into(),
+        name: "a.example".into(),
+        passthrough: true,
+        tiers: Tiers::single("p_000000000001"),
+        source: Source::one_click(URL_A),
+    });
+    store.active.claude = Some("c_000000000001".into());
+    let expected = r#"{
+  "schema": 1,
+  "store_id": "11111111-1111-4111-8111-111111111111",
+  "revision": 3,
+  "local_secret": "aitp-local-sssssssssssssssssssssssssssssssssssssssssss",
+  "providers": [
+    {
+      "id": "p_000000000001",
+      "name": "a.example",
+      "protocol": "anthropic",
+      "template": "custom",
+      "base_url": "https://a.example",
+      "credential": "sk-test-A-0001",
+      "auth_style": "bearer",
+      "egress": {
+        "mode": "inherit"
+      },
+      "source": {
+        "kind": "one_click",
+        "slot": "https://a.example"
+      },
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "profiles": [
+    {
+      "id": "c_000000000001",
+      "name": "a.example",
+      "tiers": {
+        "default": {
+          "provider": "p_000000000001",
+          "model": null
+        }
+      },
+      "source": {
+        "kind": "one_click",
+        "slot": "https://a.example"
+      }
+    }
+  ],
+  "active": {
+    "claude": "c_000000000001"
+  },
+  "legacy_grants": [],
+  "last_projection": {
+    "claude": null
+  }
+}
+"#;
+    assert_eq!(
+        String::from_utf8(store.to_bytes().unwrap()).unwrap(),
+        expected
+    );
+    store.adopted_from = Some(AdoptedFrom {
+        store_id: "22222222-2222-4222-8222-222222222222".into(),
+        revision: 2,
+        digest: "d".into(),
+    });
+    let with_adoption = expected.replacen(
+        "    \"claude\": null\n  }\n}",
+        "    \"claude\": null\n  },\n  \"adopted_from\": {\n    \"store_id\": \"22222222-2222-4222-8222-222222222222\",\n    \"revision\": 2,\n    \"digest\": \"d\"\n  }\n}",
+        1,
+    );
+    assert_ne!(with_adoption, expected);
+    assert_eq!(
+        String::from_utf8(store.to_bytes().unwrap()).unwrap(),
+        with_adoption
+    );
 }
 
 /// `--reset` resets one profile only; the store goes back to schema 1 only
@@ -2962,6 +3074,28 @@ fn route_confirmation_triggers() {
     }));
     // A first store (nothing before) with a cross profile active: confirm.
     assert!(needs_route_confirmation(None, &enabled));
+    // A new target name on A that was already sent to A as "other": no
+    // request changes its provider, no confirmation.
+    let renamed = edit(&enabled, &pa, set(MapTier::Opus, Some("x-a1")));
+    assert!(!confirm(&enabled, &renamed));
+    assert!(!confirm(
+        &renamed,
+        &edit(&renamed, &pa, set(MapTier::Opus, Some("x-a2")))
+    ));
+    // ... but with passthrough off "x-a1" was refused before: it now has a
+    // provider, so it is a change.
+    let strict = edit(
+        &enabled,
+        &pa,
+        ProfileEditInput {
+            passthrough: Some(false),
+            ..ProfileEditInput::default()
+        },
+    );
+    assert!(confirm(
+        &strict,
+        &edit(&strict, &pa, set(MapTier::Opus, Some("x-a1")))
+    ));
 }
 
 /// §2.4: the first schema 2 store is never written without the
@@ -3004,8 +3138,25 @@ fn first_schema2_commit_needs_the_capabilities_check() {
     .unwrap();
     // A pure mapping change: config.json untouched, journal gone.
     assert!(env.config() == config);
+    // Even when config.json disagrees with the store (reported elsewhere),
+    // a mapping edit never rewrites it.
     let (two, digest) = env.loaded();
-    assert_eq!((two.schema, two.revision), (2, outcome.revision));
+    let mut odd = config.clone();
+    odd.providers.claude.as_mut().unwrap().api_key = "sk-test-other".into();
+    env.write_config(&odd);
+    let config_bytes = fs::read(&env.paths.config).unwrap();
+    tx::commit_mapping(
+        &env.paths,
+        (&two, &digest),
+        edit(&two, &profile, set(MapTier::Sonnet, Some("glm-5-air"))),
+        env.listen(),
+        tx::Upgrade::Refuse,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&env.paths.config).unwrap(), config_bytes);
+    env.write_config(&config);
+    let (two, digest) = env.loaded();
+    assert_eq!((two.schema, two.revision), (2, outcome.revision + 1));
     let more = edit(&two, &profile, set(MapTier::Haiku, Some("glm-4.5-air")));
     assert!(!tx::is_schema_upgrade(Some(&two), &more));
     let back = edit(

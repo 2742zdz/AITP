@@ -531,6 +531,15 @@ pub(crate) fn edit_profile(
     }
     check_profile(&mapping).map_err(TxError::Mapping)?;
     if mapping.folded() == before.folded() {
+        // A schema 2 file whose profiles all fit schema 1 (hand-written, or
+        // with overrides that change nothing): a reset writes it back as
+        // schema 1, so the way back to an older version always works.
+        if input.reset
+            && current.schema >= store::SCHEMA_V2
+            && current.written_schema() == store::SCHEMA_V1
+        {
+            return Ok(ProfileEditPlan::Commit(Box::new(current.clone())));
+        }
         return Ok(ProfileEditPlan::Unchanged);
     }
     let mut next = current.clone();
@@ -561,6 +570,35 @@ pub(crate) enum Upgrade {
     Refuse,
     /// The caller checked the running proxy's capabilities (§2.4).
     Checked,
+}
+
+/// Commits a pure mapping change (`profile edit`, §2.5): `switch` without
+/// a config.json or settings step (the default tier's provider, so the
+/// projection, does not change), even when config.json disagrees with the
+/// store (that is reported elsewhere, never rewritten by a mapping edit).
+pub(crate) fn commit_mapping(
+    paths: &StorePaths,
+    current: (&Store, &str),
+    next: Store,
+    listen: Option<SocketAddr>,
+    upgrade: Upgrade,
+) -> Result<CommitOutcome> {
+    if upgrade == Upgrade::Refuse && is_schema_upgrade(Some(current.0), &next) {
+        bail!(SCHEMA_UPGRADE_UNCHECKED);
+    }
+    if next.projection() != current.0.projection() {
+        bail!("a mapping change must keep the default tier's provider");
+    }
+    store::commit_with(
+        paths,
+        Some(current),
+        Op::Switch,
+        next,
+        None,
+        SettingsStep::None,
+        listen,
+        store::FloorRead::Repair,
+    )
 }
 
 /// `profile use`: nothing to commit when the profile is already selected.
