@@ -325,9 +325,9 @@ struct Discovery {
     products: Vec<ProductDir>,
     install_dirs: Vec<PathBuf>,
     default_install_dir: Option<PathBuf>,
-    /// The running program, left alone with its directory (see
-    /// `removes_exe_dir`).
-    outside_exe: Option<PathBuf>,
+    /// Programs and installation directories this run leaves alone, with
+    /// the reason (see `removal_scope`).
+    kept: Vec<(PathBuf, &'static str)>,
     #[cfg(windows)]
     worker_executables: Vec<PathBuf>,
 }
@@ -518,24 +518,41 @@ fn discover_layout(args: &Args) -> Result<Discovery> {
     });
     let default_install_dir = default_install_dir();
     let install_override = crate::env_dir_override(BRAND.env.install_dir);
+    let homes = resolved_homes();
+    let mut kept = Vec::new();
     let mut install_dirs = Vec::new();
     match &install_override {
+        // An explicit installation directory is trusted as given.
         Some(dir) => install_dirs.push(dir.clone()),
-        None => install_dirs.extend(default_install_dir.clone()),
+        // The implicit default only when it is this run's (it may be a link
+        // to, or on Windows an inherited LOCALAPPDATA of, the real one);
+        // a missing directory holds nothing to remove.
+        None => {
+            if let Some(dir) = &default_install_dir {
+                if fs::symlink_metadata(dir).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                {
+                    install_dirs.push(dir.clone());
+                } else {
+                    match removal_scope(dir, homes.as_ref(), true) {
+                        Ok(()) => install_dirs.push(dir.clone()),
+                        Err(reason) => kept.push((dir.clone(), reason)),
+                    }
+                }
+            }
+        }
     }
-    let mut outside_exe = None;
     if let Some(dir) = exe_dir
         && !install_dirs.iter().any(|known| same_directory(known, &dir))
     {
-        if removes_exe_dir(
-            &dir,
-            &home,
-            account_home().as_deref(),
-            install_override.is_some(),
-        ) {
-            install_dirs.push(dir);
-        } else {
-            outside_exe = exe.clone();
+        match removal_scope(&dir, homes.as_ref(), install_override.is_none()) {
+            Ok(()) => install_dirs.push(dir),
+            Err(reason) => {
+                if !kept.iter().any(|(known, _)| same_directory(known, &dir))
+                    && let Some(exe) = &exe
+                {
+                    kept.push((exe.clone(), reason));
+                }
+            }
         }
     }
     // Legacy bare-PID workers are recognized by their exact executable, which
@@ -561,52 +578,63 @@ fn discover_layout(args: &Args) -> Result<Discovery> {
         products,
         install_dirs,
         default_install_dir,
-        outside_exe,
+        kept,
         #[cfg(windows)]
         worker_executables,
     })
 }
 
-/// Whether uninstall also removes the programs in `exe_dir`, the directory
-/// of the running (on Windows: relaunching) executable, which is none of the
-/// installation directories.
-///
-/// - Normal run (`home` is the account's home, no installation directory
-///   given): yes, wherever it is (e.g. a manual install elsewhere).
-/// - Isolated run, another HOME/USERPROFILE: only inside that home, and never
-///   when that home contains the account's home (`HOME=/`, `HOME=/home`).
-/// - Isolated run, installation directory given with the account's home: no.
-/// - Account's home unknown (e.g. no passwd entry): only inside `home`, and
-///   only without an installation directory.
-///
-/// So a test or sandbox that runs the installed program never removes the
-/// real installation.
-fn removes_exe_dir(
-    exe_dir: &Path,
-    home: &Path,
-    account_home: Option<&Path>,
-    install_override: bool,
-) -> bool {
-    match account_home {
-        Some(account) if same_directory(account, home) => !install_override,
-        Some(account) => is_within(exe_dir, home) && !is_within(account, home),
-        None => !install_override && is_within(exe_dir, home),
-    }
+/// This run's HOME/USERPROFILE and the account's own home, both resolved on
+/// disk (`canonicalize`: links followed, the final on-disk spelling).
+struct Homes {
+    run: PathBuf,
+    account: PathBuf,
 }
 
-/// `path` is `dir` or below it; false when either cannot be resolved.
-fn is_within(path: &Path, dir: &Path) -> bool {
-    let comparable = |path: &Path| {
-        let path = fs::canonicalize(path).ok()?;
-        Some(if cfg!(windows) {
-            PathBuf::from(path.to_string_lossy().to_lowercase())
+fn resolved_homes() -> Option<Homes> {
+    Some(Homes {
+        run: fs::canonicalize(crate::home_dir()?).ok()?,
+        account: fs::canonicalize(account_home()?).ok()?,
+    })
+}
+
+const UNKNOWN_HOME: &str = "cannot resolve this run's home or the account's home, so it may not be this run's; remove it yourself if you meant to";
+const OUTSIDE_HOME: &str = "outside this run's home (HOME/USERPROFILE is not the account's); remove it yourself if you meant to";
+const OTHER_INSTALL_DIR: &str =
+    "this run uses another install directory; remove it yourself if you meant to";
+const UNKNOWN_DIR: &str = "cannot resolve it; remove it yourself if you meant to";
+
+/// Whether this run may remove the programs in `dir`, a directory it did not
+/// get from the installation directory variable: the implicit default
+/// installation directory, or the running (on Windows: relaunching)
+/// program's directory. `Err` is the reason it is left alone.
+///
+/// - Normal run (this run's home is the account's home): yes, when
+///   `normal` (the running program wherever it is, e.g. a manual install
+///   elsewhere, unless an installation directory is given).
+/// - Isolated run (another HOME/USERPROFILE): only inside that home, and
+///   never when that home contains the account's (`HOME=/`).
+/// - Either home or `dir` unresolvable: no; unknown never grants removal.
+///
+/// Paths are compared exactly, component by component, after resolution
+/// (no case folding), so a test or sandbox that runs the installed program
+/// never removes the real installation.
+fn removal_scope(dir: &Path, homes: Option<&Homes>, normal: bool) -> Result<(), &'static str> {
+    let homes = homes.ok_or(UNKNOWN_HOME)?;
+    if homes.run == homes.account {
+        return if normal {
+            Ok(())
         } else {
-            path
-        })
-    };
-    comparable(path)
-        .zip(comparable(dir))
-        .is_some_and(|(path, dir)| path.starts_with(dir))
+            Err(OTHER_INSTALL_DIR)
+        };
+    }
+    let dir = fs::canonicalize(dir).map_err(|_| UNKNOWN_DIR)?;
+    let inside = |path: &Path, ancestor: &Path| path.ancestors().any(|path| path == ancestor);
+    if inside(&dir, &homes.run) && !inside(&homes.account, &homes.run) {
+        Ok(())
+    } else {
+        Err(OUTSIDE_HOME)
+    }
 }
 
 /// The account's own home directory, whatever HOME says.
@@ -1934,14 +1962,11 @@ fn plan_program(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
     for path in auxiliary.into_iter().chain(main).chain(lock_files) {
         plan.remove_file(Area::Program, path);
     }
-    if let Some(exe) = &discovery.outside_exe {
+    for (path, reason) in &discovery.kept {
         plan.note(
             Area::Program,
-            exe.display().to_string(),
-            Outcome::Kept(
-                "this run uses another home or install directory; remove it yourself if you meant to"
-                    .into(),
-            ),
+            path.display().to_string(),
+            Outcome::Kept((*reason).into()),
         );
     }
     for dir in &discovery.install_dirs {
@@ -3375,56 +3400,51 @@ mod tests {
     use serde_json::json;
 
     /// A normal run removes the running program wherever it is; an isolated
-    /// run (another home, or the installation directory given) only inside
-    /// its own home, never inside the account's.
+    /// run (another home) only inside its own home, never inside the
+    /// account's; anything unresolvable is never removed.
     #[test]
-    fn isolated_runs_remove_the_running_program_only_inside_their_home() {
+    fn removal_scope_needs_a_resolved_home_and_containment() {
         let temporary = tempfile::tempdir().unwrap();
         let dir = |name: &str| {
             let dir = temporary.path().join(name);
             fs::create_dir_all(&dir).unwrap();
-            dir
+            fs::canonicalize(dir).unwrap()
         };
         let (users, manual) = (dir("users"), dir("manual"));
         let (account, other) = (dir("users/account"), dir("users/other"));
         let (installed, inside) = (dir("users/account/bin"), dir("users/other/bin"));
         let sibling = dir("users/other-bin");
-        let removes = removes_exe_dir;
-        assert!(removes(&manual, &account, Some(&account), false));
-        assert!(removes(&installed, &account, Some(&account), false));
-        assert!(!removes(&manual, &account, Some(&account), true));
-        assert!(!removes(&installed, &account, Some(&account), true));
-        for install_override in [false, true] {
-            assert!(removes(&inside, &other, Some(&account), install_override));
-            assert!(!removes(&manual, &other, Some(&account), install_override));
-            assert!(!removes(&sibling, &other, Some(&account), install_override));
-            assert!(!removes(
-                &installed,
-                &other,
-                Some(&account),
-                install_override
-            ));
+        let homes = |run: &Path| Homes {
+            run: run.to_path_buf(),
+            account: account.clone(),
+        };
+        let scope = |dir: &Path, run: &Path, normal| removal_scope(dir, Some(&homes(run)), normal);
+        assert_eq!(scope(&manual, &account, true), Ok(()));
+        assert_eq!(scope(&installed, &account, true), Ok(()));
+        assert_eq!(scope(&manual, &account, false), Err(OTHER_INSTALL_DIR));
+        for normal in [true, false] {
+            assert_eq!(scope(&inside, &other, normal), Ok(()));
+            assert_eq!(scope(&other, &other, normal), Ok(()));
+            for outside in [&manual, &sibling, &installed, &account] {
+                assert_eq!(scope(outside, &other, normal), Err(OUTSIDE_HOME));
+            }
             // A home that contains the account's home.
-            assert!(!removes(
-                &installed,
-                &users,
-                Some(&account),
-                install_override
-            ));
-            assert!(!removes(&inside, &users, Some(&account), install_override));
+            assert_eq!(scope(&installed, &users, normal), Err(OUTSIDE_HOME));
+            assert_eq!(scope(&inside, &users, normal), Err(OUTSIDE_HOME));
+            // Unresolvable: unknown homes, or a directory that is not there.
+            assert_eq!(removal_scope(&inside, None, normal), Err(UNKNOWN_HOME));
+            assert_eq!(
+                scope(&other.join("missing"), &other, normal),
+                Err(UNKNOWN_DIR)
+            );
         }
-        // An unknown account home: only inside HOME, and only without an
-        // installation directory.
-        assert!(removes(&installed, &account, None, false));
-        assert!(!removes(&installed, &account, None, true));
-        assert!(!removes(&manual, &account, None, false));
-        // A path that does not resolve is never inside.
-        assert!(!removes(
-            &other.join("missing"),
-            &other,
-            Some(&account),
-            false
-        ));
+        #[cfg(unix)]
+        {
+            // A link inside this run's home to a directory outside it.
+            let link = other.join("linked");
+            std::os::unix::fs::symlink(&installed, &link).unwrap();
+            assert_eq!(scope(&link, &other, true), Err(OUTSIDE_HOME));
+        }
     }
 
     /// A plan with a private settings edit is refused on Windows before

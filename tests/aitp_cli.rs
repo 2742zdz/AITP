@@ -94,6 +94,8 @@ fn foreign_name_in(text: &str) -> Option<String> {
 fn foreign_variable(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper.starts_with("AITP_")
+        // VSCode locations (portable, remote agent folder, ...).
+        || upper.starts_with("VSCODE_")
         || foreign_names()
             .iter()
             .any(|other| upper.starts_with(&format!("{}_", other.to_ascii_uppercase())))
@@ -136,6 +138,16 @@ impl Sandbox {
         std::fs::create_dir_all(&bin).unwrap();
         let program = bin.join(Path::new(BINARY).file_name().unwrap());
         std::fs::copy(BINARY, &program).unwrap();
+        // A `systemctl` that always fails comes first on `PATH`: no command
+        // reaches the host's real `systemd --user` (see `managed`).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let systemctl = root.join("shim").join("systemctl");
+            std::fs::create_dir_all(systemctl.parent().unwrap()).unwrap();
+            std::fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         Self {
             _temporary: temporary,
             root,
@@ -167,6 +179,12 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("AITP_SKIP_START", "1")
             .stdin(Stdio::null());
+        #[cfg(unix)]
+        {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let paths = std::iter::once(self.root.join("shim")).chain(std::env::split_paths(&path));
+            command.env("PATH", std::env::join_paths(paths).unwrap());
+        }
         command
     }
 
@@ -1207,6 +1225,26 @@ fn update_and_uninstall_wait_for_a_held_installation() {
     sandbox.assert_only_aitp_names();
 }
 
+/// Whether the uninstall plan in `text` has the entry `<marker> <path>`
+/// (`- remove`, `= keep`), comparing paths by components: Windows output
+/// mixes separators.
+fn plan_lists(text: &str, marker: &str, path: &Path) -> bool {
+    text.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix(marker)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .is_some_and(|rest| {
+                let target = rest.split_once(": ").map_or(rest, |(target, _)| target);
+                Path::new(target) == path
+            })
+    })
+}
+
+/// Uninstall cannot tell this run's home from the account's (here: no
+/// passwd entry for the uid, as in some containers), so it removes nothing
+/// it found implicitly.
+const UNKNOWN_HOME: &str = "cannot resolve this run's home or the account's home";
+
 /// An isolated run (its own HOME, with or without its own installation
 /// directory) of a program that lives outside both removes the program in
 /// that installation directory but not the running one, and says so, in the
@@ -1223,9 +1261,10 @@ fn isolated_uninstall_keeps_the_running_program_outside_its_home() {
         let install = if install_override {
             sandbox.home.join("bin")
         } else if cfg!(windows) {
-            sandbox.home.join("AppData/Local/AITP/bin")
+            // As the program derives it from the sandbox LOCALAPPDATA.
+            sandbox.home.join("AppData/Local").join("AITP").join("bin")
         } else {
-            sandbox.home.join(".local/bin")
+            sandbox.home.join(".local").join("bin")
         };
         std::fs::create_dir_all(&install).unwrap();
         let installed = install.join(name);
@@ -1237,29 +1276,76 @@ fn isolated_uninstall_keeps_the_running_program_outside_its_home() {
             }
             sandbox.output(&mut command)
         };
-        let note = format!(
-            "keep {}: this run uses another home or install directory",
-            running.display()
-        );
+        let unknown = |text: &str| !install_override && text.contains(UNKNOWN_HOME);
 
         let (success, text) = uninstall(&["uninstall", "--dry-run"]);
         assert!(success, "{text}");
-        assert!(text.contains(&note), "{text}");
-        assert!(
-            !text.contains(&format!("remove {}", running.display())),
-            "{text}"
-        );
-        assert!(
-            text.contains(&format!("remove {}", installed.display())),
-            "{text}"
-        );
+        assert!(plan_lists(&text, "= keep", &running), "{text}");
+        assert!(!plan_lists(&text, "- remove", &running), "{text}");
+        if unknown(&text) {
+            assert!(plan_lists(&text, "= keep", &install), "{text}");
+        } else {
+            assert!(plan_lists(&text, "- remove", &installed), "{text}");
+        }
 
         let (success, text) = uninstall(&["uninstall", "--yes"]);
         assert!(success, "{text}");
-        assert!(text.contains(&note), "{text}");
+        assert!(plan_lists(&text, "= keep", &running), "{text}");
         assert!(running.exists(), "{text}");
-        assert!(!installed.exists(), "{text}");
+        assert_eq!(installed.exists(), unknown(&text), "{text}");
     }
+}
+
+/// An isolated run's default installation directory that is a link to a
+/// directory outside its home (the real one) is left alone.
+#[cfg(unix)]
+#[test]
+fn isolated_uninstall_keeps_a_default_install_dir_linked_outside_its_home() {
+    let sandbox = Sandbox::new();
+    let real = sandbox.root.join("real-bin");
+    std::fs::create_dir_all(&real).unwrap();
+    let real_program = real.join(sandbox.program.file_name().unwrap());
+    std::fs::copy(&sandbox.program, &real_program).unwrap();
+    let local = sandbox.home.join(".local");
+    std::fs::create_dir_all(&local).unwrap();
+    std::os::unix::fs::symlink(&real, local.join("bin")).unwrap();
+    let (success, text) = sandbox.output(&mut sandbox.command(&["uninstall", "--yes"]));
+    assert!(success, "{text}");
+    assert!(plan_lists(&text, "= keep", &local.join("bin")), "{text}");
+    assert!(real_program.exists(), "{text}");
+    assert!(sandbox.program.exists(), "{text}");
+}
+
+/// A HOME that does not resolve leaves the running program alone.
+#[test]
+fn uninstall_with_an_unresolvable_home_keeps_the_running_program() {
+    let sandbox = Sandbox::new();
+    let missing = sandbox.root.join("missing-home");
+    let mut command = sandbox.command(&["uninstall", "--yes"]);
+    command.env("HOME", &missing).env("USERPROFILE", &missing);
+    let (_, text) = sandbox.output(&mut command);
+    assert!(plan_lists(&text, "= keep", &sandbox.program), "{text}");
+    assert!(text.contains(UNKNOWN_HOME), "{text}");
+    assert!(sandbox.program.exists(), "{text}");
+}
+
+/// Only USERPROFILE changed: the default installation directory under an
+/// inherited LOCALAPPDATA outside it (the real one) is left alone.
+#[cfg(windows)]
+#[test]
+fn isolated_uninstall_keeps_an_inherited_local_app_data_install() {
+    let sandbox = Sandbox::new();
+    let local = sandbox.root.join("real-local");
+    let install = local.join("AITP").join("bin");
+    std::fs::create_dir_all(&install).unwrap();
+    let installed = install.join(sandbox.program.file_name().unwrap());
+    std::fs::copy(&sandbox.program, &installed).unwrap();
+    let mut command = sandbox.command(&["uninstall", "--yes"]);
+    command.env("LOCALAPPDATA", &local);
+    let (success, text) = sandbox.output(&mut command);
+    assert!(success, "{text}");
+    assert!(plan_lists(&text, "= keep", &install), "{text}");
+    assert!(installed.exists(), "{text}");
 }
 
 // ------------------------------------------------- Full update, no GitHub
