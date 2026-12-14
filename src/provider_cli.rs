@@ -1301,6 +1301,9 @@ pub(crate) fn wait_applied_until(
             config.listen
         ));
     }
+    if let Err(reason) = ca_file_ok(Path::new(&config.ca_cert_path)) {
+        return Waited::Unconfirmed(format!("{reason}; the proxy cannot be checked"));
+    }
     let user = store::current_user();
     let mut refused_since: Option<(std::time::Instant, String)> = None;
     let mut last_applied = None;
@@ -1333,6 +1336,30 @@ pub(crate) fn wait_applied_until(
             };
         }
         std::thread::sleep(PROBE_EVERY.min(remaining));
+    }
+}
+
+/// Largest CA certificate file the probe reads.
+const MAX_CA_BYTES: u64 = 1024 * 1024;
+
+/// The CA file must be a regular file of bounded size before it is opened
+/// (opening a FIFO, for example, would block past any deadline).
+fn ca_file_ok(path: &Path) -> std::result::Result<(), String> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_CA_BYTES => Ok(()),
+        Ok(metadata) if metadata.is_file() => Err(format!(
+            "the configured CA file {} is larger than {} bytes",
+            path.display(),
+            MAX_CA_BYTES
+        )),
+        Ok(_) => Err(format!(
+            "the configured CA file {} is not a regular file",
+            path.display()
+        )),
+        Err(error) => Err(format!(
+            "the configured CA file {} cannot be read ({error})",
+            path.display()
+        )),
     }
 }
 
@@ -1397,6 +1424,9 @@ pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant
             Ok(200) => {}
             Ok(status) => return Probe::Foreign(format!("CONNECT answered HTTP {status}")),
             Err(error) => return Probe::Foreign(format!("{error:#}")),
+        }
+        if let Err(reason) = ca_file_ok(Path::new(&config.ca_cert_path)) {
+            return Probe::Error(reason);
         }
         let roots = match load_ca_root_store(Path::new(&config.ca_cert_path)) {
             Ok(roots) => roots,
@@ -2238,6 +2268,36 @@ mod tests {
         let waited = wait_applied_until(Ok(Some(config)), &target(), deadline, &|| false);
         assert!(matches!(waited, Waited::Unconfirmed(_)), "{waited:?}");
         assert_eq!(result_line("A", &target(), &waited).code, 3);
+    }
+
+    /// Review B2 round 2 (E): a CA path that is not a regular file (a FIFO
+    /// without a writer would block any read) is reported before the wait,
+    /// never opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_ca_path_that_is_not_a_regular_file_is_unconfirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("ca.crt");
+        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "version": crate::CONFIG_VERSION.get(), "base_url": "http://127.0.0.1:9",
+            "api_key": "k", "listen": "127.0.0.1:1", "ca_cert_path": fifo, "ca_key_path": "/y"
+        }))
+        .unwrap();
+        let started = std::time::Instant::now();
+        let waited = wait_applied_until(
+            Ok(Some(config)),
+            &target(),
+            started + Duration::from_secs(8),
+            &|| false,
+        );
+        assert!(
+            matches!(&waited, Waited::Unconfirmed(reason) if reason.contains("not a regular file")),
+            "{waited:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
