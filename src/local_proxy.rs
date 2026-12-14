@@ -270,6 +270,15 @@ fn validate_route(name: &str, route: RouteConfig) -> Result<UpstreamRoute> {
             brand_product = BRAND.product_name
         );
     }
+    // As `init` writes it: credentials travel only as the route key, never
+    // as URL user information (the URL itself is not repeated here).
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!(
+            "{name} {brand_product} base URL must not contain user information; rerun `{brand_binary} init …`",
+            brand_product = BRAND.product_name,
+            brand_binary = BRAND.binary_name
+        );
+    }
     if route.api_key.trim().is_empty() {
         bail!(
             "{name} {brand_product} API key is required",
@@ -8609,6 +8618,40 @@ mod tests {
             );
             assert!(header_value(&request.headers, "x-ktest-client-proof").is_none());
         }
+    }
+
+    /// A route base URL with user information is refused at startup (init
+    /// never writes one), without repeating the URL.
+    #[test]
+    fn route_base_url_with_user_information_is_refused() {
+        for base_url in [
+            "https://user:TEST_ONLY_PASSWORD@gateway.example",
+            "https://TEST_ONLY_USER@gateway.example/v1",
+            "http://:TEST_ONLY_PASSWORD@127.0.0.1:9",
+        ] {
+            let error = validate_route(
+                "Claude",
+                RouteConfig {
+                    base_url: base_url.into(),
+                    api_key: "MOCK_ONLY_KEY".into(),
+                },
+            )
+            .err()
+            .expect(base_url);
+            let text = format!("{error:#}");
+            assert!(text.contains("user information"), "{text}");
+            assert!(!text.contains("TEST_ONLY"), "{text}");
+        }
+        assert!(
+            validate_route(
+                "Claude",
+                RouteConfig {
+                    base_url: "https://gateway.example/v1".into(),
+                    api_key: "MOCK_ONLY_KEY".into(),
+                },
+            )
+            .is_ok()
+        );
     }
 
     #[tokio::test]

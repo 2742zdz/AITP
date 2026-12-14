@@ -308,6 +308,22 @@ const CLAUDE_PROXY_ENV_UNSET_KEYS: &str =
 const MACOS_ID_COMMAND: &str = "/usr/bin/id";
 #[cfg(target_os = "macos")]
 const MACOS_LAUNCHCTL_COMMAND: &str = "/bin/launchctl";
+
+/// `launchctl`, by absolute path. A debug build (the test suite) uses the
+/// absolute path in `<prefix>TEST_LAUNCHCTL` instead when one is set, so
+/// tests never reach the user's launchd domain (a sandbox shares the real
+/// LaunchAgent label); a release build never reads it.
+#[cfg(target_os = "macos")]
+fn macos_launchctl_command() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(path) = env::var(format!("{}TEST_LAUNCHCTL", BRAND.scripts.env_prefix))
+        .ok()
+        .filter(|path| Path::new(path).is_absolute())
+    {
+        return path;
+    }
+    MACOS_LAUNCHCTL_COMMAND.to_string()
+}
 #[cfg(target_os = "macos")]
 const MACOS_TAIL_COMMAND: &str = "/usr/bin/tail";
 #[cfg(target_os = "linux")]
@@ -5286,7 +5302,7 @@ fn run_service_status() -> Result<()> {
     }
     let domain = launchctl_gui_domain()?;
     let target = launchctl_service_target(&domain);
-    match command_output(MACOS_LAUNCHCTL_COMMAND, &["print", &target]) {
+    match command_output(&macos_launchctl_command(), &["print", &target]) {
         Ok(output) => {
             println!("service active: yes");
             for line in output.lines().take(8) {
@@ -9134,7 +9150,7 @@ fn launchctl_service_target(domain: &str) -> String {
 
 #[cfg(target_os = "macos")]
 fn run_launchctl(args: &[&str]) -> Result<()> {
-    let output = ProcessCommand::new(MACOS_LAUNCHCTL_COMMAND)
+    let output = ProcessCommand::new(macos_launchctl_command())
         .args(args)
         .output()
         .context("failed to run launchctl")?;
@@ -9158,7 +9174,7 @@ fn macos_launchd_running() -> Result<bool> {
 
 #[cfg(target_os = "macos")]
 fn macos_launchd_loaded(target: &str) -> bool {
-    command_output(MACOS_LAUNCHCTL_COMMAND, &["print", target]).is_ok()
+    command_output(&macos_launchctl_command(), &["print", target]).is_ok()
 }
 
 #[cfg(target_os = "macos")]

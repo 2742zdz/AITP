@@ -237,7 +237,8 @@ the page protects against.
 - `aitp init` keeps the model choices in Claude Code's settings
   (`ANTHROPIC_MODEL`, the `ANTHROPIC_DEFAULT_*_MODEL` tiers and their
   labels, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`); it
-  rewrites only the keys it manages.
+  rewrites only the keys it manages. `ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION`
+  is removed with the other Bedrock settings.
 - `providers.applied.json` records what the proxy applied (ids and
   digests, no keys). A `providers.json` that is older than the one applied
   before, has the same revision with other contents, or is another store

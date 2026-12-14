@@ -518,6 +518,21 @@ fn discover_layout(args: &Args) -> Result<Discovery> {
     });
     let default_install_dir = default_install_dir();
     let install_override = crate::env_dir_override(BRAND.env.install_dir);
+    // The explicit directory is trusted as given, so it must name one
+    // place: an absolute path without `..` (a relative one would depend on
+    // the working directory). Links are still followed as before.
+    if let Some(dir) = &install_override
+        && (!dir.is_absolute()
+            || dir
+                .components()
+                .any(|part| part == std::path::Component::ParentDir))
+    {
+        bail!(
+            "{} must be an absolute path without `..` components, got {}; nothing was removed",
+            BRAND.env.install_dir,
+            dir.display()
+        );
+    }
     let homes = resolved_homes();
     let mut kept = Vec::new();
     let mut install_dirs = Vec::new();
@@ -2966,7 +2981,7 @@ fn execute_systemd_unit(name: &str, files: &[PathBuf], loaded: bool) -> Result<O
 #[cfg(target_os = "macos")]
 fn execute_launchd(target: &str, plist: &Path) -> Result<Outcome> {
     if crate::macos_launchd_loaded(target) {
-        let output = std::process::Command::new(crate::MACOS_LAUNCHCTL_COMMAND)
+        let output = std::process::Command::new(crate::macos_launchctl_command())
             .args(["bootout", target])
             .output()
             .context("failed to run launchctl")?;

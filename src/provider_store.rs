@@ -2421,6 +2421,8 @@ pub(crate) fn write_init_settings(store: &Store, config: &AppConfig) -> Result<(
 /// Model selections in the Claude settings (`ANTHROPIC_MODEL`, the tier
 /// defaults with their labels, the small/fast and custom model options, the
 /// subagent model): kept when init rewrites the settings with profiles on.
+/// `ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION` is not a model choice: it only
+/// applies with Bedrock routing, which init removes with it.
 pub(crate) fn is_user_model_env(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     key == "ANTHROPIC_MODEL"

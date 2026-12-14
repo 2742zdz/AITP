@@ -142,14 +142,17 @@ impl Sandbox {
         let program = bin.join(Path::new(BINARY).file_name().unwrap());
         std::fs::copy(BINARY, &program).unwrap();
         // A `systemctl` that always fails comes first on `PATH`: no command
-        // reaches the host's real `systemd --user` (see `managed`).
+        // reaches the host's real `systemd --user` (see `managed`). The
+        // program runs `launchctl` by absolute path; a debug build takes the
+        // failing stand-in's absolute path from AITP_TEST_LAUNCHCTL (see
+        // `command_with`), so no test reaches the user's launchd domain.
         #[cfg(unix)]
-        {
+        for tool in ["systemctl", "launchctl"] {
             use std::os::unix::fs::PermissionsExt;
-            let systemctl = root.join("shim").join("systemctl");
-            std::fs::create_dir_all(systemctl.parent().unwrap()).unwrap();
-            std::fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
-            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let shim = root.join("shim").join(tool);
+            std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+            std::fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         Self {
             _temporary: temporary,
@@ -188,6 +191,11 @@ impl Sandbox {
             let paths = std::iter::once(self.root.join("shim")).chain(std::env::split_paths(&path));
             command.env("PATH", std::env::join_paths(paths).unwrap());
         }
+        #[cfg(target_os = "macos")]
+        command.env(
+            "AITP_TEST_LAUNCHCTL",
+            self.root.join("shim").join("launchctl"),
+        );
         command
     }
 
@@ -1341,6 +1349,55 @@ fn isolated_uninstall_keeps_the_running_program_outside_its_home() {
         assert!(plan_lists(&text, "= keep", &running), "{text}");
         assert!(running.exists(), "{text}");
         assert_eq!(installed.exists(), unknown(&text), "{text}");
+    }
+}
+
+/// macOS: the program reaches `launchctl` only through the sandbox's
+/// stand-in (a debug build honors AITP_TEST_LAUNCHCTL), never the user's
+/// real launchd domain.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sandbox_reaches_only_the_launchctl_stand_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let log = sandbox.root.join("launchctl.log");
+    let shim = sandbox.root.join("shim").join("launchctl");
+    std::fs::write(
+        &shim,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, text) = sandbox.output(&mut sandbox.command(&["status"]));
+    assert!(text.contains("service active: no"), "{text}");
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(logged.starts_with("print gui/"), "{logged}\n{text}");
+}
+
+/// An explicit installation directory that is relative or climbs with
+/// `..` is refused before anything is planned or removed.
+#[test]
+fn uninstall_refuses_a_relative_or_parent_relative_install_dir() {
+    let sandbox = Sandbox::new();
+    let install = sandbox.root.join("bin");
+    let dotdot = sandbox.home.join("..").join("bin");
+    for value in [
+        std::ffi::OsString::from("bin"),
+        std::ffi::OsString::from("./bin"),
+        dotdot.into_os_string(),
+    ] {
+        for args in [&["uninstall", "--dry-run"][..], &["uninstall", "--yes"]] {
+            let mut command = sandbox.command(args);
+            command.env("AITP_INSTALL_DIR", &value);
+            let (success, text) = sandbox.output(&mut command);
+            assert!(!success, "{value:?} {args:?}: {text}");
+            assert!(
+                text.contains("AITP_INSTALL_DIR must be an absolute path without `..`"),
+                "{value:?}: {text}"
+            );
+            assert!(sandbox.program.exists());
+            assert!(install.join(sandbox.program.file_name().unwrap()).exists());
+        }
     }
 }
 

@@ -1724,7 +1724,9 @@ fn poller_never_writes_store_or_config() {
     let (store, _) = env.migrated();
     env.write_settings(store.local_secret.as_ref().unwrap().expose());
     let runtime = runtime(&env);
-    let snapshot = |env: &Env| -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
+    // Contents, modification time and (Unix) permission bits.
+    type Entry = (String, Vec<u8>, std::time::SystemTime, u32);
+    let snapshot = |env: &Env| -> Vec<Entry> {
         let mut files = Vec::new();
         for dir in [&env.paths.dir, &env.claude] {
             for entry in fs::read_dir(dir).unwrap() {
@@ -1737,10 +1739,18 @@ fn poller_never_writes_store_or_config() {
                     continue;
                 }
                 let metadata = entry.metadata().unwrap();
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.permissions().mode() & 0o7777
+                };
+                #[cfg(not(unix))]
+                let mode = 0;
                 files.push((
                     name,
                     fs::read(entry.path()).unwrap(),
                     metadata.modified().unwrap(),
+                    mode,
                 ));
             }
         }
@@ -1759,6 +1769,29 @@ fn poller_never_writes_store_or_config() {
     }
     assert_eq!(snapshot(&env), before);
     assert_eq!(receipt(&env).applied.revision, 2);
+    // §1.3: "never writes" means contents. The one change the poller makes
+    // to the store is the documented permission repair of its checked read
+    // (a store others may read is tightened to 0600, contents untouched).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&env.paths.store, fs::Permissions::from_mode(0o644)).unwrap();
+        let loosened = snapshot(&env);
+        runtime.poll_once();
+        runtime.poll_once();
+        let after = snapshot(&env);
+        let changed: Vec<_> = loosened
+            .iter()
+            .zip(&after)
+            .filter(|(old, new)| old != new)
+            .map(|(old, new)| (old.0.clone(), old.3, new.3, old.1 == new.1, old.2 == new.2))
+            .collect();
+        assert_eq!(
+            changed,
+            [(STORE_FILE.to_string(), 0o644, 0o600, true, true)],
+            "only the store's mode is repaired"
+        );
+    }
 }
 
 /// §8.2: a change the metadata fast path cannot see (fast path blinded)
@@ -2010,6 +2043,8 @@ fn init_settings_keep_the_users_model_choices() {
         "ANTHROPIC_DEFAULT_OPUS_MODEL": "opus-user",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku (user)",
         "ANTHROPIC_SMALL_FAST_MODEL": "fast-user",
+        "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION": "us-west-2",
+        "CLAUDE_CODE_USE_BEDROCK": "1",
         "CLAUDE_CODE_SUBAGENT_MODEL": "sub-user",
         "ANTHROPIC_API_KEY": "sk-should-go",
         "ANTHROPIC_BASE_URL": "https://should.go",
@@ -2030,6 +2065,13 @@ fn init_settings_keep_the_users_model_choices() {
     assert_eq!(written["UNRELATED"], "keep");
     assert!(written.get("ANTHROPIC_API_KEY").is_none());
     assert!(written.get("ANTHROPIC_BASE_URL").is_none());
+    // A Bedrock setting, removed with Bedrock routing (not a model choice).
+    assert!(
+        written
+            .get("ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION")
+            .is_none()
+    );
+    assert!(written.get("CLAUDE_CODE_USE_BEDROCK").is_none());
     assert_eq!(
         written["CLAUDE_CODE_OAUTH_TOKEN"],
         store.local_secret.as_ref().unwrap().expose()
