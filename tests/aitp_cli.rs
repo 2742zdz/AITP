@@ -240,6 +240,15 @@ impl Sandbox {
                 } else if kind.is_dir() {
                     pending.push(path);
                 } else if kind.is_file() {
+                    // The receipt lock is empty and held by a running proxy
+                    // (Windows byte-range locks refuse reads): nothing to
+                    // check in it.
+                    if path
+                        .file_name()
+                        .is_some_and(|name| name == "providers.applied.lock")
+                    {
+                        continue;
+                    }
                     files += 1;
                     let bytes = std::fs::read(&path).unwrap();
                     assert_eq!(
