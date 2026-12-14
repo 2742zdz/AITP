@@ -412,7 +412,7 @@ async fn run_without_desktop_identity_keeps_only_main_entry_and_creates_no_deskt
 }
 
 #[tokio::test]
-async fn main_openai_replace_preserves_x_api_key() {
+async fn main_openai_replace_drops_a_stray_x_api_key() {
     let (url, server) = capture_gateway_requests(1, 0).await;
     let (mut state, _root) = proof_test_state(&url);
     state.gateway_session = std::sync::OnceLock::new();
@@ -430,10 +430,7 @@ async fn main_openai_replace_preserves_x_api_key() {
         Some("Bearer MOCK_ONLY_GATEWAY")
     );
     assert_eq!(header_value(&requests[0].headers, "cookie"), None);
-    assert_eq!(
-        header_value(&requests[0].headers, "x-api-key"),
-        Some("original-key")
-    );
+    assert_eq!(header_value(&requests[0].headers, "x-api-key"), None);
 }
 
 #[tokio::test]
@@ -1501,5 +1498,229 @@ async fn claude_desktop_local_answers_are_byte_identical() {
     assert_eq!(
         String::from_utf8(response).unwrap(),
         "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 124\r\nContent-Type: application/json\r\n\r\n{\"error\":\"desktop_identity_invalid\",\"message\":\"Repair the isolated Desktop identity file and relaunch ktest desktop claude\"}"
+    );
+}
+
+/// Sentinel carried by stray caller credential headers: a path that sends its
+/// own credential (or none) never forwards it, and no trace records it.
+const STRAY_KEY: &str = "MOCK_ONLY_STRAY_X_API_KEY_SENTINEL";
+
+fn stray_credential_headers() -> String {
+    format!(
+        "Authorization: Bearer MOCK_PLACEHOLDER\r\nx-api-key: {STRAY_KEY}\r\nX-API-Key: {STRAY_KEY}-UPPER\r\nProxy-Authorization: Basic {STRAY_KEY}\r\nCookie: session={STRAY_KEY}\r\n"
+    )
+}
+
+fn assert_no_stray_credential(request: &IncomingRequest, authorization: &[&str], label: &str) {
+    let seen: Vec<&str> = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(seen, authorization, "{label}");
+    for name in ["x-api-key", "proxy-authorization", "cookie"] {
+        assert_eq!(
+            header_value(&request.headers, name),
+            None,
+            "{label}: {name}"
+        );
+    }
+    assert!(
+        !request
+            .headers
+            .iter()
+            .any(|(_, value)| value.contains(STRAY_KEY)),
+        "{label}: {:?}",
+        request.headers
+    );
+}
+
+/// Codex HTTP and WebSocket substitute the route key: every incoming
+/// credential header is dropped first, so the Gateway sees exactly one
+/// Authorization, and the OpenAI trace never holds a credential value.
+#[tokio::test]
+async fn codex_replace_paths_drop_stray_credentials_and_trace_redacts_them() {
+    let (url, mut forwarded, task) = recording_gateway().await;
+    let (mut state, root) = proof_test_state(&url);
+    state.gateway_session = std::sync::OnceLock::new();
+    let trace_path = root.path().join("trace.jsonl");
+    state.openai_trace = Some(Arc::new(OpenAITrace {
+        file: Mutex::new(fs::File::create(&trace_path).unwrap()),
+    }));
+    let state = Arc::new(state);
+    let credentials = stray_credential_headers();
+    // The body echoes the sentinel: the trace redacts it by value too.
+    let body = format!("{{\"echo\":\"{STRAY_KEY}\"}}");
+    let cases = [
+        (
+            OPENAI_HOST,
+            format!(
+                "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\n{credentials}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            "HTTP/1.1 200",
+        ),
+        (
+            CHATGPT_HOST,
+            format!(
+                "POST /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\n{credentials}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            "HTTP/1.1 200",
+        ),
+        (
+            OPENAI_HOST,
+            format!(
+                "GET /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\n{credentials}{WS_HEADERS}\r\n"
+            ),
+            "HTTP/1.1 101",
+        ),
+    ];
+    for (host, request, status) in &cases {
+        let label = format!("{host} {}", request.lines().next().unwrap());
+        let response = tls_exchange(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            host,
+            request.as_bytes(),
+        )
+        .await;
+        assert!(
+            response.starts_with(status.as_bytes()),
+            "{label}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        let seen = timeout(Duration::from_secs(5), forwarded.recv())
+            .await
+            .unwrap_or_else(|_| panic!("not forwarded: {label}"))
+            .unwrap();
+        assert_no_stray_credential(&seen, &["Bearer MOCK_ONLY_GATEWAY"], &label);
+    }
+    task.abort();
+    let trace = fs::read_to_string(&trace_path).unwrap();
+    assert!(!trace.contains(STRAY_KEY), "{trace}");
+    assert!(!trace.contains("MOCK_PLACEHOLDER"), "{trace}");
+    // One request record per case (WebSocket frames are recorded apart).
+    let records: Vec<Value> = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record.get("headers").is_some())
+        .collect();
+    assert_eq!(records.len(), cases.len(), "{trace}");
+    for record in &records {
+        for name in [
+            "authorization",
+            "x-api-key",
+            "proxy-authorization",
+            "cookie",
+        ] {
+            assert_eq!(record["headers"][name], "<redacted>", "{name}: {record}");
+        }
+    }
+}
+
+/// The plain-HTTP proxy never sends a credential header to a managed host
+/// over cleartext, a stray `x-api-key` included.
+#[tokio::test]
+async fn plain_http_to_managed_hosts_drops_every_credential_header() {
+    let (proxy, mut forwarded, task) = recording_gateway().await;
+    // Every forwarded request reaches the recorder as the upstream proxy.
+    let state = state(None, Some(proxy));
+    let credentials = stray_credential_headers();
+    for url in [
+        "http://api.openai.com/v1/responses",
+        "http://api.anthropic.com/v1/messages",
+        "http://chatgpt.com/backend-api/codex/responses",
+    ] {
+        let (mut stream, client) = connection(Arc::clone(&state), EntryPoint::Main).await;
+        stream
+            .write_all(
+                format!(
+                    "POST {url} HTTP/1.1\r\nHost: x\r\n{credentials}Content-Length: 2\r\n\r\n{{}}"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = client.await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200"), "{url}: {text}");
+        let seen = timeout(Duration::from_secs(5), forwarded.recv())
+            .await
+            .unwrap_or_else(|_| panic!("not forwarded: {url}"))
+            .unwrap();
+        assert_no_stray_credential(&seen, &[], url);
+    }
+    task.abort();
+}
+
+/// Preserve paths are unchanged: the plain-HTTP proxy still relays an
+/// unmanaged origin's own credentials, `x-api-key` included.
+#[tokio::test]
+async fn plain_http_to_unmanaged_hosts_still_relays_caller_credentials() {
+    let request = super::tests::relay_plain_http_proxy_request_with(
+        vec![
+            ("Authorization".into(), "Bearer caller-own-token".into()),
+            ("x-api-key".into(), "caller-own-key".into()),
+            ("Cookie".into(), "session=caller-own".into()),
+        ],
+        crate::runtime::gateway(),
+    )
+    .await
+    .to_ascii_lowercase();
+    assert!(request.contains("\r\nauthorization: bearer caller-own-token\r\n"));
+    assert!(request.contains("\r\nx-api-key: caller-own-key\r\n"));
+    assert!(request.contains("\r\ncookie: session=caller-own\r\n"));
+}
+
+#[test]
+fn trace_redaction_matches_credential_values_not_short_text() {
+    let headers = vec![
+        ("X-Api-Key".to_string(), "MOCK_ONLY_KEY_VALUE".to_string()),
+        (
+            "Authorization".to_string(),
+            "Bearer MOCK_ONLY_BEARER".to_string(),
+        ),
+        (
+            "Cookie".to_string(),
+            "a=MOCK_ONLY_COOKIE; b=short; c=\"MOCK_ONLY_QUOTED\"".to_string(),
+        ),
+        (
+            "Proxy-Authorization".to_string(),
+            "Basic TU9DS19PTkxZOnBhc3M=".to_string(),
+        ),
+        ("X-Other".to_string(), "MOCK_ONLY_NOT_A_SECRET".to_string()),
+    ];
+    let secrets = trace_credential_values(&headers);
+    let text = "MOCK_ONLY_KEY_VALUE MOCK_ONLY_BEARER MOCK_ONLY_COOKIE short MOCK_ONLY_QUOTED TU9DS19PTkxZOnBhc3M= MOCK_ONLY_NOT_A_SECRET";
+    assert_eq!(
+        redact_trace_values(text, &secrets),
+        "<redacted> <redacted> <redacted> short <redacted> <redacted> MOCK_ONLY_NOT_A_SECRET"
+    );
+    // Partly overlapping values are both removed, never half of one.
+    let overlapping = vec![
+        ("x-api-key".to_string(), "AAAA_BBBB_CCCC".to_string()),
+        ("Cookie".to_string(), "s=CCCC_DDDD_EEEE".to_string()),
+    ];
+    let secrets = trace_credential_values(&overlapping);
+    assert_eq!(
+        redact_trace_values("x AAAA_BBBB_CCCC_DDDD_EEEE y", &secrets),
+        "x <redacted> y"
+    );
+    // Seven characters is ordinary text; eight is a value.
+    let short = vec![
+        ("x-api-key".to_string(), "SEVEN_7".to_string()),
+        ("cookie".to_string(), "s=EIGHT_88".to_string()),
+    ];
+    let secrets = trace_credential_values(&short);
+    assert_eq!(
+        redact_trace_values("SEVEN_7 EIGHT_88", &secrets),
+        "SEVEN_7 <redacted>"
     );
 }

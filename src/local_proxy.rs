@@ -717,12 +717,17 @@ impl State {
         let Some(trace) = &self.openai_trace else {
             return;
         };
+        // Credential headers are redacted whole, and their values wherever
+        // else they appear in the record (method, path, header names and
+        // values, body).
+        let secrets = trace_credential_values(&request.headers);
+        let scrub = |text: &str| redact_trace_values(text, &secrets);
         if is_chatgpt_upload_target(&request.target)
             || is_chatgpt_device_cookie_target(&request.target)
         {
             trace.write(json!({
-                "event": event, "direction": direction, "method": request.method,
-                "path": request.target.split('?').next(),
+                "event": event, "direction": direction, "method": scrub(&request.method),
+                "path": request.target.split('?').next().map(scrub),
                 "bytes": request.body.len(),
                 "sha256": format!("{:x}", Sha256::digest(&request.body)),
             }));
@@ -730,24 +735,20 @@ impl State {
         }
         let mut headers = Map::new();
         for (name, value) in &request.headers {
-            let name = name.to_ascii_lowercase();
-            let value = if matches!(
-                name.as_str(),
-                "authorization" | "proxy-authorization" | "cookie"
-            ) {
-                "<redacted>".to_string()
+            let value = if is_credential_header(name) {
+                TRACE_REDACTED.to_string()
             } else {
-                value.clone()
+                scrub(value)
             };
-            headers.insert(name, Value::String(value));
+            headers.insert(scrub(&name.to_ascii_lowercase()), Value::String(value));
         }
         trace.write(json!({
             "event": event,
             "direction": direction,
-            "method": request.method,
-            "path": request.target,
+            "method": scrub(&request.method),
+            "path": scrub(&request.target),
             "headers": headers,
-            "body": String::from_utf8_lossy(&request.body),
+            "body": scrub(&String::from_utf8_lossy(&request.body)),
         }));
     }
 
@@ -2197,10 +2198,9 @@ where
         if name.eq_ignore_ascii_case("authorization") {
             has_authorization = true;
         }
-        if should_forward_request_header_to_gateway(name, replace_authorization, state.gateway)
-            && !(credentials == CredentialPolicy::DesktopPlaceholder
-                && name.eq_ignore_ascii_case("x-api-key"))
-        {
+        // Any policy but Preserve drops every caller credential header
+        // (including a stray `x-api-key`) before the route key is added.
+        if should_forward_request_header_to_gateway(name, replace_authorization, state.gateway) {
             if name.eq_ignore_ascii_case("authorization") {
                 forwarded_authorization.push(value.as_str());
             }
@@ -2517,7 +2517,7 @@ fn provider_request_headers(
         let lower = name.to_ascii_lowercase();
         if nominated.contains(&lower)
             || !should_forward_request_header(name, extension)
-            || matches!(lower.as_str(), "authorization" | "x-api-key" | "cookie")
+            || is_credential_header(name)
         {
             continue;
         }
@@ -3972,6 +3972,91 @@ fn desktop_account_id_fallback() -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+const TRACE_REDACTED: &str = "<redacted>";
+
+/// Shorter values are not searched for elsewhere in a trace record: they
+/// would redact ordinary text and are no meaningful secret.
+const TRACE_MIN_SECRET_LEN: usize = 8;
+
+/// The secret values carried by a request's credential headers: each whole
+/// value, the token after an Authorization scheme and each cookie value
+/// (also without its optional double quotes).
+fn trace_credential_values(headers: &[(String, String)]) -> Vec<String> {
+    let mut values = Vec::new();
+    for (name, value) in headers
+        .iter()
+        .filter(|(name, _)| is_credential_header(name))
+    {
+        let value = value.trim();
+        values.push(value);
+        if let Some((_, token)) = value.split_once(' ') {
+            values.push(token.trim());
+        }
+        if name.eq_ignore_ascii_case("cookie") {
+            for (_, cookie) in value.split(';').filter_map(|pair| pair.split_once('=')) {
+                let cookie = cookie.trim();
+                values.push(cookie);
+                if let Some(bare) = cookie
+                    .strip_prefix('"')
+                    .and_then(|cookie| cookie.strip_suffix('"'))
+                {
+                    values.push(bare);
+                }
+            }
+        }
+    }
+    let mut values: Vec<String> = values
+        .into_iter()
+        .filter(|value| value.chars().count() >= TRACE_MIN_SECRET_LEN)
+        .map(str::to_string)
+        .collect();
+    values.sort();
+    values.dedup();
+    values
+}
+
+/// Replaces every occurrence of any secret in `text`. Matches are found in
+/// the original text and overlapping or adjacent ones merged, so one
+/// secret's replacement never hides part of another from the search.
+fn redact_trace_values(text: &str, secrets: &[String]) -> String {
+    let mut ranges: Vec<(usize, usize)> = secrets
+        .iter()
+        .flat_map(|secret| {
+            text.match_indices(secret.as_str())
+                .map(|(start, found)| (start, start + found.len()))
+        })
+        .collect();
+    if ranges.is_empty() {
+        return text.to_string();
+    }
+    ranges.sort_unstable();
+    let mut redacted = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut current: Option<(usize, usize)> = None;
+    for (start, end) in ranges {
+        match &mut current {
+            Some((_, current_end)) if start <= *current_end => {
+                *current_end = (*current_end).max(end);
+            }
+            _ => {
+                if let Some((current_start, current_end)) = current.take() {
+                    redacted.push_str(&text[copied..current_start]);
+                    redacted.push_str(TRACE_REDACTED);
+                    copied = current_end;
+                }
+                current = Some((start, end));
+            }
+        }
+    }
+    if let Some((current_start, current_end)) = current {
+        redacted.push_str(&text[copied..current_start]);
+        redacted.push_str(TRACE_REDACTED);
+        copied = current_end;
+    }
+    redacted.push_str(&text[copied..]);
+    redacted
+}
+
 fn is_managed_host(host: &str) -> bool {
     host == ANTHROPIC_HOST
         || host == OPENAI_HOST
@@ -4843,11 +4928,19 @@ mod tests {
             true,
             crate::runtime::gateway()
         ));
-        assert!(!should_forward_request_header_to_gateway(
-            "Cookie",
-            true,
-            crate::runtime::gateway()
-        ));
+        for name in ["Cookie", "x-api-key", "X-API-Key", "Proxy-Authorization"] {
+            assert!(
+                !should_forward_request_header_to_gateway(name, true, crate::runtime::gateway()),
+                "{name}"
+            );
+        }
+        // Preserve keeps the caller's own credential.
+        for name in ["Authorization", "Cookie", "x-api-key"] {
+            assert!(
+                should_forward_request_header_to_gateway(name, false, crate::runtime::gateway()),
+                "{name}"
+            );
+        }
         assert!(should_forward_request_header_to_gateway(
             "originator",
             true,
@@ -7622,13 +7715,18 @@ mod tests {
         ] {
             assert!(is_managed_host(&canonical_host(host)));
         }
-        for name in ["Authorization", "cookie", "x-ktest-client-proof"] {
+        for name in [
+            "Authorization",
+            "cookie",
+            "X-Api-Key",
+            "x-ktest-client-proof",
+        ] {
             assert!(
                 !should_forward_http_proxy_header(name, true, crate::runtime::gateway()),
                 "{name}"
             );
         }
-        for name in ["Authorization", "cookie"] {
+        for name in ["Authorization", "cookie", "x-api-key"] {
             assert!(
                 should_forward_http_proxy_header(name, false, crate::runtime::gateway()),
                 "{name}"
