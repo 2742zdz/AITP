@@ -42,9 +42,7 @@ rustls = "0.23"
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
-# `raw_value`: the model mapping locates the top-level `model` token in the
-# request body without re-serializing anything else (adds no dependency).
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = "1"
 sha2 = "0.10"
 # Constant-time comparison of the local secret digest (already in the
 # lock file through hkdf and p256).

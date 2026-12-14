@@ -4,15 +4,21 @@
 //! The body is checked as a whole before anything is located: size, UTF-8,
 //! nesting depth (counted here, since serde_json skips ignored values without
 //! its own depth limit), then one strict pass of serde_json over the same
-//! buffer. Keys are compared after decoding, so `"model"` is `model`; a
-//! second top-level `model` fails. The `model` value is borrowed as a
-//! `RawValue`, whose position in the buffer gives the token's byte range.
-//! A rewrite is prefix + new token + suffix: every other byte is the
-//! client's.
+//! buffer. Keys are compared after decoding, so `"\u006dodel"` is `model`; a
+//! second top-level `model` fails. Only once the whole body is known valid is
+//! the top-level `model` value located in that same buffer, by walking the
+//! top-level members ([`locate_model`]). A rewrite is prefix + new token +
+//! suffix: every other byte is the client's.
+//!
+//! serde_json's `raw_value` feature would give the position directly, but
+//! enabling it changes how every `serde_json::Value` in the program decodes
+//! (an object whose first key is serde_json's private raw-value token is
+//! reinterpreted), and the program reads and rewrites user settings files
+//! through `Value`. So the token is located here instead.
 
+use super::MAX_MODEL_BYTES;
 use super::reject::{InvalidModel, Rejection};
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
-use serde_json::value::RawValue;
 use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
@@ -22,6 +28,9 @@ pub(crate) const MAX_PARSE_BYTES: usize = 64 * 1024 * 1024;
 /// The deepest nesting a mapping profile reads; the top-level object is
 /// level 1.
 pub(crate) const MAX_DEPTH: usize = 128;
+/// The longest JSON string token whose decoded value can still be a usable
+/// name: every decoded byte written as a six-byte `\uXXXX`, plus quotes.
+const MAX_MODEL_TOKEN_BYTES: usize = 6 * MAX_MODEL_BYTES + 2;
 
 /// Whether every `Content-Encoding` value (all header lines, each a comma
 /// list) is `identity`. No header at all is identity; empty list elements
@@ -56,13 +65,10 @@ pub(crate) fn read_model(body: &[u8]) -> Result<Option<ModelToken>, Rejection> {
         return Err(Rejection::BodyTooLarge);
     }
     let text = std::str::from_utf8(body).map_err(|_| Rejection::InvalidUtf8)?;
-    if nesting_exceeds(text.as_bytes(), MAX_DEPTH) {
+    if nesting_exceeds(body, MAX_DEPTH) {
         return Err(Rejection::TooDeep);
     }
-    if !text
-        .trim_start_matches([' ', '\t', '\n', '\r'])
-        .starts_with('{')
-    {
+    if !text.trim_start_matches(JSON_WHITESPACE).starts_with('{') {
         // Valid JSON that is not an object, or not JSON at all.
         return Err(if serde_json::from_str::<IgnoredAny>(text).is_ok() {
             Rejection::NotObject
@@ -72,37 +78,135 @@ pub(crate) fn read_model(body: &[u8]) -> Result<Option<ModelToken>, Rejection> {
     }
     let duplicate = Cell::new(false);
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let raw = TopLevel {
+    let has_model = TopLevel {
         duplicate: &duplicate,
     }
     .deserialize(&mut deserializer)
-    .and_then(|raw| deserializer.end().map(|()| raw));
-    let raw = match raw {
-        Ok(raw) => raw,
+    .and_then(|has_model| deserializer.end().map(|()| has_model));
+    let has_model = match has_model {
+        Ok(has_model) => has_model,
         Err(_) if duplicate.get() => return Err(Rejection::DuplicateModel),
         Err(_) => return Err(Rejection::NotJson),
     };
-    let Some(raw) = raw else {
+    if !has_model {
         return Ok(None);
+    }
+    // The whole body is valid JSON with exactly one top-level `model`.
+    let Some(range) = locate_model(body) else {
+        debug_assert!(false, "a validated body's top-level model was not found");
+        return Err(Rejection::NotJson);
     };
-    // The whole body is valid; now locate the borrowed token in it.
-    let token = raw.get();
-    let start = (token.as_ptr() as usize)
-        .checked_sub(text.as_ptr() as usize)
-        .filter(|start| {
-            start
-                .checked_add(token.len())
-                .is_some_and(|end| end <= text.len())
-        })
-        .expect("a borrowed RawValue lies inside the body it was read from");
-    let range = start..start + token.len();
-    debug_assert_eq!(&text[range.clone()], token);
-    let value = if token.starts_with('"') {
-        serde_json::from_str::<String>(token).map_err(|_| InvalidModel::BadEscape)
-    } else {
+    let token = &text[range.clone()];
+    let value = if !token.starts_with('"') {
         Err(InvalidModel::NotString)
+    } else if token.len() > MAX_MODEL_TOKEN_BYTES {
+        // Too long whatever its escapes decode to; not worth decoding.
+        Err(InvalidModel::TooLong)
+    } else {
+        serde_json::from_str::<String>(token).map_err(|_| InvalidModel::BadEscape)
     };
     Ok(Some(ModelToken { range, value }))
+}
+
+const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+
+fn skip_whitespace(body: &[u8], mut at: usize) -> usize {
+    while at < body.len() && matches!(body[at], b' ' | b'\t' | b'\n' | b'\r') {
+        at += 1;
+    }
+    at
+}
+
+/// The index just past the string token starting at `at` (a `"`).
+fn skip_string(body: &[u8], mut at: usize) -> usize {
+    at += 1;
+    while at < body.len() {
+        match body[at] {
+            b'\\' => at += 2,
+            b'"' => return at + 1,
+            _ => at += 1,
+        }
+    }
+    body.len()
+}
+
+/// The index just past the value token starting at `at`.
+fn skip_value(body: &[u8], at: usize) -> usize {
+    match body.get(at) {
+        Some(b'"') => skip_string(body, at),
+        Some(b'{' | b'[') => {
+            let mut depth = 0usize;
+            let mut i = at;
+            while i < body.len() {
+                match body[i] {
+                    b'"' => {
+                        i = skip_string(body, i);
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return i + 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            i
+        }
+        // A number or a literal: up to the next delimiter.
+        _ => {
+            let mut i = at;
+            while i < body.len()
+                && !matches!(body[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+            {
+                i += 1;
+            }
+            i
+        }
+    }
+}
+
+/// The byte range of the top-level `model` value in a body serde_json has
+/// already accepted as an object with exactly one such member. Keys are
+/// compared after decoding.
+fn locate_model(body: &[u8]) -> Option<Range<usize>> {
+    let mut at = skip_whitespace(body, 0);
+    if body.get(at) != Some(&b'{') {
+        return None;
+    }
+    at += 1;
+    loop {
+        at = skip_whitespace(body, at);
+        match body.get(at)? {
+            b'}' => return None,
+            b',' => {
+                at += 1;
+                continue;
+            }
+            b'"' => {}
+            _ => return None,
+        }
+        let key = at..skip_string(body, at);
+        at = skip_whitespace(body, key.end);
+        if body.get(at) != Some(&b':') {
+            return None;
+        }
+        at = skip_whitespace(body, at + 1);
+        let value = at..skip_value(body, at);
+        if key_is_model(&body[key]) {
+            return Some(value);
+        }
+        at = value.end;
+    }
+}
+
+fn key_is_model(token: &[u8]) -> bool {
+    token == b"\"model\""
+        || (token.contains(&b'\\')
+            && serde_json::from_slice::<String>(token).is_ok_and(|key| key == "model"))
 }
 
 /// The body with only `range` replaced by `new_model` as a JSON string.
@@ -147,40 +251,40 @@ fn nesting_exceeds(body: &[u8], limit: usize) -> bool {
     false
 }
 
-/// The top-level object: borrows the one `model` value, skips the rest.
+/// The top-level object: whether it has a `model` member; every value is
+/// checked and skipped.
 struct TopLevel<'c> {
     duplicate: &'c Cell<bool>,
 }
 
 impl<'de> DeserializeSeed<'de> for TopLevel<'_> {
-    type Value = Option<&'de RawValue>;
+    type Value = bool;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
         deserializer.deserialize_map(self)
     }
 }
 
 impl<'de> Visitor<'de> for TopLevel<'_> {
-    type Value = Option<&'de RawValue>;
+    type Value = bool;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut model = None;
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut has_model = false;
         while let Some(is_model) = map.next_key_seed(KeyIsModel)? {
             if is_model {
-                if model.is_some() {
+                if has_model {
                     self.duplicate.set(true);
                     return Err(de::Error::custom("duplicate top-level model"));
                 }
-                model = Some(map.next_value::<&'de RawValue>()?);
-            } else {
-                map.next_value::<IgnoredAny>()?;
+                has_model = true;
             }
+            map.next_value::<IgnoredAny>()?;
         }
-        Ok(model)
+        Ok(has_model)
     }
 }
 

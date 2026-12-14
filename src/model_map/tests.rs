@@ -922,3 +922,141 @@ fn read_model_reports_the_token_range() {
     assert_eq!(token.value, Ok("x\"y".to_string()));
     assert_eq!(read_model(b"{}"), Ok(None));
 }
+
+// ---- marked targets meet "already a target" and conflicts ----
+
+#[test]
+fn marked_targets_and_already_target() {
+    // opus(B)→glm-5, default(A)→other: `glm-5[1m]` is not opus's target.
+    let profile = MappingProfile {
+        passthrough: true,
+        default: TierTarget::new(A, Some("other")),
+        opus: Some(TierTarget::new(B, Some("glm-5"))),
+        ..MappingProfile::single(A)
+    };
+    let row = preview(&profile, "glm-5[1m]").unwrap();
+    assert_eq!(
+        (row.tier, row.provider.as_str(), row.model.as_str()),
+        (Tier::Default, A, "other[1m]")
+    );
+    // opus(B)→glm-5[1m]: the exact name goes to B as it is; another case of
+    // the marker is a different name.
+    let marked = MappingProfile {
+        opus: Some(TierTarget::new(B, Some("glm-5[1m]"))),
+        ..profile.clone()
+    };
+    let exact = decide(&marked, "glm-5[1m]").unwrap();
+    assert_eq!(
+        (exact.tier, exact.provider, exact.rule, exact.rename),
+        (Tier::Opus, B, Rule::AlreadyTarget, None)
+    );
+    let other_case = decide(&marked, "glm-5[1M]").unwrap();
+    assert_eq!((other_case.tier, other_case.provider), (Tier::Default, A));
+    // The same marked name on two providers: refused.
+    let conflict = MappingProfile {
+        default: TierTarget::new(B, Some("glm-5[1m]")),
+        opus: Some(TierTarget::new(A, Some("glm-5[1m]"))),
+        ..MappingProfile::single(A)
+    };
+    assert!(matches!(
+        check_profile(&conflict),
+        Err(ProfileError::TargetConflict { .. })
+    ));
+    // glm-5 and glm-5[1m] are different names: allowed.
+    let distinct = MappingProfile {
+        opus: Some(TierTarget::new(A, Some("glm-5"))),
+        haiku: Some(TierTarget::new(B, Some("glm-5[1m]"))),
+        ..MappingProfile::single(A)
+    };
+    check_profile(&distinct).unwrap();
+    // A marked family name as a target is still a family name.
+    let family = MappingProfile {
+        opus: Some(TierTarget::new(A, Some("claude-sonnet-5-5[1m]"))),
+        haiku: Some(TierTarget::new(B, Some("claude-sonnet-5-5[1m]"))),
+        ..MappingProfile::single(A)
+    };
+    check_profile(&family).unwrap();
+    let sonnet = decide(&family, "claude-sonnet-5-5[1m]").unwrap();
+    assert_eq!((sonnet.tier, sonnet.provider), (Tier::Sonnet, A));
+}
+
+// ---- more fixed samples ----
+
+#[test]
+fn other_duplicate_keys_and_big_numbers_are_kept() {
+    let p = profile_p();
+    let body = br#"{"a":1,"a":[2],"model":"claude-opus-5-5","x":1e400,"a":"3"}"#;
+    let out = run(&p, &Bytes::from_static(body)).unwrap();
+    assert_eq!(
+        out.body().as_ref(),
+        br#"{"a":1,"a":[2],"model":"glm-5","x":1e400,"a":"3"}"#.as_slice()
+    );
+}
+
+#[test]
+fn model_length_counts_bytes_not_characters() {
+    let open = with_passthrough(profile_p());
+    // 'é' is two bytes: 100 of them is exactly 200 bytes.
+    let at_limit = format!("\"{}\"", "é".repeat(100));
+    assert_unchanged(&open, &at_limit, A);
+    let over = format!("\"{}a\"", "é".repeat(100));
+    assert_eq!(
+        rejected(&open, body_of(&over).as_ref()),
+        Rejection::InvalidModel(InvalidModel::TooLong)
+    );
+    // Escaped, still measured decoded: 200 bytes written as 1202.
+    let escaped = format!("\"{}\"", "\\u0061".repeat(200));
+    assert_unchanged(&open, &escaped, A);
+    let escaped_over = format!("\"{}\"", "\\u0061".repeat(201));
+    assert_eq!(
+        rejected(&open, body_of(&escaped_over).as_ref()),
+        Rejection::InvalidModel(InvalidModel::TooLong)
+    );
+    // A huge model string is refused without decoding it.
+    let huge = format!("\"{}\"", "a".repeat(1 << 20));
+    assert_eq!(
+        rejected(&open, body_of(&huge).as_ref()),
+        Rejection::InvalidModel(InvalidModel::TooLong)
+    );
+}
+
+#[test]
+fn models_requests_skip_every_body_check() {
+    let p = profile_p();
+    let body = Bytes::from_static(b"\x1f\x8b\xff not json");
+    let out = plan(&p, Operation::Models, [b"gzip".as_slice()], &body).unwrap();
+    assert_eq!(out.body().as_ptr(), body.as_ptr());
+    assert_eq!(out.basis(), Basis::Models);
+    assert_eq!(out.provider(), A);
+}
+
+#[test]
+fn locating_walks_tricky_members() {
+    let p = profile_p();
+    // Keys and values full of quotes, escapes, braces and the word model,
+    // before and after the real member.
+    let prefix = r#" {"\"model\"":"}\\\"model\":","model\\":{"model":["]",{"}":"model"}]},"x":-0.0e+0,"y":[true,false,null,"\\"],"#;
+    let suffix = r#","model2":"model","z":{"a":{"b":"\"model\":\"x\""}}}"#;
+    for key in [r#""model""#, r#""\u006dodel""#] {
+        let body = format!("{prefix}{key} :\t\"claude-opus-5-5\"{suffix}");
+        let expected = format!("{prefix}{key} :\t\"glm-5\"{suffix}");
+        let out = run(&p, &Bytes::from(body)).unwrap();
+        assert_eq!(std::str::from_utf8(out.body()).unwrap(), expected);
+    }
+    // Non-string values are located whole and refused.
+    for value in ["{\"a\":\"}\"}", "[1,[2]]", "-1.5e3", "true"] {
+        let body = format!("{prefix}\"model\":{value}{suffix}");
+        let token = read_model(body.as_bytes()).unwrap().unwrap();
+        assert_eq!(&body[token.range], value);
+        assert_eq!(token.value, Err(InvalidModel::NotString));
+    }
+}
+
+#[test]
+fn plan_debug_never_shows_the_body() {
+    let body = Bytes::from_static(b"{\"model\":\"claude-opus-5-5\",\"secret\":\"do-not-log\"}");
+    let out = run(&profile_p(), &body).unwrap();
+    let shown = format!("{out:?}");
+    assert!(!shown.contains("do-not-log"), "{shown}");
+    assert!(shown.contains("body_len"), "{shown}");
+}

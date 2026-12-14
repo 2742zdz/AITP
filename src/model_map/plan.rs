@@ -36,14 +36,25 @@ pub(crate) enum Basis {
 }
 
 /// The fixed plan of one request: the provider it goes to and the exact body
-/// it sends.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// it sends. `Debug` shows the body's length only, never its content.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ModelPlan {
     provider: String,
     basis: Basis,
     body: Bytes,
     /// `(requested, sent)` when the name was changed.
     renamed: Option<(String, String)>,
+}
+
+impl std::fmt::Debug for ModelPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelPlan")
+            .field("provider", &self.provider)
+            .field("basis", &self.basis)
+            .field("body_len", &self.body.len())
+            .field("renamed", &self.renamed)
+            .finish()
+    }
 }
 
 impl ModelPlan {
@@ -78,9 +89,10 @@ impl ModelPlan {
             .map(|(from, to)| (from.as_str(), to.as_str()))
     }
 
-    /// Pins the plan with its provider's route from the same snapshot.
-    /// `None` when the snapshot has no such provider (a store the proxy
-    /// must not use).
+    /// Pins the plan with its provider's route. The caller must look the
+    /// route up in the same snapshot the plan's profile came from; this type
+    /// cannot check that. `None` when that snapshot has no such provider (a
+    /// store the proxy must not use).
     pub(crate) fn pin<R>(self, route: impl FnOnce(&str) -> Option<R>) -> Option<RoutePlan<R>> {
         let route = route(&self.provider)?;
         Some(RoutePlan { route, plan: self })

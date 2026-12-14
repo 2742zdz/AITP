@@ -7,6 +7,7 @@ use super::plan::{Operation, plan};
 use super::reject::Rejection;
 use super::{MappingProfile, TierTarget};
 use bytes::Bytes;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 /// splitmix64: small, deterministic, good enough to spread cases.
@@ -346,40 +347,65 @@ fn random_mutations_never_panic_and_agree_with_serde() {
         }
         let result = run(&body);
         let parsed = serde_json::from_slice::<Value>(&body);
+        let lexically_valid = serde_json::from_slice::<IgnoredAny>(&body).is_ok();
+        // A body serde reads as an object with one usable model string (it
+        // keeps the last of duplicate keys, so a duplicate may still fail).
+        let usable = parsed.as_ref().ok().and_then(|value| {
+            let name = value.as_object()?.get("model")?.as_str()?;
+            (!name.is_empty() && name.len() <= 200 && !name.chars().any(char::is_control))
+                .then(|| name.to_string())
+        });
         match &result {
             Ok(out) => {
+                assert!(lexically_valid, "round {round}: accepted invalid JSON");
                 let Ok(mut before) = parsed else {
-                    // A full parse also decodes what the check only skips:
-                    // a lone surrogate (reported as a surrogate or hex escape
-                    // error), or a number outside f64, in an
-                    // ignored value. Those bytes are forwarded as they are.
-                    let error = parsed.unwrap_err().to_string();
+                    // Lexically valid, yet a full decode fails: a lone
+                    // surrogate or a number outside f64 in a skipped value.
+                    // Forwarded as they are.
                     assert!(
-                        ["surrogate", "hex escape", "number out of range"]
-                            .iter()
-                            .any(|known| error.contains(known)),
-                        "round {round}: {error}: {}",
-                        String::from_utf8_lossy(&body)
+                        serde_json::from_slice::<IgnoredAny>(out.body()).is_ok(),
+                        "round {round}"
                     );
+                    if out.renamed().is_none() {
+                        assert_eq!(out.body().as_ref(), body.as_slice(), "round {round}");
+                    }
                     continue;
                 };
                 assert!(before.is_object(), "round {round}");
                 match out.renamed() {
                     Some((from, to)) => {
                         assert_eq!(before["model"], Value::String(from.to_string()));
+                        if let Some((_, expected)) = CASES.iter().find(|(name, _)| *name == from) {
+                            assert_eq!(Some(to), *expected, "round {round}");
+                        }
                         before["model"] = Value::String(to.to_string());
                         let after: Value = serde_json::from_slice(out.body()).unwrap();
                         assert_eq!(before, after, "round {round}");
                     }
-                    None => assert_eq!(out.body().as_ref(), body.as_slice(), "round {round}"),
+                    None => {
+                        assert_eq!(out.body().as_ref(), body.as_slice(), "round {round}");
+                        if let Some((_, expected)) = CASES
+                            .iter()
+                            .find(|(name, _)| Some(*name) == before["model"].as_str())
+                        {
+                            assert_eq!(*expected, None, "round {round}");
+                        }
+                    }
                 }
             }
-            Err(Rejection::NotJson) => {
-                if let Ok(value) = parsed {
-                    panic!("round {round}: serde accepts {value:?}");
+            Err(Rejection::DuplicateModel) => {}
+            Err(other) => {
+                // A body serde reads, with one usable model, is never
+                // refused for any other reason under this profile.
+                assert!(
+                    usable.is_none(),
+                    "round {round}: {other:?} for {}",
+                    String::from_utf8_lossy(&body)
+                );
+                if *other == Rejection::NotJson {
+                    assert!(parsed.is_err(), "round {round}: serde accepts it");
                 }
             }
-            Err(_) => {}
         }
     }
 }
