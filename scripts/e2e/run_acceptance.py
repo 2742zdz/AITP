@@ -1415,7 +1415,24 @@ class Run:
                 conn.close()
                 return response.status, data
 
-            status, data = api("POST", "/api/session", {"code": code})
+            # As the page does it: a hello for a one-time challenge, then the
+            # HMAC of the challenge keyed by the normalized code (the code
+            # itself is never sent). The harness does not check the ECDSA
+            # signatures (the browser script does).
+            import base64
+            import hmac
+
+            def b64url(raw: bytes) -> str:
+                return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+            nonce = b64url(os.urandom(32))
+            status, hello = api("POST", "/api/hello", {"nonce": nonce})
+            if status != 200:
+                raise RuntimeError(f"hello: HTTP {status} {hello}")
+            challenge = hello["challenge"]
+            normalized = code.replace("-", "").upper()
+            proof = b64url(hmac.new(normalized.encode(), f"aitp-ui-code\n{challenge}\n{nonce}".encode(), hashlib.sha256).digest())
+            status, data = api("POST", "/api/session", {"nonce": nonce, "challenge": challenge, "proof": proof})
             if status != 200:
                 raise RuntimeError(f"session exchange: HTTP {status} {data}")
             return {"api": api, "session": data["session"], "proc": proc, "label": label}

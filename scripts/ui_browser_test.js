@@ -176,6 +176,13 @@ class Workspace {
     store() {
         return JSON.parse(fs.readFileSync(this.storePath(), 'utf8'));
     }
+    // Replaced atomically: the page's 5 s poll must never read a half-written
+    // file (that is a corrupt store, i.e. repair mode, which closes dialogs).
+    writeStore(store) {
+        const temp = this.storePath() + '.test-tmp';
+        fs.writeFileSync(temp, JSON.stringify(store, null, 2) + '\n', {mode: 0o600});
+        fs.renameSync(temp, this.storePath());
+    }
 
     /** `aitp ui` (non-TTY): its address, and the launch file the opener got. */
     async startUi() {
@@ -209,14 +216,19 @@ class Workspace {
     }
 }
 
-/** A direct exchange attempt: 401 once the page has used the code. */
+/** A direct exchange attempt, as the page makes it (hello, then the HMAC
+ *  keyed by the code): 401 once the page has used the code. */
 async function exchangeStatus(port, code) {
-    const response = await fetch(`http://127.0.0.1:${port}/api/session`, {
+    const crypto = require('node:crypto');
+    const post = (path, body) => fetch(`http://127.0.0.1:${port}${path}`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json', Origin: `http://127.0.0.1:${port}`},
-        body: JSON.stringify({nonce: 'A'.repeat(43), code}),
+        body: JSON.stringify(body),
     });
-    return response.status;
+    const nonce = crypto.randomBytes(32).toString('base64url');
+    const {challenge} = await (await post('/api/hello', {nonce})).json();
+    const proof = crypto.createHmac('sha256', code.replace(/-/g, '').toUpperCase()).update(`aitp-ui-code\n${challenge}\n${nonce}`).digest('base64url');
+    return (await post('/api/session', {nonce, challenge, proof})).status;
 }
 
 // ---------------------------------------------------------------- Chrome (CDP)
@@ -457,6 +469,44 @@ async function chromeSession(page, ws, results, gateway) {
         squatter.close();
         return `squatter saw only: ${received.map((line) => line.split(' ').slice(0, 2).join(' ')).join(', ')}`;
     });
+    // 3b. The process exits between the hello and the exchange, a squatter
+    //     takes the port: it receives no code (only an HMAC bound to the old
+    //     process's challenge), and the page refuses its session.
+    ui = await ws.startUi();
+    await check(results, 'chrome', 'a squatter between the hello and the exchange receives no code', async () => {
+        await page.navigate(`http://127.0.0.1:${ui.port}/`);
+        await waitFor('code entry', () => page.evaluate('Boolean(document.getElementById("code"))'));
+        let paused = null;
+        const gate = await page.intercept([{urlPattern: '*/api/session', requestStage: 'Request'}], (params) => {
+            paused = params;
+            return 'hold';
+        });
+        await page.evaluate(`(() => { const input = document.getElementById('code'); input.value = ${JSON.stringify(ui.code)}; input.form.requestSubmit(); return true; })()`);
+        await waitFor('the exchange paused', () => paused !== null);
+        await ws.stopUi(ui);
+        const received = [];
+        const squatter = http.createServer((request, response) => {
+            let body = '';
+            request.on('data', (chunk) => (body += chunk));
+            request.on('end', () => {
+                received.push(body);
+                response.writeHead(200, {'content-type': 'application/json'});
+                response.end(JSON.stringify({ok: true, session: 'A'.repeat(43), seal: 'B'.repeat(43), signature: 'C'.repeat(86)}));
+            });
+        });
+        await new Promise((resolve, reject) => squatter.listen(ui.port, '127.0.0.1', resolve).on('error', reject));
+        ws.servers.push(squatter);
+        const [requestId] = gate.held.keys();
+        gate.held.clear();
+        await gate.release(requestId);
+        await waitFor('the refusal', async () => (await page.evaluate(DEAD_TEXT)).includes('服务端校验失败'));
+        await gate.stop();
+        assert.equal(received.length, 1, 'the squatter got the exchange request');
+        const plain = ui.code.replace(/-/g, '');
+        assert.ok(!received[0].includes(plain) && !received[0].includes(ui.code), `the code reached the squatter: ${received[0]}`);
+        assert.ok(JSON.parse(received[0]).proof, received[0]);
+        squatter.close();
+    });
     // 4. Code entry on a fresh tab-less navigation (new process, new origin).
     ui = await ws.startUi();
     await check(results, 'chrome', 'code-entry fallback', async () => {
@@ -586,8 +636,11 @@ async function chromeSession(page, ws, results, gateway) {
         await page.evaluate(click(byText('.rail-item', 'browser-b')));
         await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
         const store = ws.store();
-        store.providers.find((provider) => provider.name === 'browser-b').base_url = 'http://127.0.0.2:9/changed';
-        fs.writeFileSync(ws.storePath(), JSON.stringify(store, null, 2) + '\n', {mode: 0o600});
+        const changed = store.providers.find((provider) => provider.name === 'browser-b');
+        changed.base_url = 'http://127.0.0.2:9/changed';
+        // The egress group (untouched in the dialog) changes too.
+        changed.egress = {mode: 'direct'};
+        ws.writeStore(store);
         // A key typed for the old destination, then the save hits 409.
         await page.evaluate(`(() => { document.getElementById('f-name').value = 'browser-b2'; document.getElementById('f-cred').value = 'sk-typed-for-destination-A-1'; document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
         await waitFor('the conflict or the stale notice', () => page.evaluate(byText('#dlg-provider button', '按最新数据继续') + ' !== undefined'));
@@ -596,6 +649,7 @@ async function chromeSession(page, ws, results, gateway) {
         assert.equal(await page.evaluate('document.getElementById("f-name").value'), 'browser-b2', 'the edited name is kept');
         assert.equal(await page.evaluate('document.getElementById("f-url").value'), 'http://127.0.0.2:9/changed', 'the unedited URL follows the latest data');
         assert.equal(await page.evaluate('document.getElementById("f-cred").value'), '', 'the key for the old destination is cleared');
+        assert.equal(await page.evaluate(`document.querySelector('input[name="egress"]:checked').value`), 'direct', 'the unedited egress group follows the latest data');
         await page.evaluate(`(() => { document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
         await waitFor('the key asked again', () => page.evaluate(`document.getElementById('dlg-provider').innerText.includes('请重新填写 Key')`));
         assert.equal(ws.store().providers.find((provider) => provider.base_url === 'http://127.0.0.2:9/changed').name, 'browser-b');
@@ -605,6 +659,7 @@ async function chromeSession(page, ws, results, gateway) {
         const saved = ws.store().providers.find((provider) => provider.base_url === 'http://127.0.0.2:9/changed');
         assert.equal(saved.name, 'browser-b2');
         assert.equal(saved.credential, 'sk-retyped-for-destination-B');
+        assert.equal(saved.egress.mode, 'direct');
         assert.ok((await page.evaluate('document.body.innerText')).includes('操作时：'), 'the notice is labelled as an observation');
     });
     // 9. Repair mode while the dialog is open: closed, inputs cleared.
@@ -687,7 +742,7 @@ async function main() {
             ws.run('provider', 'list');
             const store = ws.store();
             store.providers[0].name = 'gateway';
-            fs.writeFileSync(ws.storePath(), JSON.stringify(store, null, 2) + '\n', {mode: 0o600});
+            ws.writeStore(store);
             if (name === 'chrome') await withChrome(binary, ws, (page) => chromeSession(page, ws, results, gateway));
             else await withFirefox(binary, ws, (page) => firefoxSession(page, ws, results));
         } catch (error) {

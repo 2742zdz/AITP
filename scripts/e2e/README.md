@@ -156,7 +156,9 @@ means a known gap now passes: update the expectation.
      an `aitp ui` session as the page makes one: `aitp ui` runs with the
      opener shims (`xdg-open`/`open` first on PATH only record the launch
      file's path), the harness reads the code from that file and exchanges
-     it with the page's `Origin`. The switch during the stream is then
+     it with the page's `Origin` the way the page does (a hello for a
+     one-time challenge, then an HMAC of it keyed by the code; the code
+     itself is never sent). The switch during the stream is then
      `/api/snapshot` (baseline) + `POST /api/profiles/<id>/use`, which must
      answer `disk=committed`, `proxy=applied`, and A must still be
      streaming when it returns. The `aitp ui` process is stopped right
