@@ -214,7 +214,7 @@ async function exchangeStatus(port, code) {
     const response = await fetch(`http://127.0.0.1:${port}/api/session`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json', Origin: `http://127.0.0.1:${port}`},
-        body: JSON.stringify({code}),
+        body: JSON.stringify({nonce: 'A'.repeat(43), code}),
     });
     return response.status;
 }
@@ -312,7 +312,9 @@ async function withChrome(binary, ws, body) {
                     if (event.method !== 'Fetch.requestPaused' || event.sessionId !== sessionId) return;
                     const verdict = decide(event.params);
                     if (verdict === 'hold') held.set(event.params.requestId, event.params);
-                    else cdp.send('Fetch.continueRequest', {requestId: event.params.requestId}, sessionId).catch(() => {});
+                    else if (verdict === 'fail500') {
+                        cdp.send('Fetch.fulfillRequest', {requestId: event.params.requestId, responseCode: 500, body: Buffer.from('{}').toString('base64')}, sessionId).catch(() => {});
+                    } else cdp.send('Fetch.continueRequest', {requestId: event.params.requestId}, sessionId).catch(() => {});
                 };
                 cdp.listeners.push(listener);
                 await cdp.send('Fetch.enable', {patterns}, sessionId);
@@ -404,9 +406,13 @@ async function login(page, ui) {
 }
 
 async function chromeSession(page, ws, results, gateway) {
-    // 1. Launch file, Origin.
+    // 1. Launch file, Origin; an anonymous read of the page first does not
+    //    take anything away (every copy carries the same public key).
     let ui = await ws.startUi();
-    await check(results, 'chrome', 'launch file -> page -> session exchange', async () => {
+    await check(results, 'chrome', 'launch file -> page -> session exchange (after an anonymous pre-read)', async () => {
+        const pre = await (await fetch(`http://127.0.0.1:${ui.port}/`)).text();
+        assert.ok(/<meta name="aitp-key" content="[A-Za-z0-9_-]{87}">/.test(pre), 'the public key is in the page');
+        assert.ok(/<script src="\/app.js" integrity="sha256-/.test(pre), 'the script is pinned');
         await login(page, ui);
         assert.equal(await page.evaluate('location.href'), `http://127.0.0.1:${ui.port}/`);
         assert.equal(fs.existsSync(path.dirname(ui.file)), false, 'launch file removed on exchange');
@@ -423,25 +429,33 @@ async function chromeSession(page, ws, results, gateway) {
         assert.equal(await page.evaluate('Boolean(document.getElementById("code"))'), false);
     });
     await ws.stopUi(ui);
-    // 3. A squatter after the process exited: the page refuses its session.
+    // 3. A squatter after the process exited: the page refuses it BEFORE
+    //    the code leaves (signature over the page's nonce).
     ui = await ws.startUi();
-    await check(results, 'chrome', 'a squatter on the port is refused (server proof)', async () => {
+    await check(results, 'chrome', 'a squatter on the port is refused before the code is sent', async () => {
         await page.navigate(`http://127.0.0.1:${ui.port}/`);
         await waitFor('code entry', () => page.evaluate('Boolean(document.getElementById("code"))'));
         await ws.stopUi(ui);
-        let answered = 0;
+        const received = [];
         const squatter = http.createServer((request, response) => {
-            request.resume();
-            answered += 1;
-            response.writeHead(200, {'content-type': 'application/json'});
-            response.end(JSON.stringify({ok: true, session: 'A'.repeat(43), seal: 'B'.repeat(43), proof: 'C'.repeat(43)}));
+            let body = '';
+            request.on('data', (chunk) => (body += chunk));
+            request.on('end', () => {
+                received.push(`${request.method} ${request.url} ${body}`);
+                response.writeHead(200, {'content-type': 'application/json'});
+                response.end(JSON.stringify({ok: true, signature: 'A'.repeat(86), session: 'A'.repeat(43), seal: 'B'.repeat(43)}));
+            });
         });
         await new Promise((resolve, reject) => squatter.listen(ui.port, '127.0.0.1', resolve).on('error', reject));
         ws.servers.push(squatter);
-        await page.evaluate(`(() => { const input = document.getElementById('code'); input.value = ${JSON.stringify(ui.code)}; input.form.requestSubmit(); return true; })()`);
+        // A code (here the old one; the user would type a new run's code).
+        const typed = 'ABCD-EFGH-IJKL-MNOP';
+        await page.evaluate(`(() => { const input = document.getElementById('code'); input.value = ${JSON.stringify(typed)}; input.form.requestSubmit(); return true; })()`);
         await waitFor('the refusal', async () => (await page.evaluate(DEAD_TEXT)).includes('服务端校验失败'));
-        assert.ok(answered >= 1, 'the squatter answered');
+        assert.ok(received.some((line) => line.startsWith('POST /api/hello')), received.join('\n'));
+        assert.ok(!received.some((line) => line.includes(typed) || line.includes('/api/session')), `the code reached the squatter: ${received.join('\n')}`);
         squatter.close();
+        return `squatter saw only: ${received.map((line) => line.split(' ').slice(0, 2).join(' ')).join(', ')}`;
     });
     // 4. Code entry on a fresh tab-less navigation (new process, new origin).
     ui = await ws.startUi();
@@ -515,6 +529,36 @@ async function chromeSession(page, ws, results, gateway) {
         const strip = await page.evaluate('document.getElementById("strip").innerText');
         assert.ok(strip.includes('browser-b'), strip);
     });
+    // 6b. The read after a write fails: "写入已有结果，当前状态未确认" until a
+    //     snapshot requested after the POST returned is adopted.
+    await check(results, 'chrome', 'a failed read after a write leaves the write unconfirmed until a later read', async () => {
+        let failing = false;
+        let failed = 0;
+        const gate = await page.intercept([
+            {urlPattern: '*/use', requestStage: 'Response'},
+            {urlPattern: '*/api/snapshot', requestStage: 'Request'},
+        ], (params) => {
+            if (params.request.url.endsWith('/use')) {
+                failing = true;
+                return 'continue';
+            }
+            if (failing && params.request.method === 'GET') {
+                failing = false;
+                failed += 1;
+                return 'fail500';
+            }
+            return 'continue';
+        });
+        await page.evaluate(click(byText('.rail-item', '127.0.0.1:')));
+        await waitFor('the switch button', () => page.evaluate('Boolean(document.getElementById("switch-btn")) && !document.getElementById("switch-btn").disabled'));
+        await page.evaluate(click('document.getElementById("switch-btn")'));
+        await waitFor('the switch confirmation', () => page.evaluate('document.getElementById("dlg-switch").open'));
+        await page.evaluate(click('document.querySelector(\'#dlg-switch button[value="ok"]\')'));
+        await waitFor('the unconfirmed state', () => page.evaluate(`document.body.innerText.includes('当前状态未确认')`));
+        assert.equal(failed, 1);
+        await waitFor('confirmed by the next read', () => page.evaluate(`!document.body.innerText.includes('当前状态未确认')`), 12000);
+        await gate.stop();
+    });
     // 7. Test and models interleaved, resolved in reverse order.
     await check(results, 'chrome', 'test and models resolve separately in reverse order', async () => {
         const hold = await page.intercept([{urlPattern: '*/test', requestStage: 'Response'}, {urlPattern: '*/models', requestStage: 'Response'}], () => 'hold');
@@ -544,17 +588,29 @@ async function chromeSession(page, ws, results, gateway) {
         const store = ws.store();
         store.providers.find((provider) => provider.name === 'browser-b').base_url = 'http://127.0.0.2:9/changed';
         fs.writeFileSync(ws.storePath(), JSON.stringify(store, null, 2) + '\n', {mode: 0o600});
-        await page.evaluate(`(() => { document.getElementById('f-name').value = 'browser-b2'; document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
+        // A key typed for the old destination, then the save hits 409.
+        await page.evaluate(`(() => { document.getElementById('f-name').value = 'browser-b2'; document.getElementById('f-cred').value = 'sk-typed-for-destination-A-1'; document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
         await waitFor('the conflict or the stale notice', () => page.evaluate(byText('#dlg-provider button', '按最新数据继续') + ' !== undefined'));
         await page.evaluate(click(byText('#dlg-provider button', '按最新数据继续')));
         await waitFor('the change list', () => page.evaluate(`document.getElementById('dlg-provider').innerText.includes('http://127.0.0.2:9/changed')`));
-        assert.equal(await page.evaluate('document.getElementById("f-name").value'), 'browser-b2', 'the draft is kept');
+        assert.equal(await page.evaluate('document.getElementById("f-name").value'), 'browser-b2', 'the edited name is kept');
+        assert.equal(await page.evaluate('document.getElementById("f-url").value'), 'http://127.0.0.2:9/changed', 'the unedited URL follows the latest data');
+        assert.equal(await page.evaluate('document.getElementById("f-cred").value'), '', 'the key for the old destination is cleared');
         await page.evaluate(`(() => { document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
         await waitFor('the key asked again', () => page.evaluate(`document.getElementById('dlg-provider').innerText.includes('请重新填写 Key')`));
         assert.equal(ws.store().providers.find((provider) => provider.base_url === 'http://127.0.0.2:9/changed').name, 'browser-b');
+        // Retyped: saved.
+        await page.evaluate(`(() => { document.getElementById('f-cred').value = 'sk-retyped-for-destination-B'; document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
+        await waitFor('the dialog to close after saving', async () => !(await page.evaluate('document.getElementById("dlg-provider").open')));
+        const saved = ws.store().providers.find((provider) => provider.base_url === 'http://127.0.0.2:9/changed');
+        assert.equal(saved.name, 'browser-b2');
+        assert.equal(saved.credential, 'sk-retyped-for-destination-B');
+        assert.ok((await page.evaluate('document.body.innerText')).includes('操作时：'), 'the notice is labelled as an observation');
     });
     // 9. Repair mode while the dialog is open: closed, inputs cleared.
     await check(results, 'chrome', 'repair mode closes an open dialog and clears its inputs', async () => {
+        await page.evaluate(click(byText('.rail-item', 'browser-b2')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
         await page.evaluate(`(() => { document.getElementById('f-cred').value = 'sk-typed-but-not-saved-000'; return true; })()`);
         const journal = path.join(ws.home, '.aitp', 'providers.journal.json');
         fs.writeFileSync(journal, '{"schema":1}\n', {mode: 0o600});

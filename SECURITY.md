@@ -123,10 +123,13 @@ on the page, or when its one-time code expires unused (10 minutes).
   in the browser before they are sent, with a key the page receives once
   at login and never sends back (a program that later takes over the port
   sees only ciphertext), and are never shown again (only the last four
-  characters). The page accepts a session only with a proof (an HMAC
-  under a key embedded in the first copy of the page served by that
-  process), so a program that takes the port after `aitp ui` exits cannot
-  answer a code typed into a page left open.
+  characters). Before it sends a code, the page checks a signature over
+  its own random nonce against the process's public key (ECDSA P-256,
+  generated at start and embedded in every copy of the page), and it
+  accepts a session only with a signature over the exchange; the page's
+  script and stylesheet are pinned by Subresource Integrity. A program
+  that takes the port after `aitp ui` exits never receives a code typed
+  into a page left open.
 - **Covered:** other ordinary users of the computer and web pages. They
   can open a TCP connection to the port and load the page's static files,
   and nothing more: no code, no data, no writes, no test request with a
@@ -329,9 +332,10 @@ Key 的请求（升级前已打开的会话还在发送的旧服务商 Key，转
 - **请求：** Host 必须正好是 `127.0.0.1:<端口>`，每个写操作必须带页面自己的
   `Origin`、JSON 请求体和会话头；从不返回 CORS 头。服务商 Key 和代理密码在浏览器里加密
   后才发送，密钥只在登录时交给页面一次、之后从不随请求发出（之后抢占这个端口的程序只能
-  看到密文）；保存后不再显示（只显示后四位）。页面只接受带有证明的会话（用该进程第一次
-  提供的页面里内嵌的密钥计算的 HMAC），所以 `aitp ui` 退出后占用这个端口的程序，无法
-  接住留在页面里输入的登录码。
+  看到密文）；保存后不再显示（只显示后四位）。发送登录码之前，页面先用本进程的公钥（启动时生成的 ECDSA P-256，每份页面都带着）
+  校验服务端对页面随机数的签名；登录结果也必须带签名才被接受；页面的脚本和样式表用
+  Subresource Integrity 固定。`aitp ui` 退出后占用这个端口的程序，收不到留在页面里输入
+  的登录码。
 - **能防：** 本机其他普通用户和网页。它们能连上这个端口、加载页面的静态文件，仅此而已：
   拿不到登录码和数据，不能修改，也不能让页面用保存的 Key 发测试请求。
 - **不能防：** 能访问该页面的浏览器扩展、你自己账户下的其他进程、管理员，以及在
