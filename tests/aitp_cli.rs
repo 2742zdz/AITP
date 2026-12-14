@@ -4212,6 +4212,68 @@ mod profiles {
         let _ = second.wait();
     }
 
+    /// Review B2 round 2 (C): with the proxy stopped, adopting a restored
+    /// store of the same id issues a new secret; the floor on disk still
+    /// names the old one until the proxy confirms the store, and ordinary
+    /// writes keep working meanwhile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writes_continue_after_an_offline_adopt_with_a_new_secret() {
+        let a = gateway("A");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let mut old = sandbox.store();
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        sandbox.run_managed(&["stop"]);
+        // An older backup of the same store that carried another secret.
+        old["local_secret"] = format!("aitp-local-{}", "Q".repeat(43)).into();
+        Sandbox::put_private(
+            &sandbox.store_path(),
+            &serde_json::to_vec_pretty(&old).unwrap(),
+        );
+        let name = a.url.trim_start_matches("http://").to_string();
+        let text = sandbox.run_managed(&["profile", "use", &name, "--adopt-restored"]);
+        assert!(text.contains("a new local secret was issued"), "{text}");
+        assert!(text.contains("代理未运行"), "{text}");
+        let (code, text) = sandbox.exit(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B2",
+            "--name",
+            "C",
+        ]);
+        assert_eq!(code, Some(0), "{text}");
+        // And again (the adoption is kept until the proxy confirms it).
+        let (code, text) = sandbox.exit(&["provider", "rm", "C"]);
+        assert_eq!(code, Some(0), "{text}");
+        sandbox.run_managed(&["start"]);
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    }
+
     /// B2: init with a skipped start is still applied by the running
     /// proxy (its poller), and reported as such.
     #[cfg(target_os = "linux")]

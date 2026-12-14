@@ -1484,15 +1484,20 @@ pub(crate) fn commit(
         if let Some(kind) = restored_kind(paths, store, digest) {
             bail!(restored_message(kind));
         }
+        // The secret never changes in an ordinary commit. The store's own
+        // secret is trusted when the floor names it, or when the store
+        // records an adoption (`--adopt-restored` issued it; the floor
+        // follows once the proxy confirms the store).
+        let current_secret = store.local_secret.as_ref().map(secret_digest);
+        let next_secret = next.local_secret.as_ref().map(secret_digest);
+        if current_secret.is_some() && next_secret != current_secret {
+            bail!("refusing to change the local secret of a trusted store");
+        }
         if let Some(floor) = read_floor(paths)
-            && floor.store_id == next.store_id
+            && floor.store_id == store.store_id
             && let Some(expected) = &floor.secret_sha256
-            && next
-                .local_secret
-                .as_ref()
-                .map(|secret| sha256_hex(secret.expose().as_bytes()))
-                .as_ref()
-                != Some(expected)
+            && current_secret.as_ref() != Some(expected)
+            && store.adopted_from.is_none()
         {
             bail!("refusing to change the local secret of a trusted store");
         }
@@ -1503,7 +1508,13 @@ pub(crate) fn commit(
     // the proxy accepts a store of another id only through it.
     if !(op == Op::Adopt || (op == Op::Init && current.is_none())) {
         next.adopted_from = current.and_then(|(store, _)| {
-            let confirmed = read_floor(paths).is_some_and(|floor| floor.store_id == store.store_id);
+            // Confirmed: the floor names this store with its secret (an
+            // adoption of the same id that issued a new secret is not
+            // confirmed by a floor that still names the old one).
+            let confirmed = read_floor(paths).is_some_and(|floor| {
+                floor.store_id == store.store_id
+                    && floor.secret_sha256 == store.local_secret.as_ref().map(secret_digest)
+            });
             if confirmed {
                 None
             } else {
