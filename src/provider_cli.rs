@@ -202,8 +202,11 @@ impl Writer {
         // Code at the proxy with the new secret, as init would.
         // Only when the new provider is also selected (`--use`): adding an
         // entry never takes over another Claude Code configuration.
-        let first = self.store.local_secret.is_none()
-            && next.local_secret.is_some()
+        // The first activation of a Claude profile by `provider add --use`
+        // (no profile was active before, whether or not an earlier add
+        // already issued the secret).
+        let first = op == Op::ProviderAdd
+            && self.store.active.claude.is_none()
             && next.active.claude.is_some();
         let current = (!self.digest.is_empty()).then_some((&*self.store, self.digest.as_str()));
         let outcome = store::commit(

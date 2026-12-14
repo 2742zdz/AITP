@@ -2790,6 +2790,51 @@ mod profiles {
         }
     }
 
+    /// Review round 3, item 3: on a Codex-only setup, `add A` then
+    /// `add B --use` writes the Claude settings (the first activation).
+    #[test]
+    fn the_first_activation_writes_the_settings() {
+        let sandbox = Sandbox::new();
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+            "--name",
+            "A",
+        ]);
+        assert!(!sandbox.home.join(".claude/settings.json").exists());
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+            "--use",
+        ]);
+        let secret = sandbox.store()["local_secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(sandbox.token(), secret);
+        let settings = read_json(&sandbox.home.join(".claude/settings.json"));
+        let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        assert_eq!(settings["env"]["https_proxy"], format!("http://{listen}"));
+        assert_projection(&sandbox);
+    }
+
     #[test]
     fn init_codex_and_upstream_proxy_preserve_projection_under_lock() {
         let sandbox = Sandbox::new();
