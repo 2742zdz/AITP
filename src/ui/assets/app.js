@@ -508,7 +508,7 @@
     }
     // 修复模式：先清空凭证再关掉所有对话框。
     if (snap.mode === "repair") closeAllDialogs();
-    for (const [key, slot] of S.net) if (slot.baseline !== snap.baseline) S.net.delete(key);
+    for (const [key, slot] of S.net) if (slot.baseline !== snap.baseline || slot.gen !== S.writeCounter) S.net.delete(key);
     if (changed || waiting.length) render();
     for (const dialog of S.dialogs) dialog.onSnapshot(snap);
     for (const run of waiting) run();
@@ -742,7 +742,8 @@
   /** 连通状态（只看“测试连接”的结果）。 */
   function healthOf(providerId) {
     const slot = S.net.get(`${providerId}|test`);
-    if (!slot || slot.baseline !== S.snap.baseline) return ["idle", "未测试", null];
+    // 只认这一份数据、这一代写入下的结果：之后任何写入（成功、失败或结果未知）都让它作废。
+    if (!slot || slot.baseline !== S.snap.baseline || slot.gen !== S.writeCounter) return ["idle", "未测试", null];
     if (slot.busy) return ["busy", "测试中", null];
     if (!slot.result) return ["idle", "未知", null];
     if (slot.result.ok === true) return ["ok", "可用", slot.result.millis];
