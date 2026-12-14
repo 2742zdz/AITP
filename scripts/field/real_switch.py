@@ -400,6 +400,7 @@ class FieldRun:
             and bool(b_turn2)
             and all(r["credential_matched"] for r in b_turn2)
             and all((self.relay_b.end_of(r["id"]) or {}).get("status") == 200 for r in b_turn2)
+            and all((self.relay_b.end_of(r["id"]) or {}).get("completed") is True for r in b_turn2)
             and not a_after,
             f"turn 2: {e2e.short_result(turn2)}; session {exit_evidence}\n"
             f"B:\n{describe(b_turn2, self.relay_b)}\nA after the switch:\n{describe(a_after, self.relay_a)}",
@@ -423,6 +424,7 @@ class FieldRun:
             and bool(b_turn3)
             and all(r["credential_matched"] for r in b_turn3)
             and all((self.relay_b.end_of(r["id"]) or {}).get("status") == 200 for r in b_turn3)
+            and all((self.relay_b.end_of(r["id"]) or {}).get("completed") is True for r in b_turn3)
             and not a_after
             and fresh.clean_exit,
             f"new session: {e2e.short_result(turn3)}; {fresh_exit}\nB:\n{describe(b_turn3, self.relay_b)}",
@@ -455,6 +457,9 @@ class FieldRun:
             return
         use, switch_ts, confirmed = self.switch()
         worker.join(180)
+        if worker.is_alive():
+            self.results.add(name, "the stream in flight ends within 180 s", "FAIL", f"client: {response.describe()}")
+            return
         self.check_switch(name, use, request_id, confirmed)
         end = self.relay_a.end_of(request_id) or {}
         self.results.check(
@@ -485,18 +490,46 @@ class FieldRun:
         models = e2e.proxy_request(listen, ca, "GET", "/v1/models", None, headers, 60)
         b_rows = [r for r in self.relay_b.records() if r["ts"] > switch_ts]
         a_after = self.relay_a.started_after(switch_ts)
+
+        def shape(response: e2e.Response, path: str) -> bool:
+            data = response.json()
+            if not isinstance(data, dict):
+                return False
+            if path == "/v1/messages":
+                text = "".join(
+                    part.get("text", "") for part in data.get("content") or [] if isinstance(part, dict)
+                )
+                return data.get("type") == "message" and re.sub(r"[^a-z]", "", text.lower()) == "pong"
+            if path == "/v1/messages/count_tokens":
+                return isinstance(data.get("input_tokens"), int)
+            return isinstance(data.get("data"), list)
+
+        for response, path in (
+            (second, "/v1/messages"),
+            (count, "/v1/messages/count_tokens"),
+            (models, "/v1/models"),
+        ):
+            rows = [r for r in b_rows if r["path"] == path]
+            ends = [self.relay_b.end_of(r["id"]) or {} for r in rows]
+            self.results.check(
+                name,
+                f"after the switch {path}: complete 200 with a valid answer, served by B with B's key",
+                response.status == 200
+                and response.complete
+                and response.error is None
+                and response.headers.get("x-field-relay") == "B"
+                and shape(response, path)
+                and len(rows) == 1
+                and rows[0]["credential_matched"]
+                and ends[0].get("status") == 200
+                and ends[0].get("completed") is True,
+                f"client: {response.describe()} json_ok={shape(response, path)}\nB:\n{describe(rows, self.relay_b)}",
+            )
         self.results.check(
             name,
-            "after the switch /v1/messages, count_tokens and /v1/models go to B with B's key; A gets nothing",
-            second.status == 200
-            and count.status == 200
-            and models.status == 200
-            and all(r.headers.get("x-field-relay") == "B" for r in (second, count, models))
-            and len(b_rows) >= 3
-            and all(r["credential_matched"] for r in b_rows)
-            and not a_after,
-            f"messages: {second.describe()}; count_tokens: {count.status}; models: {models.status}\n"
-            f"B:\n{describe(b_rows, self.relay_b)}\nA after the switch:\n{describe(a_after, self.relay_a)}",
+            "after the switch A receives nothing",
+            not a_after,
+            f"A after the switch:\n{describe(a_after, self.relay_a)}",
         )
         before = len(self.relay_a.records()) + len(self.relay_b.records())
         wrong = e2e.proxy_request(listen, ca, "POST", "/v1/messages", body2, e2e.bearer("aitp-local-wrong"), 30)
