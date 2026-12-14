@@ -140,8 +140,10 @@ Windows 上还有 `--trust-vscode-ca`，它会把本地 CA 加入当前用户的
 AITP 把 Claude Code 的服务商（兼容 Anthropic 接口的 Gateway）列表保存在
 `config.json` 旁边的 `providers.json` 里，只有当前用户可读（Windows 上是只授权给你
 账户的受保护 ACL，需要 Windows 10 1709 或更高版本）。本机 CA 的私钥也一样保存；
-Linux 和 macOS 上 `~/.aitp` 的权限是 700（用 `AITP_HOME` 指定的目录新建时是 700，已存在
-的不会改动；`.claude` 目录只有由 AITP 新建时才是 700）。每次 `aitp init` 按地址对应一个
+Linux 和 macOS 上 AITP 为自己的状态新建的目录权限是 700，每次保存改动时会去掉
+`~/.aitp`（及其环境目录）的组和其他用户权限，保留所有者权限。已存在的、用 `AITP_HOME`
+或 `--instance-dir` 指定的目录不做这一步（store 原有的检查仍会去掉其他用户的写权限）；
+已存在的 `.claude` 从不改动（由 AITP 新建的是 700）。每次 `aitp init` 按地址对应一个
 服务商：用同一地址再运行会更新它的 Key 并切换回去；换一个 Gateway 的命令会新增一个
 并切换过去。
 
