@@ -1911,11 +1911,80 @@ fn adopt_commit_keeps_adopted_from_until_the_next_commit() {
     )
     .unwrap();
     assert_eq!(outcome.revision, 8);
-    let (adopted, _) = env.loaded();
+    let (adopted, adopted_digest) = env.loaded();
     assert_eq!(adopted.adopted_from, Some(floor.adopted_from()));
+    // Nothing confirmed this store yet (no floor names it): kept.
     commit_next(&env, adopted.clone());
-    assert_eq!(env.loaded().0.adopted_from, None);
+    assert_eq!(env.loaded().0.adopted_from, Some(floor.adopted_from()));
     assert_eq!(env.loaded().0.revision, 9);
+    // Once the floor on disk names this store, the next commit drops it.
+    let confirmed = Receipt {
+        schema: 1,
+        run_id: "r".to_string(),
+        pid: 1,
+        listen: LISTEN.to_string(),
+        user: current_user(),
+        applied: AppliedBlock::default(),
+        trusted: Some(Trusted::of(&adopted, &adopted_digest)),
+        last_refused: None,
+        pending_journal: false,
+        written_at: String::new(),
+    };
+    private_file::write(&receipt_path(&env.paths), &confirmed.to_bytes().unwrap()).unwrap();
+    commit_next(&env, env.loaded().0);
+    assert_eq!(env.loaded().0.adopted_from, None);
+    assert_eq!(env.loaded().0.revision, 10);
+}
+
+/// Review B2 blocker 2: a proxy still on store A; a store B adopted from
+/// A is committed, then an ordinary commit of B lands before the proxy
+/// polled. B keeps `adopted_from`, so the proxy accepts it.
+#[test]
+fn an_ordinary_commit_before_the_proxy_confirms_keeps_the_adoption() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    let floor = Trusted::of(&store, &digest);
+    let mut foreign = Store::new_empty();
+    foreign.revision = 3;
+    foreign.ensure_local_secret();
+    let provider = foreign.new_provider(
+        "B",
+        Template::Custom,
+        URL_B,
+        KEY_B,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+        Source::manual(),
+    );
+    let profile = foreign.add_provider_with_profile(provider);
+    foreign.active.claude = Some(profile);
+    private_file::write(&env.paths.store, &foreign.to_bytes().unwrap()).unwrap();
+    let (on_disk, on_disk_digest) = env.loaded();
+    let mut adopted = on_disk.clone();
+    adopted.adopted_from = Some(floor.adopted_from());
+    commit(
+        &env.paths,
+        Some((&on_disk, &on_disk_digest)),
+        Op::Adopt,
+        adopted,
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    // The next writer, before any poll.
+    let (next, _) = env.loaded();
+    let outcome = commit_next(&env, next);
+    runtime.poll_once();
+    let after = receipt(&env);
+    assert_eq!(
+        after.applied.store_sha256.as_deref(),
+        Some(outcome.digest.as_str())
+    );
+    assert_eq!(after.trusted.unwrap().store_id, foreign.store_id);
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
 }
 
 /// init with profiles on keeps the user's model choices in the settings

@@ -382,8 +382,6 @@ pub(crate) struct InitSession {
     profile_name: String,
     /// No local secret existed before this init (judged before migration).
     first_secret: bool,
-    /// The recorded floor a rebuilt store is adopted from.
-    floor: Option<Trusted>,
 }
 
 impl InitSession {
@@ -456,7 +454,7 @@ impl InitSession {
         } else {
             None
         };
-        if let Some(floor) = &floor {
+        if let Some(floor) = floor {
             next.adopted_from = Some(floor.adopted_from());
         }
         if next
@@ -523,7 +521,6 @@ impl InitSession {
             current,
             next,
             profile_name,
-            floor,
         })
     }
 
@@ -531,11 +528,6 @@ impl InitSession {
     /// the Claude settings with the local secret.
     pub(crate) fn commit(self, config: &AppConfig) -> Result<InitCommitted> {
         let listen = config.listen.parse().ok();
-        let secret_sha256 = self
-            .next
-            .local_secret
-            .as_ref()
-            .map(|secret| store::sha256_hex(secret.expose().as_bytes()));
         let outcome = store::commit(
             &self.paths,
             self.current
@@ -553,20 +545,6 @@ impl InitSession {
         report_settings_error(outcome.settings_error.as_deref());
         // init reconciles the store and config.json.
         store::clear_reconcile(&self.paths)?;
-        if let Some(floor) = &self.floor {
-            // The recorded floor moves to the rebuilt store (only while it
-            // still records the floor this store was adopted from).
-            store::advance_floor(
-                &self.paths,
-                floor,
-                Trusted {
-                    store_id: outcome.store_id.clone(),
-                    revision: outcome.revision,
-                    store_sha256: outcome.digest.clone(),
-                    secret_sha256,
-                },
-            )?;
-        }
         Ok(InitCommitted {
             name: self.profile_name,
             target: Target::of(&outcome),
@@ -1062,10 +1040,6 @@ fn adopt(
     if !keeps_secret {
         next.local_secret = Some(store::new_local_secret());
     }
-    let secret_sha256 = next
-        .local_secret
-        .as_ref()
-        .map(|secret| store::sha256_hex(secret.expose().as_bytes()));
     let mut target_config = writer.config.clone();
     target_config.providers.claude = next.projection();
     let config_target = (target_config != writer.config).then_some(&target_config);
@@ -1084,18 +1058,6 @@ fn adopt(
     )?;
     for warning in &outcome.warnings {
         println!("warning: {warning}");
-    }
-    if let Some(floor) = &floor {
-        store::advance_floor(
-            &writer.paths,
-            floor,
-            Trusted {
-                store_id: outcome.store_id.clone(),
-                revision: outcome.revision,
-                store_sha256: outcome.digest.clone(),
-                secret_sha256,
-            },
-        )?;
     }
     drop(writer);
     drop(initialization_lock);

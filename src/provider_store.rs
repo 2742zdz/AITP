@@ -1208,20 +1208,6 @@ pub(crate) fn read_floor(paths: &StorePaths) -> Option<Trusted> {
     }
 }
 
-/// Moves the recorded floor from `from` to `to` (a rebuilt or adopted
-/// store), only while the receipt still records `from`.
-pub(crate) fn advance_floor(paths: &StorePaths, from: &Trusted, to: Trusted) -> Result<()> {
-    let Ok(Some(mut receipt)) = read_receipt(paths) else {
-        return Ok(());
-    };
-    if receipt.trusted.as_ref() != Some(from) {
-        return Ok(());
-    }
-    receipt.trusted = Some(to);
-    receipt.written_at = now();
-    private_file::write(&receipt_path(paths), &receipt.to_bytes()?)
-}
-
 /// The settings token's SHA-256 when it carries the local-secret prefix.
 pub(crate) fn settings_secret_sha256(settings_path: &Path) -> Option<[u8; 32]> {
     let raw = private_file::read_owned(settings_path).ok()??;
@@ -1475,11 +1461,19 @@ pub(crate) fn commit(
             bail!("refusing to change the local secret of a trusted store");
         }
     }
-    // Kept only by the commit that adopts a store (`--adopt-restored`, or
-    // init rebuilding a missing or corrupt one); the next ordinary commit
-    // removes it.
+    // Written by the commit that adopts a store (`--adopt-restored`, or init
+    // rebuilding a missing or corrupt one). An ordinary commit keeps it
+    // until the floor on disk names this store (the proxy confirmed it):
+    // the proxy accepts a store of another id only through it.
     if !(op == Op::Adopt || (op == Op::Init && current.is_none())) {
-        next.adopted_from = None;
+        next.adopted_from = current.and_then(|(store, _)| {
+            let confirmed = read_floor(paths).is_some_and(|floor| floor.store_id == store.store_id);
+            if confirmed {
+                None
+            } else {
+                store.adopted_from.clone()
+            }
+        });
     }
     let base = current.map(|(store, _)| store.revision).unwrap_or(0);
     // An adopted store continues above the floor's revision (the caller
