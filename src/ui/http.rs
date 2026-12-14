@@ -226,9 +226,7 @@ pub(crate) fn is_json_media_type(value: &str) -> bool {
             };
             rest = &quoted[end + 1..];
         } else {
-            let length = after
-                .find([';', ' ', '\t'])
-                .unwrap_or(after.len());
+            let length = after.find([';', ' ', '\t']).unwrap_or(after.len());
             if !is_token(&after[..length]) {
                 return false;
             }
