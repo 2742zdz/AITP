@@ -358,7 +358,7 @@ pub(crate) fn open_lock(path: &Path) -> Result<fs::File> {
 
 /// The user this process acts for (tests may pretend to be another one).
 #[cfg(unix)]
-fn effective_uid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
     #[cfg(test)]
     if let Some(uid) = TEST_OWNER.with(|owner| owner.get()) {
         return uid;

@@ -2136,11 +2136,6 @@ pub(crate) fn crash_point(step: Step) -> Result<()> {
     Ok(())
 }
 
-/// Whether a journal entry exists (a link is not followed).
-pub(crate) fn journal_present(paths: &StorePaths) -> bool {
-    fs::symlink_metadata(&paths.journal).is_ok()
-}
-
 /// What a commit saved. The applied-state check (a later change) waits on
 /// exactly `(store_id, revision, digest)`.
 pub(crate) struct CommitOutcome {

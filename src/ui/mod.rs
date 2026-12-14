@@ -166,11 +166,15 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         }
         println!("按 Ctrl-C 退出");
         if let Some(repair) = &repair {
-            println!(
-                "注意：{}；管理页只显示修复方法。{}",
-                repair.message,
-                repair.how()
-            );
+            let how = repair.how();
+            if how.is_empty() {
+                println!(
+                    "注意：{}；管理页不显示其中的数据，也不能修改。",
+                    repair.message
+                );
+            } else {
+                println!("注意：{}；管理页只显示修复方法。{how}", repair.message);
+            }
         }
     } else {
         println!("{url}");

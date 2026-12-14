@@ -29,9 +29,12 @@
 //     an unchanged snapshot clearing a cached green test result; a late
 //     answer of a dialog closed and reopened at once reaching nothing;
 //   - repair mode starting while a dialog is open: dialog closed, inputs
-//     cleared;
+//     cleared; a save sent at that moment shown as not written, one whose
+//     commit started (pending journal, answer lost) as unknown;
 //   - disconnect: the page goes dead, every input empty and disabled;
-//   - reload: dead, no login form.
+//   - reload: dead, no login form;
+//   - another user's data (debug build, AITP_TEST_EUID): the page names the
+//     owner and offers no command.
 // Firefox: launch file -> page -> exchange, code entry, reload, a mapping
 // edit through the dialog.
 //
@@ -198,9 +201,9 @@ class Workspace {
     }
 
     /** `aitp ui` (non-TTY): its address, and the launch file the opener got. */
-    async startUi() {
+    async startUi(extra) {
         fs.rmSync(this.opened, {force: true});
-        const child = spawn(this.aitp, ['ui'], {env: this.env(), stdio: ['ignore', 'pipe', 'pipe'], detached: true});
+        const child = spawn(this.aitp, ['ui'], {env: this.env(extra), stdio: ['ignore', 'pipe', 'pipe'], detached: true});
         this.children.push(child);
         let out = '';
         child.stdout.on('data', (data) => (out += data));
@@ -999,7 +1002,7 @@ async function chromeSession(page, ws, results, gateway) {
         await page.evaluate(click(byText('#dlg-mapping button', '取消')));
     });
     // 9. Repair mode while the dialog is open: closed, inputs cleared.
-    await check(results, 'chrome', 'repair mode closes an open dialog and clears its inputs', async () => {
+    await check(results, 'chrome', 'repair mode closes an open dialog, clears its inputs, keeps "未写入" for its save', async () => {
         await page.evaluate(click(byText('.tab', '服务商')));
         await page.evaluate(click(byText('.rail-item', 'browser-b2')));
         await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
@@ -1007,11 +1010,42 @@ async function chromeSession(page, ws, results, gateway) {
         const journal = path.join(ws.home, '.aitp', 'providers.journal.json');
         fs.writeFileSync(journal, '{"schema":1}\n', {mode: 0o600});
         try {
+            // Saved at once (before the page's poll sees repair mode): the
+            // server refuses it (409 repair), repair mode closes the dialog,
+            // and the page still says it was not written.
+            await page.evaluate(`(() => { document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
             await waitFor('repair mode', () => page.evaluate(`document.body.innerText.includes('需要先在终端修复')`), 12000);
+            await waitFor('the refusal kept on the page', () => page.evaluate(`document.body.innerText.includes('保存「browser-b2」：未写入：')`), 12000);
+            assert.ok(!(await page.evaluate('document.body.innerText')).includes('结果未知'));
             assert.equal(await page.evaluate('document.getElementById("dlg-provider").open'), false);
             assert.equal(await page.evaluate('Boolean(document.getElementById("f-cred"))'), false);
             assert.ok(await page.evaluate(INPUTS_EMPTY));
         } finally {
+            fs.rmSync(journal, {force: true});
+        }
+        await waitFor('back to normal', () => page.evaluate(`!document.body.innerText.includes('需要先在终端修复')`), 12000);
+    });
+    // 9b. A save whose commit started (a pending journal, the answer lost
+    //     as a 500): repair mode closes the dialog and the page says the
+    //     result is unknown, not "not written".
+    await check(results, 'chrome', 'a save with an unknown result keeps "结果未知" on the repair page', async () => {
+        await page.evaluate(click(byText('.tab', '服务商')));
+        await page.evaluate(click(byText('.rail-item', 'browser-b2')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
+        const journal = path.join(ws.home, '.aitp', 'providers.journal.json');
+        const gate = await page.intercept([{urlPattern: '*/api/providers/*', requestStage: 'Request'}], (params) => {
+            if (params.request.method !== 'POST') return 'continue';
+            fs.writeFileSync(journal, '{"schema":1}\n', {mode: 0o600});
+            return 'fail500';
+        });
+        try {
+            await page.evaluate(`(() => { document.getElementById('f-cred').value = 'sk-typed-unknown-result-01'; document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
+            await waitFor('repair mode', () => page.evaluate(`document.body.innerText.includes('需要先在终端修复')`), 12000);
+            await waitFor('the unknown result kept on the page', () => page.evaluate(`document.body.innerText.includes('保存「browser-b2」：') && document.body.innerText.includes('结果未知')`), 12000);
+            assert.ok(!(await page.evaluate('document.body.innerText')).includes('未写入'));
+            assert.equal(await page.evaluate('document.getElementById("dlg-provider").open'), false);
+        } finally {
+            await gate.stop();
             fs.rmSync(journal, {force: true});
         }
         await waitFor('back to normal', () => page.evaluate(`!document.body.innerText.includes('需要先在终端修复')`), 12000);
@@ -1027,6 +1061,23 @@ async function chromeSession(page, ws, results, gateway) {
         assert.ok(await page.evaluate(INPUTS_EMPTY));
         assert.ok(await page.evaluate('[...document.querySelectorAll("button, input")].every((node) => node.disabled)'));
         assert.equal(await page.evaluate('document.getElementById("dlg-provider").open'), false);
+    });
+    // 11. Another user's data (gate 1d; the debug build told it runs as
+    //     another uid): the page names the owner, shows no data and offers
+    //     no command (never a chown to the current user).
+    await check(results, 'chrome', "another user's data: owner named, no data, no command", async () => {
+        const owner = process.getuid();
+        ui = await ws.startUi({AITP_TEST_EUID: String(owner + 4242)});
+        try {
+            await login(page, ui);
+            await waitFor('the foreign-owner page', () => page.evaluate(`document.body.innerText.includes('这份 AITP 数据属于另一个用户')`), 12000);
+            const text = await page.evaluate('document.body.innerText');
+            assert.ok(text.includes(`uid ${owner}`), text);
+            for (const word of ['chown', 'chmod', '在终端运行', 'browser-b2', 'gateway']) assert.ok(!text.includes(word), `${word}: ${text}`);
+            assert.equal(await page.evaluate('document.querySelectorAll(".cmd code").length'), 0);
+        } finally {
+            await ws.stopUi(ui);
+        }
     });
     void gateway;
 }

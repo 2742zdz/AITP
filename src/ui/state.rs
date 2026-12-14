@@ -11,14 +11,17 @@ use crate::provider_store::{
 };
 use crate::{AppConfig, private_file};
 use serde_json::Value;
+use std::borrow::Cow;
 
 /// Why the page refuses writes and network actions.
 #[derive(Clone, Debug)]
 pub(crate) struct Repair {
     pub(crate) code: &'static str,
-    pub(crate) message: &'static str,
+    pub(crate) message: Cow<'static, str>,
     /// The command that fixes it; `None` when a path in it could not be
-    /// passed safely (then `manual` says what to do by hand).
+    /// passed safely (then `manual` says what to do by hand). Both `None`
+    /// only for data of another user (`foreign_owner`): nothing for this
+    /// user to run.
     pub(crate) command: Option<String>,
     pub(crate) manual: Option<String>,
 }
@@ -125,7 +128,7 @@ fn init_command() -> String {
 fn repair(code: &'static str, message: &'static str, command: String) -> Repair {
     Repair {
         code,
-        message,
+        message: Cow::Borrowed(message),
         command: Some(command),
         manual: None,
     }
@@ -143,10 +146,149 @@ fn fix(
         Some(command) => repair(code, message, command),
         None => Repair {
             code,
-            message,
+            message: Cow::Borrowed(message),
             command: None,
             manual: Some(manual()),
         },
+    }
+}
+
+/// Data at `shown` owned by another account (`owner` as shown): said so,
+/// and never a command or steps that would make it this user's (a
+/// `chown`, `takeown` or `icacls` grant to the current user would hand
+/// someone else's keys to whoever runs it). Only that account can use it.
+fn foreign_owner(shown: &str, owner: &str) -> Repair {
+    Repair {
+        code: "foreign_owner",
+        message: Cow::Owned(format!(
+            "AITP 数据 {shown} 属于用户 {owner}，不属于当前用户；请以该用户身份运行 {}",
+            command("ui")
+        )),
+        command: None,
+        manual: None,
+    }
+}
+
+/// A path not owned by `uid` (`None` when it is). Owned by root inside a
+/// data directory of this user (`parent_ours`): only root could have put
+/// it there, most likely an `aitp` run with sudo, so the hint gives it back
+/// to this user (`chown`, `-R` for a directory, then `chmod go-w` when
+/// others may write). Anything else (another account's, or the data
+/// directory itself owned by root, as with HOME pointing at another
+/// account's home): [`foreign_owner`], no command.
+#[cfg(unix)]
+fn owner_repair(
+    shown: &str,
+    quoted: Option<&str>,
+    directory: bool,
+    owner: u32,
+    uid: u32,
+    parent_ours: bool,
+    mode: u32,
+) -> Option<Repair> {
+    if owner == uid {
+        return None;
+    }
+    if owner != 0 || !parent_ours {
+        return Some(foreign_owner(shown, &unix_owner(owner)));
+    }
+    let recursive = if directory { " -R" } else { "" };
+    let narrow = mode & 0o022 != 0;
+    Some(fix(
+        "root_owned",
+        "AITP 的数据目录里有属于 root 的文件或目录（可能是误用 sudo 运行 aitp 造成）",
+        quoted.map(|q| {
+            let chmod = if narrow {
+                format!(" && chmod{recursive} go-w {q}")
+            } else {
+                String::new()
+            };
+            format!("sudo chown{recursive} \"$(id -un)\" {q}{chmod}")
+        }),
+        || {
+            format!(
+                "用 sudo 把 {shown} 的所有者改回你自己{}",
+                if narrow {
+                    "，并去掉组和其他用户的写权限"
+                } else {
+                    ""
+                }
+            )
+        },
+    ))
+}
+
+/// The uid the page's owner check compares with. Only a debug build (as
+/// `cargo test` builds the program) takes `<prefix>TEST_EUID` when set, so
+/// the tests can show the page as another user would see it without root;
+/// it changes nothing but this classification (every file check keeps the
+/// real uid), and a release build never reads it.
+#[cfg(unix)]
+fn owner_check_uid() -> u32 {
+    #[cfg(debug_assertions)]
+    if let Some(uid) = std::env::var(format!(
+        "{}TEST_EUID",
+        crate::brand::BRAND.scripts.env_prefix
+    ))
+    .ok()
+    .and_then(|uid| uid.parse().ok())
+    {
+        return uid;
+    }
+    private_file::effective_uid()
+}
+
+/// The owner of a Unix file as shown: the account name when there is one
+/// (control and bidirectional formatting characters escaped, at most 64
+/// characters before escaping), always the uid.
+#[cfg(unix)]
+fn unix_owner(uid: u32) -> String {
+    match account_name(uid) {
+        Some(name) => format!("{name}（uid {uid}）"),
+        None => format!("uid {uid}"),
+    }
+}
+
+#[cfg(unix)]
+fn account_name(uid: u32) -> Option<String> {
+    let mut buffer: Vec<libc::c_char> = vec![0; 4096];
+    loop {
+        // SAFETY: `entry`, `buffer` and `found` outlive the call, and the
+        // strings it sets point into `buffer`.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found = std::ptr::null_mut();
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 1 << 20 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 || found.is_null() || entry.pw_name.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated string inside `buffer`.
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_string_lossy();
+        let name: String = name
+            .chars()
+            .take(64)
+            .map(|ch| {
+                if ch.is_control()
+                    || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                {
+                    ch.escape_unicode().to_string()
+                } else {
+                    ch.to_string()
+                }
+            })
+            .collect();
+        return (!name.is_empty()).then_some(name);
     }
 }
 
@@ -233,14 +375,27 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
     // config.json, providers.json), checked before any of them is read:
     // refused, read-only (the page never changes a permission), with the
     // command that fixes it.
-    for (path, directory) in [
-        (&paths.dir, true),
-        (&paths.config, false),
-        (&paths.store, false),
-    ] {
-        if let Some(repair) = untrusted_writers(path, directory) {
-            return refuse(None, receipt, repair);
-        }
+    // Another account's data first (no link among them): a wider mode on
+    // this user's own directory must not hide that a file in it is someone
+    // else's.
+    let mut found: Vec<Repair> = [
+        (&paths.dir, true, false),
+        (&paths.config, false, true),
+        (&paths.store, false, true),
+    ]
+    .into_iter()
+    .filter_map(|(path, directory, within)| untrusted_writers(path, directory, within))
+    .collect();
+    if !found.is_empty() {
+        let at = if found.iter().any(|repair| repair.code == "symlink") {
+            0
+        } else {
+            found
+                .iter()
+                .position(|repair| repair.code == "foreign_owner")
+                .unwrap_or(0)
+        };
+        return refuse(None, receipt, found.swap_remove(at));
     }
     // The checks above and the reads below go by path: they see the same
     // files only when nobody else can rename or replace a directory on the
@@ -532,7 +687,7 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
     }
 }
 
-const UNTRUSTED: &str = "AITP 的数据目录或文件可被其他用户修改（或不属于你）";
+const UNTRUSTED: &str = "AITP 的数据目录或文件可被其他用户修改";
 
 /// A routing input (the state directory, config.json, providers.json)
 /// others could change: the repair with the command that fixes it (or the
@@ -540,7 +695,7 @@ const UNTRUSTED: &str = "AITP 的数据目录或文件可被其他用户修改�
 /// missing path is fine without a check; any other error is "cannot be
 /// checked", never "missing". A link is never followed by the advice (it
 /// is to be replaced, not re-permissioned).
-fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> {
+fn untrusted_writers(path: &std::path::Path, directory: bool, within: bool) -> Option<Repair> {
     let shown = printable_path(path);
     let quoted = quoted(path);
     let inspect = || {
@@ -577,18 +732,24 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let _ = directory;
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        if meta.uid() != uid {
-            return Some(fix(
-                "permissions",
-                UNTRUSTED,
-                quoted
-                    .as_ref()
-                    .map(|q| format!("sudo chown \"$(id -un)\" {q} && chmod go-w {q}")),
-                || format!("把 {shown} 的所有者改为你自己，并去掉组和其他用户的写权限"),
-            ));
+        let uid = owner_check_uid();
+        // Inside the data directory, and that directory (not a link) is
+        // this user's.
+        let parent_ours = within
+            && path
+                .parent()
+                .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+                .is_some_and(|parent| parent.is_dir() && parent.uid() == uid);
+        if let Some(repair) = owner_repair(
+            &shown,
+            quoted.as_deref(),
+            directory,
+            meta.uid(),
+            uid,
+            parent_ours,
+            meta.mode(),
+        ) {
+            return Some(repair);
         }
         if meta.mode() & 0o022 != 0 {
             return Some(fix(
@@ -632,8 +793,14 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
     #[cfg(windows)]
     {
         use crate::private_file::windows::{WriterCheck, writer_check};
+        let _ = within;
         match writer_check(path) {
             Ok(WriterCheck::Missing) | Ok(WriterCheck::Fine) => None,
+            // Owned by another account (not this user, SYSTEM or
+            // Administrators): no takeown or grant to this user.
+            Ok(WriterCheck::Untrusted {
+                owner: Some(owner), ..
+            }) => Some(foreign_owner(&shown, &format!("SID {}", printable(&owner)))),
             Ok(WriterCheck::Untrusted {
                 unchecked: true, ..
             }) => Some(fix(
@@ -642,15 +809,15 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
                 inspect(),
                 || format!("检查 {shown} 的访问项（属性 > 安全）"),
             )),
-            Ok(WriterCheck::Untrusted { owner, writers, .. }) => Some(fix(
+            Ok(WriterCheck::Untrusted { writers, .. }) => Some(fix(
                 "permissions",
                 UNTRUSTED,
                 quoted
                     .as_deref()
-                    .map(|q| icacls_hint(q, directory, owner.is_some(), &writers)),
+                    .map(|q| icacls_hint(q, directory, &writers)),
                 || {
                     format!(
-                        "在 {shown} 的属性 > 安全里，把所有者改为你自己，只保留你、SYSTEM 和 Administrators 的写入权限"
+                        "在 {shown} 的属性 > 安全里，只保留你、SYSTEM 和 Administrators 的写入权限"
                     )
                 },
             )),
@@ -664,7 +831,7 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (directory, meta);
+        let _ = (directory, within, meta);
         None
     }
 }
@@ -689,25 +856,22 @@ fn link_removal(meta: &std::fs::Metadata, quoted: &str) -> String {
     }
 }
 
-/// Windows, at the quoted path: take the ownership back first (granting
-/// needs it), then drop inherited entries, grant only this user, SYSTEM and
+/// Windows, at the quoted path this user (or SYSTEM, Administrators) owns:
+/// drop inherited entries, grant only this user, SYSTEM and
 /// Administrators, and remove every other account that may write (explicit
-/// entries survive `/inheritance:r`).
+/// entries survive `/inheritance:r`). Never for another account's data
+/// (no `takeown`: see [`foreign_owner`]).
 #[cfg(any(windows, test))]
-fn icacls_hint(quoted: &str, directory: bool, owner: bool, writers: &[String]) -> String {
-    let grant = if directory { "(OI)(CI)F" } else { "F" };
-    let mut steps = Vec::new();
-    if owner {
-        steps.push(format!("takeown /f {quoted}"));
+fn icacls_hint(quoted: &str, directory: bool, writers: &[String]) -> String {
+    let rights = if directory { "(OI)(CI)F" } else { "F" };
+    let grant = format!(
+        "icacls {quoted} /inheritance:r /grant:r \"%USERNAME%:{rights}\" \"*S-1-5-18:{rights}\" \"*S-1-5-32-544:{rights}\""
+    );
+    if writers.is_empty() {
+        return grant;
     }
-    steps.push(format!(
-        "icacls {quoted} /inheritance:r /grant:r \"%USERNAME%:{grant}\" \"*S-1-5-18:{grant}\" \"*S-1-5-32-544:{grant}\""
-    ));
-    if !writers.is_empty() {
-        let sids: Vec<String> = writers.iter().map(|sid| format!("*{sid}")).collect();
-        steps.push(format!("icacls {quoted} /remove {}", sids.join(" ")));
-    }
-    steps.join(" && ")
+    let sids: Vec<String> = writers.iter().map(|sid| format!("*{sid}")).collect();
+    format!("{grant} && icacls {quoted} /remove {}", sids.join(" "))
 }
 
 pub(crate) fn receipt_repair() -> Repair {
@@ -886,22 +1050,194 @@ fn settings_status_of(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_icacls_hint_takes_ownership_first_and_removes_other_writers() {
+    fn the_icacls_hint_removes_other_writers_and_never_takes_ownership() {
         let hint = super::icacls_hint(
             r#""C:\Users\u\.aitp\config.json""#,
             false,
-            true,
             &["S-1-1-0".to_string(), "S-1-5-32-545".to_string()],
         );
-        assert!(hint.starts_with("takeown /f "), "{hint}");
+        assert!(hint.starts_with("icacls "), "{hint}");
+        assert!(!hint.contains("takeown"), "{hint}");
         assert!(hint.contains("&& icacls"), "{hint}");
         assert!(hint.contains("/inheritance:r"), "{hint}");
         assert!(hint.contains("/remove *S-1-1-0 *S-1-5-32-545"), "{hint}");
         assert!(!hint.contains("(OI)(CI)"), "{hint}");
-        let directory = super::icacls_hint(r#""C:\Users\u\.aitp""#, true, false, &[]);
+        let directory = super::icacls_hint(r#""C:\Users\u\.aitp""#, true, &[]);
         assert!(directory.starts_with("icacls "), "{directory}");
         assert!(directory.contains("(OI)(CI)F"), "{directory}");
         assert!(!directory.contains("/remove"), "{directory}");
+    }
+
+    /// Another user's data directory or file: the hint names the owner and
+    /// has no command or steps (no chown to this user); data this user owns
+    /// with permissions too wide keeps its chmod hint.
+    #[cfg(unix)]
+    #[test]
+    fn another_users_data_names_the_owner_and_gives_no_command() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".aitp");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let file = dir.join("config.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let owner = std::fs::metadata(&dir).unwrap().uid();
+        crate::private_file::TEST_OWNER.with(|pretend| pretend.set(Some(owner + 4242)));
+        let refused = [
+            super::untrusted_writers(&dir, true, false),
+            super::untrusted_writers(&file, false, true),
+        ];
+        crate::private_file::TEST_OWNER.with(|pretend| pretend.set(None));
+        for repair in refused {
+            let repair = repair.expect("refused");
+            assert_eq!(repair.code, "foreign_owner");
+            assert_eq!(repair.command, None);
+            assert_eq!(repair.manual, None);
+            assert_eq!(repair.how(), "");
+            let message = repair.message.to_string();
+            assert!(message.contains(&format!("uid {owner}")), "{message}");
+            assert!(message.contains("请以该用户身份运行"), "{message}");
+            assert!(!message.contains("chown"), "{message}");
+            if let Some(name) = super::account_name(owner) {
+                assert!(message.contains(&name), "{message}");
+            }
+        }
+        // The current user's own directory, writable by others: chmod only.
+        let own = super::untrusted_writers(&dir, true, false).expect("refused");
+        assert_eq!(own.code, "permissions");
+        let command = own.command.unwrap();
+        assert!(command.starts_with("chmod go-w '"), "{command}");
+        assert!(!command.contains("chown"), "{command}");
+    }
+
+    /// Unix owners: a root-owned file or directory inside this user's own
+    /// data directory gets a chown back to this user (likely sudo); the data
+    /// directory itself owned by root, or anything owned by another
+    /// account, gets no command.
+    #[cfg(unix)]
+    #[test]
+    fn root_inside_own_data_is_given_back_and_nothing_else_is() {
+        let file = super::owner_repair(
+            "/h/.aitp/config.json",
+            Some("'/h/.aitp/config.json'"),
+            false,
+            0,
+            1000,
+            true,
+            0o600,
+        )
+        .expect("refused");
+        assert_eq!(file.code, "root_owned");
+        assert!(
+            file.message.contains("root") && file.message.contains("sudo"),
+            "{}",
+            file.message
+        );
+        assert_eq!(
+            file.command.as_deref(),
+            Some(r#"sudo chown "$(id -un)" '/h/.aitp/config.json'"#)
+        );
+        let dir = super::owner_repair(
+            "/h/.aitp/x",
+            Some("'/h/.aitp/x'"),
+            true,
+            0,
+            1000,
+            true,
+            0o777,
+        )
+        .expect("refused");
+        assert_eq!(
+            dir.command.as_deref(),
+            Some(r#"sudo chown -R "$(id -un)" '/h/.aitp/x' && chmod -R go-w '/h/.aitp/x'"#)
+        );
+        let unquotable = super::owner_repair("/h/it's", None, false, 0, 1000, true, 0o600).unwrap();
+        assert_eq!(unquotable.command, None);
+        assert!(unquotable.manual.unwrap().contains("所有者改回你自己"));
+        // The data directory itself owned by root (HOME pointing at another
+        // account's home), or a root file whose directory is not this
+        // user's: no command.
+        for (directory, parent_ours) in [(true, false), (false, false)] {
+            let repair = super::owner_repair(
+                "/root/.aitp",
+                Some("'/root/.aitp'"),
+                directory,
+                0,
+                1000,
+                parent_ours,
+                0o700,
+            )
+            .expect("refused");
+            assert_eq!(repair.code, "foreign_owner");
+            assert!(repair.command.is_none() && repair.manual.is_none());
+            assert!(repair.message.contains("uid 0"), "{}", repair.message);
+        }
+        // Another ordinary account, even inside this user's directory.
+        let other = super::owner_repair(
+            "/h/.aitp/config.json",
+            Some("'/h/.aitp/config.json'"),
+            false,
+            1001,
+            1000,
+            true,
+            0o600,
+        )
+        .expect("refused");
+        assert_eq!(other.code, "foreign_owner");
+        assert!(other.command.is_none() && other.manual.is_none());
+        assert!(!other.message.contains("chown"));
+        assert!(super::owner_repair("/h/.aitp", None, true, 1000, 1000, false, 0o700).is_none());
+    }
+
+    /// As root: a file really owned by root inside a directory of another
+    /// (pretended current) user gets the chown back; the directory itself
+    /// owned by root does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_root_file_inside_own_data_gets_a_chown() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".aitp");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("config.json");
+        std::fs::write(&file, b"{}").unwrap();
+        std::os::unix::fs::chown(&dir, Some(4242), None).unwrap();
+        crate::private_file::TEST_OWNER.with(|pretend| pretend.set(Some(4242)));
+        let refused = super::untrusted_writers(&file, false, true);
+        let fine = super::untrusted_writers(&dir, true, false);
+        crate::private_file::TEST_OWNER.with(|pretend| pretend.set(None));
+        let refused = refused.expect("refused");
+        assert_eq!(refused.code, "root_owned");
+        assert!(
+            refused
+                .command
+                .unwrap()
+                .starts_with("sudo chown \"$(id -un)\" '")
+        );
+        assert!(fine.is_none());
+        std::os::unix::fs::chown(&dir, Some(0), None).unwrap();
+        crate::private_file::TEST_OWNER.with(|pretend| pretend.set(Some(4242)));
+        let foreign = super::untrusted_writers(&dir, true, false);
+        crate::private_file::TEST_OWNER.with(|pretend| pretend.set(None));
+        assert_eq!(foreign.expect("refused").code, "foreign_owner");
+    }
+
+    /// Windows shows the owner's SID (looking a SID up may wait on a
+    /// domain controller); never a takeown or grant.
+    #[test]
+    fn a_foreign_owner_hint_has_no_command() {
+        let repair = super::foreign_owner(r"C:\Users\a\.aitp", "SID S-1-5-21-1-2-3-1001");
+        assert_eq!(repair.code, "foreign_owner");
+        assert!(repair.message.contains("S-1-5-21-1-2-3-1001"));
+        assert!(repair.command.is_none() && repair.manual.is_none());
+        for word in ["chown", "takeown", "icacls"] {
+            assert!(!repair.message.contains(word), "{}", repair.message);
+        }
     }
 
     /// The suggested link removal never follows the link.
@@ -969,7 +1305,7 @@ mod tests {
                 continue;
             }
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-            let repair = super::untrusted_writers(&dir, true).expect("refused");
+            let repair = super::untrusted_writers(&dir, true, false).expect("refused");
             assert_eq!(repair.code, "permissions");
             assert_eq!(repair.command, None, "{name:?}");
             assert!(repair.how().starts_with("手动处理："));
@@ -995,7 +1331,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        let repair = super::untrusted_writers(&dir, true).expect("refused");
+        let repair = super::untrusted_writers(&dir, true, false).expect("refused");
         assert_eq!(repair.command, None);
         assert!(repair.manual.unwrap().contains("%USERNAME%"));
     }
@@ -1033,12 +1369,8 @@ mod tests {
             "{writers:?}"
         );
         assert!(!unchecked);
-        let hint = super::icacls_hint(
-            &super::cmd_quoted(&file).unwrap(),
-            false,
-            owner.is_some(),
-            &writers,
-        );
+        assert_eq!(owner, None, "the user's own file");
+        let hint = super::icacls_hint(&super::cmd_quoted(&file).unwrap(), false, &writers);
         let status = std::process::Command::new("cmd")
             .arg("/C")
             .raw_arg(&hint)

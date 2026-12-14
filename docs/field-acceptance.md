@@ -236,9 +236,12 @@ browser starts) and checks, with the code still unused:
    pseudo-terminal, so it would print a code) either fails without a code,
    or starts its own page, as itself, with its own code: that page's
    snapshot must be readable and in repair mode with none of the owner's
-   data (no key, key tail, provider name or Gateway address), a write with
-   a well-formed baseline must be refused by the store checks (not by the
-   body checks), and nothing is created in the owner's `.aitp`;
+   data (no key, key tail, provider name or Gateway address); its repair
+   hint (`foreign_owner`) names the owner's account and uid, here and in
+   the terminal, and offers no command (never a `chown` to the other
+   user); a write with a well-formed baseline gets a definite refusal (409
+   `repair`, "未写入：…", not 500 "unknown"); and nothing is created in the
+   owner's `.aitp`;
 5. `providers.json` and the active profile and revision are unchanged;
 6. owner: the issued code still logs in and the page reads the store (the
    code was not consumed by 2–4), the launch file and its directory are gone
@@ -497,6 +500,8 @@ Observations (not failures of a gate):
   `unknown` ("本次修改的结果未知；页面会重新读取状态"): the write lock on the
   owner's directory fails before the repair check. Nothing is written; only
   the wording is off (the result is known: refused).
+- Both fixed after this run: the hint now names the owner and offers no
+  command, and the write is a 409 `repair` refusal ("未写入：…").
 - `.aitp` and `.claude` are now created 0700 on Linux and macOS (the
   earlier run saw 0755).
 

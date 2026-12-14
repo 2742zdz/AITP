@@ -37,15 +37,61 @@ fn error(status: u16, code: &str, message: &str) -> Response {
     )
 }
 
+/// A definite refusal (409): nothing was written or sent.
 fn repair_response(repair: &state::Repair) -> Response {
     Response::json(
         409,
-        &json!({"ok": false, "error": "repair", "repair": dto::RepairDto::from(repair)}),
+        &json!({
+            "ok": false,
+            "error": "repair",
+            "message": format!("未写入：{}", repair.message),
+            "repair": dto::RepairDto::from(repair),
+        }),
     )
 }
 
+/// Only where the outcome is really not known: a commit that started and
+/// failed, or a worker that stopped without an answer.
 fn unknown_result() -> Response {
     error(500, "unknown", "本次修改的结果未知；页面会重新读取状态")
+}
+
+/// A refusal before any write, for a state the eligibility check did not
+/// name (409): nothing was written.
+fn not_written() -> Response {
+    error(
+        409,
+        "not_written",
+        "未写入：无法确认当前数据；页面会重新读取状态，请核对后重试",
+    )
+}
+
+/// Nothing of a failed commit persisted: no journal (exactly: `NotFound`)
+/// and the store as read before it (`before`: its digest, or `None` for no
+/// store, again exactly `NotFound`). Any read error is "not proven".
+fn untouched(paths: &store::StorePaths, before: Option<&str>) -> bool {
+    let missing = |path: &std::path::Path| matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    missing(&paths.journal)
+        && match before {
+            None => missing(&paths.store),
+            Some(digest) => {
+                std::fs::read(&paths.store).is_ok_and(|bytes| store::sha256_hex(&bytes) == digest)
+            }
+        }
+}
+
+/// The write locks could not be taken: nothing was written. The reason
+/// the page would show (repair mode, e.g. another user's data) when there
+/// is one, else the lock refusal.
+fn lock_refused(paths: &store::StorePaths) -> Response {
+    match state::classify(paths).repair {
+        Some(repair) => repair_response(&repair),
+        None => error(
+            409,
+            "lock_unavailable",
+            "未写入：无法锁定 AITP 的数据目录；运行 aitp doctor 查看",
+        ),
+    }
 }
 
 /// One connection: one request, answered, then closed.
@@ -450,14 +496,11 @@ fn diagnostics_text(
     ];
     if let Some(repair) = &snapshot.repair {
         let how = match (&repair.command, &repair.manual) {
-            (Some(command), _) => format!("修复命令: {command}"),
-            (None, Some(manual)) => format!("手动处理: {manual}"),
+            (Some(command), _) => format!("; 修复命令: {command}"),
+            (None, Some(manual)) => format!("; 手动处理: {manual}"),
             (None, None) => String::new(),
         };
-        lines.push(format!(
-            "需修复: {} ({}); {how}",
-            repair.message, repair.code
-        ));
+        lines.push(format!("需修复: {} ({}){how}", repair.message, repair.code));
     }
     lines.push(format!(
         "已保存 revision: {}; 当前配置: {}",
@@ -842,8 +885,18 @@ async fn write(
     // capabilities check before a first schema 2 save)
     type Done = (Target, &'static str, bool, bool);
     let Some(result) = blocking(move || -> Result<Done, Failed> {
-        let initialization = crate::lock_initialization().map_err(|_| Failed::Unknown)?;
-        let providers = store::lock_providers_inspect(&paths).map_err(|_| Failed::Unknown)?;
+        // Eligibility first, without the locks: a page in repair mode
+        // (another user's data among them) never opens a lock file in the
+        // data directory. Checked again below, under the locks.
+        if let Some(repair) = state::classify(&paths).repair {
+            return Err(Failed::Response(repair_response(&repair)));
+        }
+        // No configuration or provider data is written before both locks
+        // are held (opening them may create the lock files): a lock
+        // failure is a definite refusal, never "unknown".
+        let refused = |_| Failed::Response(lock_refused(&paths));
+        let initialization = crate::lock_initialization().map_err(refused)?;
+        let providers = store::lock_providers_inspect(&paths).map_err(refused)?;
         let classified = state::classify(&paths);
         if let Some(repair) = &classified.repair {
             return Err(Failed::Response(repair_response(repair)));
@@ -851,7 +904,8 @@ async fn write(
         if classified.baseline().as_deref() != Some(baseline.as_str()) {
             return Err(Failed::Response(baseline_conflict()));
         }
-        let config = classified.config.clone().ok_or(Failed::Unknown)?;
+        let refused = || Failed::Response(not_written());
+        let config = classified.config.clone().ok_or_else(refused)?;
         let confirmed = |next: &store::Store| -> Result<(), Failed> {
             match route_confirmation(
                 &action,
@@ -875,20 +929,31 @@ async fn write(
                 _ => Ok(()),
             }
         };
-        let commit_error = |error: anyhow::Error| {
-            let text = format!("{error:#}");
-            if text.contains("refusing to save an invalid") {
-                Failed::Response(tx_error(&TxError::Invalid(error)))
-            } else if text.contains(store::APPLIED_FILE) && !store::journal_present(&paths) {
-                // Refused before anything was written.
-                Failed::Response(repair_response(&state::receipt_repair()))
+        // A failed commit is a definite refusal only when the disk proves
+        // that nothing persisted (still under the locks): no journal (no
+        // writer will finish it later) and the store exactly as it was
+        // read. Anything else, whatever the error says, is unknown.
+        let before = classified.current().map(|(_, digest)| digest.to_string());
+        let commit_error = |failure: anyhow::Error| {
+            if !untouched(&paths, before.as_deref()) {
+                return Failed::Unknown;
+            }
+            if format!("{failure:#}").contains("refusing to save an invalid") {
+                Failed::Response(tx_error(&TxError::Invalid(failure)))
+            } else if let Some(repair) = state::classify(&paths).repair {
+                // e.g. a receipt that became unreadable.
+                Failed::Response(repair_response(&repair))
             } else {
-                Failed::Unknown
+                Failed::Response(error(
+                    409,
+                    "not_committed",
+                    "未写入：保存被拒绝，数据没有改变（例如配置文件会超过 1 MiB）；运行 aitp doctor 查看",
+                ))
             }
         };
         let (target, disk, wait, was_running) = match plan(&classified).map_err(Failed::Response)? {
             Plan::Unchanged => {
-                let (store, digest) = classified.current().ok_or(Failed::Unknown)?;
+                let (store, digest) = classified.current().ok_or_else(refused)?;
                 (
                     Target {
                         store_id: store.store_id.clone(),
@@ -902,7 +967,7 @@ async fn write(
                 )
             }
             Plan::Mapping { profile, next } => {
-                let (current, digest) = classified.current().ok_or(Failed::Unknown)?;
+                let (current, digest) = classified.current().ok_or_else(refused)?;
                 confirmed(&next)?;
                 // §2.4: the first schema 2 store only after the running
                 // proxy declared that it reads schema 2.
@@ -948,7 +1013,7 @@ async fn write(
                 (Target::of(&outcome), "committed", active || upgrade, was_running)
             }
             Plan::AlreadySelected(profile) => {
-                let (store, digest) = classified.current().ok_or(Failed::Unknown)?;
+                let (store, digest) = classified.current().ok_or_else(refused)?;
                 (
                     Target {
                         store_id: store.store_id.clone(),
@@ -1419,6 +1484,13 @@ fn failure_response(failure: &net::Failure) -> Response {
     )
 }
 
+/// test / models whose worker stopped without an answer: nothing is
+/// written by these actions, so never "the result of the change is
+/// unknown".
+fn network_stopped() -> Response {
+    error(500, "failed", "未完成：内部错误；请重试")
+}
+
 /// test / models: eligibility and the baseline checked on every request,
 /// and everything the request uses from that one snapshot.
 async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response {
@@ -1467,7 +1539,7 @@ async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response 
                 .egress
                 .choice()
                 .map_err(|_| tx_error(&TxError::Egress(anyhow::anyhow!("egress"))))?;
-            let config = classified.config.as_ref().ok_or_else(unknown_result)?;
+            let config = classified.config.as_ref().ok_or_else(not_written)?;
             // The self-loop check needs the real listen address.
             // The same rule as the proxy's ingress: a loopback socket address.
             let listen: std::net::SocketAddr = config
@@ -1511,7 +1583,7 @@ async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response 
         Err(_) => return over_budget(ui),
         Ok(Some(Ok(prepared))) => prepared,
         Ok(Some(Err(response))) => return response,
-        Ok(None) => return unknown_result(),
+        Ok(None) => return network_stopped(),
     };
     // The inference client: provider egress, self-loop check against the
     // real listen address, the inference TLS roots, no redirects.
@@ -1531,7 +1603,7 @@ async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response 
     let clients = match clients {
         Err(_) => return over_budget(ui),
         Ok(Some(clients)) => clients,
-        Ok(None) => return unknown_result(),
+        Ok(None) => return network_stopped(),
     };
     let result = if models {
         net::models(&clients, deadline, &target).await.map(|models| {

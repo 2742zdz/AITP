@@ -277,11 +277,24 @@ fn listen_of(config: Option<&AppConfig>) -> Option<SocketAddr> {
     config.and_then(|config| config.listen.parse().ok())
 }
 
+/// An unreadable reason that is another account owning the store or its
+/// directory (`private_file`'s reason and messages).
+fn foreign_owner(reason: &str) -> bool {
+    reason == "foreign_owner"
+        || reason.contains("is owned by another user")
+        || reason.contains("is owned by another account")
+}
+
 fn load_failure(loaded: &Loaded) -> Option<String> {
     let bin = bin();
     match loaded {
+        // Another user's store (or directory): never "fix its owner", which
+        // would make someone else's keys this user's.
+        Loaded::Unreadable(reason) if foreign_owner(reason) => Some(format!(
+            "providers.json is unreadable ({reason}): this data belongs to another user; run {bin} as that user"
+        )),
         Loaded::Unreadable(reason) => Some(format!(
-            "providers.json is unreadable ({reason}); fix its owner or permissions, then rerun"
+            "providers.json is unreadable ({reason}); if this data is yours, fix its permissions and rerun; if it belongs to another user, run {bin} as that user"
         )),
         Loaded::FutureSchema(_) => Some(format!(
             "providers.json was written by a newer {bin}; update {bin}"
@@ -2832,6 +2845,35 @@ pub(crate) fn instance_claude_keys(dir: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another user's store or directory: the message says whose it is and
+    /// never tells this user to change its owner.
+    #[cfg(unix)]
+    #[test]
+    fn another_users_store_is_never_taken_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = dir.join("providers.json");
+        std::fs::write(&store, b"{}").unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Pretend to be another uid: the directory (checked first) and the
+        // file are someone else's.
+        let real = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap());
+        crate::private_file::TEST_OWNER.with(|owner| owner.set(Some(real + 4242)));
+        let loaded = store::inspect(&store, None);
+        crate::private_file::TEST_OWNER.with(|owner| owner.set(None));
+        let message = load_failure(&loaded).expect("refused");
+        assert!(message.contains("belongs to another user"), "{message}");
+        assert!(!message.contains("fix its owner"), "{message}");
+        let own = load_failure(&Loaded::Unreadable("symlink".to_string())).unwrap();
+        assert!(own.contains("if this data is yours"), "{own}");
+        assert!(!own.contains("fix its owner"), "{own}");
+        assert!(foreign_owner("foreign_owner"));
+        assert!(!foreign_owner("symlink"));
+    }
 
     fn target() -> Target {
         Target {

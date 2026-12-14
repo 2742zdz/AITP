@@ -513,6 +513,8 @@
     // POST 返回之前发出的轮询从不确认它。
     const confirms = S.writeReturnedSeq !== null && result.seq > S.writeReturnedSeq;
     const changed = sig !== S.snapSig || (confirms && S.unconfirmed);
+    // 进入修复模式：之前操作的结论作废；只保留随后由导致它的那次写入放上的结论（见 postWrite）。
+    if (snap.mode === "repair" && !(S.snap && S.snap.mode === "repair")) S.notice = null;
     S.snap = snap;
     S.snapSig = sig;
     let waiting = [];
@@ -537,8 +539,12 @@
     return true;
   }
 
-  /** 修复方法：命令和手动步骤恰好有一个（路径无法安全放进命令时只有手动步骤）。 */
+  /**
+   * 修复方法：命令和手动步骤恰好有一个（路径无法安全放进命令时只有手动步骤）；
+   * 数据属于另一个用户（foreign_owner）时两者都没有：当前用户没有可运行的修复。
+   */
   function validFix(repair) {
+    if (repair.code === "foreign_owner") return repair.command === null && repair.manual === null;
     return (isStr(repair.command) && repair.manual === null) || (repair.command === null && isStr(repair.manual));
   }
 
@@ -954,10 +960,25 @@
     }
   }
 
+  /** 修复模式页面；上方保留本次写操作的结论（例如对话框被关闭时的“未写入”）。 */
   function renderRepair(repair) {
+    if (repair.code === "foreign_owner")
+      return el(
+        "div",
+        { class: "page" },
+        noticeBanner(),
+        el(
+          "div",
+          { class: "repair-card" },
+          el("h1", { text: "这份 AITP 数据属于另一个用户" }),
+          el("p", { text: repair.message }),
+          el("p", { text: "网页不显示其中的内容，也不能修改。" }),
+        ),
+      );
     return el(
       "div",
       { class: "page" },
+      noticeBanner(),
       el(
         "div",
         { class: "repair-card" },
@@ -1220,8 +1241,10 @@
   /**
    * 写操作：调用者已持有写令牌。POST 之后（成功、失败或结果未知）都重新读取快照；
    * 读取失败就进入“写入已有结果，当前状态未确认”。返回 {result, confirmed}。
+   * outcome(result) 给出这次写入的结论：页面在此期间进入修复模式时，发起它的对话框
+   * 已被快照关闭（不是用户关的），结论改放在页面横幅上（“未写入”与“结果未知”分开说）。
    */
-  async function postWrite(path, body) {
+  async function postWrite(path, body, outcome) {
     let result;
     try {
       result = await call("POST", path, body, { write: true });
@@ -1233,6 +1256,10 @@
     S.writeReturnedSeq = S.seq;
     await refresh();
     if (S.dead) return null;
+    if (outcome && S.snap.mode === "repair") {
+      S.notice = outcome(result);
+      render();
+    }
     // 期间已经采用了一份更新的快照也算确认（writeReturnedSeq 已清空）。
     const confirmed = S.writeReturnedSeq === null;
     if (!confirmed && !S.unconfirmed) {
@@ -1260,9 +1287,14 @@
     return { kind: "bad", label, revision: null, text: `${label}：${errorText(result)}` };
   }
 
-  function errorText(result) {
+  /** 失败的说明；refused 是明确拒绝（什么都没做）时的开头：写操作“未写入”，测试与拉取“未执行”。 */
+  function errorText(result, refused = "未写入") {
     const data = result.data || {};
-    if (data.error === "repair" && data.repair && isStr(data.repair.message)) return isStr(data.repair.command) ? `${data.repair.message}；在终端运行：${data.repair.command}` : `${data.repair.message}；手动处理：${data.repair.manual}`;
+    if (data.error === "repair" && data.repair && isStr(data.repair.message)) {
+      const r = data.repair;
+      const how = isStr(r.command) ? `；在终端运行：${r.command}` : isStr(r.manual) ? `；手动处理：${r.manual}` : "";
+      return `${refused}：${r.message}${how}`;
+    }
     if (isStr(data.message)) return data.message;
     if (result.status === 500) return "本次修改的结果未知；页面已重新读取状态。";
     return `请求失败（HTTP ${result.status}）`;
@@ -1393,7 +1425,7 @@
    * 每次提交前取写令牌、提交后释放；返回最后一次 postWrite 的结果，或 null（失效、
    * 拿不到写令牌）或 {cancelled: true}（未确认）。onToken(token) 让调用者标记“保存中”。
    */
-  async function writeConfirmed(path, payload, title, onToken, alive) {
+  async function writeConfirmed(path, payload, title, onToken, alive, outcome) {
     const live = () => !S.dead && (!alive || alive());
     let body = payload;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1401,7 +1433,7 @@
       const token = takeWrite();
       if (!token) return null;
       if (onToken) onToken(token);
-      const done = await postWrite(path, body);
+      const done = await postWrite(path, body, outcome);
       if (onToken) onToken(0);
       releaseWrite(token);
       if (!done) return null;
@@ -1514,10 +1546,17 @@
     if (S.snap.mode === "repair" || writeHeld()) return;
     const label = `切换到「${profile.name}」`;
     S.notice = null;
-    const done = await writeConfirmed(`/api/profiles/${profile.id}/use`, { baseline }, label, (token) => {
-      S.switching = token ? profile.id : null;
-      render();
-    });
+    const done = await writeConfirmed(
+      `/api/profiles/${profile.id}/use`,
+      { baseline },
+      label,
+      (token) => {
+        S.switching = token ? profile.id : null;
+        render();
+      },
+      null,
+      (result) => noticeFor(label, result),
+    );
     S.switching = null;
     if (!done) {
       render();
@@ -1538,7 +1577,7 @@
   /** 网络动作的响应形状。 */
   function readNetwork(action, result) {
     const data = result.data;
-    if (result.status !== 200 || !data || !isBool(data.ok)) return { ok: null, error: errorText(result) };
+    if (result.status !== 200 || !data || !isBool(data.ok)) return { ok: null, error: errorText(result, "未执行") };
     if (data.ok === false) return isStr(data.stage) ? { ok: false, failure: { stage: data.stage, status: isNum(data.status) ? data.status : null } } : { ok: null, error: "结果未知（响应不完整）" };
     // 成功的形状按动作逐项校验；不完整就是“结果未知”，从不算“可用”。
     const unknownResult = { ok: null, error: "结果未知（响应不完整）" };
@@ -1956,11 +1995,12 @@
           if (!token) return;
           saving = token;
           dialog.sync();
-          const done = await postWrite(`/api/providers/${current.id}/delete`, { baseline });
+          const label = `删除「${current.name}」`;
+          const done = await postWrite(`/api/providers/${current.id}/delete`, { baseline }, (result) => noticeFor(label, result));
           saving = 0;
           releaseWrite(token);
           if (!done || my !== instance) return;
-          finish(done, `删除「${current.name}」`);
+          finish(done, label);
         });
 
       /** 写完成：成功且快照有效就关闭对话框；快照未确认就保持打开、锁住，等有效快照。 */
@@ -2061,7 +2101,9 @@
           draft.credential = "";
           draft.proxy = "";
         }
-        let done = await postWrite(path, payload);
+        const saveLabel = editing ? `保存「${draft.name || current.name}」` : `新增服务商「${draft.name || "（自动命名）"}」`;
+        const outcome = (result) => noticeFor(saveLabel, result);
+        let done = await postWrite(path, payload, outcome);
         saving = 0;
         releaseWrite(token);
         if (!done || my !== instance) return;
@@ -2082,7 +2124,7 @@
           if (!again) return;
           saving = again;
           dialog.sync();
-          done = await postWrite(path, Object.assign({}, payload, { confirm: confirmation.token }));
+          done = await postWrite(path, Object.assign({}, payload, { confirm: confirmation.token }), outcome);
           saving = 0;
           releaseWrite(again);
           if (!done || my !== instance) return;
@@ -2091,7 +2133,7 @@
         if (result.status === 200 && validWrite(result.data)) {
           clearSecrets(secrets);
         }
-        finish(done, editing ? `保存「${draft.name || current.name}」` : `新增服务商「${draft.name || "（自动命名）"}」`);
+        finish(done, saveLabel);
       }
 
       dialog.sync();
@@ -2356,6 +2398,7 @@
             dialog.sync();
           },
           () => my === instance && node.open,
+          (result) => mappingNotice(label, result),
         );
         if (!done || my !== instance) return;
         if (done.cancelled) {
