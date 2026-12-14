@@ -1289,14 +1289,18 @@ pub(crate) fn probe_state(config: &AppConfig) -> Probe {
     };
     runtime.block_on(async {
         let step = Duration::from_secs(2);
-        let mut stream = match timeout(step, TokioTcpStream::connect(address)).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {
-                return Probe::NotRunning;
-            }
-            Ok(Err(error)) => return Probe::Error(format!("connect: {error}")),
-            Err(_) => return Probe::Error("connect timed out".to_string()),
-        };
+        // Windows answers a connect to a closed loopback port with a refusal
+        // only after about 2 s of retries: the connect gets a longer bound so
+        // "not running" is recognized there too.
+        let mut stream =
+            match timeout(Duration::from_secs(5), TokioTcpStream::connect(address)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {
+                    return Probe::NotRunning;
+                }
+                Ok(Err(error)) => return Probe::Error(format!("connect: {error}")),
+                Err(_) => return Probe::Error("connect timed out".to_string()),
+            };
         let connect =
             format!("CONNECT {ANTHROPIC_HOST}:443 HTTP/1.1\r\nHost: {ANTHROPIC_HOST}:443\r\n\r\n");
         if let Err(error) = stream.write_all(connect.as_bytes()).await {
