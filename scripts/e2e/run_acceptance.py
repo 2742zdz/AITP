@@ -1662,15 +1662,19 @@ class Run:
             return
         old_sha, new_sha = file_sha256(old), file_sha256(new)
         old_version, new_version = self.version(old), self.version(new)
-        # An unreleased build may still carry the last release's version
-        # (main before its "Version" commit): the files must differ, the
-        # version strings are evidence only.
+        # --allow-same-version: an unreleased build that still carries the
+        # last release's version (main before its "Version" commit); the
+        # files must still differ.
+        same_ok = self.args.allow_same_version
         if not self.results.check(
             name,
-            "old and new binaries differ (sha256; both answer --version)",
-            old_sha != new_sha and old_version is not None and new_version is not None,
-            f"old {old_version} sha256={old_sha[:16]}; new {new_version} sha256={new_sha[:16]}"
-            + (" (same --version string)" if old_version == new_version else ""),
+            "old and new binaries differ (sha256 and --version"
+            + (", or the same --version with --allow-same-version)" if same_ok else ")"),
+            old_sha != new_sha
+            and old_version is not None
+            and new_version is not None
+            and (old_version != new_version or same_ok),
+            f"old {old_version} sha256={old_sha[:16]}; new {new_version} sha256={new_sha[:16]}",
         ):
             return
         ws = self.workspace("rollback")
@@ -1695,7 +1699,8 @@ class Run:
             snap = {
                 "step": label,
                 "binary": binary,
-                "version": f"{'old' if binary == old else 'new'} {old_version if binary == old else new_version}",
+                "role": "old" if binary == old else "new",
+                "version": old_version if binary == old else new_version,
                 "proxy_exe": exe,
                 "listen": ws.listen(),
                 "ca_path": ca_path,
@@ -1712,7 +1717,7 @@ class Run:
             records = self.gateway_a.tagged(tag)
             self.results.check(
                 name,
-                f"step {label} ({snap['version']}): request reaches A with this step's key",
+                f"step {label} ({snap['role']} {snap['version']}): request reaches A with this step's key",
                 response.status == 200
                 and response.completed_stream
                 and bool(records)
@@ -1953,6 +1958,11 @@ def main(argv=None) -> int:
     parser.add_argument("--switch", choices=("reinit", "profile-use", "all"), default="all")
     parser.add_argument("--scenarios", type=parse_scenarios, default=list(SCENARIOS), help="comma list of 1,2,3,5")
     parser.add_argument("--strict", action="store_true", help="XFAIL (known gaps) also fail the run")
+    parser.add_argument(
+        "--allow-same-version",
+        action="store_true",
+        help="scenario 3: accept a new binary with the old --version (an unreleased build)",
+    )
     parser.add_argument("--keep", action="store_true", help="keep the temp workspace")
     parser.add_argument("--evidence-dir", help="new directory for rollback snapshots (kept; must not exist)")
     parser.add_argument("--tmp-root", help="where to create the workspace (exec-capable filesystem)")

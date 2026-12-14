@@ -29,6 +29,8 @@ python3 -I scripts/e2e/run_acceptance.py \
 ```
 
 Options: `--scenarios 1,2,3,5`, `--switch reinit|profile-use|all`,
+`--allow-same-version` (scenario 3 with an unreleased build that still
+answers the old release's `--version`; the files must still differ),
 `--mode background|foreground`, `--strict`, `--keep`, `--evidence-dir NEW_DIR`,
 `--tmp-root DIR` (exec-capable; the harness refuses a `noexec` mount).
 An old binary for the drill: `agh release download v0.1.6 -R 2742zdz/AITP -p aitp-linux-x86_64`.
