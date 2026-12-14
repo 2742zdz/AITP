@@ -1054,6 +1054,20 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
     Ok(StartupStore { routes, store })
 }
 
+/// Recovery (and migration) under both locks before a managed start reads
+/// config.json; nothing is written when the locks stay busy.
+pub(crate) fn recover_before_start() -> Result<()> {
+    let paths = StorePaths::current()?;
+    let Some(_locks) = store::try_lock_bounded(&paths)? else {
+        return Ok(());
+    };
+    let prepared = store::prepare(&paths, store::Preparer::Proxy)?;
+    for notice in &prepared.notices {
+        eprintln!("provider store: {notice}");
+    }
+    Ok(())
+}
+
 /// The store the proxy loaded at startup.
 pub(crate) struct StartupStore {
     routes: ActiveRoutes,

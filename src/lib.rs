@@ -395,12 +395,18 @@ pub fn run_with(
         }
         Command::Profiles(command) => provider_cli::run(command),
         Command::RunProxy { verbose } => run_local_proxy(verbose, !pinned),
-        Command::Start => run_service_start(),
+        Command::Start => {
+            recover_store_before_managed_start();
+            run_service_start()
+        }
         Command::Stop => run_service_stop(),
         Command::Status => run_service_status(),
         Command::Logs => run_service_logs(),
         Command::Update => run_update(),
-        Command::Restart => run_service_restart(),
+        Command::Restart => {
+            recover_store_before_managed_start();
+            run_service_restart()
+        }
         Command::Doctor(target) => run_doctor(target),
         Command::ClaudeDesktopDoctor => claude_desktop::doctor(),
         Command::Version => print_version(),
@@ -4612,6 +4618,17 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
         },
         profiles,
     ))
+}
+
+/// Provider profiles: a managed start (`start`, `restart`) recovers the
+/// store before it reads config.json, as the foreground start does; an
+/// interrupted first init may still have to write config.json.
+fn recover_store_before_managed_start() {
+    if provider_profiles::enabled()
+        && let Err(error) = provider_cli::recover_before_start()
+    {
+        eprintln!("provider store: {error:#}");
+    }
 }
 
 /// Waits (bounded) until the configured listener accepts a connection.
