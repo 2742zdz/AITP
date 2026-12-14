@@ -1725,7 +1725,10 @@ fn poller_never_writes_store_or_config() {
             for entry in fs::read_dir(dir).unwrap() {
                 let entry = entry.unwrap();
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name == APPLIED_FILE {
+                // The receipt is the poller's own file; the receipt lock
+                // is held (Windows byte-range locks refuse reads) and
+                // never written.
+                if name == APPLIED_FILE || name == APPLIED_LOCK_FILE {
                     continue;
                 }
                 let metadata = entry.metadata().unwrap();
