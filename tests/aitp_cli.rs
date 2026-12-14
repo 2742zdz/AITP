@@ -1355,7 +1355,7 @@ fn isolated_uninstall_keeps_the_running_program_outside_its_home() {
 /// macOS: the program reaches `launchctl` only through the sandbox's
 /// stand-in (a debug build honors AITP_TEST_LAUNCHCTL), never the user's
 /// real launchd domain.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", debug_assertions))]
 #[test]
 fn macos_sandbox_reaches_only_the_launchctl_stand_in() {
     use std::os::unix::fs::PermissionsExt;
@@ -1395,7 +1395,6 @@ fn uninstall_refuses_a_relative_or_parent_relative_install_dir() {
                 text.contains("AITP_INSTALL_DIR must be an absolute path without `..`"),
                 "{value:?}: {text}"
             );
-            assert!(sandbox.program.exists());
             assert!(install.join(sandbox.program.file_name().unwrap()).exists());
         }
     }

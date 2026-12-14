@@ -1780,6 +1780,10 @@ fn poller_never_writes_store_or_config() {
         runtime.poll_once();
         runtime.poll_once();
         let after = snapshot(&env);
+        assert_eq!(
+            loosened.iter().map(|entry| &entry.0).collect::<Vec<_>>(),
+            after.iter().map(|entry| &entry.0).collect::<Vec<_>>()
+        );
         let changed: Vec<_> = loosened
             .iter()
             .zip(&after)

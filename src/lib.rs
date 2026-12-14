@@ -8913,12 +8913,7 @@ fn write_user_service() -> Result<PathBuf> {
     fs::create_dir_all(&service_dir)
         .with_context(|| format!("failed to create {}", service_dir.display()))?;
 
-    let exe = env::current_exe().with_context(|| {
-        format!(
-            "failed to resolve current {brand_binary} executable",
-            brand_binary = BRAND.binary_name
-        )
-    })?;
+    let exe = linux_service_program()?;
     let app_home = absolute_existing_or_raw(app_config_dir()?);
     let working_dir = home_dir().context("failed to resolve home directory")?;
     let service_path = service_dir.join(environment_scope::service_name());
@@ -8926,6 +8921,35 @@ fn write_user_service() -> Result<PathBuf> {
     write_bytes_atomic(&service_path, content.as_bytes(), 0o644)
         .with_context(|| format!("failed to write {}", service_path.display()))?;
     Ok(service_path)
+}
+
+/// The program a service definition or a background start runs: this
+/// one. After `update` renamed the new program over the running one, Linux
+/// names the old, unlinked file `<path> (deleted)`; the program to start is
+/// the new one at `<path>` (the refresh at the end of `update`).
+#[cfg(target_os = "linux")]
+fn linux_service_program() -> Result<PathBuf> {
+    let exe = env::current_exe().with_context(|| {
+        format!(
+            "failed to resolve current {brand_binary} executable",
+            brand_binary = BRAND.binary_name
+        )
+    })?;
+    Ok(replaced_program(exe))
+}
+
+#[cfg(target_os = "linux")]
+fn replaced_program(exe: PathBuf) -> PathBuf {
+    if !exe.exists()
+        && let Some(path) = exe
+            .to_str()
+            .and_then(|text| text.strip_suffix(" (deleted)"))
+            .map(PathBuf::from)
+        && path.is_file()
+    {
+        return path;
+    }
+    exe
 }
 
 #[cfg(target_os = "linux")]
@@ -9244,12 +9268,7 @@ fn start_linux_background_proxy(cfg: &AppConfig) -> Result<u32> {
         .try_clone()
         .with_context(|| format!("failed to clone {}", log_path.display()))?;
 
-    let exe = env::current_exe().with_context(|| {
-        format!(
-            "failed to resolve current {brand_binary} executable",
-            brand_binary = BRAND.binary_name
-        )
-    })?;
+    let exe = linux_service_program()?;
     let mut child = ProcessCommand::new(exe)
         .arg(LINUX_BACKGROUND_COMMAND)
         .env(BRAND.env.home, &app_home)
@@ -10447,6 +10466,36 @@ mod tests {
 
     fn write_str(path: &Path, content: &str) {
         fs::write(path, content).unwrap();
+    }
+
+    /// `update` renames the new program over the running one; the service
+    /// refresh that follows must start the new program at that path, not
+    /// the `<path> (deleted)` Linux reports for the running process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_refresh_after_an_update_starts_the_program_at_its_path() {
+        let dir = TempDir::new().unwrap();
+        let program = dir.path().join("prog");
+        let candidate = dir.path().join("candidate");
+        fs::copy("/bin/sleep", &program).unwrap();
+        fs::copy("/bin/sleep", &candidate).unwrap();
+        let mut running = ProcessCommand::new(&program).arg("30").spawn().unwrap();
+        fs::rename(&candidate, &program).unwrap();
+        let reported = fs::read_link(format!("/proc/{}/exe", running.id())).unwrap();
+        let _ = running.kill();
+        let _ = running.wait();
+        assert_eq!(
+            reported,
+            PathBuf::from(format!("{} (deleted)", program.display()))
+        );
+        assert_eq!(replaced_program(reported), program);
+        // An existing file of that name, or no program at the path, is kept.
+        let literal = dir.path().join("other (deleted)");
+        fs::write(&literal, b"").unwrap();
+        assert_eq!(replaced_program(literal.clone()), literal);
+        let missing = dir.path().join("gone (deleted)");
+        assert_eq!(replaced_program(missing.clone()), missing);
+        assert_eq!(replaced_program(program.clone()), program);
     }
 
     // Brand-neutral contracts of the background proxy and its listener:
