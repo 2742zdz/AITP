@@ -2983,6 +2983,105 @@ mod profiles {
         }
     }
 
+    /// Review B8: a saved change that the running proxy does not load is
+    /// never reported as applied (start skipped while a proxy listens).
+    #[test]
+    fn a_running_proxy_that_was_not_restarted_is_reported() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        // Something listens on the proxy address: the "old" proxy.
+        let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        let _listener = TcpListener::bind(&listen).unwrap();
+        for args in [
+            vec!["profile", "use", "B"],
+            vec![
+                "provider",
+                "add",
+                "--base-url",
+                "http://127.0.0.1:9/c",
+                "--api-key",
+                "TEST_ONLY_KEY_C1",
+                "--name",
+                "C",
+            ],
+            vec!["profile", "use", "B"],
+        ] {
+            let (code, text) = sandbox.exit(&args);
+            assert_eq!(code, Some(3), "{args:?}: {text}");
+            assert!(text.contains("但代理未确认生效"), "{text}");
+        }
+        // (init moves to a free port when an unmanaged process holds the
+        // old one, as before, so its settings never reach that process.)
+    }
+
+    /// Review B8: init that switches between two profiles with the same
+    /// URL and key (config.json unchanged) still restarts the proxy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn init_restarts_when_only_the_route_changes() {
+        let g = gateway("G");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&["init", "--base-url", &g.url, "--api-key", "TEST_ONLY_KEY_1"]);
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &g.url,
+            "--api-key",
+            "TEST_ONLY_KEY_1",
+            "--name",
+            "X",
+            "--auth",
+            "x-api-key",
+            "--use",
+        ]);
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"G"}"#), "{response}");
+        let text =
+            sandbox.run_managed(&["init", "--base-url", &g.url, "--api-key", "TEST_ONLY_KEY_1"]);
+        assert!(!text.contains("left running"), "{text}");
+        assert!(text.contains("代理已生效"), "{text}");
+        through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        let seen = g.seen.lock().unwrap().clone();
+        let auth = |index: usize| {
+            seen[index]
+                .1
+                .iter()
+                .find(|(k, _)| k == "authorization" || k == "x-api-key")
+                .cloned()
+        };
+        assert_eq!(
+            auth(0),
+            Some(("x-api-key".to_string(), "TEST_ONLY_KEY_1".to_string()))
+        );
+        assert_eq!(
+            auth(1),
+            Some((
+                "authorization".to_string(),
+                "Bearer TEST_ONLY_KEY_1".to_string()
+            ))
+        );
+    }
+
     /// Review B1: a proxy started before any local secret existed is
     /// stopped before init publishes one in the settings.
     #[cfg(target_os = "linux")]

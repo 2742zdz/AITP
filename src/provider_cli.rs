@@ -299,6 +299,8 @@ pub(crate) struct InitSession {
     profile_name: String,
     /// The corrupt store was rebuilt: the proxy must restart.
     pub(crate) rebuilt: bool,
+    /// The running proxy's routes change (even when config.json does not).
+    pub(crate) route_changed: bool,
 }
 
 impl InitSession {
@@ -399,7 +401,11 @@ impl InitSession {
         let profile = next.slot_profile(&provider_id);
         next.active.claude = Some(profile.clone());
         let profile_name = next.profile(&profile).expect("profile").name.clone();
+        let route_changed = current
+            .as_ref()
+            .is_none_or(|(store, _)| store.route_signature() != next.route_signature());
         Ok(Self {
+            route_changed,
             paths,
             _providers_lock: providers_lock,
             current,
@@ -439,12 +445,17 @@ impl InitSession {
 
 /// The result line of `init` (printed after the proxy start, also with
 /// `--brief`), then the management hint.
-pub(crate) fn report_init(committed: &InitCommitted, start_skipped: bool) {
+pub(crate) fn report_init(committed: &InitCommitted, applied: &Applied) {
     let InitCommitted { name, revision } = committed;
-    if start_skipped || !configured_local_proxy_reachable() {
-        println!("已在磁盘选中 {name}（revision {revision}）；代理未运行，启动后生效");
-    } else {
-        println!("已切换到 {name}（revision {revision}，代理已生效）");
+    match applied {
+        Applied::Restarted => println!("已切换到 {name}（revision {revision}，代理已生效）"),
+        Applied::NotRunning => {
+            println!("已在磁盘选中 {name}（revision {revision}）；代理未运行，启动后生效")
+        }
+        Applied::Failed(reason) => println!(
+            "已保存（revision {revision}），但代理未确认生效：{reason}；见 `{} logs`",
+            bin()
+        ),
     }
     if !brief_output() {
         println!("管理服务商：运行 {} profile list", bin());
@@ -767,7 +778,7 @@ fn add(args: AddArgs) -> Result<()> {
             "saved provider {name} (revision {}); switch with `{bin} profile use {name}`",
             outcome.revision
         );
-        restart_quietly();
+        restart_quietly(outcome.revision);
     }
     Ok(())
 }
@@ -831,15 +842,30 @@ fn use_profile(reference: &str) -> Result<()> {
         ),
     };
     if writer.store.active.claude.as_deref() == Some(profile.id.as_str()) {
+        // Already selected: without a receipt (B2) the running proxy may
+        // still hold an older store, so it reloads the saved one.
         let revision = writer.store.revision;
         drop(writer);
-        if configured_local_proxy_reachable() {
-            println!("{} 已是当前配置（revision {revision}）", profile.name);
-        } else {
-            println!(
+        drop(_initialization_lock);
+        match restart_proxy_for_profiles() {
+            Applied::Restarted => {
+                println!(
+                    "{} 已是当前配置，代理已重新加载（revision {revision}）",
+                    profile.name
+                )
+            }
+            Applied::NotRunning => println!(
                 "{} 已在磁盘选中（revision {revision}）；代理未运行",
                 profile.name
-            );
+            ),
+            Applied::Failed(reason) => exit_with(
+                3,
+                &format!(
+                    "{} 已在磁盘选中（revision {revision}），但代理未确认生效：{reason}；见 `{} logs`",
+                    profile.name,
+                    bin()
+                ),
+            ),
         }
         return Ok(());
     }
@@ -880,11 +906,16 @@ fn apply_and_report(name: &str, revision: u64) {
     }
 }
 
-fn restart_quietly() {
+/// A saved change that is not a switch: the running proxy reloads the
+/// store (a removed or ambiguous grant stops working); not applied is 3.
+fn restart_quietly(revision: u64) {
     if let Applied::Failed(reason) = restart_proxy_for_profiles() {
-        println!(
-            "warning: the proxy did not restart ({reason}); run `{} restart`",
-            bin()
+        exit_with(
+            3,
+            &format!(
+                "已保存（revision {revision}），但代理未确认生效：{reason}；见 `{} logs`",
+                bin()
+            ),
         );
     }
 }

@@ -981,7 +981,7 @@ fn init_claude(args: InitArgs) -> Result<()> {
     let app_config = if let Some(session) = profiles {
         // Computed, not written: the commit writes the store, config.json
         // and the settings with the local secret, journaled.
-        let rebuilt = session.rebuilt;
+        let rebuilt = session.rebuilt || session.route_changed;
         let mut update = update_app_provider_config_with(
             &app_config_path()?,
             ProviderKind::Claude,
@@ -1052,13 +1052,33 @@ fn init_claude(args: InitArgs) -> Result<()> {
         args.configure_vscode_editor,
         args.trust_vscode_ca,
     );
-    start_managed_service_after_initialization(app_config.changed || ca_changed)?;
-    if let Some(committed) = &committed {
-        provider_cli::report_init(
-            committed,
-            should_skip_initialization_proxy_start(env::var(BRAND.env.skip_start).ok().as_deref()),
-        );
-    }
+    let Some(committed) = &committed else {
+        start_managed_service_after_initialization(app_config.changed || ca_changed)?;
+        return Ok(());
+    };
+    // Provider profiles: the store is saved; a failed start is a warning
+    // (installers depend on exit 0), and the result line says what applies.
+    let skipped =
+        should_skip_initialization_proxy_start(env::var(BRAND.env.skip_start).ok().as_deref());
+    let applied = match start_managed_service_after_initialization(app_config.changed || ca_changed)
+    {
+        Err(error) => provider_cli::Applied::Failed(format!("{error:#}")),
+        Ok(()) if skipped => {
+            if configured_local_proxy_reachable() {
+                provider_cli::Applied::Failed(format!(
+                    "the start was skipped ({}=1) and a running proxy keeps its previous store",
+                    BRAND.env.skip_start
+                ))
+            } else {
+                provider_cli::Applied::NotRunning
+            }
+        }
+        Ok(()) if wait_configured_listener(Duration::from_secs(10)) => {
+            provider_cli::Applied::Restarted
+        }
+        Ok(()) => provider_cli::Applied::Failed("the proxy is not listening".to_string()),
+    };
+    provider_cli::report_init(committed, &applied);
 
     Ok(())
 }
@@ -4585,6 +4605,20 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
     ))
 }
 
+/// Waits (bounded) until the configured listener accepts a connection.
+fn wait_configured_listener(wait: Duration) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if configured_local_proxy_reachable() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Stops the managed proxy (it is started again after init); warns about a
 /// listener this program does not manage.
 fn stop_proxy_before_secret() {
@@ -4612,7 +4646,14 @@ fn stop_proxy_before_secret() {
 /// then checks that it listens.
 fn restart_proxy_for_profiles() -> provider_cli::Applied {
     if should_skip_initialization_proxy_start(env::var(BRAND.env.skip_start).ok().as_deref()) {
-        return provider_cli::Applied::NotRunning;
+        return if configured_local_proxy_reachable() {
+            provider_cli::Applied::Failed(format!(
+                "the restart was skipped ({}=1) and a running proxy keeps its previous store",
+                BRAND.env.skip_start
+            ))
+        } else {
+            provider_cli::Applied::NotRunning
+        };
     }
     if !managed_service_is_active() {
         return if configured_local_proxy_reachable() {
@@ -4625,7 +4666,9 @@ fn restart_proxy_for_profiles() -> provider_cli::Applied {
         };
     }
     match run_service_start() {
-        Ok(()) if configured_local_proxy_reachable() => provider_cli::Applied::Restarted,
+        Ok(()) if wait_configured_listener(Duration::from_secs(10)) => {
+            provider_cli::Applied::Restarted
+        }
         Ok(()) => provider_cli::Applied::Failed("the proxy did not come back".to_string()),
         Err(error) => provider_cli::Applied::Failed(format!("{error:#}")),
     }
