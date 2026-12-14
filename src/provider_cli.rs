@@ -1249,16 +1249,44 @@ const REFUSAL_SETTLE: Duration = Duration::from_secs(1);
 /// Probes the authenticated state path every 200 ms until the proxy shows
 /// `target`, a later revision, a refusal, or the budget ends.
 pub(crate) fn wait_applied(target: &Target) -> Waited {
-    let Ok(Some(config)) = StorePaths::current().and_then(|paths| store::read_config(&paths))
-    else {
-        return Waited::NotRunning;
-    };
-    let user = store::current_user();
     let deadline = std::time::Instant::now() + WAIT_BUDGET;
+    let config = StorePaths::current().and_then(|paths| store::read_config(&paths));
+    wait_applied_until(config, target, deadline)
+}
+
+/// [`wait_applied`] against one absolute deadline shared by the config
+/// read, every probe (each of its steps) and every pause. Only a refused
+/// connection means "not running"; a config or address that cannot be
+/// read leaves the change unconfirmed.
+pub(crate) fn wait_applied_until(
+    config: Result<Option<AppConfig>>,
+    target: &Target,
+    deadline: std::time::Instant,
+) -> Waited {
+    let config = match config {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            return Waited::Unconfirmed(
+                "config.json is missing; the proxy cannot be checked".to_string(),
+            );
+        }
+        Err(error) => {
+            return Waited::Unconfirmed(format!(
+                "config.json cannot be read ({error:#}); the proxy cannot be checked"
+            ));
+        }
+    };
+    if config.listen.parse::<SocketAddr>().is_err() {
+        return Waited::Unconfirmed(format!(
+            "the configured proxy address {} is not valid; the proxy cannot be checked",
+            config.listen
+        ));
+    }
+    let user = store::current_user();
     let mut refused_since: Option<(std::time::Instant, String)> = None;
     let mut last_applied = None;
     loop {
-        let probe = probe_state(&config);
+        let probe = probe_state_until(&config, deadline);
         if let Probe::State(receipt) = &probe {
             last_applied = Some(receipt.applied.clone());
         }
@@ -1273,13 +1301,14 @@ pub(crate) fn wait_applied(target: &Target) -> Waited {
             Some(waited) => return waited,
             None => refused_since = None,
         }
-        if std::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             return match refused_since {
                 Some((_, reason)) => Waited::Refused(reason),
                 None => Waited::TimedOut(last_applied),
             };
         }
-        std::thread::sleep(PROBE_EVERY);
+        std::thread::sleep(PROBE_EVERY.min(remaining));
     }
 }
 
@@ -1287,9 +1316,16 @@ pub(crate) fn wait_applied(target: &Target) -> Waited {
 /// `api.anthropic.com:443` and TLS verified against this environment's CA:
 /// only a listener holding this environment's CA key can answer.
 pub(crate) fn probe_state(config: &AppConfig) -> Probe {
+    probe_state_until(config, std::time::Instant::now() + Duration::from_secs(8))
+}
+
+/// [`probe_state`] whose every step ends by `deadline`.
+pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant) -> Probe {
     let Ok(address) = config.listen.parse::<SocketAddr>() else {
-        return Probe::NotRunning;
+        return Probe::Error(format!("invalid proxy address {}", config.listen));
     };
+    let bound =
+        |step: Duration| step.min(deadline.saturating_duration_since(std::time::Instant::now()));
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1302,22 +1338,26 @@ pub(crate) fn probe_state(config: &AppConfig) -> Probe {
         // Windows answers a connect to a closed loopback port with a refusal
         // only after about 2 s of retries: the connect gets a longer bound so
         // "not running" is recognized there too.
-        let mut stream =
-            match timeout(Duration::from_secs(5), TokioTcpStream::connect(address)).await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {
-                    return Probe::NotRunning;
-                }
-                Ok(Err(error)) => return Probe::Error(format!("connect: {error}")),
-                Err(_) => return Probe::Error("connect timed out".to_string()),
-            };
+        let mut stream = match timeout(
+            bound(Duration::from_secs(5)),
+            TokioTcpStream::connect(address),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {
+                return Probe::NotRunning;
+            }
+            Ok(Err(error)) => return Probe::Error(format!("connect: {error}")),
+            Err(_) => return Probe::Error("connect timed out".to_string()),
+        };
         let connect =
             format!("CONNECT {ANTHROPIC_HOST}:443 HTTP/1.1\r\nHost: {ANTHROPIC_HOST}:443\r\n\r\n");
         if let Err(error) = stream.write_all(connect.as_bytes()).await {
             return Probe::Error(format!("CONNECT: {error}"));
         }
         let mut head = Vec::new();
-        let answered = timeout(step, async {
+        let answered = timeout(bound(step), async {
             while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
                 head.push(stream.read_u8().await?);
             }
@@ -1350,7 +1390,7 @@ pub(crate) fn probe_state(config: &AppConfig) -> Probe {
             return Probe::Error("server name".to_string());
         };
         let mut tls = match timeout(
-            step,
+            bound(step),
             TlsConnector::from(Arc::new(tls_config)).connect(name, stream),
         )
         .await
@@ -1371,7 +1411,7 @@ pub(crate) fn probe_state(config: &AppConfig) -> Probe {
             return Probe::Error(format!("state request: {error}"));
         }
         let mut response = Vec::new();
-        let read = timeout(step, async {
+        let read = timeout(bound(step), async {
             let mut limited = (&mut tls).take(128 * 1024);
             limited.read_to_end(&mut response).await
         })
@@ -2128,6 +2168,29 @@ mod tests {
                     .starts_with("已保存（revision 5），但代理未确认生效：")
             );
         }
+    }
+
+    /// Review B2 blocker 6: a config that cannot be read, or an address
+    /// that does not parse, is never "not running".
+    #[test]
+    fn unreadable_config_or_address_is_unconfirmed() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        assert!(matches!(
+            wait_applied_until(Err(anyhow::anyhow!("denied")), &target(), deadline),
+            Waited::Unconfirmed(_)
+        ));
+        assert!(matches!(
+            wait_applied_until(Ok(None), &target(), deadline),
+            Waited::Unconfirmed(_)
+        ));
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "version": crate::CONFIG_VERSION.get(), "base_url": "http://127.0.0.1:9",
+            "api_key": "k", "listen": "not-an-address", "ca_cert_path": "/x", "ca_key_path": "/y"
+        }))
+        .unwrap();
+        let waited = wait_applied_until(Ok(Some(config)), &target(), deadline);
+        assert!(matches!(waited, Waited::Unconfirmed(_)), "{waited:?}");
+        assert_eq!(result_line("A", &target(), &waited).code, 3);
     }
 
     #[test]

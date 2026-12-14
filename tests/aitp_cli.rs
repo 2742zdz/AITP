@@ -3878,6 +3878,48 @@ mod profiles {
         assert!(text.contains("is missing"), "{text}");
     }
 
+    /// Review B2 blocker 6: the 8 s wait is one absolute deadline over
+    /// every probe step. A listener that answers CONNECT slowly and then
+    /// stalls the TLS handshake (each probe step under its own bound) never
+    /// stretches the wait beyond it; the result is exit 3, not applied.
+    #[test]
+    fn the_wait_ends_at_its_deadline_against_a_stalling_listener() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        let listener = TcpListener::bind(&listen).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut buffer = [0u8; 4096];
+                    let _ = stream.read(&mut buffer);
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                    // Reads the ClientHello, never answers it.
+                    let _ = stream.read(&mut buffer);
+                    std::thread::sleep(Duration::from_secs(60));
+                });
+            }
+        });
+        let started = Instant::now();
+        let (code, text) = sandbox.exit(&["profile", "use", "B"]);
+        let elapsed = started.elapsed();
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("did not apply it within 8 s"), "{text}");
+        assert!(elapsed < Duration::from_millis(9500), "{elapsed:?}");
+    }
+
     /// B2: init with a skipped start is still applied by the running
     /// proxy (its poller), and reported as such.
     #[cfg(target_os = "linux")]
