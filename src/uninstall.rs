@@ -522,10 +522,7 @@ fn discover_layout(args: &Args) -> Result<Discovery> {
     // place: an absolute path without `..` (a relative one would depend on
     // the working directory). Links are still followed as before.
     if let Some(dir) = &install_override
-        && (!dir.is_absolute()
-            || dir
-                .components()
-                .any(|part| part == std::path::Component::ParentDir))
+        && !explicit_install_dir_ok(dir)
     {
         bail!(
             "{} must be an absolute path without `..` components, got {}; nothing was removed",
@@ -1834,6 +1831,15 @@ pub(crate) fn is_program_file(name: &str) -> bool {
         || name.starts_with(BRAND.update.candidate_prefix)
         || name.starts_with(&format!(".{binary}.install."))
         || name.starts_with(&format!(".{binary}.replace."))
+}
+
+/// An explicit installation directory names one place: absolute (on
+/// Windows with a drive or UNC/verbatim prefix) and without `..`.
+fn explicit_install_dir_ok(dir: &Path) -> bool {
+    dir.is_absolute()
+        && !dir
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
 }
 
 fn default_install_dir() -> Option<PathBuf> {
@@ -3412,6 +3418,37 @@ fn open_terminal() -> std::io::Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The explicit installation directory: absolute and without `..`,
+    /// per platform (drive-relative and rooted-without-drive Windows paths
+    /// are relative; UNC and verbatim paths are absolute).
+    #[test]
+    fn explicit_install_dir_must_name_one_place() {
+        for (path, ok) in [(".", false), ("bin", false), ("./bin", false), ("", false)] {
+            assert_eq!(explicit_install_dir_ok(Path::new(path)), ok, "{path:?}");
+        }
+        #[cfg(unix)]
+        for (path, ok) in [
+            ("/opt/aitp/bin", true),
+            ("/opt/../bin", false),
+            ("/opt/./bin", true),
+        ] {
+            assert_eq!(explicit_install_dir_ok(Path::new(path)), ok, "{path:?}");
+        }
+        #[cfg(windows)]
+        for (path, ok) in [
+            (r"C:\Tools\bin", true),
+            (r"C:foo", false),
+            (r"\foo", false),
+            (r"C:\a\..\bin", false),
+            (r"\\server\share\bin", true),
+            (r"\\server\share\a\..\bin", false),
+            (r"\\?\C:\bin", true),
+            (r"\\?\UNC\server\share\bin", true),
+        ] {
+            assert_eq!(explicit_install_dir_ok(Path::new(path)), ok, "{path:?}");
+        }
+    }
     use serde_json::json;
 
     /// A normal run removes the running program wherever it is; an isolated

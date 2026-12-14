@@ -309,10 +309,11 @@ const MACOS_ID_COMMAND: &str = "/usr/bin/id";
 #[cfg(target_os = "macos")]
 const MACOS_LAUNCHCTL_COMMAND: &str = "/bin/launchctl";
 
-/// `launchctl`, by absolute path. A debug build (the test suite) uses the
-/// absolute path in `<prefix>TEST_LAUNCHCTL` instead when one is set, so
-/// tests never reach the user's launchd domain (a sandbox shares the real
-/// LaunchAgent label); a release build never reads it.
+/// `launchctl`, by absolute path. Only a debug build (as `cargo test`
+/// builds the program) uses the absolute path in `<prefix>TEST_LAUNCHCTL`
+/// instead when one is set, so debug test runs never reach the user's
+/// launchd domain (a sandbox shares the real LaunchAgent label); a release
+/// build never reads it, and release-mode test runs are not isolated.
 #[cfg(target_os = "macos")]
 fn macos_launchctl_command() -> String {
     #[cfg(debug_assertions)]
@@ -4971,6 +4972,13 @@ fn read_runtime_ca(cfg: &AppConfig) -> Result<(String, String)> {
 
 #[cfg(target_os = "linux")]
 fn run_service_start() -> Result<()> {
+    run_service_start_with(None)
+}
+
+/// `run_service_start` running `program` (the path `update` just
+/// replaced) instead of this process's own executable.
+#[cfg(target_os = "linux")]
+fn run_service_start_with(program: Option<&Path>) -> Result<()> {
     let _service_lock = acquire_linux_service_lock()?;
     let cfg = read_app_config()?;
     match ensure_systemd_user_available() {
@@ -4980,7 +4988,7 @@ fn run_service_start() -> Result<()> {
             if !was_active {
                 ensure_listen_available(&cfg.listen)?;
             }
-            let service_path = write_user_service()?;
+            let service_path = write_user_service(program)?;
             run_systemctl(&["daemon-reload"])?;
             run_systemctl(&["enable", &environment_scope::service_name()])?;
             if was_active {
@@ -4998,7 +5006,7 @@ fn run_service_start() -> Result<()> {
             eprintln!(
                 "WARN systemd --user unavailable; using a managed background process: {systemd_error}"
             );
-            let pid = start_linux_background_proxy(&cfg)?;
+            let pid = start_linux_background_proxy(&cfg, program)?;
             say!(
                 "{brand_product} background proxy started or refreshed.",
                 brand_product = BRAND.product_name
@@ -5441,6 +5449,20 @@ fn run_service_restart() -> Result<()> {
     run_service_start()
 }
 
+/// The refresh at the end of `update`: the service runs the program at the
+/// path just replaced (this process still runs the old, unlinked file).
+#[cfg(target_os = "linux")]
+fn run_service_refresh_after_update(program: &Path) -> Result<()> {
+    run_service_start_with(Some(program))
+}
+
+/// macOS resolves this process's executable by path (still the replaced
+/// program's path).
+#[cfg(target_os = "macos")]
+fn run_service_refresh_after_update(_program: &Path) -> Result<()> {
+    run_service_restart()
+}
+
 #[cfg(target_os = "macos")]
 fn run_service_restart() -> Result<()> {
     let _ = run_service_stop();
@@ -5824,7 +5846,7 @@ fn run_update() -> Result<()> {
     if service_was_active {
         #[cfg(not(target_os = "windows"))]
         {
-            if let Err(err) = run_service_restart() {
+            if let Err(err) = run_service_refresh_after_update(&current_exe) {
                 // A user manager can race a completed replacement: for
                 // example, systemd or launchd may already have kept the
                 // managed proxy alive even though the refresh command reports
@@ -8907,13 +8929,13 @@ fn update_suffix() -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn write_user_service() -> Result<PathBuf> {
+fn write_user_service(program: Option<&Path>) -> Result<PathBuf> {
     ensure_systemd_user_available()?;
     let service_dir = user_systemd_dir()?;
     fs::create_dir_all(&service_dir)
         .with_context(|| format!("failed to create {}", service_dir.display()))?;
 
-    let exe = linux_service_program()?;
+    let exe = service_program(program, env::current_exe())?;
     let app_home = absolute_existing_or_raw(app_config_dir()?);
     let working_dir = home_dir().context("failed to resolve home directory")?;
     let service_path = service_dir.join(environment_scope::service_name());
@@ -8923,33 +8945,30 @@ fn write_user_service() -> Result<PathBuf> {
     Ok(service_path)
 }
 
-/// The program a service definition or a background start runs: this
-/// one. After `update` renamed the new program over the running one, Linux
-/// names the old, unlinked file `<path> (deleted)`; the program to start is
-/// the new one at `<path>` (the refresh at the end of `update`).
+/// The program a service definition or a background start runs: the path
+/// `update` just replaced (`updated`), else this process's executable. A
+/// program that is not there is an error, never a unit or a start that
+/// points at a missing file (after `update` renamed a new program over the
+/// running one, Linux names the running file `<path> (deleted)`).
 #[cfg(target_os = "linux")]
-fn linux_service_program() -> Result<PathBuf> {
-    let exe = env::current_exe().with_context(|| {
-        format!(
-            "failed to resolve current {brand_binary} executable",
+fn service_program(updated: Option<&Path>, running: std::io::Result<PathBuf>) -> Result<PathBuf> {
+    let program = match updated {
+        Some(path) => path.to_path_buf(),
+        None => running.with_context(|| {
+            format!(
+                "failed to resolve current {brand_binary} executable",
+                brand_binary = BRAND.binary_name
+            )
+        })?,
+    };
+    if !program.is_file() {
+        bail!(
+            "the {brand_binary} program {} no longer exists; run `{brand_binary} restart` with the installed program",
+            program.display(),
             brand_binary = BRAND.binary_name
-        )
-    })?;
-    Ok(replaced_program(exe))
-}
-
-#[cfg(target_os = "linux")]
-fn replaced_program(exe: PathBuf) -> PathBuf {
-    if !exe.exists()
-        && let Some(path) = exe
-            .to_str()
-            .and_then(|text| text.strip_suffix(" (deleted)"))
-            .map(PathBuf::from)
-        && path.is_file()
-    {
-        return path;
+        );
     }
-    exe
+    Ok(program)
 }
 
 #[cfg(target_os = "linux")]
@@ -9227,8 +9246,20 @@ fn run_linux_background_proxy_worker() -> Result<()> {
     run_local_proxy(false, false)
 }
 
+/// The background worker's command (program, argument, environment).
 #[cfg(target_os = "linux")]
-fn start_linux_background_proxy(cfg: &AppConfig) -> Result<u32> {
+fn background_proxy_command(exe: &Path, app_home: &Path) -> ProcessCommand {
+    let mut command = ProcessCommand::new(exe);
+    command
+        .arg(LINUX_BACKGROUND_COMMAND)
+        .env(BRAND.env.home, app_home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME");
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn start_linux_background_proxy(cfg: &AppConfig, program: Option<&Path>) -> Result<u32> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     stop_linux_background_proxy()?;
@@ -9268,12 +9299,8 @@ fn start_linux_background_proxy(cfg: &AppConfig) -> Result<u32> {
         .try_clone()
         .with_context(|| format!("failed to clone {}", log_path.display()))?;
 
-    let exe = linux_service_program()?;
-    let mut child = ProcessCommand::new(exe)
-        .arg(LINUX_BACKGROUND_COMMAND)
-        .env(BRAND.env.home, &app_home)
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("CODEX_HOME")
+    let exe = service_program(program, env::current_exe())?;
+    let mut child = background_proxy_command(&exe, &app_home)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
@@ -10468,12 +10495,14 @@ mod tests {
         fs::write(path, content).unwrap();
     }
 
-    /// `update` renames the new program over the running one; the service
-    /// refresh that follows must start the new program at that path, not
-    /// the `<path> (deleted)` Linux reports for the running process.
+    /// `update` renames the new program over the running one; the refresh
+    /// that follows runs the program at the path `update` replaced, never
+    /// the `<path> (deleted)` Linux reports for the running process, and
+    /// refuses a program that is not there. Both service branches: the
+    /// rendered unit's `ExecStart` and the background worker's command.
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_refresh_after_an_update_starts_the_program_at_its_path() {
+    fn the_refresh_after_an_update_runs_the_updated_install_path() {
         let dir = TempDir::new().unwrap();
         let program = dir.path().join("prog");
         let candidate = dir.path().join("candidate");
@@ -10488,14 +10517,39 @@ mod tests {
             reported,
             PathBuf::from(format!("{} (deleted)", program.display()))
         );
-        assert_eq!(replaced_program(reported), program);
-        // An existing file of that name, or no program at the path, is kept.
+        // What the updating process would resolve by itself is refused...
+        let error = service_program(None, Ok(reported.clone())).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no longer exists"),
+            "{error:#}"
+        );
+        // ... the path `update` passes in is used.
+        assert_eq!(
+            service_program(Some(&program), Ok(reported)).unwrap(),
+            program
+        );
+        assert!(service_program(Some(&dir.path().join("missing")), Ok(program.clone())).is_err());
+        // A real file whose name ends like that is just a file.
+        let other = dir.path().join("other");
         let literal = dir.path().join("other (deleted)");
+        fs::write(&other, b"").unwrap();
         fs::write(&literal, b"").unwrap();
-        assert_eq!(replaced_program(literal.clone()), literal);
-        let missing = dir.path().join("gone (deleted)");
-        assert_eq!(replaced_program(missing.clone()), missing);
-        assert_eq!(replaced_program(program.clone()), program);
+        assert_eq!(service_program(None, Ok(literal.clone())).unwrap(), literal);
+
+        let home = dir.path().join("home");
+        let unit = render_user_service(&program, &home, dir.path()).unwrap();
+        let exec = unit
+            .lines()
+            .find(|line| line.starts_with("ExecStart="))
+            .unwrap();
+        assert!(exec.contains(&program.display().to_string()), "{exec}");
+        assert!(!exec.contains("(deleted)"), "{exec}");
+        let command = background_proxy_command(&program, &home);
+        assert_eq!(command.get_program(), program.as_os_str());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new(LINUX_BACKGROUND_COMMAND)]
+        );
     }
 
     // Brand-neutral contracts of the background proxy and its listener:

@@ -143,9 +143,11 @@ impl Sandbox {
         std::fs::copy(BINARY, &program).unwrap();
         // A `systemctl` that always fails comes first on `PATH`: no command
         // reaches the host's real `systemd --user` (see `managed`). The
-        // program runs `launchctl` by absolute path; a debug build takes the
-        // failing stand-in's absolute path from AITP_TEST_LAUNCHCTL (see
-        // `command_with`), so no test reaches the user's launchd domain.
+        // program runs `launchctl` by absolute path; only a debug build
+        // takes the failing stand-in's absolute path from
+        // AITP_TEST_LAUNCHCTL (see `command_with`). So debug test runs (CI's
+        // `cargo test`) never reach the user's launchd domain; a release-mode
+        // test run on macOS is not isolated from it.
         #[cfg(unix)]
         for tool in ["systemctl", "launchctl"] {
             use std::os::unix::fs::PermissionsExt;
@@ -1382,6 +1384,7 @@ fn uninstall_refuses_a_relative_or_parent_relative_install_dir() {
     let install = sandbox.root.join("bin");
     let dotdot = sandbox.home.join("..").join("bin");
     for value in [
+        std::ffi::OsString::from("."),
         std::ffi::OsString::from("bin"),
         std::ffi::OsString::from("./bin"),
         dotdot.into_os_string(),
@@ -1397,6 +1400,17 @@ fn uninstall_refuses_a_relative_or_parent_relative_install_dir() {
             );
             assert!(install.join(sandbox.program.file_name().unwrap()).exists());
         }
+    }
+    // Empty or whitespace only: unset, as before (no refusal).
+    for value in ["", "   "] {
+        let mut command = sandbox.command(&["uninstall", "--dry-run"]);
+        command.env("AITP_INSTALL_DIR", value);
+        let (success, text) = sandbox.output(&mut command);
+        assert!(success, "{value:?}: {text}");
+        assert!(
+            !text.contains("must be an absolute path"),
+            "{value:?}: {text}"
+        );
     }
 }
 

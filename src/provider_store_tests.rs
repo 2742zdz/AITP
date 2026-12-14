@@ -3572,3 +3572,17 @@ fn the_models_destination_is_always_compared() {
     egress.providers[0].egress = EgressSetting::parse("direct").unwrap();
     assert!(needs_route_confirmation(Some(&strict), &egress));
 }
+
+/// A legacy Claude route with user information is not migrated, with the
+/// same wording as the proxy start (the URL is never repeated).
+#[test]
+fn a_route_with_user_information_is_not_migrated() {
+    let config = app_config(Some(("https://u:TEST_ONLY_PW@a.example", KEY_A)), None);
+    let (store, warning) = migrated_store(&config);
+    assert!(store.is_none());
+    let warning = warning.unwrap();
+    assert!(warning.contains(&userinfo_message("Claude")), "{warning}");
+    assert!(warning.contains("the claude route"), "{warning}");
+    assert!(!warning.contains("TEST_ONLY_PW"), "{warning}");
+    assert!(!warning.contains("a.example"), "{warning}");
+}

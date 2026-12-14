@@ -2848,6 +2848,16 @@ fn legacy_settings_present() -> bool {
     })
 }
 
+/// The refusal of a route base URL with user information, as migration and
+/// the proxy start word it (the URL itself is never repeated).
+pub(crate) fn userinfo_message(route: &str) -> String {
+    format!(
+        "the {} route's base URL contains user information (user:password); remove the user:password from the URL and pass the key with --api-key (`{} init --base-url <url> --api-key <key>`)",
+        route.to_ascii_lowercase(),
+        bin()
+    )
+}
+
 /// A new store from a legacy `config.json` Claude route (§1.10), or `None`
 /// when there is none (or its URL does not normalize).
 pub(crate) fn migrated_store(config: &AppConfig) -> (Option<Store>, Option<String>) {
@@ -2867,6 +2877,17 @@ pub(crate) fn migrated_store(config: &AppConfig) -> (Option<Store>, Option<Strin
         }
         None => return (None, None),
     };
+    if Url::parse(&route.base_url)
+        .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+    {
+        return (
+            None,
+            Some(format!(
+                "warning: {}; providers were not migrated",
+                userinfo_message("Claude")
+            )),
+        );
+    }
     let Ok(base_url) = normalize_base_url(&route.base_url) else {
         return (
             None,
