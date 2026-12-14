@@ -158,6 +158,7 @@ aitp profile use <id|名称> [--adopt-restored] [--yes]
 aitp profile edit <id|名称> [--opus|--sonnet|--haiku|--fable|--default <模型>|-|inherit] \
     [--passthrough on|off] [--reset] [--yes]   # 模型映射（见下文）
 aitp ui [--no-open]                            # 本机管理页（127.0.0.1）
+aitp rotate-secret
 ```
 
 `aitp ui` 打开一个本机网页，用来添加、编辑、测试、删除服务商和切换配置。它是一个
@@ -183,6 +184,11 @@ aitp ui [--no-open]                            # 本机管理页（127.0.0.1）
   限制：把 `providers.json`、`providers.applied.json` 和 Claude Code 的
   `settings.json` 从同一份备份一起恢复，三者是一致的，会被原样接受；这时接受的本机
   密钥和旧授权就是那份备份里的。
+- `aitp rotate-secret` 更换本机密钥（`providers.json` 和 Claude Code 设置里的
+  `CLAUDE_CODE_OAUTH_TOKEN`）。正在运行的代理直接应用，从应用时起旧密钥再接受 30 秒，
+  让已打开的 Claude Code 会话重新读取设置（应用之前旧密钥仍是当前密钥）。怀疑泄露时，
+  在显示 `代理已生效` 后再运行 `aitp stop` 和 `aitp start`。退出码等细节见
+  [SECURITY.md](SECURITY.md)。
 - Key 和本机密钥存在哪里、权限如何、Key 泄露时怎么办，见 [SECURITY.md](SECURITY.md)。
   更多细节（升级时已打开的会话、Claude Desktop 等）见英文版 README。
 

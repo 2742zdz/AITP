@@ -554,6 +554,15 @@ pub(crate) struct Store {
     pub(crate) legacy_grants: Vec<LegacyGrant>,
     pub(crate) last_projection: LastProjection,
     pub(crate) adopted_from: Option<AdoptedFrom>,
+    /// Written only by `rotate-secret`: SHA-256 (hex) of the secret it
+    /// replaced. Kept by ordinary commits (an import or a switch never
+    /// touches it), dropped by an adoption. The running proxy gives that
+    /// secret a short grace when it applies the store that set it; Claude
+    /// Code settings still holding it are a rotation whose settings write
+    /// is pending (`rotate-secret` finishes it, `init` rewrites them). It
+    /// is never trust evidence: the restore check ignores it. Valid in
+    /// schema 1 and 2 alike (it never forces schema 2).
+    pub(crate) rotated_from: Option<String>,
 }
 
 /// The file layout of a store, for one profile layout.
@@ -571,6 +580,8 @@ struct StoreWire<P> {
     last_projection: LastProjection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adopted_from: Option<AdoptedFrom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotated_from: Option<String>,
 }
 
 impl<P> StoreWire<P> {
@@ -586,6 +597,7 @@ impl<P> StoreWire<P> {
             legacy_grants: self.legacy_grants,
             last_projection: self.last_projection,
             adopted_from: self.adopted_from,
+            rotated_from: self.rotated_from,
         }
     }
 
@@ -601,6 +613,7 @@ impl<P> StoreWire<P> {
             legacy_grants: store.legacy_grants.clone(),
             last_projection: store.last_projection.clone(),
             adopted_from: store.adopted_from.clone(),
+            rotated_from: store.rotated_from.clone(),
         }
     }
 }
@@ -858,6 +871,7 @@ impl Store {
             legacy_grants: Vec::new(),
             last_projection: LastProjection::default(),
             adopted_from: None,
+            rotated_from: None,
         }
     }
 
@@ -1188,6 +1202,15 @@ impl Store {
             }
         } else if !self.providers.is_empty() || self.active.claude.is_some() {
             bail!("providers exist without a local_secret");
+        }
+        if let Some(digest) = &self.rotated_from
+            && (digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || self.local_secret.is_none())
+        {
+            bail!("rotated_from has an invalid shape");
         }
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
@@ -1977,6 +2000,8 @@ pub(crate) enum Op {
     UpstreamProxy,
     /// `profile use --adopt-restored`.
     Adopt,
+    /// `rotate-secret`: a new local secret, nothing else.
+    RotateSecret,
 }
 
 impl Op {
@@ -1991,6 +2016,7 @@ impl Op {
             Self::CodexInit => "codex_init",
             Self::UpstreamProxy => "upstream_proxy",
             Self::Adopt => "adopt",
+            Self::RotateSecret => "rotate_secret",
         }
     }
 
@@ -2180,13 +2206,14 @@ pub(crate) fn commit_with(
         if let Some(kind) = restored {
             bail!(restored_message(kind));
         }
-        // The secret never changes in an ordinary commit. The store's own
+        // The secret never changes in an ordinary commit (only `rotate-secret`
+        // replaces it, on a store trusted as below). The store's own
         // secret is trusted when the floor names it, or when the store
         // records an adoption (`--adopt-restored` issued it; the floor
         // follows once the proxy confirms the store).
         let current_secret = store.local_secret.as_ref().map(secret_digest);
         let next_secret = next.local_secret.as_ref().map(secret_digest);
-        if current_secret.is_some() && next_secret != current_secret {
+        if op != Op::RotateSecret && current_secret.is_some() && next_secret != current_secret {
             bail!("refusing to change the local secret of a trusted store");
         }
         // A secret other than the floor's is trusted only through an
@@ -2208,7 +2235,9 @@ pub(crate) fn commit_with(
     // rebuilding a missing or corrupt one). An ordinary commit keeps it
     // until the floor on disk names this store (the proxy confirmed it):
     // the proxy accepts a store of another id only through it.
-    if !(op == Op::Adopt || (op == Op::Init && current.is_none())) {
+    // `rotate-secret` sets it like an adoption (its new secret is trusted
+    // from the floor until the proxy confirms it).
+    if !(matches!(op, Op::Adopt | Op::RotateSecret) || (op == Op::Init && current.is_none())) {
         let floor = match current {
             Some(_) => read_floor(paths)?,
             None => None,
@@ -2228,6 +2257,24 @@ pub(crate) fn commit_with(
             }
         });
     }
+    // Only a rotation sets the replaced secret's digest; ordinary commits
+    // keep the current one, an adoption or a new store has none. A rotation
+    // is a store write only: its settings write follows separately
+    // (`complete_rotation`), its pending state derived, never journaled.
+    next.rotated_from = match op {
+        Op::RotateSecret => {
+            if settings_step != SettingsStep::None {
+                bail!("rotate-secret writes the settings after its commit");
+            }
+            Some(
+                current
+                    .and_then(|(store, _)| store.local_secret.as_ref().map(secret_digest))
+                    .context("rotate-secret needs a store with a local secret")?,
+            )
+        }
+        Op::Adopt => None,
+        _ => current.and_then(|(store, _)| store.rotated_from.clone()),
+    };
     let base = current.map(|(store, _)| store.revision).unwrap_or(0);
     // An adopted store continues above the floor's revision (the caller
     // puts it in `next.revision`).
@@ -2480,6 +2527,163 @@ fn adopt_settings(store: &Store, config: &AppConfig) -> Result<()> {
         bail!("the Claude Code settings could not be updated");
     }
     Ok(())
+}
+
+/// Where a rotation's settings step stands.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Rotation {
+    /// The settings hold the new secret.
+    Done,
+    /// The settings were left alone (why).
+    NotDone(String),
+    /// The settings could not be read or written back reliably (why).
+    Unknown(String),
+}
+
+/// `rotate-secret`'s settings write, for its first run and for a re-run
+/// that finds it pending: settings that already hold the store's secret
+/// are done; settings that hold exactly the secret the store replaced
+/// (`rotated_from`) and pass the ownership and route guards get the new
+/// secret in `CLAUDE_CODE_OAUTH_TOKEN` (nothing else changes); anything
+/// else is never overwritten. `Err` only for a simulated crash or an
+/// unserializable value.
+pub(crate) fn complete_rotation(store: &Store, config: &AppConfig) -> Result<Rotation> {
+    let (Some(secret), Some(from_sha256)) = (store.local_secret.as_ref(), &store.rotated_from)
+    else {
+        return Ok(Rotation::NotDone(
+            "the store records no rotation".to_string(),
+        ));
+    };
+    let paths = match claude_paths() {
+        Ok(paths) => paths,
+        Err(error) => return Ok(Rotation::Unknown(format!("{error:#}"))),
+    };
+    type Read = std::result::Result<Option<(Vec<u8>, Map<String, Value>)>, String>;
+    let read = |path: &Path| -> Read {
+        match private_file::read_owned(path) {
+            Ok(Some(raw)) => parse_json_object_bytes(path, &raw)
+                .map(|settings| Some((raw, settings)))
+                .map_err(|error| format!("{error:#}")),
+            Ok(None) => Ok(None),
+            Err(error) => Err(format!("{error:#}")),
+        }
+    };
+    let token = |settings: &Map<String, Value>| {
+        settings
+            .get("env")
+            .and_then(|env| env.get("CLAUDE_CODE_OAUTH_TOKEN"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let (original, mut settings) = match read(&paths.settings_path) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return Ok(Rotation::NotDone(format!(
+                "the Claude Code settings file {} is missing",
+                paths.settings_path.display()
+            )));
+        }
+        Err(error) => {
+            return Ok(Rotation::Unknown(format!(
+                "the Claude Code settings cannot be read ({error})"
+            )));
+        }
+    };
+    let current = token(&settings);
+    if current.as_deref() == Some(secret.expose()) {
+        return Ok(Rotation::Done);
+    }
+    if current
+        .as_deref()
+        .map(|token| sha256_hex(token.as_bytes()))
+        .as_deref()
+        != Some(from_sha256.as_str())
+    {
+        return Ok(Rotation::NotDone(
+            "the Claude Code settings no longer hold the replaced secret (something else changed them)"
+                .to_string(),
+        ));
+    }
+    // The same ownership and route guards as every settings token write:
+    // not another program's, no other API origin, no bypass, pointing at
+    // this proxy and its CA.
+    match settings_token_migratable(store, config, &settings, TokenRule::LocalPrefix) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(Rotation::NotDone(
+                "the Claude Code settings cannot take it".to_string(),
+            ));
+        }
+        Err(error) => return Ok(Rotation::NotDone(format!("{error:#}"))),
+    }
+    if let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) {
+        env.insert(
+            "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+            Value::String(secret.expose().to_string()),
+        );
+    }
+    match private_file::read_owned(&paths.settings_path) {
+        Ok(Some(now)) if now == original => {}
+        Ok(_) => {
+            return Ok(Rotation::NotDone(
+                "the Claude Code settings changed meanwhile".to_string(),
+            ));
+        }
+        Err(error) => {
+            return Ok(Rotation::Unknown(format!(
+                "the Claude Code settings cannot be read ({error:#})"
+            )));
+        }
+    }
+    if let Err(error) = private_file::backup(&paths.settings_path, &timestamp()) {
+        return Ok(Rotation::NotDone(format!(
+            "the Claude Code settings could not be backed up ({error:#})"
+        )));
+    }
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(settings))?;
+    bytes.push(b'\n');
+    if let Err(error) = private_file::write(&paths.settings_path, &bytes) {
+        return Ok(Rotation::Unknown(format!(
+            "writing the Claude Code settings failed ({error:#})"
+        )));
+    }
+    crash_point(Step::SettingsFile)?;
+    // Confirmed only by reading the new secret back.
+    Ok(match read(&paths.settings_path) {
+        Ok(Some((_, written))) if token(&written).as_deref() == Some(secret.expose()) => {
+            Rotation::Done
+        }
+        Ok(_) => Rotation::NotDone(
+            "the Claude Code settings changed right after they were written".to_string(),
+        ),
+        Err(error) => Rotation::Unknown(format!(
+            "the Claude Code settings cannot be read back ({error})"
+        )),
+    })
+}
+
+/// A rotation whose settings write is pending: the store records the
+/// secret it replaced and the Claude Code settings still hold exactly that
+/// one (derived from the store and the settings, never journaled).
+pub(crate) fn rotation_pending(store: &Store) -> bool {
+    let (Some(secret), Some(from)) = (store.local_secret.as_ref(), &store.rotated_from) else {
+        return false;
+    };
+    claude_paths()
+        .ok()
+        .and_then(|paths| settings_token_sha256(&paths.settings_path))
+        .is_some_and(|token| token == *from && token != secret_digest(secret))
+}
+
+/// SHA-256 (hex) of the settings token, whatever its shape.
+fn settings_token_sha256(settings_path: &Path) -> Option<String> {
+    let raw = private_file::read_owned(settings_path).ok()??;
+    let settings = parse_json_object_bytes(settings_path, &raw).ok()?;
+    let token = settings
+        .get("env")?
+        .get("CLAUDE_CODE_OAUTH_TOKEN")?
+        .as_str()?;
+    Some(sha256_hex(token.as_bytes()))
 }
 
 /// Which settings token may be replaced by the local secret.

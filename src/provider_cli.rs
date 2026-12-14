@@ -9,6 +9,10 @@
 
 use super::*;
 use crate::model_map::Tier as MapTier;
+
+// A child module: it uses this file's locked writer and wait helpers.
+pub(crate) mod rotate_secret;
+
 use crate::provider_profiles::{
     ActiveRoutes, ProfileRuntime, StartupState, StoreSource, StoreStatus, bin,
 };
@@ -29,7 +33,10 @@ Provider profiles (Claude Code):
   {bin} profile use <id|name> [--adopt-restored] [--yes]           # switch Claude Code to a profile
   {bin} profile edit <id|name> [--opus|--sonnet|--haiku|--fable|--default <model>|-|inherit]
                      [--passthrough on|off] [--reset] [--yes]      # model names a profile sends (- keeps the name)
-  {bin} ui [--no-open]                                             # open the local management page";
+  {bin} ui [--no-open]                                             # open the local management page
+  {bin} rotate-secret                                              # replace the local secret in Claude Code settings
+                                                                   # (the old one works 30 s more once the proxy applies it;
+                                                                   #  exit 0 rotated, 2 refused, 3 saved but not finished)";
 
 /// The usage tail printed after the unchanged usage text.
 pub(crate) fn usage_tail() -> String {
@@ -63,6 +70,8 @@ pub(crate) enum ProfileCommand {
     Ui {
         no_open: bool,
     },
+    /// `rotate-secret` (see `rotate_secret.rs`).
+    RotateSecret,
 }
 
 /// Parses `ui [--no-open]`.
@@ -794,6 +803,7 @@ pub(crate) fn run(command: ProfileCommand) -> Result<()> {
         } => edit_profile(&reference, &input, yes),
         ProfileCommand::ProfileEditInvalid(message) => exit_with(2, &message),
         ProfileCommand::Ui { no_open } => crate::ui::run(no_open),
+        ProfileCommand::RotateSecret => rotate_secret::run(),
     }
 }
 
