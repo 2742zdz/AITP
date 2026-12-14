@@ -1345,6 +1345,7 @@ fn edit_profile(reference: &str, input: &tx::ProfileEditInput, yes: bool) -> Res
         } else {
             tx::Upgrade::Refuse
         },
+        store::FloorRead::Repair,
     )
     .map_err(|error| {
         if error.to_string().contains("refusing to save an invalid") {
@@ -2749,6 +2750,38 @@ fn model_hints(
     env: &serde_json::Map<String, Value>,
     mapping: &crate::model_map::MappingProfile,
 ) -> Vec<String> {
+    model_hint_rows(env, mapping)
+        .into_iter()
+        .map(|hint| match hint.tier {
+            Some(tier) => format!(
+                "{} names a model a tier sends; it is sent as it is to the {} tier's provider",
+                hint.variable,
+                tier.label()
+            ),
+            None => format!(
+                "{} is not a Claude model name; it is handled as \"other\" (the default tier)",
+                hint.variable
+            ),
+        })
+        .collect()
+}
+
+/// One model variable of the Claude settings that a mapping profile
+/// treats specially (§7.1): a Claude family name has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModelHint {
+    pub(crate) variable: &'static str,
+    pub(crate) value: String,
+    /// The tier whose target this name is (sent as it is to that tier's
+    /// provider); `None`: not a Claude name, handled as "other".
+    pub(crate) tier: Option<MapTier>,
+}
+
+/// The settings model variables (`env`) classified against `mapping`.
+pub(crate) fn model_hint_rows(
+    env: &serde_json::Map<String, Value>,
+    mapping: &crate::model_map::MappingProfile,
+) -> Vec<ModelHint> {
     use crate::model_map::classify::{Class, classify};
     let mut hints = Vec::new();
     for variable in MODEL_VARIABLES {
@@ -2758,20 +2791,19 @@ fn model_hints(
         if value.is_empty() || crate::model_map::decide::check_requested(value).is_err() {
             continue;
         }
-        match classify(mapping, value) {
-            Class::Family { .. } => {}
-            Class::AlreadyTarget { tiers } => {
-                if let Some(tier) = tiers.into_iter().flatten().next() {
-                    hints.push(format!(
-                        "{variable} names a model a tier sends; it is sent as it is to the {} tier's provider",
-                        tier.label()
-                    ));
-                }
-            }
-            Class::Other { .. } => hints.push(format!(
-                "{variable} is not a Claude model name; it is handled as \"other\" (the default tier)"
-            )),
-        }
+        let tier = match classify(mapping, value) {
+            Class::Family { .. } => continue,
+            Class::AlreadyTarget { tiers } => match tiers.into_iter().flatten().next() {
+                Some(tier) => Some(tier),
+                None => continue,
+            },
+            Class::Other { .. } => None,
+        };
+        hints.push(ModelHint {
+            variable,
+            value: value.to_string(),
+            tier,
+        });
     }
     hints
 }

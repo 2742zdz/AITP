@@ -765,21 +765,42 @@ impl Settings {
 }
 
 pub(crate) fn settings_status(classified: &Classified) -> Settings {
+    settings_read(classified).0
+}
+
+/// The settings status and the settings `env` object (for the model
+/// hints), from one read of the settings file (nothing repaired).
+pub(crate) fn settings_read(
+    classified: &Classified,
+) -> (Settings, Option<serde_json::Map<String, Value>>) {
     let Some(config) = &classified.config else {
-        return Settings::Unknown;
+        return (Settings::Unknown, None);
     };
     let Ok(paths) = store::claude_paths() else {
-        return Settings::Unknown;
+        return (Settings::Unknown, None);
     };
     let settings = match private_file::read_owned(&paths.settings_path) {
         Ok(Some(raw)) => match serde_json::from_slice::<Value>(&raw) {
             Ok(Value::Object(settings)) => settings,
-            _ => return Settings::Unknown,
+            _ => return (Settings::Unknown, None),
         },
-        Ok(None) => return Settings::NotConnected,
-        Err(_) => return Settings::Unknown,
+        Ok(None) => return (Settings::NotConnected, None),
+        Err(_) => return (Settings::Unknown, None),
     };
-    if crate::coexistence::claude_settings_evidence(&settings).is_some() {
+    let env = match settings.get("env") {
+        Some(Value::Object(env)) => Some(env.clone()),
+        _ => None,
+    };
+    (settings_status_of(classified, config, &settings), env)
+}
+
+/// The status of settings already read.
+fn settings_status_of(
+    classified: &Classified,
+    config: &AppConfig,
+    settings: &serde_json::Map<String, Value>,
+) -> Settings {
+    if crate::coexistence::claude_settings_evidence(settings).is_some() {
         return Settings::TakenOver;
     }
     let empty = serde_json::Map::new();

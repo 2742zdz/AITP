@@ -14,6 +14,9 @@
  * - 登录响应必须带服务端证明（页面内嵌密钥的 HMAC），否则不接受会话。
  * - 任何网络错误都让页面失效：不重连、不重读，请重新运行 aitp ui。刷新页面同样失效。
  * - 渲染只用 textContent / DOM API，不拼 HTML。
+ * - 模型映射（阶段 ③）：档位、预览、生效确认都来自快照（服务端用请求同一套规则算出）；
+ *   多步提交（跨服务商确认后再提交）发送的是第一次校验过的同一份请求体，只加确认令牌；
+ *   确认对话框绑定那份请求体的基线，快照变了就不能确认。
  */
 "use strict";
 
@@ -153,6 +156,21 @@
     if (S.dead) return;
     for (const node of document.querySelectorAll("[data-write]")) node.disabled = writeHeld() || node.dataset.blocked === "1";
     for (const dialog of S.dialogs) dialog.sync();
+  }
+
+  /**
+   * 登记一个打开的对话框。同一个 <dialog> 元素上更早的登记（它的关闭事件被新打开的
+   * 对话框抢先，从未派发到自己的处理函数）一并移除，不再收到快照或写令牌通知。
+   */
+  function ownDialog(node, dialog) {
+    for (const other of [...S.dialogs]) {
+      if (other.node !== node) continue;
+      S.dialogs.delete(other);
+      // 被取代的对话框做一次与正常关闭相同的清理（作废它的回调、清空它的凭证）。
+      other.retire();
+    }
+    dialog.node = node;
+    S.dialogs.add(dialog);
   }
 
   // ---------------------------------------------------------------- 会话与请求
@@ -505,8 +523,15 @@
     }
     // 修复模式：先清空凭证再关掉所有对话框。
     if (snap.mode === "repair") closeAllDialogs();
-    for (const [key, slot] of S.net) if (slot.baseline !== snap.baseline) S.net.delete(key);
-    if (changed || waiting.length) render();
+    // 一次写入（不论结果）之后，旧的连通结果作废：即使快照没有变化，也要重画所有连通标记。
+    let dropped = false;
+    for (const [key, slot] of S.net) {
+      if (slot.baseline !== snap.baseline || slot.gen !== S.writeCounter) {
+        S.net.delete(key);
+        dropped = true;
+      }
+    }
+    if (changed || dropped || waiting.length) render();
     for (const dialog of S.dialogs) dialog.onSnapshot(snap);
     for (const run of waiting) run();
     return true;
@@ -527,15 +552,42 @@
     if (!data.receipt || !isStr(data.receipt.status)) return false;
     if (data.mode === "repair" && (!data.repair || !isStr(data.repair.message) || !validFix(data.repair))) return false;
     if (!Array.isArray(data.providers) || !Array.isArray(data.profiles)) return false;
+    if (!numOrNull(data.store_schema) || !(data.saved_status === null || SAVED_STATUS.includes(data.saved_status))) return false;
+    if (!Array.isArray(data.model_hints)) return false;
+    for (const h of data.model_hints) if (!h || !isStr(h.variable) || has(h, "value") || !(h.tier === null || TIERS.includes(h.tier))) return false;
     for (const p of data.providers) {
       if (!p || !isStr(p.id) || !isStr(p.name) || !isStr(p.template) || !isStr(p.base_url) || !isStr(p.auth)) return false;
       if (!isStr(p.credential) || !isStr(p.source) || !isBool(p.active) || !has(p, "plain_http_remote")) return false;
       if (!p.egress || !isStr(p.egress.mode) || !strOrNull(p.egress.proxy)) return false;
+      if (!Array.isArray(p.used_by) || !p.used_by.every((u) => u && isStr(u.profile_id) && TIERS.includes(u.tier))) return false;
+      if (!Array.isArray(p.removes) || !p.removes.every(isStr) || !isBool(p.in_active_route)) return false;
     }
     for (const p of data.profiles) {
       if (!p || !isStr(p.id) || !isStr(p.name) || !isStr(p.provider_id) || !isBool(p.active)) return false;
+      if (!strOrNull(p.model) || !isBool(p.passthrough) || !isBool(p.cross_provider) || !validTiers(p.tiers) || !validPreview(p.preview)) return false;
     }
     return true;
+  }
+
+  /** 五个档位，按固定顺序；三态与模型名一致。 */
+  function validTiers(tiers) {
+    if (!Array.isArray(tiers) || tiers.length !== TIERS.length) return false;
+    return tiers.every((t, index) => {
+      if (!t || t.tier !== TIERS[index] || !isStr(t.provider_id) || !isBool(t.forwards) || !strOrNull(t.model)) return false;
+      if (!["inherit", "keep", "model"].includes(t.state)) return false;
+      if (t.tier === "default" && t.state === "inherit") return false;
+      return (t.state === "model") === isStr(t.model);
+    });
+  }
+
+  /** 预览：每行要么发送（档位、服务商、名字、规则），要么在本机拒绝（拒绝种类）。 */
+  function validPreview(rows) {
+    if (!Array.isArray(rows) || rows.length !== PREVIEW_NAMES.length) return false;
+    return rows.every((r, index) => {
+      if (!r || r.name !== PREVIEW_NAMES[index]) return false;
+      if (r.refused === null) return TIERS.includes(r.tier) && isStr(r.provider_id) && isStr(r.sent) && ["mapped", "already_target", "passthrough"].includes(r.rule);
+      return isStr(r.refused) && r.tier === null && r.provider_id === null && r.sent === null && r.rule === null;
+    });
   }
 
   const providers = () => (S.snap ? S.snap.providers : []);
@@ -576,7 +628,17 @@
   };
 
   const EGRESS_TEXT = { inherit: "继承", system: "跟随系统", direct: "直连", proxy: "指定" };
-  const PROXY_RESULTS = ["applied", "not_running", "superseded", "refused", "timed_out", "foreign", "user_mismatch", "unconfirmed"];
+  const PROXY_RESULTS = ["applied", "not_running", "superseded", "refused", "timed_out", "foreign", "user_mismatch", "unconfirmed", "not_waited"];
+  const SAVED_STATUS = ["applied", "refused", "unconfirmed"];
+  const TIERS = ["opus", "sonnet", "haiku", "fable", "default"];
+  const PREVIEW_NAMES = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-haiku-4-5-20251001", "claude-fable-5-2", "other-model-name"];
+  const TIER_LABEL = { opus: "Opus", sonnet: "Sonnet", haiku: "Haiku", fable: "Fable", default: "其他" };
+  const REFUSAL_TEXT = {
+    mapping_not_mapped: "本机拒绝：这一档没有设置模型，且未允许原样发送",
+    mapping_marker_conflict: "本机拒绝：上下文标记冲突",
+    mapping_output_too_long: "本机拒绝：改名后超过 200 字节",
+    mapping_ambiguous_target: "本机拒绝：同一个名字对应多个服务商",
+  };
 
   const revText = (value) => (isNum(value) ? `r${value}` : "未知");
 
@@ -590,6 +652,7 @@
       foreign: "监听地址上不是本环境的 AITP 代理；运行 aitp doctor 查看",
       user_mismatch: "后台代理以另一个系统用户运行，读不到这里的配置",
       unconfirmed: "无法确认代理是否生效；运行 aitp doctor 查看",
+      not_waited: "这个配置不在使用中，代理无需应用",
     };
     return pieces[state] || "代理状态未知；运行 aitp doctor 查看";
   }
@@ -603,6 +666,7 @@
     foreign: "代理不是本环境的",
     user_mismatch: "代理用户不一致",
     unconfirmed: "未确认",
+    not_waited: "未使用中的配置",
   };
 
   function stageText(failure) {
@@ -700,7 +764,8 @@
   /** 连通状态（只看“测试连接”的结果）。 */
   function healthOf(providerId) {
     const slot = S.net.get(`${providerId}|test`);
-    if (!slot || slot.baseline !== S.snap.baseline) return ["idle", "未测试", null];
+    // 只认这一份数据、这一代写入下的结果：之后任何写入（成功、失败或结果未知）都让它作废。
+    if (!slot || slot.baseline !== S.snap.baseline || slot.gen !== S.writeCounter) return ["idle", "未测试", null];
     if (slot.busy) return ["busy", "测试中", null];
     if (!slot.result) return ["idle", "未知", null];
     if (slot.result.ok === true) return ["ok", "可用", slot.result.millis];
@@ -778,6 +843,7 @@
               },
               el("span", { class: S.switching === profile.id ? "dot busy" : `dot ${dot}`, title: label }),
               el("span", {}, el("span", { class: "name", text: profile.name }), el("span", { class: "sub mono", text: provider ? provider.base_url.replace(/^https?:\/\//, "") : "未知服务商" })),
+              profile.cross_provider ? el("span", { class: "tag", text: "多服务商" }) : profileMaps(profile) ? el("span", { class: "tag", text: "映射" }) : null,
               profile.active ? el("span", { class: "tag", text: "当前" }) : null,
             ),
           ),
@@ -825,7 +891,10 @@
     }
     const active = snap.saved_active ? profileById(snap.saved_active) : null;
     const now = `当前已是 ${revText(snap.revision)}${active ? ` / ${active.name}` : ""}`;
-    const history = `${notice.label}的请求：操作时${PROXY_SHORT[notice.proxy] || "结果未知"}（r${notice.revision}）；${now}。`;
+    const history =
+      notice.disk === "unchanged"
+        ? `${notice.label}的请求：操作时没有改变，未提交；${now}。`
+        : `${notice.label}的请求：操作时${PROXY_SHORT[notice.proxy] || "结果未知"}（r${notice.revision}）；${now}。`;
     return el("div", { class: "banner info" }, icon("doc"), el("span", { class: "grow", text: history }), dismiss);
   }
 
@@ -844,6 +913,8 @@
       nodes.push(banner("warn", "alert", "配置已保存为 ", mono(revText(snap.revision)), "，代理当前生效的是 ", proxy.applied_revision === null ? unknown() : mono(`r${proxy.applied_revision}`), "。代理通常几秒内应用；如果一直没有生效，运行 aitp doctor 查看。"));
     }
     if (proxy.state === "refused") nodes.push(banner("bad", "alert", "代理拒绝了已保存的配置；运行 aitp doctor 查看原因。"));
+    else if (snap.saved_status === "refused")
+      nodes.push(banner("bad", "alert", `生效记录显示：代理拒绝了这次保存（它不支持 schema ${isNum(snap.store_schema) ? snap.store_schema : "未知"} 的配置文件）；运行 aitp restart 换成新版代理。`));
     if (snap.settings !== "this_instance" && snap.mode !== "repair") {
       const text =
         snap.settings === "taken_over"
@@ -971,8 +1042,15 @@
         ),
       ),
     );
-    const [dot, label, millis] = provider ? healthOf(provider.id) : ["idle", "未知", null];
     const [proxyDot] = PROXY_STATE[proxy.state] || ["idle"];
+    // 路线上列出这个配置实际用到的每个服务商。
+    const used = [];
+    for (const tier of profile.tiers) if (!used.includes(tier.provider_id)) used.push(tier.provider_id);
+    const nodes = used.map((id) => {
+      const target = providerById(id);
+      const [dot] = target ? healthOf(target.id) : ["idle"];
+      return el("span", { class: "node" }, el("span", { class: `dot ${dot}` }), target ? target.name : "未知服务商", " ", target ? mono(target.base_url.replace(/^https?:\/\//, ""), "muted") : null);
+    });
     page.append(
       el(
         "section",
@@ -984,28 +1062,83 @@
           el("span", { class: applied ? "wire live" : "wire" }),
           el("span", { class: "node" }, el("span", { class: `dot ${proxyDot}` }), "AITP ", S.snap.listen ? mono(S.snap.listen, "muted") : unknown()),
           el("span", { class: applied ? "wire live" : "wire" }),
-          el("span", { class: "node" }, el("span", { class: `dot ${dot}` }), provider ? provider.name : "未知服务商", " ", provider ? mono(provider.base_url.replace(/^https?:\/\//, ""), "muted") : null),
+          ...nodes,
         ),
         el(
           "table",
-          { class: "tiers" },
+          { class: "tiers", id: "tier-table" },
           el("thead", {}, el("tr", {}, el("th", { text: "档位" }), el("th", { text: "服务商 · 模型" }), el("th", { class: "num", text: "连通（本次会话）" }))),
-          el(
-            "tbody",
-            {},
-            el(
-              "tr",
-              {},
-              el("td", { class: "tier-name", text: "全部" }),
-              el("td", {}, el("div", { class: "trace" }, el("span", { class: "lead", "aria-hidden": "true" }), el("span", { class: "prov", text: provider ? provider.name : "未知服务商" }), el("span", { class: "sep", text: "·" }), el("span", { class: "chip", text: "原样发送（Claude Code 选择的模型）" }))),
-              el("td", { class: "num" }, el("span", { class: "state" }, el("span", { class: `dot ${dot}` }), label, millis ? mono(` ${millis} ms`) : null)),
-            ),
-          ),
+          el("tbody", {}, ...profile.tiers.map((tier) => tierRow(profile, tier))),
         ),
       ),
     );
-    page.append(el("p", { class: "hint mt", text: "模型映射在后续版本提供；现在所有请求按 Claude Code 选择的模型原样发送。" }));
+    page.append(
+      el(
+        "div",
+        { class: "mapping-bar" },
+        el("span", { class: "state" }, el("span", { class: `dot ${profile.passthrough ? "ok" : "warn"}` }), profile.passthrough ? "未映射的模型名原样发送" : "严格模式：未映射的模型名在本机拒绝"),
+        writeButton({ class: "btn", id: "mapping-btn", "data-key": `mapping:${profile.id}`, on: { click: (event) => openMapping(profile, event.currentTarget) } }, icon("edit", "sm"), "编辑模型映射"),
+      ),
+    );
+    page.append(previewSection(profile));
+    if (profile.active && S.snap.model_hints.length) page.append(hintsSection());
+    page.append(el("p", { class: "hint mt", text: "启用模型映射后，需要改名时，AITP 只替换 /v1/messages 和 /v1/messages/count_tokens 请求体顶层的 model 字符串，其余请求体字节保持原样。/v1/models 发往「其他」档的服务商。" }));
     return page;
+  }
+
+  /** 这个配置是否改名或不是默认的原样发送（用于侧栏标记）。 */
+  function profileMaps(profile) {
+    return !profile.passthrough || profile.tiers.some((tier) => tier.state === "model");
+  }
+
+  /** 档位一行：服务商 · 模型（原样 / 改名 / 本机拒绝）。 */
+  function tierRow(profile, tier) {
+    const target = providerById(tier.provider_id);
+    const [dot, label, millis] = target ? healthOf(target.id) : ["idle", "未知", null];
+    let model;
+    if (!tier.forwards) model = el("span", { class: "chip bad", text: "本机拒绝（没有设置模型，且未允许原样发送）" });
+    else if (tier.state === "model") model = el("span", { class: "model mono", text: tier.model });
+    else model = el("span", { class: "chip", text: "原样（Claude Code 选择的模型）" });
+    const inherit = tier.state === "inherit" && tier.tier !== "default" ? el("span", { class: "chip", text: "沿用「其他」档的服务商" }) : null;
+    return el(
+      "tr",
+      { "data-tier": tier.tier },
+      el("td", { class: "tier-name", text: TIER_LABEL[tier.tier] }),
+      el("td", {}, el("div", { class: "trace" }, el("span", { class: "lead", "aria-hidden": "true" }), el("span", { class: "prov", text: target ? target.name : "未知服务商" }), el("span", { class: "sep", text: "·" }), model, inherit)),
+      el("td", { class: "num" }, el("span", { class: "state" }, el("span", { class: `dot ${dot}` }), label, millis ? mono(` ${millis} ms`) : null)),
+    );
+  }
+
+  /** 已保存配置的预览：服务端用请求同一套规则算出。 */
+  function previewSection(profile) {
+    const body = el("tbody");
+    for (const row of profile.preview) {
+      const name = row.name === "other-model-name" ? el("span", { class: "muted", text: "其他名字" }) : mono(row.name);
+      let result;
+      if (row.refused !== null) result = el("span", { class: "chip bad", text: REFUSAL_TEXT[row.refused] || `本机拒绝（${row.refused}）` });
+      else {
+        const target = providerById(row.provider_id);
+        result = el("div", { class: "trace" }, el("span", { class: "prov", text: `${TIER_LABEL[row.tier]} · ${target ? target.name : "未知服务商"}` }), el("span", { class: "sep", text: "→" }), mono(row.sent), row.rule === "mapped" ? el("span", { class: "chip accent", text: "改名" }) : el("span", { class: "chip", text: "原样" }));
+      }
+      body.append(el("tr", {}, el("td", {}, name), el("td", {}, result)));
+    }
+    return el(
+      "section",
+      { class: "route mt", id: "preview", "aria-label": "已保存配置的预览" },
+      el("div", { class: "route-path" }, el("strong", { text: "已保存配置的预览" }), el("span", { class: "muted", text: "Claude Code 发出这些模型名时，请求会这样发送" })),
+      el("table", { class: "tiers" }, el("thead", {}, el("tr", {}, el("th", { text: "请求的模型" }), el("th", { text: "档位 · 服务商 → 发送的模型" }))), body),
+    );
+  }
+
+  /** Claude Code 设置里的模型变量（只提示，不修改）。 */
+  function hintsSection() {
+    const list = el("ul", { class: "consequences", id: "model-hints" });
+    for (const hint of S.snap.model_hints) {
+      // 只显示变量名和处理方式，从不显示它的值（设置里的变量可能是任何内容）。
+      const text = hint.tier === null ? `${hint.variable} 的值不是 Claude 模型名，会按「其他」档处理` : `${hint.variable} 的值是「${TIER_LABEL[hint.tier]}」档的目标名，会原样发往那一档的服务商`;
+      list.append(el("li", {}, icon("alert", "sm"), el("span", { text })));
+    }
+    return el("div", { class: "banner info mt" }, el("div", { class: "grow" }, el("div", { text: "Claude Code 设置里的模型变量（只提示，AITP 不会修改）：" }), list));
   }
 
   function renderProviders() {
@@ -1030,7 +1163,8 @@
             {},
             el("span", { class: "prov-name", text: provider.name }),
             provider.source === "one_click" ? [" ", el("span", { class: "chip accent", text: "一键配置" })] : null,
-            provider.active ? [" ", el("span", { class: "chip ok", text: "当前" })] : null,
+            provider.in_active_route ? [" ", el("span", { class: "chip ok", text: "当前配置使用中" })] : null,
+            provider.active ? [" ", el("span", { class: "chip", text: "默认" })] : null,
             el("span", { class: "prov-url mono", text: provider.base_url }),
           ),
           el("td", { text: provider.template === "official" ? "Claude 官方" : "自定义" }),
@@ -1073,7 +1207,7 @@
     return (
       data &&
       data.ok === true &&
-      (data.disk === "committed" || data.disk === "already_selected") &&
+      (data.disk === "committed" || data.disk === "already_selected" || (data.disk === "unchanged" && data.proxy === "not_waited")) &&
       data.target &&
       isStr(data.target.store_id) &&
       isNum(data.target.revision) &&
@@ -1134,15 +1268,170 @@
     return `请求失败（HTTP ${result.status}）`;
   }
 
+  // ---------------------------------------------------------------- 跨服务商确认（§5）
+  /** 409 route_confirmation 带来的确认材料；形状不对就是 null（当作普通失败显示）。 */
+  function routeConfirmOf(result) {
+    const data = result.data;
+    if (result.status !== 409 || !data || data.error !== "route_confirmation") return null;
+    const c = data.confirm;
+    const row = (r, index) =>
+      r && r.tier === TIERS[index] && isStr(r.provider_id) && strOrNull(r.provider_name) && strOrNull(r.base_url) && strOrNull(r.egress) && strOrNull(r.model) && isBool(r.forwards);
+    const rows = (value) => Array.isArray(value) && value.length === TIERS.length && value.every(row);
+    if (!c || !isStr(c.token) || !/^[0-9a-f]{32}$/.test(c.token) || !(c.before === null || rows(c.before)) || !rows(c.after)) return null;
+    const tierList = (value) => Array.isArray(value) && value.every((tier) => TIERS.includes(tier));
+    if (!tierList(c.egress_changed) || !tierList(c.egress_credentials_changed) || !c.egress_credentials_changed.every((tier) => c.egress_changed.includes(tier))) return null;
+    if (!Array.isArray(c.names) || !c.names.every((n) => n && isStr(n.name) && strOrNull(n.before) && strOrNull(n.after))) return null;
+    return c;
+  }
+
+  function routeText(r) {
+    if (!r) return "无";
+    const where = r.base_url ? `（${r.base_url}${r.egress && r.egress !== "inherit" ? `，出口 ${r.egress}` : ""}）` : "";
+    const model = !r.forwards ? "本机拒绝" : r.model !== null ? r.model : "原样";
+    return `${r.provider_name !== null ? r.provider_name : r.provider_id}${where} · ${model}`;
+  }
+
+  /**
+   * 跨服务商确认对话框（切换、编辑服务商、编辑模型映射共用）：逐档列出新旧目的地。
+   * 绑定发起请求时的基线；之后的快照基线变了，这次确认作废（按钮停用）。
+   * 返回 Promise<boolean>：只有确认且未作废才是 true。
+   */
+  function askRoute(confirm, baseline, title) {
+    return new Promise((resolve) => {
+      if (S.dead) {
+        resolve(false);
+        return;
+      }
+      const node = clear($("dlg-route"));
+      let stale = false;
+      const ok = el("button", { class: "btn primary", value: "ok", id: "route-ok" }, icon("check", "sm"), "确认");
+      const staleBox = el("div", { class: "form-error", role: "status", hidden: true }, icon("alert", "sm"), el("span", { text: "数据已被其他操作改变；这次确认已失效。关闭后核对页面，再重新提交。" }));
+      const diff = el("div", { class: "diff", id: "route-diff" });
+      for (let index = 0; index < TIERS.length; index++) {
+        const tier = TIERS[index];
+        const before = confirm.before === null ? null : confirm.before[index];
+        const after = confirm.after[index];
+        const from = confirm.before === null ? "（没有选中的配置）" : routeText(before);
+        const to = routeText(after);
+        // 出口认证信息（代理账号密码）变了，脱敏后的文字可能完全相同：明确写出来，从不显示凭证。
+        const authNote = confirm.egress_credentials_changed.includes(tier) ? el("span", { class: "chip warn", text: "出口认证信息已修改" }) : null;
+        diff.append(el("span", { class: "k", text: TIER_LABEL[tier] }), el("span", {}, from === to ? [el("span", { text: to }), authNote ? " " : null, authNote] : [el("span", { class: "from", text: from }), el("br"), el("span", { class: "to", text: to }), authNote ? " " : null, authNote]));
+      }
+      // 已在请求里带着某个目标名的请求，去向变了（发往别的服务商或在本机拒绝）。
+      const names = confirm.names.length
+        ? el(
+            "div",
+            { class: "field", id: "route-names" },
+            el("span", { class: "label", text: "按模型名的去向变化（请求已带着这些名字时）" }),
+            el("ul", { class: "consequences" }, ...confirm.names.map((n) => el("li", {}, el("span", { class: "mono", text: `${n.name}：${n.before === null ? "本机拒绝" : n.before} → ${n.after === null ? "本机拒绝" : n.after}` })))),
+          )
+        : null;
+      node.append(
+        el(
+          "form",
+          { method: "dialog" },
+          el("div", { class: "dlg-head" }, el("h3", { id: "dlg-route-title", text: title }), el("p", { text: "这个修改会改变 Claude Code 的请求按档位发往的服务商（涉及多个服务商）。请核对后确认。" })),
+          el(
+            "div",
+            { class: "dlg-body" },
+            diff,
+            names,
+            el(
+              "ul",
+              { class: "consequences" },
+              el("li", {}, icon("alert", "sm"), el("span", { text: "每个请求按它的模型名发往对应档的服务商：主对话（完整对话、system、tools；用 /model 切换主模型后整段对话随之改发）、子代理（它的提示和工具结果，可能含文件内容）、count_tokens（messages 与 tools）、quota 探测（固定文本）。" })),
+              el("li", {}, icon("alert", "sm"), el("span", { text: "换了服务商的请求没有原来的 prompt 缓存，缓存会重新建立，费用可能更高；AITP 不对任何服务商的缓存作承诺。" })),
+              el("li", {}, icon("alert", "sm"), el("span", { text: "跨服务商复用 thinking 签名未经验证；上游报错原样返回，绝不换服务商重试。" })),
+            ),
+            staleBox,
+          ),
+          el("div", { class: "dlg-foot" }, el("span"), el("div", { class: "right" }, el("button", { class: "btn ghost", value: "cancel", text: "取消" }), ok)),
+        ),
+      );
+      const dialog = {
+        sync() {
+          ok.disabled = stale || S.dead;
+        },
+        onSnapshot(snap) {
+          if (snap.baseline !== baseline && !stale) {
+            stale = true;
+            staleBox.hidden = false;
+            dialog.sync();
+          }
+        },
+        close() {
+          if (node.open) node.close();
+        },
+        // 只结束一次：正常关闭按用户的选择，被取代时当作未确认。
+        retire(yes) {
+          if (settled) return;
+          settled = true;
+          resolve(Boolean(yes));
+        },
+      };
+      let settled = false;
+      ownDialog(node, dialog);
+      node.onclose = () => {
+        // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
+        if (node.open) return;
+        S.dialogs.delete(dialog);
+        const yes = node.returnValue === "ok" && !stale && !S.dead && !settled;
+        node.returnValue = "";
+        clear(node);
+        dialog.retire(yes);
+      };
+      node.returnValue = "";
+      dialog.sync();
+      if (S.snap) dialog.onSnapshot(S.snap);
+      node.showModal();
+    });
+  }
+
+  /**
+   * 一次写入，必要时经过跨服务商确认：第一次提交 payload；返回 409 route_confirmation
+   * 就弹出确认，确认后提交同一份 payload（只加确认令牌）。最多确认一次。
+   * 每次提交前取写令牌、提交后释放；返回最后一次 postWrite 的结果，或 null（失效、
+   * 拿不到写令牌）或 {cancelled: true}（未确认）。onToken(token) 让调用者标记“保存中”。
+   */
+  async function writeConfirmed(path, payload, title, onToken, alive) {
+    const live = () => !S.dead && (!alive || alive());
+    let body = payload;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!live()) return null;
+      const token = takeWrite();
+      if (!token) return null;
+      if (onToken) onToken(token);
+      const done = await postWrite(path, body);
+      if (onToken) onToken(0);
+      releaseWrite(token);
+      if (!done) return null;
+      const confirm = attempt === 0 ? routeConfirmOf(done.result) : null;
+      if (!confirm) return done;
+      // 发起这次写入的对话框已关闭：不再弹出确认，也不再提交。
+      if (!live()) return null;
+      if (!(await askRoute(confirm, payload.baseline, title))) return { cancelled: true };
+      if (!live()) return null;
+      body = Object.assign({}, payload, { confirm: confirm.token });
+    }
+    return null;
+  }
+
+  /** 一个档位的简短描述（服务商 · 模型）。 */
+  function tierText(tier) {
+    const target = providerById(tier.provider_id);
+    const model = !tier.forwards ? "本机拒绝" : tier.state === "model" ? tier.model : "原样";
+    return `${target ? target.name : "未知服务商"} · ${model}`;
+  }
+
   function openSwitch(profile, trigger) {
     if (S.switching || writeHeld() || S.dead || S.snap.mode === "repair") return;
     const current = profiles().find((item) => item.active);
-    const from = current ? providerById(current.provider_id) : null;
     const to = providerById(profile.provider_id);
     const node = clear($("dlg-switch"));
     const baseline = S.snap.baseline;
     const toName = to ? to.name : "新服务商";
     const confirmButton = el("button", { class: "btn primary", value: "ok", autofocus: true }, icon("switch", "sm"), "切换");
+    const staleNote = el("div", { class: "form-error", role: "status", hidden: true }, icon("alert", "sm"), el("span", { text: "数据已被其他操作改变；关闭后核对页面再切换。" }));
     node.append(
       el(
         "form",
@@ -1151,31 +1440,65 @@
         el(
           "div",
           { class: "dlg-body" },
-          el("div", { class: "diff" }, el("span", { class: "k", text: "全部" }), el("span", {}, el("span", { class: "from", text: from ? `${from.name} · 原样` : "无" }), el("br"), el("span", { class: "to", text: `${toName} · 原样` }))),
+          el(
+            "div",
+            { class: "diff", id: "switch-diff" },
+            ...profile.tiers.flatMap((tier, index) => {
+              const was = current ? tierText(current.tiers[index]) : "无";
+              const now = tierText(tier);
+              return [el("span", { class: "k", text: TIER_LABEL[tier.tier] }), el("span", {}, was === now ? el("span", { text: now }) : [el("span", { class: "from", text: was }), el("br"), el("span", { class: "to", text: now })])];
+            }),
+          ),
           el(
             "ul",
             { class: "consequences" },
-            el("li", {}, icon("alert", "sm"), el("span", { text: `当前会话已有的对话历史，会随下一个请求发给「${toName}」。` })),
+            el(
+              "li",
+              {},
+              icon("alert", "sm"),
+              el("span", {
+                text: profile.cross_provider
+                  ? "当前会话已有的对话历史，会随下一个请求按它的模型名发往对应档的服务商（见上表）。"
+                  : `当前会话已有的对话历史，会随下一个请求发给「${toName}」。`,
+              }),
+            ),
             el("li", {}, icon("alert", "sm"), el("span", { text: "新服务商没有这段对话的缓存，prompt 缓存会重新建立，费用可能更高。" })),
             el("li", {}, icon("alert", "sm"), el("span", { text: "正在输出的回答会继续由原服务商完成。" })),
           ),
+          staleNote,
         ),
         el("div", { class: "dlg-foot" }, el("span"), el("div", { class: "right" }, el("button", { class: "btn ghost", value: "cancel", text: "取消" }), confirmButton)),
       ),
     );
+    let stale = false;
     const dialog = {
       sync() {
-        confirmButton.disabled = writeHeld() || S.dead;
+        confirmButton.disabled = writeHeld() || S.dead || stale;
       },
-      onSnapshot() {},
+      // 打开后数据变了：这份差异已过期，不能再确认。
+      onSnapshot(snap) {
+        if (snap.baseline !== baseline && !stale) {
+          stale = true;
+          staleNote.hidden = false;
+          dialog.sync();
+        }
+      },
       close() {
         if (node.open) node.close();
       },
+      // 被取代：这次切换不再执行。
+      retire() {
+        retired = true;
+      },
     };
-    S.dialogs.add(dialog);
+    let retired = false;
+    ownDialog(node, dialog);
     node.onclose = () => {
+      // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
+      if (node.open) return;
       S.dialogs.delete(dialog);
-      const confirmed = node.returnValue === "ok";
+      const confirmed = node.returnValue === "ok" && !stale && !retired;
+      dialog.retire();
       node.returnValue = "";
       clear(node);
       restoreFocus(trigger);
@@ -1183,21 +1506,24 @@
     };
     node.returnValue = "";
     dialog.sync();
+    if (S.snap) dialog.onSnapshot(S.snap);
     node.showModal();
   }
 
   async function doSwitch(profile, baseline) {
-    if (S.snap.mode === "repair") return;
-    const token = takeWrite();
-    if (!token) return;
-    S.switching = profile.id;
+    if (S.snap.mode === "repair" || writeHeld()) return;
+    const label = `切换到「${profile.name}」`;
     S.notice = null;
-    render();
-    const done = await postWrite(`/api/profiles/${profile.id}/use`, { baseline });
+    const done = await writeConfirmed(`/api/profiles/${profile.id}/use`, { baseline }, label, (token) => {
+      S.switching = token ? profile.id : null;
+      render();
+    });
     S.switching = null;
-    releaseWrite(token);
-    if (!done) return;
-    S.notice = noticeFor(`切换到「${profile.name}」`, done.result);
+    if (!done) {
+      render();
+      return;
+    }
+    S.notice = done.cancelled ? { kind: "warn", label, revision: null, text: `${label}：未确认，没有切换。` } : noticeFor(label, done.result);
     render();
   }
 
@@ -1322,12 +1648,18 @@
       close() {
         if (node.open) node.close();
       },
+      // 关闭或被取代：清空凭证，作废这个对话框的所有回调（它们都检查 instance）。
+      retire() {
+        clearSecrets(secrets);
+        secrets = [];
+        instance += 1;
+      },
     };
-    S.dialogs.add(dialog);
+    ownDialog(node, dialog);
     node.onclose = () => {
-      clearSecrets(secrets);
-      secrets = [];
-      instance += 1;
+      // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
+      if (node.open) return;
+      dialog.retire();
       S.dialogs.delete(dialog);
       clear(node);
       restoreFocus(trigger);
@@ -1396,10 +1728,13 @@
       const saveButton = el("button", { class: "btn primary", type: "submit", text: "保存" });
       const testButton = editing ? el("button", { type: "button", class: "btn", id: "btn-test" }, icon("test", "sm"), "测试连接") : null;
       const modelsButton = editing ? el("button", { type: "button", class: "btn ghost", id: "btn-models" }, icon("refresh", "sm"), "拉取模型列表") : null;
-      const deleteButton = editing && !current.active ? el("button", { type: "button", class: "btn ghost danger", id: "btn-delete" }, icon("trash", "sm"), "删除") : null;
+      // 正在使用的配置的任何一档用到它，就不能删除（与服务端规则一致）。
+      const deleteButton = editing && !current.in_active_route ? el("button", { type: "button", class: "btn ghost danger", id: "btn-delete" }, icon("trash", "sm"), "删除") : null;
       const staleBox = el("div", { class: "form-error", role: "status", hidden: true });
       const where = () => el("div", { class: "detail", text: "按本次 aitp ui 的环境测试，可能与后台代理的出口不同。" });
       const busy = { test: false, models: false };
+      // 对话框里显示的测试/模型结果属于哪一代写入；之后的任何写入都把它们清掉。
+      const shownGen = { test: null, models: null };
 
       // 按钮状态只在这里算：写令牌、过期、保存中、各自的进行中状态。
       // 换模板：目的地和凭证都重置（不把为一个目的地输入的 Key 带到另一个）。
@@ -1490,6 +1825,12 @@
           clear(testSlot);
           clear(modelSlot);
         }
+        for (const [action, slotNode] of [["test", testSlot], ["models", modelSlot]]) {
+          if (shownGen[action] !== null && shownGen[action] !== S.writeCounter && !busy[action]) {
+            clear(slotNode);
+            shownGen[action] = null;
+          }
+        }
         dialog.sync();
       };
 
@@ -1530,6 +1871,7 @@
         el("div", { class: "two" }, el("div", { class: "field" }, el("label", { for: "f-name", text: "名称" }), name), el("div", { class: "field" }, el("label", { for: "f-url", text: "地址" }), url)),
         official ? null : el("p", { class: "hint", text: oneClick ? "一键配置的服务商地址固定；其他地址请新增服务商。" : "填服务商文档里 Anthropic 兼容接口的地址，不要带 /v1/messages。" }),
         editing && current.plain_http_remote === true ? el("p", { class: "hint", text: `注意：${current.base_url} 是明文 HTTP 的非本机地址，测试时凭证会以明文发出。` }) : null,
+        editing ? usedBySection(current) : null,
         el(
           "div",
           { class: "two" },
@@ -1585,6 +1927,7 @@
           return;
         }
         clear(slotNode);
+        shownGen[action] = S.writeCounter;
         const r = done.result;
         if (r.ok !== true) {
           slotNode.append(el("div", { class: "test-result bad" }, icon("x", "sm"), el("div", {}, el("div", { text: r.failure ? stageText(r.failure) : r.error }), where())));
@@ -1603,7 +1946,12 @@
       if (deleteButton)
         deleteButton.addEventListener("click", async () => {
           if (my !== instance || S.snap.mode === "repair") return;
-          if (!confirm(`删除「${current.name}」？使用它的配置也会一起删除。`)) return;
+          const removed = current.removes.map((id) => {
+            const profile = profileById(id);
+            return profile ? `「${profile.name}」` : id;
+          });
+          const also = removed.length ? `将一并删除这些配置：${removed.join("、")}。` : "没有配置使用它。";
+          if (!confirm(`删除「${current.name}」？${also}`)) return;
           const token = takeWrite();
           if (!token) return;
           saving = token;
@@ -1713,10 +2061,32 @@
           draft.credential = "";
           draft.proxy = "";
         }
-        const done = await postWrite(path, payload);
+        let done = await postWrite(path, payload);
         saving = 0;
         releaseWrite(token);
         if (!done || my !== instance) return;
+        // 跨服务商确认（§5）：确认后提交同一份请求体（只加确认令牌）。
+        const confirmation = routeConfirmOf(done.result);
+        if (confirmation) {
+          const label = editing ? `保存「${draft.name || current.name}」` : "新增服务商";
+          // 对话框已关闭（或已重画）：不再弹出确认，也不再提交。
+          if (my !== instance || !node.open || S.dead) return;
+          const yes = await askRoute(confirmation, payload.baseline, label);
+          if (my !== instance || !node.open || S.dead) return;
+          if (!yes) {
+            showError("未确认，没有保存。");
+            dialog.sync();
+            return;
+          }
+          const again = takeWrite();
+          if (!again) return;
+          saving = again;
+          dialog.sync();
+          done = await postWrite(path, Object.assign({}, payload, { confirm: confirmation.token }));
+          saving = 0;
+          releaseWrite(again);
+          if (!done || my !== instance) return;
+        }
         const result = done.result;
         if (result.status === 200 && validWrite(result.data)) {
           clearSecrets(secrets);
@@ -1731,6 +2101,323 @@
     node.showModal();
     const first = node.querySelector("#f-name");
     if (first) first.focus();
+  }
+
+  /** 服务商对话框：哪些配置的哪些档位发往这个服务商。 */
+  function usedBySection(provider) {
+    const groups = new Map();
+    for (const use of provider.used_by) {
+      if (!groups.has(use.profile_id)) groups.set(use.profile_id, []);
+      const profile = profileById(use.profile_id);
+      const tier = profile ? profile.tiers.find((t) => t.tier === use.tier) : null;
+      groups.get(use.profile_id).push(tier && !tier.forwards ? `${TIER_LABEL[use.tier]}（当前本机拒绝）` : TIER_LABEL[use.tier]);
+    }
+    if (!groups.size) return el("p", { class: "hint", id: "used-by", text: "没有配置的档位发往这个服务商。" });
+    const lines = [...groups.entries()].map(([id, tiers]) => {
+      const profile = profileById(id);
+      return el("li", {}, el("span", { text: `「${profile ? profile.name : id}」${profile && profile.active ? "（当前）" : ""}：${tiers.join("、")}` }));
+    });
+    return el("div", { class: "field", id: "used-by" }, el("span", { class: "label", text: "引用此服务商的档位（修改地址、认证或出口会改变它们的去向）" }), el("ul", { class: "consequences" }, ...lines));
+  }
+
+  // ---------------------------------------------------------------- 模型映射对话框
+  const MAPPING_RESULT = {
+    applied: ["ok", (r) => `修改已保存，已生效（r${r}）`],
+    not_running: ["ok", (r) => `仅保存（r${r}，代理未运行），启动后生效`],
+    not_waited: ["ok", (r) => `修改已保存（r${r}）；这个配置不在使用中`],
+    superseded: ["warn", (r, o) => `r${r} 已被更新的修订取代（代理当前 ${revText(o)}）`],
+  };
+
+  /** 映射写入的结论（不复用切换的文案）。 */
+  function mappingNotice(label, result) {
+    const data = result.data;
+    if (result.status === 200 && validWrite(data)) {
+      if (data.disk === "unchanged") return { kind: "ok", label, revision: data.target.revision, proxy: "not_waited", disk: "unchanged", text: `${label}：没有改变，未提交。` };
+      const known = MAPPING_RESULT[data.proxy];
+      const [kind, text] = known || ["warn", (r) => `已保存（r${r}），未确认生效：${proxyLine(data.proxy, data.observed_revision, r)}`];
+      return { kind, label, revision: data.target.revision, proxy: data.proxy, text: `${label}：${text(data.target.revision, data.observed_revision)}` };
+    }
+    if (result.status === 200) return { kind: "bad", label, revision: null, text: `${label}：结果未知（响应不完整）；以页面上的当前状态为准。` };
+    return { kind: "bad", label, revision: null, text: `${label}：${errorText(result)}` };
+  }
+
+  /**
+   * 编辑一个配置的模型映射。对话框持有自己的基线和打开时的档位；提交时冻结整份草稿，
+   * 只发送改过的档位（缺省等于 keep）；409 基线冲突后由用户按最新数据继续，
+   * 没改过的档位跟随最新数据。模型列表按（服务商, 基线）绑定，基线一变就丢弃。
+   */
+  function openMapping(profile, trigger) {
+    if (writeHeld() || S.dead || S.snap.mode === "repair") return;
+    const node = clear($("dlg-mapping"));
+    const profileId = profile.id;
+    let current = profile;
+    let baseline = S.snap.baseline;
+    let instance = 0;
+    let saving = 0;
+    let stale = false;
+    const lists = new Map(); // provider id -> {baseline, models}
+    const dialog = {
+      sync: () => {},
+      onSnapshot: () => {},
+      close() {
+        if (node.open) node.close();
+      },
+      // 关闭或被取代：作废这个对话框的所有回调（它们都检查 instance）。
+      retire() {
+        instance += 1;
+      },
+    };
+    ownDialog(node, dialog);
+    node.onclose = () => {
+      // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
+      if (node.open) return;
+      dialog.retire();
+      S.dialogs.delete(dialog);
+      clear(node);
+      restoreFocus(trigger);
+    };
+    const initialRows = (prof) => {
+      const rows = {};
+      for (const tier of prof.tiers) rows[tier.tier] = { choice: tier.state, model: tier.state === "model" ? tier.model : "" };
+      return rows;
+    };
+
+    const draw = (draft) => {
+      clear(node);
+      const my = ++instance;
+      const shown = initialRows(current);
+      const defaultProvider = current.tiers[TIERS.length - 1].provider_id;
+      const errorBox = el("div", { class: "form-error", role: "alert", hidden: true });
+      const showError = (text, action) => {
+        clear(errorBox);
+        errorBox.append(icon("alert", "sm"), el("span", { text }), action || null);
+        errorBox.hidden = false;
+      };
+      const staleBox = el("div", { class: "form-error", role: "status", hidden: true });
+      const passthrough = el("input", { type: "checkbox", id: "m-passthrough", checked: draft ? draft.passthrough : current.passthrough });
+      const rowsBody = el("tbody");
+      const controls = {};
+      for (const tier of current.tiers) {
+        const key = tier.tier;
+        const target = providerById(tier.provider_id);
+        const start = draft ? draft.rows[key] : shown[key];
+        // 发往另一个服务商的档位不能删除覆盖（会改变去向）。
+        const canInherit = key !== "default" && (tier.state === "inherit" || tier.provider_id === defaultProvider);
+        const select = el(
+          "select",
+          { class: "input", id: `m-choice-${key}`, "aria-label": `${TIER_LABEL[key]} 档的模型` },
+          canInherit ? el("option", { value: "inherit", text: "沿用「其他」档的服务商，原样发送" }) : null,
+          el("option", { value: "keep", text: "原样（Claude Code 选择的模型）" }),
+          el("option", { value: "model", text: "指定模型…" }),
+        );
+        select.value = canInherit || start.choice !== "inherit" ? start.choice : "keep";
+        const listId = `m-list-${key}`;
+        const input = el("input", { class: "input mono", id: `m-model-${key}`, list: listId, value: start.model, placeholder: "模型 ID", autocomplete: "off", spellcheck: "false", maxlength: "200" });
+        const datalist = el("datalist", { id: listId });
+        const note = el("span", { class: "hint" });
+        controls[key] = { select, input, datalist, note, provider: tier.provider_id };
+        rowsBody.append(
+          el(
+            "tr",
+            { "data-tier": key },
+            el("td", { class: "tier-name", text: TIER_LABEL[key] }),
+            el("td", {}, el("span", { class: "prov", text: target ? target.name : "未知服务商" })),
+            el("td", {}, el("div", { class: "row-gap" }, select, input, datalist), note),
+          ),
+        );
+      }
+      const refreshRows = () => {
+        for (const key of TIERS) {
+          const c = controls[key];
+          c.input.disabled = c.select.value !== "model";
+          const models = lists.get(c.provider);
+          clear(c.datalist);
+          // 只用这一份快照、这一代写入下拉到的列表；之后的任何写入或基线变化都让它作废。
+          const fresh = models && !stale && S.snap && models.baseline === S.snap.baseline && models.gen === S.writeCounter;
+          if (models && !fresh) lists.delete(c.provider);
+          if (fresh) for (const id of models.models) c.datalist.append(el("option", { value: id }));
+          c.note.textContent = c.select.value !== "model" && !passthrough.checked ? "严格模式下这一档会在本机拒绝" : "";
+        }
+      };
+      for (const key of TIERS) controls[key].select.addEventListener("change", refreshRows);
+      passthrough.addEventListener("change", refreshRows);
+
+      const readDraft = () => {
+        const rows = {};
+        for (const key of TIERS) rows[key] = { choice: controls[key].select.value, model: controls[key].input.value };
+        return { passthrough: passthrough.checked, rows };
+      };
+
+      // 拉取模型列表：每个用到的服务商一个按钮，结果绑定（服务商, 基线）。
+      const pulling = new Set();
+      const providerIds = [];
+      for (const tier of current.tiers) if (!providerIds.includes(tier.provider_id)) providerIds.push(tier.provider_id);
+      const pullButtons = providerIds.map((id) => {
+        const target = providerById(id);
+        const button = el("button", { type: "button", class: "btn ghost", "data-pull": id }, icon("refresh", "sm"), `拉取「${target ? target.name : id}」的模型列表`);
+        button.addEventListener("click", async () => {
+          if (my !== instance || !target || stale) return;
+          if (!confirmPlain(target, "models")) return;
+          pulling.add(id);
+          dialog.sync();
+          const done = await runNetwork(target, "models");
+          if (my !== instance) return;
+          pulling.delete(id);
+          dialog.sync();
+          if (!done) return;
+          if (done.result.ok === true) {
+            lists.set(id, { baseline, gen: S.writeCounter, models: done.result.models });
+            toast(`拉到 ${done.result.models.length} 个模型`, "ok");
+          } else toast(`拉取失败：${done.result.failure ? stageText(done.result.failure) : done.result.error}`, "bad");
+          refreshRows();
+        });
+        return button;
+      });
+      const saveButton = el("button", { class: "btn primary", type: "submit", id: "m-save", text: "保存" });
+
+      const adoptButton = () =>
+        el("button", {
+          type: "button",
+          class: "btn ghost",
+          text: "按最新数据继续",
+          "data-adopt": "1",
+          on: {
+            click: () => {
+              if (my !== instance || !S.snap || S.dead || writeHeld() || S.writeReturnedSeq !== null || saving !== 0) return;
+              const latest = profileById(profileId);
+              if (!latest) {
+                showError("这个配置已被删除；关闭对话框。");
+                return;
+              }
+              // 改过的档位保留；没改过的跟随最新数据。
+              const kept = readDraft();
+              const fresh = initialRows(latest);
+              const same = (a, b) => a.choice === b.choice && (a.choice !== "model" || a.model === b.model);
+              for (const key of TIERS) if (same(kept.rows[key], shown[key])) kept.rows[key] = fresh[key];
+              if (kept.passthrough === current.passthrough) kept.passthrough = latest.passthrough;
+              current = latest;
+              baseline = S.snap.baseline;
+              stale = false;
+              draw(kept);
+            },
+          },
+        });
+
+      dialog.sync = () => {
+        if (my !== instance) return;
+        saveButton.disabled = writeHeld() || S.dead || saving !== 0;
+        for (const button of pullButtons) button.disabled = writeHeld() || S.dead || stale || saving !== 0 || pulling.has(button.dataset.pull);
+        for (const adopt of node.querySelectorAll("[data-adopt]")) adopt.disabled = writeHeld() || S.writeReturnedSeq !== null || S.dead || saving !== 0;
+      };
+      dialog.onSnapshot = (snap) => {
+        if (my !== instance || !node.open) return;
+        stale = snap.baseline !== baseline;
+        clear(staleBox);
+        staleBox.hidden = !stale;
+        if (stale) {
+          staleBox.append(icon("alert", "sm"), el("span", { text: "数据已被其他操作改变；保存会被拒绝。核对后可按最新数据继续。" }), adoptButton());
+          lists.clear();
+        }
+        refreshRows();
+        dialog.sync();
+      };
+
+      async function save() {
+        if (my !== instance || S.dead || S.snap.mode === "repair") return;
+        errorBox.hidden = true;
+        if (stale) {
+          showError("数据已被其他操作改变；先按最新数据继续。", adoptButton());
+          return;
+        }
+        // 本次提交的快照：第一个 await 之前读完所有输入。
+        const frozen = readDraft();
+        const sent = baseline;
+        const payload = { baseline: sent };
+        const tiers = {};
+        for (const key of TIERS) {
+          const row = frozen.rows[key];
+          const before = shown[key];
+          if (row.choice === "model" && row.model === "") {
+            showError(`请填写「${TIER_LABEL[key]}」档的模型，或选择原样`);
+            return;
+          }
+          if (row.choice === before.choice && (row.choice !== "model" || row.model === before.model)) continue;
+          tiers[key] = row.choice === "inherit" ? { op: "remove" } : row.choice === "keep" ? { op: "set", model: null } : { op: "set", model: row.model };
+        }
+        if (Object.keys(tiers).length) payload.tiers = tiers;
+        if (frozen.passthrough !== current.passthrough) payload.passthrough = frozen.passthrough;
+        const label = `修改「${current.name}」的模型映射`;
+        const done = await writeConfirmed(
+          `/api/profiles/${profileId}`,
+          payload,
+          label,
+          (token) => {
+            saving = token;
+            dialog.sync();
+          },
+          () => my === instance && node.open,
+        );
+        if (!done || my !== instance) return;
+        if (done.cancelled) {
+          showError("未确认，没有保存。");
+          return;
+        }
+        const result = done.result;
+        const ok = result.status === 200 && validWrite(result.data);
+        if (ok && !done.confirmed) {
+          showError("已提交；读取最新状态失败，正在等待确认…");
+          saving = -1;
+          dialog.sync();
+          S.afterValidSnapshot.push(() => {
+            if (my !== instance) return;
+            saving = 0;
+            S.notice = mappingNotice(label, result);
+            dialog.close();
+            render();
+          });
+          return;
+        }
+        if (ok) {
+          S.notice = mappingNotice(label, result);
+          dialog.close();
+          render();
+          return;
+        }
+        if (result.status === 200) {
+          S.notice = mappingNotice(label, result);
+          render();
+          showError("结果未知（响应不完整）：写入可能已有结果。请先核对页面上的当前状态，再决定是否重试。");
+          return;
+        }
+        // 未提交：输入保留，从不自动重试。
+        const conflict = result.data && result.data.error === "baseline";
+        showError(errorText(result), conflict ? adoptButton() : null);
+      }
+
+      node.append(
+        el(
+          "form",
+          { method: "dialog", novalidate: true, on: { submit: (event) => { event.preventDefault(); save(); } } },
+          el("div", { class: "dlg-head" }, el("h3", { id: "dlg-mapping-title", text: `模型映射：「${current.name}」` }), el("p", { text: "需要改名时，AITP 只替换请求体顶层的 model 字符串。服务商不在这里修改。" })),
+          el(
+            "div",
+            { class: "dlg-body" },
+            el("table", { class: "tiers" }, el("thead", {}, el("tr", {}, el("th", { text: "档位" }), el("th", { text: "服务商" }), el("th", { text: "发送的模型" }))), rowsBody),
+            el("label", { class: "check" }, passthrough, "未映射的模型名原样发送（关闭后为严格模式：没有设置模型的档位在本机拒绝）"),
+            el("div", { class: "row-gap" }, ...pullButtons),
+            el("p", { class: "hint", text: "模型列表不会自动拉取；拉取后可在输入框里选择，也可以手动填写。只有端到端验证过的目标才会列进兼容表。" }),
+            staleBox,
+            errorBox,
+          ),
+          el("div", { class: "dlg-foot" }, el("span"), el("div", { class: "right" }, el("button", { type: "button", class: "btn ghost", text: "取消", on: { click: () => dialog.close() } }), saveButton)),
+        ),
+      );
+      refreshRows();
+      dialog.sync();
+      if (S.snap) dialog.onSnapshot(S.snap);
+    };
+    draw(null);
+    node.showModal();
   }
 
   // ---------------------------------------------------------------- 诊断
@@ -1763,9 +2450,11 @@
         el("div", { class: "dlg-foot" }, el("span"), el("button", { class: "btn", value: "close", text: "关闭" })),
       ),
     );
-    const dialog = { sync() {}, onSnapshot() {}, close() { if (node.open) node.close(); } };
-    S.dialogs.add(dialog);
+    const dialog = { sync() {}, onSnapshot() {}, close() { if (node.open) node.close(); }, retire() {} };
+    ownDialog(node, dialog);
     node.onclose = () => {
+      // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
+      if (node.open) return;
       S.dialogs.delete(dialog);
       clear(node);
       restoreFocus(trigger);

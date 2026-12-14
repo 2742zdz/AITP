@@ -582,6 +582,7 @@ pub(crate) fn commit_mapping(
     next: Store,
     listen: Option<SocketAddr>,
     upgrade: Upgrade,
+    floor_read: store::FloorRead,
 ) -> Result<CommitOutcome> {
     if upgrade == Upgrade::Refuse && is_schema_upgrade(Some(current.0), &next) {
         bail!(SCHEMA_UPGRADE_UNCHECKED);
@@ -597,7 +598,7 @@ pub(crate) fn commit_mapping(
         None,
         SettingsStep::None,
         listen,
-        store::FloorRead::Repair,
+        floor_read,
     )
 }
 

@@ -775,6 +775,33 @@ pub(crate) fn needs_route_confirmation(current: Option<&Store>, next: &Store) ->
         .any(|name| current.name_destination(name) != next.name_destination(name))
 }
 
+/// The non-family target names of either side whose destination (by the
+/// decision requests get) differs between `current` and `next`: `(name,
+/// provider before, provider after)`, `None` meaning refused locally. Only
+/// when both have an active profile.
+pub(crate) fn changed_name_destinations(
+    current: &Store,
+    next: &Store,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    if current.active_profile().is_none() || next.active_profile().is_none() {
+        return Vec::new();
+    }
+    let mut names = current.active_target_names();
+    for name in next.active_target_names() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let before = current.name_destination(&name);
+            let after = next.name_destination(&name);
+            (before != after).then(|| (name, before.map(|d| d.provider), after.map(|d| d.provider)))
+        })
+        .collect()
+}
+
 /// One line per tier of the active profile: `Opus: provider (url) · model`.
 pub(crate) fn describe_active_tiers(store: &Store) -> Vec<String> {
     let Some(profile) = store.active_profile() else {

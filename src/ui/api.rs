@@ -10,7 +10,7 @@ use super::http::{self, Head, Response};
 use super::net;
 use super::state::{self, Classified, Settings, StoreView};
 use super::{Ui, dto};
-use crate::provider_cli::{self, Probe, Target, Waited};
+use crate::provider_cli::{self, Target, Waited};
 use crate::provider_store::{self as store, Op, Secret, SettingsStep};
 use crate::provider_tx::{self as tx, TxError};
 use crate::upstream_proxy::{HttpClients, UpstreamProxy};
@@ -108,6 +108,8 @@ enum Action {
     Test(String),
     Models(String),
     Use(String),
+    /// `POST /api/profiles/<id>`: the profile's model mapping.
+    Mapping(String),
 }
 
 fn post_action(path: &str) -> Option<Action> {
@@ -126,6 +128,7 @@ fn post_action(path: &str) -> Option<Action> {
         ["", "api", "profiles", id, "use"] if valid_id(id, "c_") => {
             Some(Action::Use(id.to_string()))
         }
+        ["", "api", "profiles", id] if valid_id(id, "c_") => Some(Action::Mapping(id.to_string())),
         _ => None,
     }
 }
@@ -205,6 +208,7 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                 Action::Edit(id) => edit(ui, &path, &seal, &id, &body).await,
                 Action::Delete(id) => delete(ui, &id, &body).await,
                 Action::Use(id) => use_profile(ui, &id, &body).await,
+                Action::Mapping(id) => mapping(ui, &id, &body).await,
                 Action::Test(id) => network(ui, &id, &body, false).await,
                 Action::Models(id) => network(ui, &id, &body, true).await,
             }
@@ -313,9 +317,18 @@ fn now_text() -> String {
 }
 
 /// One inspect-only read, the settings status and the proxy observation.
-fn observe(paths: &store::StorePaths) -> (Classified, Settings, dto::ProxyDto, Option<Probe>) {
+/// What one observation read: the classified state, the settings status
+/// and the settings `env` (one read of the settings file), the proxy.
+type Observed = (
+    Classified,
+    Settings,
+    Option<serde_json::Map<String, serde_json::Value>>,
+    dto::ProxyDto,
+);
+
+fn observe(paths: &store::StorePaths) -> Observed {
     let classified = state::classify(paths);
-    let settings = state::settings_status(&classified);
+    let (settings, env) = state::settings_read(&classified);
     // Only an address that passes the loopback rule is ever connected to
     // (an invalid listen address is a repair state, never probed).
     let probe = classified
@@ -326,14 +339,14 @@ fn observe(paths: &store::StorePaths) -> (Classified, Settings, dto::ProxyDto, O
             provider_cli::probe_state_until(config, Instant::now() + Duration::from_secs(3))
         });
     let proxy = dto::proxy(probe.as_ref(), &classified, now_text());
-    (classified, settings, proxy, probe)
+    (classified, settings, env, proxy)
 }
 
 async fn snapshot(ui: &Arc<Ui>) -> Response {
     let paths = ui.paths();
     let Some(value) = blocking(move || {
-        let (classified, settings, proxy, _) = observe(&paths);
-        serde_json::to_value(dto::snapshot(&classified, settings, proxy))
+        let (classified, settings, env, proxy) = observe(&paths);
+        serde_json::to_value(dto::snapshot(&classified, settings, env.as_ref(), proxy))
     })
     .await
     else {
@@ -364,7 +377,7 @@ async fn diagnostics(ui: &Arc<Ui>) -> Response {
         .session()
         .map(|session| session.header_value().to_string());
     let Some(text) = blocking(move || {
-        let (classified, settings, proxy, _) = observe(&paths);
+        let (classified, settings, env, proxy) = observe(&paths);
         let mut scrubber = crate::redact::Scrubber::default();
         scrubber.add(&code);
         scrubber.add(&code.replace('-', ""));
@@ -391,7 +404,7 @@ async fn diagnostics(ui: &Arc<Ui>) -> Response {
                 }
             }
         }
-        let snapshot = dto::snapshot(&classified, settings, proxy);
+        let snapshot = dto::snapshot(&classified, settings, env.as_ref(), proxy);
         scrubber.scrub(&diagnostics_text(&snapshot, failure))
     })
     .await
@@ -453,6 +466,13 @@ fn diagnostics_text(
             .saved_active
             .clone()
             .unwrap_or_else(|| "无".to_string())
+    ));
+    lines.push(format!(
+        "存储 schema: {}; 生效记录对已保存修订: {}",
+        snapshot
+            .store_schema
+            .map_or_else(unknown, |schema| schema.to_string()),
+        snapshot.saved_status.unwrap_or("未知")
     ));
     lines.push(format!("Claude Code 设置: {}", snapshot.settings));
     lines.push(format!(
@@ -611,11 +631,49 @@ fn tx_error(failure: &TxError) -> Response {
             "正在使用的配置用到了这个服务商，不能删除；先切换到其他配置",
         ),
         TxError::ProfileMissing => (404, "profile_missing", "配置不存在（可能已被删除）"),
-        TxError::DefaultInherit | TxError::CrossProviderRemove(_) | TxError::Mapping(_) => {
-            (400, "mapping_invalid", "模型映射无效")
-        }
+        TxError::DefaultInherit => (
+            400,
+            "mapping_invalid",
+            "「其他」档不能删除覆盖；选择「原样」",
+        ),
+        TxError::CrossProviderRemove(_) => (
+            400,
+            "cross_provider_remove",
+            "这一档发往另一个服务商，删除覆盖会改变它的去向；可以修改模型，或在命令行用 aitp profile edit <配置> --reset 整体重置",
+        ),
+        TxError::Mapping(failure) => return mapping_error(failure),
     };
     error(status, code, message)
+}
+
+/// A mapping the store would refuse, in the page's words.
+fn mapping_error(failure: &crate::model_map::decide::ProfileError) -> Response {
+    use crate::model_map::decide::{ProfileError, TargetError};
+    let label = |tier: crate::model_map::Tier| match tier {
+        crate::model_map::Tier::Default => "其他",
+        other => other.label(),
+    };
+    let message = match failure {
+        ProfileError::InvalidTarget { tier, error } => format!(
+            "「{}」档的模型名{}",
+            label(*tier),
+            match error {
+                TargetError::Empty => "不能为空",
+                TargetError::TooLong => "超过 200 字节",
+                TargetError::ControlCharacter => "含控制字符",
+                TargetError::SurroundingWhitespace => "首尾不能有空白",
+            }
+        ),
+        ProfileError::TargetConflict { tiers, .. } => format!(
+            "同一个模型名被 {} 档发往不同的服务商；请改成不同的名字",
+            tiers
+                .iter()
+                .map(|tier| label(*tier))
+                .collect::<Vec<_>>()
+                .join("、")
+        ),
+    };
+    error(400, "mapping_invalid", &message)
 }
 
 fn baseline_conflict() -> Response {
@@ -630,6 +688,136 @@ fn baseline_conflict() -> Response {
 enum Plan {
     Commit(Op, Box<store::Store>),
     AlreadySelected(String),
+    /// A pure mapping change of `profile` (`switch` without a config or
+    /// settings step).
+    Mapping {
+        profile: String,
+        next: Box<store::Store>,
+    },
+    /// The edit changes nothing once normalized: not committed.
+    Unchanged,
+}
+
+/// Where the active profile sends each tier, for the confirmation (§5).
+#[derive(serde::Serialize)]
+struct RouteRow {
+    tier: &'static str,
+    provider_id: String,
+    provider_name: Option<String>,
+    base_url: Option<String>,
+    egress: Option<String>,
+    model: Option<String>,
+    forwards: bool,
+}
+
+fn route_rows(store: &store::Store) -> Option<Vec<RouteRow>> {
+    let profile = store.active_profile()?;
+    let mapping = profile.mapping();
+    Some(
+        crate::model_map::Tier::ALL
+            .into_iter()
+            .map(|tier| {
+                let effective = mapping.effective(tier);
+                let provider = store.provider(effective.provider);
+                RouteRow {
+                    tier: tier.key(),
+                    provider_id: effective.provider.to_string(),
+                    provider_name: provider.map(|p| p.name.clone()),
+                    base_url: provider.map(|p| crate::redact::url(&p.base_url)),
+                    egress: provider.map(|p| crate::redact::egress(&p.egress)),
+                    model: effective.model.map(str::to_string),
+                    forwards: effective.model.is_some() || mapping.passthrough,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The confirmation a change of where the active profile sends needs
+/// (§5): `None` when it needs none, else the rows before and after and the
+/// token that confirms exactly this change on exactly this baseline.
+fn route_confirmation(
+    action: &str,
+    baseline: &str,
+    current: Option<&store::Store>,
+    next: &store::Store,
+) -> Option<serde_json::Value> {
+    if !store::needs_route_confirmation(current, next) {
+        return None;
+    }
+    let before = current.and_then(route_rows);
+    let after = route_rows(next);
+    // Per tier: the egress setting changed (also its credentials, which the
+    // redacted rows cannot show); never the credentials themselves.
+    let egress_of = |store: &store::Store, tier: crate::model_map::Tier| {
+        store
+            .active_profile()
+            .and_then(|profile| store.provider(profile.mapping().effective(tier).provider))
+            .map(|provider| provider.egress.clone())
+    };
+    let mut egress_changed = Vec::new();
+    let mut egress_credentials_changed = Vec::new();
+    if let Some(current) = current {
+        for tier in crate::model_map::Tier::ALL {
+            let (old, new) = (egress_of(current, tier), egress_of(next, tier));
+            if old != new {
+                egress_changed.push(tier.key());
+                let shown = |egress: &Option<store::EgressSetting>| {
+                    egress.as_ref().map(crate::redact::egress)
+                };
+                if shown(&old) == shown(&new) {
+                    egress_credentials_changed.push(tier.key());
+                }
+            }
+        }
+    }
+    // Names some tier sends whose destination changes (a request already
+    // carrying that name goes elsewhere, or is refused locally).
+    let provider_name = |store: &store::Store, id: &Option<String>| {
+        id.as_deref().map(|id| {
+            store
+                .provider(id)
+                .map_or(id.to_string(), |p| p.name.clone())
+        })
+    };
+    let names: Vec<serde_json::Value> = current
+        .map(|current| {
+            store::changed_name_destinations(current, next)
+                .into_iter()
+                .map(|(name, before, after)| {
+                    json!({
+                        "name": name,
+                        "before": provider_name(current, &before),
+                        "after": provider_name(next, &after),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // The token binds the whole change, not its redacted rows: the request
+    // (path), the baseline and every byte of the store the commit would
+    // write, without the time stamps a resubmission changes (another
+    // egress credential, auth, key or profile is another token). Only its
+    // digest leaves this process.
+    let mut written = next.clone();
+    for provider in &mut written.providers {
+        provider.created_at.clear();
+        provider.updated_at.clear();
+    }
+    for grant in &mut written.legacy_grants {
+        grant.created_at.clear();
+    }
+    let digest = store::sha256_hex(&written.to_bytes().unwrap_or_default());
+    let material = format!("aitp-route-confirm\n{action}\n{baseline}\n{digest}");
+    let token = store::sha256_hex(material.as_bytes())[..32].to_string();
+    Some(json!({
+        "token": token,
+        "before": before,
+        "after": after,
+        "names": names,
+        "egress_changed": egress_changed,
+        "egress_credentials_changed": egress_credentials_changed,
+    }))
 }
 
 enum Failed {
@@ -644,11 +832,16 @@ enum Failed {
 async fn write(
     ui: &Arc<Ui>,
     baseline: String,
+    confirm: Option<String>,
+    action: String,
     plan: impl FnOnce(&Classified) -> Result<Plan, Response> + Send + 'static,
 ) -> Response {
     let _serial = ui.writes.lock().await;
     let paths = ui.paths();
-    let Some(result) = blocking(move || -> Result<(Target, &'static str), Failed> {
+    // (target, disk, wait for the proxy, the proxy answered the
+    // capabilities check before a first schema 2 save)
+    type Done = (Target, &'static str, bool, bool);
+    let Some(result) = blocking(move || -> Result<Done, Failed> {
         let initialization = crate::lock_initialization().map_err(|_| Failed::Unknown)?;
         let providers = store::lock_providers_inspect(&paths).map_err(|_| Failed::Unknown)?;
         let classified = state::classify(&paths);
@@ -659,7 +852,101 @@ async fn write(
             return Err(Failed::Response(baseline_conflict()));
         }
         let config = classified.config.clone().ok_or(Failed::Unknown)?;
-        let (target, disk) = match plan(&classified).map_err(Failed::Response)? {
+        let confirmed = |next: &store::Store| -> Result<(), Failed> {
+            match route_confirmation(
+                &action,
+                &baseline,
+                classified.current().map(|(store, _)| store),
+                next,
+            ) {
+                Some(needed)
+                    if confirm.as_deref() != needed["token"].as_str() =>
+                {
+                    Err(Failed::Response(Response::json(
+                        409,
+                        &json!({
+                            "ok": false,
+                            "error": "route_confirmation",
+                            "message": "这个修改会改变 Claude Code 请求按档位发往的服务商，需要确认",
+                            "confirm": needed,
+                        }),
+                    )))
+                }
+                _ => Ok(()),
+            }
+        };
+        let commit_error = |error: anyhow::Error| {
+            let text = format!("{error:#}");
+            if text.contains("refusing to save an invalid") {
+                Failed::Response(tx_error(&TxError::Invalid(error)))
+            } else if text.contains(store::APPLIED_FILE) && !store::journal_present(&paths) {
+                // Refused before anything was written.
+                Failed::Response(repair_response(&state::receipt_repair()))
+            } else {
+                Failed::Unknown
+            }
+        };
+        let (target, disk, wait, was_running) = match plan(&classified).map_err(Failed::Response)? {
+            Plan::Unchanged => {
+                let (store, digest) = classified.current().ok_or(Failed::Unknown)?;
+                (
+                    Target {
+                        store_id: store.store_id.clone(),
+                        revision: store.revision,
+                        digest: digest.to_string(),
+                        profile: None,
+                    },
+                    "unchanged",
+                    false,
+                    false,
+                )
+            }
+            Plan::Mapping { profile, next } => {
+                let (current, digest) = classified.current().ok_or(Failed::Unknown)?;
+                confirmed(&next)?;
+                // §2.4: the first schema 2 store only after the running
+                // proxy declared that it reads schema 2.
+                let upgrade = tx::is_schema_upgrade(Some(current), &next);
+                let mut was_running = false;
+                if upgrade {
+                    match provider_cli::probe_capabilities(&config) {
+                        provider_cli::Capability::Supported => was_running = true,
+                        provider_cli::Capability::NotRunning => {}
+                        provider_cli::Capability::Undeclared => {
+                            return Err(Failed::Response(error(
+                                409,
+                                "schema_undeclared",
+                                "未保存：运行中的代理（该监听器）未声明支持 schema 2；先运行 aitp restart",
+                            )));
+                        }
+                        provider_cli::Capability::Refused(reason) => {
+                            return Err(Failed::Response(error(
+                                409,
+                                "capability_refused",
+                                &format!(
+                                    "未保存：无法确认运行中的代理支持 schema 2（{reason}）；运行 aitp doctor 查看"
+                                ),
+                            )));
+                        }
+                    }
+                }
+                let active = current.active.claude.as_deref() == Some(profile.as_str());
+                let outcome = tx::commit_mapping(
+                    &paths,
+                    (current, digest),
+                    *next,
+                    classified.listen(),
+                    if upgrade {
+                        tx::Upgrade::Checked
+                    } else {
+                        tx::Upgrade::Refuse
+                    },
+                    // Nothing repaired; an unreadable receipt refuses.
+                    store::FloorRead::Inspect,
+                )
+                .map_err(commit_error)?;
+                (Target::of(&outcome), "committed", active || upgrade, was_running)
+            }
             Plan::AlreadySelected(profile) => {
                 let (store, digest) = classified.current().ok_or(Failed::Unknown)?;
                 (
@@ -670,27 +957,13 @@ async fn write(
                         profile: Some(profile),
                     },
                     "already_selected",
+                    true,
+                    false,
                 )
             }
             Plan::Commit(op, next) => {
-                // Tiers on several providers (§5): the page cannot confirm
-                // a change of where the active profile sends yet; the
-                // command line can (`profile use <name> --yes`).
-                if store::needs_route_confirmation(
-                    classified.current().map(|(store, _)| store),
-                    &next,
-                ) {
-                    // A refused switch can be done on the command line with
-                    // `--yes`; any other change (a provider's address or
-                    // egress under an active cross-provider profile) only
-                    // after switching away from that profile.
-                    let message = if op == Op::Switch {
-                        "这个配置的档位分属多个服务商，启用前需要确认，网页暂不支持。请在命令行运行 aitp profile use <配置名> --yes"
-                    } else {
-                        "正在使用的配置的档位分属多个服务商，这个修改会改变请求的去向，网页暂不支持确认。请在命令行先切换到单服务商的配置（aitp profile use <其他配置>），回到网页修改，再用 aitp profile use <原配置> --yes 切回"
-                    };
-                    return Err(Failed::Response(error(409, "route_confirmation", message)));
-                }
+                // Tiers on several providers (§5): confirmed in the page.
+                confirmed(&next)?;
                 let outcome = tx::commit(
                     &paths,
                     classified.current(),
@@ -700,42 +973,43 @@ async fn write(
                     SettingsStep::None,
                     // Nothing repaired; an unreadable receipt refuses.
                     store::FloorRead::Inspect,
-                    // The page's writes never map models (stage 3b-2).
+                    // Only a mapping edit writes the first schema 2 store.
                     tx::Upgrade::Refuse,
                 )
-                .map_err(|error| {
-                    let text = format!("{error:#}");
-                    if text.contains("refusing to save an invalid") {
-                        Failed::Response(tx_error(&TxError::Invalid(error)))
-                    } else if text.contains(store::APPLIED_FILE) && !store::journal_present(&paths)
-                    {
-                        // Refused before anything was written.
-                        Failed::Response(repair_response(&state::receipt_repair()))
-                    } else {
-                        Failed::Unknown
-                    }
-                })?;
-                (Target::of(&outcome), "committed")
+                .map_err(commit_error)?;
+                (Target::of(&outcome), "committed", true, false)
             }
         };
         drop(providers);
         drop(initialization);
-        Ok((target, disk))
+        Ok((target, disk, wait, was_running))
     })
     .await
     else {
         return unknown_result();
     };
-    let (target, disk) = match result {
+    let (target, disk, wait, was_running) = match result {
         Ok(result) => result,
         Err(Failed::Response(response)) => return response,
         Err(Failed::Unknown) => return unknown_result(),
     };
-    let waited_target = target.clone();
-    let Some(waited) = blocking(move || provider_cli::wait_applied(&waited_target)).await else {
-        return unknown_result();
+    let (proxy, observed) = if wait {
+        let waited_target = target.clone();
+        let Some(waited) = blocking(move || provider_cli::wait_applied(&waited_target)).await
+        else {
+            return unknown_result();
+        };
+        match waited {
+            // It answered the capabilities check and then went away: not
+            // "saved only".
+            Waited::NotRunning if was_running => ("unconfirmed", None),
+            other => proxy_outcome(&other, target.revision),
+        }
+    } else {
+        // Nothing for the proxy to apply now (an inactive profile's
+        // mapping, or nothing changed).
+        ("not_waited", None)
     };
-    let (proxy, observed) = proxy_outcome(&waited, target.revision);
     Response::json(
         200,
         &json!({
@@ -849,23 +1123,29 @@ async fn add(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], body: &[u8]) -> Response
         return tx_error(&error);
     }
     ui.touch();
-    write(ui, body.baseline, move |classified| {
-        let empty = store::Store::new_empty();
-        let current = classified
-            .current()
-            .map(|(store, _)| store)
-            .unwrap_or(&empty);
-        // A first store (never enabled): revision 0 until its commit.
-        let mut current = current.clone();
-        if matches!(classified.store, Some(StoreView::Absent)) {
-            current.revision = 0;
-        }
-        // Never selects the new profile (no `--use`) and never writes the
-        // Claude settings.
-        tx::add(&current, &fields, &key, false, classified.listen())
-            .map(|added| Plan::Commit(Op::ProviderAdd, Box::new(added.next)))
-            .map_err(|error| tx_error(&error))
-    })
+    write(
+        ui,
+        body.baseline,
+        None,
+        path.to_string(),
+        move |classified| {
+            let empty = store::Store::new_empty();
+            let current = classified
+                .current()
+                .map(|(store, _)| store)
+                .unwrap_or(&empty);
+            // A first store (never enabled): revision 0 until its commit.
+            let mut current = current.clone();
+            if matches!(classified.store, Some(StoreView::Absent)) {
+                current.revision = 0;
+            }
+            // Never selects the new profile (no `--use`) and never writes the
+            // Claude settings.
+            tx::add(&current, &fields, &key, false, classified.listen())
+                .map(|added| Plan::Commit(Op::ProviderAdd, Box::new(added.next)))
+                .map_err(|error| tx_error(&error))
+        },
+    )
     .await
 }
 
@@ -884,6 +1164,9 @@ struct EditBody {
     credential: Option<Sealed>,
     #[serde(default)]
     egress: Option<EgressBody>,
+    /// The token of a route confirmation (§5) for exactly this edit.
+    #[serde(default, deserialize_with = "present")]
+    confirm: Option<String>,
 }
 
 async fn edit(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], id: &str, body: &[u8]) -> Response {
@@ -921,16 +1204,22 @@ async fn edit(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], id: &str, body: &[u8]) 
     };
     ui.touch();
     let id = id.to_string();
-    write(ui, body.baseline, move |classified| {
-        let (current, _) = classified
-            .current()
-            .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
-        tx::edit(current, &id, input, classified.listen())
-            // An existing journal operation name keeps older versions able
-            // to read an interrupted edit's journal (no settings step).
-            .map(|next| Plan::Commit(Op::ProviderAdd, Box::new(next)))
-            .map_err(|error| tx_error(&error))
-    })
+    write(
+        ui,
+        body.baseline,
+        body.confirm,
+        path.to_string(),
+        move |classified| {
+            let (current, _) = classified
+                .current()
+                .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
+            tx::edit(current, &id, input, classified.listen())
+                // An existing journal operation name keeps older versions able
+                // to read an interrupted edit's journal (no settings step).
+                .map(|next| Plan::Commit(Op::ProviderAdd, Box::new(next)))
+                .map_err(|error| tx_error(&error))
+        },
+    )
     .await
 }
 
@@ -945,29 +1234,13 @@ async fn delete(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
     };
     ui.touch();
     let id = id.to_string();
-    write(ui, baseline, move |classified| {
+    let action = format!("/api/providers/{id}/delete");
+    write(ui, baseline, None, action, move |classified| {
         let (current, _) = classified
             .current()
             .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
-        // A profile that sends a non-default tier to this provider would be
-        // removed with it, and the page cannot show that link yet: the
-        // command line lists those profiles before removing them.
-        if current.profiles.iter().any(|profile| {
-            current.active.claude.as_deref() != Some(profile.id.as_str())
-                && profile.tiers.default.provider != id
-                && profile
-                    .tiers
-                    .iter()
-                    .any(|(tier, target)| {
-                        tier != crate::model_map::Tier::Default && target.provider == id
-                    })
-        }) {
-            return Err(error(
-                409,
-                "provider_tier_reference",
-                "有配置的模型映射档位用到了这个服务商，删除会连带删除那些配置，网页暂不支持列出。请在命令行运行 aitp provider rm <名称>，它会先列出要一并删除的配置",
-            ));
-        }
+        // The profiles removed with it are those the page listed for this
+        // baseline (`removes` in the snapshot).
         tx::remove(current, &id)
             .map(|next| Plan::Commit(Op::ProviderRm, Box::new(next)))
             .map_err(|error| tx_error(&error))
@@ -975,14 +1248,53 @@ async fn delete(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
     .await
 }
 
+/// `{"baseline": …, "confirm"?: …}` (a switch).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UseBody {
+    baseline: String,
+    #[serde(default, deserialize_with = "present")]
+    confirm: Option<String>,
+}
+
+/// A value that must be a JSON object (serde would also take a struct
+/// written as an array); `T` still refuses unknown and repeated fields.
+struct ObjectOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = T;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer
+            .deserialize_map(Object(std::marker::PhantomData))
+            .map(ObjectOnly)
+    }
+}
+
+/// A field that may be absent but never `null`.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 async fn use_profile(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
-    let baseline = match only_baseline(body) {
-        Ok(baseline) => baseline,
+    let body: UseBody = match parse(body, |body: &UseBody| &body.baseline) {
+        Ok(body) => body,
         Err(response) => return response,
     };
     ui.touch();
     let id = id.to_string();
-    write(ui, baseline, move |classified| {
+    let action = format!("/api/profiles/{id}/use");
+    write(ui, body.baseline, body.confirm, action, move |classified| {
         // Only when Claude Code already goes through this instance: the
         // page never takes over or writes the settings.
         if state::settings_status(classified) != Settings::ThisInstance {
@@ -1002,6 +1314,98 @@ async fn use_profile(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
             tx::UsePlan::AlreadySelected => Plan::AlreadySelected(id),
             tx::UsePlan::Switch(next) => Plan::Commit(Op::Switch, next),
         })
+    })
+    .await
+}
+
+/// `POST /api/profiles/<id>` (§7.1): `{baseline, passthrough?, tiers?:
+/// {<tier>: {"op": "keep" | "set" | "remove", "model"?}}, confirm?}`. An
+/// absent tier is `keep` (an older page never clears a tier it does not
+/// show); providers come only from the store.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MappingBody {
+    baseline: String,
+    #[serde(default, deserialize_with = "present")]
+    passthrough: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    tiers: Option<ObjectOnly<TiersBody>>,
+    #[serde(default, deserialize_with = "present")]
+    confirm: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TiersBody {
+    #[serde(default, deserialize_with = "present")]
+    opus: Option<ObjectOnly<TierOpBody>>,
+    #[serde(default, deserialize_with = "present")]
+    sonnet: Option<ObjectOnly<TierOpBody>>,
+    #[serde(default, deserialize_with = "present")]
+    haiku: Option<ObjectOnly<TierOpBody>>,
+    #[serde(default, deserialize_with = "present")]
+    fable: Option<ObjectOnly<TierOpBody>>,
+    #[serde(default, deserialize_with = "present")]
+    default: Option<ObjectOnly<TierOpBody>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TierOpBody {
+    op: String,
+    /// Absent, or (`set` only) a string or `null` (send the requested name).
+    #[serde(default, deserialize_with = "present")]
+    model: Option<Option<String>>,
+}
+
+/// The edit a mapping body asks for; `Err` for a malformed operation.
+fn mapping_input(body: &MappingBody) -> Result<tx::ProfileEditInput, Response> {
+    use crate::model_map::Tier;
+    let mut input = tx::ProfileEditInput {
+        passthrough: body.passthrough,
+        ..tx::ProfileEditInput::default()
+    };
+    if let Some(ObjectOnly(tiers)) = &body.tiers {
+        for (tier, op) in [
+            (Tier::Opus, &tiers.opus),
+            (Tier::Sonnet, &tiers.sonnet),
+            (Tier::Haiku, &tiers.haiku),
+            (Tier::Fable, &tiers.fable),
+            (Tier::Default, &tiers.default),
+        ] {
+            let Some(ObjectOnly(op)) = op else { continue };
+            match (op.op.as_str(), &op.model) {
+                ("keep", None) => {}
+                ("set", Some(model)) => input.tiers.push((tier, tx::TierEdit::Set(model.clone()))),
+                ("remove", None) => input.tiers.push((tier, tx::TierEdit::Remove)),
+                _ => return Err(Response::status(400)),
+            }
+        }
+    }
+    Ok(input)
+}
+
+async fn mapping(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
+    let body: MappingBody = match parse(body, |body: &MappingBody| &body.baseline) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let input = match mapping_input(&body) {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let id = id.to_string();
+    let action = format!("/api/profiles/{id}");
+    write(ui, body.baseline, body.confirm, action, move |classified| {
+        let (current, _) = classified
+            .current()
+            .ok_or_else(|| tx_error(&TxError::ProfileMissing))?;
+        match tx::edit_profile(current, &id, &input) {
+            Ok(tx::ProfileEditPlan::Unchanged) => Ok(Plan::Unchanged),
+            Ok(tx::ProfileEditPlan::Commit(next)) => Ok(Plan::Mapping { profile: id, next }),
+            Err(failure) => Err(tx_error(&failure)),
+        }
     })
     .await
 }
@@ -1201,6 +1605,11 @@ mod tests {
         assert!(post_action("/api/providers/p_0123/edit").is_none());
         assert!(post_action("/api/providers/../edit").is_none());
         assert!(post_action("/api/profiles/p_0123456789ab/use").is_none());
+        assert!(matches!(
+            post_action("/api/profiles/c_0123456789ab"),
+            Some(Action::Mapping(_))
+        ));
+        assert!(post_action("/api/profiles/c_0123/").is_none());
         assert!(matches!(
             post_action("/api/profiles/c_0123456789ab/use"),
             Some(Action::Use(_))
