@@ -3,7 +3,7 @@
 #
 # Windows PowerShell 5.1 or PowerShell 7. Run it as:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File <abs path>\scripts\field\rollback_drill.ps1 `
-#     -New <abs>\aitp-new.exe -Old <abs>\aitp-windows-x86_64.exe -OldReleaseDir <abs dir> -Python <abs>\python.exe
+#     -New <abs>\aitp-new.exe -Old <abs>\aitp-windows-x86_64.exe -OldReleaseDir <abs dir> -OldVersion 0.1.7 -Python <abs>\python.exe
 #
 # -Old must be the release asset itself (its file name is looked up in the
 # release's aitp-manifest.json in -OldReleaseDir, which holds every asset
@@ -27,6 +27,9 @@ param(
     [Parameter(Mandatory = $true)][string]$New,
     [Parameter(Mandatory = $true)][string]$Old,
     [Parameter(Mandatory = $true)][string]$OldReleaseDir,
+    # The release the old program must belong to (its signed manifest must
+    # name it); checked before the old program runs at all.
+    [Parameter(Mandatory = $true)][string]$OldVersion,
     [Parameter(Mandatory = $true)][string]$Python,
     # README step 5 also starts Claude Code again (claude -p); set
     # CLAUDE_CODE_GIT_BASH_PATH first. Without it a proxy request stands in.
@@ -143,9 +146,10 @@ function ActiveKeyTail {
 }
 function Verify-Old {
     $asset = Split-Path -Leaf $Old
-    $want = (Get-Json (Join-Path $OldReleaseDir "aitp-manifest.json")).assets.$asset.sha256
-    if (-not $want -or (Sha $Old) -ne $want) { return $false }
-    $null = & $Python -I -B (Join-Path $Repo "scripts\release_manifest.py") verify --manifest (Join-Path $OldReleaseDir "aitp-manifest.json") --dist $OldReleaseDir 2>&1
+    $m = Get-Json (Join-Path $OldReleaseDir "aitp-manifest.json")
+    $want = $m.assets.$asset.sha256
+    if (-not $want -or (Sha $Old) -ne $want -or $m.version -ne $OldVersion) { return $false }
+    $null = & $Python -I -B (Join-Path $Repo "scripts\release_manifest.py") verify --manifest (Join-Path $OldReleaseDir "aitp-manifest.json") --dist $OldReleaseDir --version $OldVersion 2>&1
     return ($LASTEXITCODE -eq 0)
 }
 function Claude-Turn([string]$Label, [string]$Key) {
@@ -217,13 +221,13 @@ try {
     if (-not $port) { "STOP: gateway did not start"; exit 2 }
     $script:Gw = "http://127.0.0.1:$port"
     "workspace: $W (Windows, foreground proxy)"
+    if ((Sha $New) -eq (Sha $Old)) { "STOP: new and old are the same file"; exit 2 }
+    # The old program is verified before it runs at all (not even --version).
+    if (-not (Verify-Old)) { "STOP: $Old is not the signed release $OldVersion of $OldReleaseDir"; exit 2 }
+    "old release $OldVersion`: SHA-256, manifest version and signature verified"
     $nv = & $New --version; $ov = & $Old --version
     "new: $New ($nv) sha256=$((Sha $New).Substring(0,16))"
     "old: $Old ($ov) sha256=$((Sha $Old).Substring(0,16))"
-    if ((Sha $New) -eq (Sha $Old)) { "STOP: new and old are the same file"; exit 2 }
-    # The old program is checked before it runs at all (README step 3 checks again).
-    if (-not (Verify-Old)) { "STOP: $Old does not match its signed release manifest"; exit 2 }
-    "old release: manifest version $((Get-Json (Join-Path $OldReleaseDir 'aitp-manifest.json')).version), signature and SHA-256 verified"
 
     # step 1: old installed
     Install-Program $Old
@@ -254,7 +258,8 @@ try {
     Info "README step 1: no Claude Code session is open in this drill"
     Stop-Fg
     Info "README step 2 (foreground proxy): replaced by stopping the foreground proxy; no service is registered"
-    Check "README step 3: $(Split-Path -Leaf $Old) matches the SHA-256 in its release's aitp-manifest.json and the signature verifies (scripts/release_manifest.py verify)" (Verify-Old)
+    if (-not (Verify-Old)) { "STOP: README step 3: $Old no longer matches its signed release manifest"; exit 2 }
+    Pass "README step 3: $(Split-Path -Leaf $Old) matches the SHA-256 in its release's aitp-manifest.json and the signature verifies (scripts/release_manifest.py verify)"
     Install-Program $Old
     Check "README step 3: the installed program is now the old release" ((Sha $Installed) -eq (Sha $Old))
     Check "README step 4: ``<install dir>\aitp.exe --environment claude init`` (old program, new key) exits 0" ((Init-Installed $KA2 "s3") -eq 0)

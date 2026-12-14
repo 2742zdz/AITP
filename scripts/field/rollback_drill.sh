@@ -22,7 +22,10 @@
 # unchanged by the old program and still complete after the second upgrade.
 #
 # Usage:
-#   scripts/field/rollback_drill.sh --new PATH --old PATH --old-release-dir DIR [--claude PATH] [--foreground] [--keep]
+#   scripts/field/rollback_drill.sh --new PATH --old PATH --old-release-dir DIR --old-version X.Y.Z \
+#     [--claude PATH] [--foreground] [--keep]
+# --old-version: the release the old program must belong to (its signed
+# manifest must name it; checked before the old program runs at all).
 # --foreground: the macOS proxy mode on Linux too (to rehearse it).
 # --claude: README step 5 also starts Claude Code again (`claude -p`), on the
 # old program and after each upgrade; without it a request through the
@@ -34,20 +37,21 @@
 set -u -o pipefail
 unset EXTRA_ENV RUN_EXEC   # never taken from the caller's environment
 
-NEW= OLD= RELEASE_DIR= KEEP=0 FORCE_FG=0 CLAUDE=
+NEW= OLD= OLD_VERSION= RELEASE_DIR= KEEP=0 FORCE_FG=0 CLAUDE=
 while [ $# -gt 0 ]; do
   case "$1" in
     --new) NEW=$2; shift 2 ;;
     --old) OLD=$2; shift 2 ;;
     --old-release-dir) RELEASE_DIR=$2; shift 2 ;;
+    --old-version) OLD_VERSION=$2; shift 2 ;;
     --keep) KEEP=1; shift ;;
     --foreground) FORCE_FG=1; shift ;;
     --claude) CLAUDE=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-[ -n "$NEW" ] && [ -n "$OLD" ] && [ -n "$RELEASE_DIR" ] || {
-  echo "usage: $0 --new PATH --old PATH --old-release-dir DIR [--keep]" >&2; exit 2; }
+[ -n "$NEW" ] && [ -n "$OLD" ] && [ -n "$RELEASE_DIR" ] && [ -n "$OLD_VERSION" ] || {
+  echo "usage: $0 --new PATH --old PATH --old-release-dir DIR --old-version X.Y.Z [--claude PATH] [--foreground] [--keep]" >&2; exit 2; }
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 NEW=$(cd "$(dirname "$NEW")" && pwd)/$(basename "$NEW")
 OLD=$(cd "$(dirname "$OLD")" && pwd)/$(basename "$OLD")
@@ -247,25 +251,28 @@ doctor_check() { # doctor_check LABEL
 }
 
 echo "workspace: $W ($OS, proxy mode $MODE)"
-echo "new: $NEW ($(run_env "$NEW" --version 2>&1)) sha256=$(sha "$NEW" | cut -c1-16)"
-echo "old: $OLD ($(run_env "$OLD" --version 2>&1)) sha256=$(sha "$OLD" | cut -c1-16)"
 [ "$(sha "$NEW")" != "$(sha "$OLD")" ] || { echo "STOP: new and old are the same file"; exit 2; }
-# The old program is checked before it runs at all (README step 3 checks again).
+# The old program is verified before it runs at all (not even --version):
+# its SHA-256 is in the release's manifest, the manifest names
+# --old-version and its signature verifies with the release key.
 verify_old() {
-  local asset want
+  local asset want named
   asset=$(basename "$OLD")
   want=$(python3 -I -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["assets"][sys.argv[2]]["sha256"])' "$RELEASE_DIR/aitp-manifest.json" "$asset" 2>/dev/null)
-  [ -n "$want" ] && [ "$(sha "$OLD")" = "$want" ] || return 1
+  named=$(json_get "$RELEASE_DIR/aitp-manifest.json" 'd["version"]')
+  [ -n "$want" ] && [ "$(sha "$OLD")" = "$want" ] && [ "$named" = "$OLD_VERSION" ] || return 1
   if command -v minisign >/dev/null; then
     minisign -V -P RWR+SILioUSCe02FjXoH9VHY/swzxXGRUmz3ixLge+R1Q9YhspEvMs8A \
       -m "$RELEASE_DIR/aitp-manifest.json" -x "$RELEASE_DIR/aitp-manifest.json.minisig" > "$W/evidence/minisign.out" 2>&1
   else
     python3 -I -B "$REPO/scripts/release_manifest.py" verify --manifest "$RELEASE_DIR/aitp-manifest.json" \
-      --dist "$RELEASE_DIR" > "$W/evidence/manifest-verify.out" 2>&1
+      --dist "$RELEASE_DIR" --version "$OLD_VERSION" > "$W/evidence/manifest-verify.out" 2>&1
   fi
 }
-verify_old || { echo "STOP: $OLD does not match its signed release manifest"; exit 2; }
-echo "old release: manifest version $(json_get "$RELEASE_DIR/aitp-manifest.json" 'd["version"]'), signature and SHA-256 verified"
+verify_old || { echo "STOP: $OLD is not the signed release $OLD_VERSION of $RELEASE_DIR"; exit 2; }
+echo "old release $OLD_VERSION: SHA-256, manifest version and signature verified"
+echo "new: $NEW ($(run_env "$NEW" --version 2>&1)) sha256=$(sha "$NEW" | cut -c1-16)"
+echo "old: $OLD ($(run_env "$OLD" --version 2>&1)) sha256=$(sha "$OLD" | cut -c1-16)"
 
 # ------------------------------------------------- step 1: old 0.1.x installed
 STEP=s1
@@ -314,7 +321,11 @@ else
   stop_fg
   info "README step 2 (foreground proxy): replaced by stopping the foreground proxy; no service manager is used"
 fi
-check "README step 3: $(basename "$OLD") matches the SHA-256 in its release's aitp-manifest.json and the manifest signature verifies ($(command -v minisign >/dev/null && echo minisign || echo scripts/release_manifest.py verify))" verify_old
+if verify_old; then
+  pass "README step 3: $(basename "$OLD") matches the SHA-256 in its release's aitp-manifest.json and the manifest signature verifies ($(command -v minisign >/dev/null && echo minisign || echo scripts/release_manifest.py verify))"
+else
+  echo "STOP: README step 3: $OLD no longer matches its signed release manifest"; exit 2
+fi
 install_program "$OLD"
 check "README step 3: the installed program is now the old release" cmp -s "$OLD" "$INSTALLED"
 init_installed "$KA2"; rc=$?
