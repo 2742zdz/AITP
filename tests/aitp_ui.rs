@@ -1070,6 +1070,12 @@ fn another_users_data_is_refused_with_the_owner_named() {
     if own == 0 {
         scenarios.push(("chown", 4242, Vec::new()));
     }
+    if scenarios.is_empty() {
+        eprintln!(
+            "SKIP another_users_data_is_refused_with_the_owner_named: a release build without root (no test hook, no chown)"
+        );
+        return;
+    }
     for (scenario, owner, env) in scenarios {
         let settings_before = std::fs::read(sandbox.home.join(".claude/settings.json")).unwrap();
         let requests_before = *gw.count.lock().unwrap();
@@ -1191,6 +1197,24 @@ fn another_users_data_is_refused_with_the_owner_named() {
             settings_before
         );
         assert_eq!(*gw.count.lock().unwrap(), requests_before);
+    }
+}
+
+/// `AITP_TEST_EUID` is read by debug builds only: a release build (as
+/// `cargo test --release` builds it) shows the user's own data as usual.
+#[test]
+fn the_test_uid_hook_is_debug_only() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let own = unsafe { libc::geteuid() };
+    let mut ui = sandbox.ui_with(&[("AITP_TEST_EUID", (own + 4242).to_string())]);
+    ui.login();
+    let snapshot = ui.snapshot();
+    if cfg!(debug_assertions) {
+        assert_eq!(snapshot["repair"]["code"], "foreign_owner", "{snapshot}");
+    } else {
+        assert_eq!(snapshot["mode"], "ok", "{snapshot}");
     }
 }
 
