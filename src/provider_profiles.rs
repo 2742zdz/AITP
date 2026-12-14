@@ -345,6 +345,11 @@ struct Ledger {
     /// The receipt last written (without `written_at`).
     published: Option<Receipt>,
     publish_error: bool,
+    /// `providers.applied.lock`, held exclusively while this process lives:
+    /// only its holder writes the receipt, and routes are enabled only by
+    /// the holder (after its floor is on disk).
+    writer: Option<std::fs::File>,
+    writer_wait_logged: bool,
 }
 
 /// Provider profiles in a running proxy: the routes of the applied store,
@@ -390,8 +395,16 @@ impl ProfileRuntime {
         desktop_block: Option<String>,
         source: Option<StoreSource>,
     ) -> Self {
+        // With a store on disk, nothing is enabled before this process holds
+        // the receipt lock and re-read the floor and the store (bound()):
+        // until then requests get Unknown (503, retried).
+        let routes = if source.is_some() {
+            ActiveRoutes::with_status(StoreStatus::Unknown)
+        } else {
+            startup.routes
+        };
         Self {
-            routes: RwLock::new(Arc::new(startup.routes)),
+            routes: RwLock::new(Arc::new(routes)),
             desktop_block,
             run_id: uuid::Uuid::new_v4().to_string(),
             user: store::current_user(),
@@ -473,6 +486,22 @@ impl ProfileRuntime {
     /// Writes `content` as the receipt (atomically); the ledger remembers
     /// what was written only when the write succeeded.
     fn persist(&self, source: &StoreSource, ledger: &mut Ledger, content: Receipt) -> Result<()> {
+        if ledger.writer.is_none() {
+            bail!("this process does not hold {}", store::APPLIED_LOCK_FILE);
+        }
+        // Never a lower floor of the same store than the one on disk.
+        if let Ok(Some(disk)) = store::read_receipt(&source.paths)
+            && let (Some(on_disk), Some(writing)) = (&disk.trusted, &content.trusted)
+            && on_disk.store_id == writing.store_id
+            && on_disk.revision > writing.revision
+        {
+            ledger.trusted = Some(on_disk.clone());
+            ledger.recheck = true;
+            bail!(
+                "the receipt on disk already records revision {}",
+                on_disk.revision
+            );
+        }
         let mut receipt = content.clone();
         receipt.written_at = chrono::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -531,12 +560,63 @@ impl ProfileRuntime {
         bytes
     }
 
-    /// After a successful bind: records the listener, writes the first
-    /// receipt (blocking file I/O). A later floor written by an earlier
-    /// run after this one's startup read is taken over, never lowered.
+    /// Takes `providers.applied.lock` (exclusive, kept for the life of the
+    /// process). On taking it, the floor on disk becomes this process's
+    /// floor (only holders write it, and only forward), and a full check
+    /// follows. `false` while another process of this environment holds it.
+    fn acquire_writer(&self, source: &StoreSource, ledger: &mut Ledger) -> bool {
+        if ledger.writer.is_some() {
+            return true;
+        }
+        let path = source.paths.dir.join(store::APPLIED_LOCK_FILE);
+        let locked = crate::private_file::open_lock(&path).and_then(|file| match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        });
+        match locked {
+            Ok(Some(file)) => {
+                ledger.writer = Some(file);
+                if let Ok(Some(receipt)) = store::read_receipt(&source.paths)
+                    && let Some(floor) = receipt.trusted
+                {
+                    ledger.trusted = Some(floor);
+                }
+                ledger.recheck = true;
+                if ledger.writer_wait_logged {
+                    eprintln!("provider store: took over {}", store::APPLIED_LOCK_FILE);
+                }
+                true
+            }
+            Ok(None) => {
+                if !ledger.writer_wait_logged {
+                    eprintln!(
+                        "provider store: another proxy of this environment still holds {}; Claude requests get 503 until it exits",
+                        store::APPLIED_LOCK_FILE
+                    );
+                }
+                ledger.writer_wait_logged = true;
+                false
+            }
+            Err(error) => {
+                if !ledger.writer_wait_logged {
+                    eprintln!(
+                        "provider store: cannot lock {}: {error:#}; Claude requests get 503",
+                        store::APPLIED_LOCK_FILE
+                    );
+                }
+                ledger.writer_wait_logged = true;
+                false
+            }
+        }
+    }
+
+    /// After a successful bind: records the listener, takes the receipt
+    /// lock, re-reads the floor and the store on disk and enables routes
+    /// only once their floor is written (blocking file I/O).
     pub(crate) fn bound(&self, listen: &str) {
         self.ledger().listen = listen.to_string();
-        self.publish();
+        self.poll_once();
     }
 
     /// One poller tick (blocking file I/O; read-only except the receipt).
@@ -544,6 +624,9 @@ impl ProfileRuntime {
         let Some(source) = &self.source else {
             return;
         };
+        if !self.acquire_writer(source, &mut self.ledger()) {
+            return;
+        }
         let stamp = Stamp::read(&source.paths.store);
         let full = {
             let ledger = self.ledger();
@@ -586,18 +669,25 @@ impl ProfileRuntime {
         let bytes = match read {
             crate::private_file::PrivateRead::Missing => {
                 match current.status {
-                    // "Never enabled" is a proof about now, not about the
-                    // start: evidence that appeared since (a journal, a
-                    // backup, a local-prefix settings token) ends Preserve.
-                    StoreStatus::Inactive => {
-                        if !store::never_enabled(&source.paths) {
-                            eprintln!(
-                                "provider store: missing, but provider profiles were enabled here meanwhile; requests get 503 until a store is saved"
-                            );
-                            self.swap(ActiveRoutes::with_status(StoreStatus::Unknown));
+                    // Nothing applied: "never enabled" is a proof about now,
+                    // derived on every check. Evidence that appeared (a
+                    // journal, a backup, a local-prefix settings token)
+                    // ends Preserve; without any, Preserve.
+                    _ if current.store_id.is_none() => {
+                        let status = if store::never_enabled(&source.paths) {
+                            StoreStatus::Inactive
+                        } else {
+                            StoreStatus::Unknown
+                        };
+                        if current.status != status {
+                            if status == StoreStatus::Unknown {
+                                eprintln!(
+                                    "provider store: missing, but provider profiles were enabled here; requests get 503 until a store is saved"
+                                );
+                            }
+                            self.swap(ActiveRoutes::with_status(status));
                         }
                     }
-                    StoreStatus::Unknown => {}
                     // Removed after a good apply: the last good routes stay
                     // (removing the file revokes nothing); recorded.
                     _ => {
@@ -697,9 +787,9 @@ impl ProfileRuntime {
                         let trusted = Trusted::of(&store, &digest);
                         let content =
                             self.compose(&ledger, routes.applied(), Some(trusted.clone()), None);
-                        if self.persist(source, &mut ledger, content).is_err() {
+                        if let Err(error) = self.persist(source, &mut ledger, content) {
                             eprintln!(
-                                "provider store: not applied (revision {}): the receipt could not be written; keeping {}",
+                                "provider store: not applied (revision {}): {error:#}; keeping {}",
                                 store.revision,
                                 current.describe()
                             );
@@ -751,6 +841,17 @@ impl ProfileRuntime {
             store_sha256,
             reason: reason.to_string(),
         };
+        // A store now exists: never fall back to Preserve (also when this
+        // refusal was already recorded, for example at startup).
+        if matches!(current.status, StoreStatus::Unknown | StoreStatus::Inactive) {
+            let broken = match reason {
+                "revision_regressed" | "store_replaced" | "digest_conflict" => "store_restored",
+                other => other,
+            };
+            self.swap(ActiveRoutes::with_status(StoreStatus::Broken(
+                broken.to_string(),
+            )));
+        }
         if ledger.last_refused.as_ref() == Some(&refused) {
             return;
         }
@@ -765,16 +866,6 @@ impl ProfileRuntime {
         );
         ledger.last_refused = Some(refused);
         ledger.recheck = true;
-        // A store now exists: never fall back to Preserve.
-        if matches!(current.status, StoreStatus::Unknown | StoreStatus::Inactive) {
-            let broken = match reason {
-                "revision_regressed" | "store_replaced" | "digest_conflict" => "store_restored",
-                other => other,
-            };
-            self.swap(ActiveRoutes::with_status(StoreStatus::Broken(
-                broken.to_string(),
-            )));
-        }
     }
 
     /// Writes the receipt when its content changed, or when the file is
@@ -786,6 +877,9 @@ impl ProfileRuntime {
             return;
         };
         let mut ledger = self.ledger();
+        if ledger.writer.is_none() {
+            return;
+        }
         Self::merge_disk_floor(source, &mut ledger);
         let content = self.receipt_with(&ledger);
         if content.applied.status == "inactive" && content.trusted.is_none() {

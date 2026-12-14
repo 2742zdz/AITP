@@ -3151,7 +3151,14 @@ mod profiles {
     /// One HTTPS request through the program's proxy (its own CA).
     fn through_proxy(sandbox: &Sandbox, host: &str, request: &str) -> String {
         let config = sandbox.config();
-        let listen = config["listen"].as_str().unwrap();
+        let listen = config["listen"].as_str().unwrap().to_string();
+        through_listen(sandbox, &listen, host, request)
+    }
+
+    #[cfg(target_os = "linux")]
+    /// [`through_proxy`] to an explicit listener address.
+    fn through_listen(sandbox: &Sandbox, listen: &str, host: &str, request: &str) -> String {
+        let config = sandbox.config();
         let ca = config["ca_cert_path"].as_str().unwrap();
         let mut tcp = std::net::TcpStream::connect(listen).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -4085,6 +4092,124 @@ mod profiles {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::SeqCst)
         )
+    }
+
+    /// Review B2 round 2 (A, B): two proxy processes of one environment
+    /// at once (the second on another port). Only the first, which holds
+    /// providers.applied.lock, writes the receipt; the second answers 503
+    /// and never lowers the floor. When the first exits, the second takes
+    /// over, re-reads the floor and the store, and serves the switch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_proxy_waits_for_the_receipt_lock() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        let first_listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        let first_run = sandbox.receipt()["run_id"].clone();
+        // A second proxy of the same environment on another port.
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_listen = free.local_addr().unwrap().to_string();
+        drop(free);
+        let config_path = sandbox.aitp_dir().join("config.json");
+        let mut config = sandbox.config();
+        config["listen"] = second_listen.clone().into();
+        Sandbox::put_private(&config_path, &serde_json::to_vec_pretty(&config).unwrap());
+        let log = std::fs::File::create(sandbox.root.join("second.log")).unwrap();
+        let mut second = sandbox
+            .command(&[])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::net::TcpStream::connect(&second_listen).is_err() {
+            assert!(Instant::now() < deadline, "second proxy did not listen");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        let secret = sandbox.token();
+        let response = through_listen(
+            &sandbox,
+            &second_listen,
+            "api.anthropic.com",
+            &claude_request(&secret),
+        );
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        // The holder applies a switch; the second still writes nothing.
+        let mut store = sandbox.store();
+        let b_profile = store["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["name"] == "B")
+            .unwrap()["id"]
+            .clone();
+        store["active"]["claude"] = b_profile;
+        store["revision"] = (store["revision"].as_u64().unwrap() + 1).into();
+        Sandbox::put_private(
+            &sandbox.store_path(),
+            &serde_json::to_vec_pretty(&store).unwrap(),
+        );
+        let revision = store["revision"].as_u64().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let response = through_listen(
+                &sandbox,
+                &first_listen,
+                "api.anthropic.com",
+                &claude_request(&secret),
+            );
+            if response.contains(r#"{"gw":"B"}"#) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{response}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let receipt = sandbox.receipt();
+        assert_eq!(receipt["run_id"], first_run);
+        assert_eq!(receipt["trusted"]["revision"].as_u64(), Some(revision));
+        // The first exits: the second takes over without lowering it.
+        let pid = read_json(&sandbox.aitp_dir().join("aitp.pid"))["pid"]
+            .as_u64()
+            .unwrap();
+        Command::new("kill").arg(pid.to_string()).status().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let response = through_listen(
+                &sandbox,
+                &second_listen,
+                "api.anthropic.com",
+                &claude_request(&secret),
+            );
+            if response.contains(r#"{"gw":"B"}"#) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{response}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let receipt = sandbox.receipt();
+        assert_ne!(receipt["run_id"], first_run);
+        assert_eq!(receipt["trusted"]["revision"].as_u64(), Some(revision));
+        let _ = second.kill();
+        let _ = second.wait();
     }
 
     /// B2: init with a skipped start is still applied by the running

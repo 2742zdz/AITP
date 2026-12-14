@@ -21,6 +21,9 @@ pub(crate) const STORE_FILE: &str = "providers.json";
 pub(crate) const LOCK_FILE: &str = "providers.lock";
 pub(crate) const JOURNAL_FILE: &str = "providers.journal.json";
 pub(crate) const APPLIED_FILE: &str = "providers.applied.json";
+/// Held (exclusively) for its lifetime by the one proxy process that may
+/// write `providers.applied.json`.
+pub(crate) const APPLIED_LOCK_FILE: &str = "providers.applied.lock";
 /// Present while an unreadable or superseded journal left the store and
 /// config.json disagreeing: writers refuse (and nothing is imported) until a
 /// successful `init` removes it.
@@ -28,18 +31,23 @@ pub(crate) const RECONCILE_FILE: &str = "providers.journal.json.reconcile";
 
 /// Files of this feature in an environment directory (uninstall owns them).
 pub(crate) fn is_store_file(name: &str) -> bool {
-    [STORE_FILE, LOCK_FILE, JOURNAL_FILE, APPLIED_FILE]
-        .iter()
-        .any(|file| {
-            name == *file
-                || name.starts_with(&format!("{file}.bak-"))
-                || name.starts_with(&format!("{file}.corrupt-"))
-                || name.starts_with(&format!(
-                    ".{file}.{}-",
-                    crate::brand::BRAND.config.temp_file_infix
-                ))
-        })
-        || name == RECONCILE_FILE
+    [
+        STORE_FILE,
+        LOCK_FILE,
+        JOURNAL_FILE,
+        APPLIED_FILE,
+        APPLIED_LOCK_FILE,
+    ]
+    .iter()
+    .any(|file| {
+        name == *file
+            || name.starts_with(&format!("{file}.bak-"))
+            || name.starts_with(&format!("{file}.corrupt-"))
+            || name.starts_with(&format!(
+                ".{file}.{}-",
+                crate::brand::BRAND.config.temp_file_infix
+            ))
+    }) || name == RECONCILE_FILE
 }
 
 /// A base URL for messages: scheme, host, port and path only (no userinfo,

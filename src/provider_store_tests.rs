@@ -1846,6 +1846,8 @@ fn unknown_moves_when_a_store_appears() {
         last_refused: None,
         pending_journal: false,
     };
+    // Evidence that profiles were enabled: a local-prefix settings token.
+    env.write_settings(new_local_secret().expose());
     let runtime = ProfileRuntime::started(unknown(), None, Some(source()));
     runtime.bound(LISTEN);
     runtime.poll_once();
@@ -1856,6 +1858,8 @@ fn unknown_moves_when_a_store_appears() {
         runtime.snapshot().status,
         StoreStatus::Broken("corrupt".to_string())
     );
+    // (the next process takes the receipt lock once this one is gone)
+    drop(runtime);
     let runtime = ProfileRuntime::started(unknown(), None, Some(source()));
     runtime.bound(LISTEN);
     let (store, _) = env.migrated();
@@ -2237,4 +2241,87 @@ fn a_settings_refusal_is_rechecked_every_tick() {
     env.write_settings(store.local_secret.as_ref().unwrap().expose());
     runtime.poll_once();
     assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+}
+
+/// Review B2 round 2 (A): only the holder of providers.applied.lock writes
+/// the receipt. A second process of the same environment enables nothing
+/// (Unknown, 503) and writes nothing until the first is gone; then it
+/// re-reads the floor and the store on disk and takes over.
+#[test]
+fn only_the_lock_holder_writes_the_receipt_and_enables_routes() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let first = runtime(&env);
+    first.poll_once();
+    assert_eq!(first.snapshot().status, StoreStatus::Active);
+    let first_receipt = receipt(&env);
+    let second = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::from_loaded(&store, "", true).unwrap(),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    second.bound(LISTEN);
+    second.poll_once();
+    assert_eq!(second.snapshot().status, StoreStatus::Unknown);
+    assert_eq!(receipt(&env), first_receipt, "the second process wrote");
+    // The first applies a later revision; the second still writes nothing.
+    let outcome = commit_next(&env, with_b(&store, true));
+    first.poll_once();
+    second.poll_once();
+    let after = receipt(&env);
+    assert_eq!(after.run_id, first_receipt.run_id);
+    assert_eq!(after.trusted.as_ref().unwrap().revision, 2);
+    // The first exits: the second takes the lock, takes the floor on disk
+    // and applies the store.
+    drop(first);
+    second.poll_once();
+    let taken = receipt(&env);
+    assert_ne!(taken.run_id, first_receipt.run_id);
+    assert_eq!(taken.trusted.unwrap().store_sha256, outcome.digest);
+    assert_eq!(second.snapshot().status, StoreStatus::Active);
+    assert_eq!(second.snapshot().revision, 2);
+}
+
+/// Review B2 round 2 (B): at startup, routes are enabled only once their
+/// floor is on disk; while the receipt cannot be written, Unknown (503).
+#[test]
+fn startup_enables_routes_only_after_the_floor_is_written() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let path = receipt_path(&env.paths);
+    fs::create_dir(&path).unwrap();
+    let (loaded, digest) = env.loaded();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::from_loaded(&loaded, &digest, true).unwrap(),
+            trusted: Some(Trusted::of(&loaded, &digest)),
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    assert_eq!(runtime.snapshot().status, StoreStatus::Unknown);
+    let state = StateResponse::parse(&runtime.state_body()).unwrap();
+    assert_eq!(state.applied.status, "unknown");
+    fs::remove_dir(&path).unwrap();
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+    assert_eq!(receipt(&env).trusted.unwrap().revision, 1);
 }
