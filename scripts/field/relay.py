@@ -4,7 +4,7 @@
 Standard library only; run with ``python3 -I``. One process is one provider
 as AITP sees it (``--id A`` / ``--id B``): AITP's provider entry points at
 ``http://127.0.0.1:<port>`` and this relay forwards each request to
-``--upstream`` (the real Gateway base URL, read from a file so it never
+``--upstream-file`` (the real Gateway base URL, read from a file so it never
 lands in a command line or a log) and streams the answer back unchanged.
 The JSONL log then proves which provider served which request.
 
@@ -81,6 +81,16 @@ def presented_key(headers) -> str | None:
         return token.strip() if scheme.lower() == "bearer" else auth.strip()
     key = headers.get("x-api-key")
     return key.strip() if key else None
+
+
+def event_boundary(data: bytes):
+    """(start, end, separator) of the first blank line ending an SSE event
+    (LF LF or CRLF CRLF), or None."""
+    found = [(data.find(sep), sep) for sep in (b"\r\n\r\n", b"\n\n") if data.find(sep) >= 0]
+    if not found:
+        return None
+    start, sep = min(found)
+    return start, start + len(sep), sep
 
 
 def sse_type(block: bytes) -> str | None:
@@ -238,13 +248,18 @@ def make_handler(args, upstream, accept_key, upstream_key, log: Log, counter):
                     chunk = resp.read1(65536)
                     if not chunk:
                         break
-                    pending += chunk  # forwarded byte for byte; events split on LF LF
-                    # Forward whole SSE events, so the delay sits between events.
-                    while b"\n\n" in pending:
-                        block, pending = pending.split(b"\n\n", 1)
-                        self.wfile.write(block + b"\n\n")
+                    pending += chunk  # forwarded byte for byte
+                    # Forward whole SSE events (ended by a blank line, LF or
+                    # CRLF; a boundary split across reads waits in `pending`),
+                    # so the delay sits between events.
+                    while True:
+                        cut = event_boundary(pending)
+                        if cut is None:
+                            break
+                        block, pending = pending[: cut[0]], pending[cut[1] :]
+                        self.wfile.write(block + cut[2])
                         self.wfile.flush()
-                        sent += len(block) + 2
+                        sent += len(block) + len(cut[2])
                         kind = sse_type(block)
                         if kind is not None:
                             events += 1
@@ -261,6 +276,10 @@ def make_handler(args, upstream, accept_key, upstream_key, log: Log, counter):
                     self.wfile.write(pending)
                     self.wfile.flush()
                     sent += len(pending)
+                # As run_acceptance.proxy_request: EOF counts only when the
+                # framing is satisfied (Content-Length fully read; chunked:
+                # the terminating chunk was read, which closes the response).
+                framed = not resp.length and not (resp.chunked and resp.fp is not None)
                 log.write(
                     {
                         "event": "response_end",
@@ -271,8 +290,8 @@ def make_handler(args, upstream, accept_key, upstream_key, log: Log, counter):
                         "deltas": deltas,
                         "last_delta_ts": last_delta,
                         "message_stop": message_stop,
-                        "completed": True,
-                        "error": None,
+                        "completed": framed,
+                        "error": None if framed else "IncompleteRead",
                     }
                 )
             except Exception as error:  # peer gone or upstream broke; only the type is logged
