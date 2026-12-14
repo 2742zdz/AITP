@@ -1807,12 +1807,14 @@ fn untrusted_inputs_are_refused_and_the_receipt_is_not_repaired() {
     std::fs::remove_file(&config).unwrap();
     std::fs::rename(&real, &config).unwrap();
     assert_eq!(ui.snapshot()["mode"], "ok");
-    // S3: a directory above the state directory that others may write
-    // (no sticky bit): the checked and the read files could differ, so the
-    // page refuses; manual steps only.
-    std::fs::set_permissions(&sandbox.root, std::fs::Permissions::from_mode(0o777)).unwrap();
+    // S3: the state directory's parent writable by others (no sticky bit):
+    // the checked and the read files could differ, so the page refuses;
+    // manual steps only. (The parent, not a directory further up: those
+    // are pruned when a private directory above them shields them, as the
+    // macOS temporary directory does.)
+    std::fs::set_permissions(&sandbox.home, std::fs::Permissions::from_mode(0o770)).unwrap();
     let snapshot = ui.snapshot();
-    std::fs::set_permissions(&sandbox.root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&sandbox.home, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(snapshot["repair"]["code"], "path_replaceable", "{snapshot}");
     assert!(snapshot["repair"]["command"].is_null());
     assert!(
