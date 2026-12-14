@@ -1099,13 +1099,17 @@ fn init_claude(args: InitArgs) -> Result<()> {
     let app_config = if let Some(session) = profiles {
         // Computed, not written: the commit writes the store, config.json
         // and the settings with the local secret, journaled.
-        let mut update = update_app_provider_config_with(
-            &app_config_path()?,
+        let config_path = app_config_path()?;
+        let previous = read_existing_app_config(&config_path);
+        let update = update_app_provider_config_with(
+            &config_path,
             ProviderKind::Claude,
             credential,
             ca_paths,
             &|_, _| Ok(()),
         )?;
+        let mut update =
+            keep_selection_config(update, previous.as_ref(), session.kept_projection());
         // Before the settings publish a local secret, stop a running proxy
         // that may still forward it unchanged (one started before profiles,
         // or the previous program during an update).
@@ -1195,6 +1199,37 @@ fn init_claude(args: InitArgs) -> Result<()> {
     provider_cli::report_init(committed, &applied);
 
     Ok(())
+}
+
+/// `config.json` as it is now (`None` when missing or unreadable), read the
+/// way `update_app_provider_config_with` reads its previous state.
+fn read_existing_app_config(path: &Path) -> Option<AppConfig> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
+}
+
+/// Provider profiles, `init` that kept the current choice (§5: the slot's
+/// profile needs a confirmation init cannot ask for): config.json's Claude
+/// route follows the kept choice (`kept`), and an existing default route
+/// stays as it was: neither the skipped slot nor the kept provider (which
+/// may be official, or a Claude-only manual one) becomes the route Codex
+/// falls back to. The restart decision is made on this final config.
+fn keep_selection_config(
+    mut update: AppConfigUpdate,
+    previous: Option<&AppConfig>,
+    kept: Option<Option<ProviderCredential>>,
+) -> AppConfigUpdate {
+    let Some(claude) = kept else {
+        return update;
+    };
+    update.config.providers.claude = claude;
+    if let Some(previous) = previous {
+        update.config.base_url = previous.base_url.clone();
+        update.config.api_key = previous.api_key.clone();
+    }
+    update.changed = proxy_runtime_config_changed(previous, &update.config);
+    update
 }
 
 /// On macOS the background proxy is a LaunchAgent in the logged-in user's GUI
@@ -11379,6 +11414,59 @@ HTTPS_PROXY="http://127.0.0.1:1111"
         private_state_gate(&restart, true, Some(16299)).unwrap();
         let start = parse_command(&["start".to_string()]).unwrap();
         private_state_gate(&start, true, Some(15063)).unwrap();
+    }
+
+    /// Review of stage 3b-1 (B2): an init that kept the current choice
+    /// (an official provider) writes that choice as the Claude route, keeps
+    /// the default route Codex falls back to, and decides the restart on
+    /// the final config (only the Claude route changed: no restart).
+    #[test]
+    fn init_that_keeps_the_choice_never_moves_the_default_route() {
+        let route = |base_url: &str, api_key: &str| ProviderCredential {
+            base_url: base_url.to_string(),
+            api_key: api_key.to_string(),
+        };
+        let previous = AppConfig {
+            version: CONFIG_VERSION.get(),
+            base_url: "https://a.example".into(),
+            api_key: "sk-test-A1".into(),
+            listen: "127.0.0.1:40001".into(),
+            ca_cert_path: "/ca.crt".into(),
+            ca_key_path: "/ca.key".into(),
+            chatgpt_chat_passthrough: true,
+            desktop_browser_use: true,
+            upstream_proxy: None,
+            providers: ProviderCredentials {
+                claude: Some(route("https://api.anthropic.com", "TEST_SETUP_TOKEN")),
+                codex: None,
+            },
+        };
+        // What init computed from its own arguments (the skipped slot).
+        let mut from_args = previous.clone();
+        from_args.base_url = "https://a.example".into();
+        from_args.api_key = "sk-test-A2".into();
+        from_args.providers.claude = Some(route("https://a.example", "sk-test-A2"));
+        let update = AppConfigUpdate {
+            changed: true,
+            config: from_args.clone(),
+        };
+        let kept = keep_selection_config(
+            update,
+            Some(&previous),
+            Some(Some(route("https://api.anthropic.com", "TEST_SETUP_TOKEN"))),
+        );
+        assert_eq!(kept.config.base_url, "https://a.example");
+        assert_eq!(kept.config.api_key, "sk-test-A1");
+        assert!(kept.config.providers.claude == previous.providers.claude);
+        assert!(kept.config.providers.codex.is_none());
+        assert!(!kept.changed, "only the Claude route: no restart");
+        // Not kept: untouched.
+        let update = AppConfigUpdate {
+            changed: true,
+            config: from_args.clone(),
+        };
+        let same = keep_selection_config(update, Some(&previous), None);
+        assert!(same.config == from_args && same.changed);
     }
 
     #[test]

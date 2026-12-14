@@ -1858,3 +1858,88 @@ fn untrusted_inputs_are_refused_and_the_receipt_is_not_repaired() {
     );
     assert_eq!(ui.snapshot()["mode"], "ok");
 }
+
+/// Stage 3b-1 review: until the page can confirm (3b-2), its production
+/// write path refuses every change that needs the cross-provider
+/// confirmation (enabling such a profile, a same-origin path change or an
+/// egress change of a provider the active one uses) and a delete that
+/// would remove a profile through a link it cannot show; nothing is written.
+#[test]
+fn cross_provider_changes_are_refused_by_the_page() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    for (name, path) in [("B", "b"), ("C", "c")] {
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            &format!("{}/{path}", gw.url),
+            "--api-key",
+            OTHER_KEY,
+            "--name",
+            name,
+        ]);
+    }
+    // A's profile also sends Haiku to C (a hand edit: nothing creates one).
+    let path = sandbox.aitp_dir().join("providers.json");
+    let mut store = sandbox.store();
+    let c = store["providers"][2]["id"].as_str().unwrap().to_string();
+    store["schema"] = 2.into();
+    for profile in store["profiles"].as_array_mut().unwrap() {
+        profile["passthrough"] = true.into();
+    }
+    store["profiles"][0]["tiers"]["haiku"] = json!({"provider": c, "model": "kimi-x"});
+    std::fs::write(&path, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+    sandbox.run(&["profile", "use", "B"]);
+    let a_profile = sandbox.store()["profiles"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut ui = sandbox.ui();
+    ui.login();
+    let refused = |reply: Reply, code: &str, bytes: &[u8]| {
+        assert_eq!(reply.status, 409, "{}", reply.text());
+        assert_eq!(reply.json()["error"], code, "{}", reply.text());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        reply.json()["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    // Enabling the cross-provider profile.
+    let bytes = std::fs::read(&path).unwrap();
+    let reply = ui.post(
+        &format!("/api/profiles/{a_profile}/use"),
+        &json!({"baseline": ui.baseline()}),
+    );
+    let message = refused(reply, "route_confirmation", &bytes);
+    assert!(message.contains("--yes"), "{message}");
+    // Deleting C would remove A's profile through its Haiku tier.
+    let reply = ui.post(
+        &format!("/api/providers/{c}/delete"),
+        &json!({"baseline": ui.baseline()}),
+    );
+    refused(reply, "provider_tier_reference", &bytes);
+    // With A enabled (command line), C's path and egress are A's route.
+    sandbox.run(&["profile", "use", &a_profile, "--yes"]);
+    let bytes = std::fs::read(&path).unwrap();
+    let edit = format!("/api/providers/{c}/edit");
+    let reply = ui.post(
+        &edit,
+        &json!({"baseline": ui.baseline(), "base_url": format!("{}/c2", gw.url), "credential": null}),
+    );
+    let message = refused(reply, "route_confirmation", &bytes);
+    assert!(message.contains("单服务商"), "{message}");
+    let reply = ui.post(
+        &edit,
+        &json!({"baseline": ui.baseline(), "credential": null, "egress": {"mode": "direct"}}),
+    );
+    refused(reply, "route_confirmation", &bytes);
+    // A rename changes no destination.
+    let reply = ui.post(
+        &edit,
+        &json!({"baseline": ui.baseline(), "name": "C2", "credential": null}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+}

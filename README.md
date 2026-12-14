@@ -191,8 +191,10 @@ one-time code, and opens the browser through a file only you can read. It
 never writes Claude Code's settings: adding a provider does not select it,
 and switching needs Claude Code already connected (one-line setup or
 `aitp init`). The page does not edit model mapping yet (use `aitp profile
-edit`), and refuses a change that needs the cross-provider confirmation
-below. See `SECURITY.md` for what the page protects against.
+edit`), refuses a change that needs the cross-provider confirmation
+below, and refuses to delete a provider a mapping tier of another profile
+uses (`aitp provider rm` lists those profiles). See `SECURITY.md` for what
+the page protects against.
 
 - Claude Code's settings no longer hold a provider key: `init` writes a
   random local secret (`aitp-local-…`) as `CLAUDE_CODE_OAUTH_TOKEN`. The
@@ -293,9 +295,11 @@ kept. (Authentication headers follow the rules above.)
   schema and which profiles need schema 2.
 - A profile whose tiers go to several providers can be stored and is
   routed, but nothing creates one yet. Enabling one, or changing where an
-  active one sends (including `--reset` and a provider's URL path or
-  egress), asks first on a terminal; elsewhere it needs `--yes`, and
-  without it the current choice stays (also for the one-line `init`).
+  active one sends (including `--reset`, a tier that starts or stops
+  forwarding, and a provider's URL path or egress), asks first on a
+  terminal; elsewhere it needs `--yes`, and without it nothing is saved
+  and the current choice stays (also for the one-line `init`, which then
+  keeps config.json's routes as they are).
 
 **Going back to a version without model mapping (0.2.x).** Run any write
 command or `aitp restart` with the **new** program (it finishes an

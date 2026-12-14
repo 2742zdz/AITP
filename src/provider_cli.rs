@@ -57,6 +57,8 @@ pub(crate) enum ProfileCommand {
         input: tx::ProfileEditInput,
         yes: bool,
     },
+    /// `profile edit` with arguments that do not validate: exit 2 (§7.2).
+    ProfileEditInvalid(String),
     /// `ui`: the local management page.
     Ui {
         no_open: bool,
@@ -135,9 +137,9 @@ pub(crate) fn parse(group: &str, args: &[String]) -> Result<ProfileCommand> {
                 yes,
             })
         }
-        ("profile", ["edit", rest @ ..]) => {
-            parse_edit(rest).map_err(|error| anyhow::anyhow!("{error}\n{}", usage()))
-        }
+        ("profile", ["edit", rest @ ..]) => Ok(parse_edit(rest).unwrap_or_else(|error| {
+            ProfileCommand::ProfileEditInvalid(format!("{error}\n{}", usage()))
+        })),
         ("provider", ["add", rest @ ..]) => {
             let mut parsed = AddArgs::default();
             let mut words = rest.iter();
@@ -317,16 +319,11 @@ impl Writer {
                 refuse_restored(&paths, kind);
             }
             // Adopting: an interrupted operation of the restored state is set
-            // aside, never replayed.
-            if paths.journal.exists() {
-                store::quarantine_journal(&paths)?;
-                println!(
-                    "set aside the journal of an interrupted operation (not replayed) as {}.corrupt-<time>",
-                    paths.journal.display()
-                );
-            }
+            // aside (never replayed) by the adoption itself, once confirmed.
+            refuse_while_reconciling(&paths, &prepared);
+        } else {
+            refuse_while_pending(&paths, &prepared);
         }
-        refuse_while_pending(&paths, &prepared);
         let Some(config) = prepared.config else {
             bail!("run `{bin} init` first");
         };
@@ -453,6 +450,21 @@ fn refuse_while_pending(paths: &StorePaths, prepared: &store::Prepared) {
     }
 }
 
+/// [`refuse_while_pending`] without the journal check (an adoption of a
+/// restored store sets that journal aside itself).
+fn refuse_while_reconciling(paths: &StorePaths, prepared: &store::Prepared) {
+    if prepared.recovery.refuse_writes {
+        exit_with(
+            3,
+            &format!(
+                "the provider store and config.json disagree; run `{} init …` first",
+                bin()
+            ),
+        );
+    }
+    let _ = paths;
+}
+
 /// What to do about a journal that recovery cannot finish here: the
 /// settings file it writes, and the way out when that file is gone for good.
 fn pending_journal_message(paths: &StorePaths) -> String {
@@ -550,6 +562,12 @@ impl InitSession {
     /// settings token unchanged.
     pub(crate) fn first_secret(&self) -> bool {
         self.first_secret
+    }
+
+    /// When the slot's profile was not enabled (§5, the current choice
+    /// stays): config.json's Claude route for the kept choice.
+    pub(crate) fn kept_projection(&self) -> Option<Option<ProviderCredential>> {
+        self.kept_selection.then(|| self.next.projection())
     }
 }
 
@@ -677,7 +695,8 @@ impl InitSession {
                 .as_ref()
                 .and_then(|(store, _)| store.active.claude.clone());
             println!(
-                "配置 {profile_name} 的档位分属多个服务商，init 不会启用它，保持当前选择；确认后运行：{bin} profile use {profile} --yes"
+                "配置 {profile_name} 的档位分属多个服务商，init 不会启用它，保持当前选择；确认后运行：{} --yes",
+                command_line(&["profile", "use", &profile])
             );
             next.active.claude = kept.clone();
             kept_selection = true;
@@ -714,17 +733,6 @@ impl InitSession {
     /// the Claude settings with the local secret.
     pub(crate) fn commit(self, config: &AppConfig) -> Result<InitCommitted> {
         let listen = config.listen.parse().ok();
-        // The current choice stayed (§5): config.json's Claude route and the
-        // default route are the selected provider's, as for any selection.
-        let mut config = config.clone();
-        if self.kept_selection {
-            config.providers.claude = self.next.projection();
-            if let Some(route) = &config.providers.claude {
-                config.base_url = route.base_url.clone();
-                config.api_key = route.api_key.clone();
-            }
-        }
-        let config = &config;
         let outcome = store::commit(
             &self.paths,
             self.current
@@ -784,6 +792,7 @@ pub(crate) fn run(command: ProfileCommand) -> Result<()> {
             input,
             yes,
         } => edit_profile(&reference, &input, yes),
+        ProfileCommand::ProfileEditInvalid(message) => exit_with(2, &message),
         ProfileCommand::Ui { no_open } => crate::ui::run(no_open),
     }
 }
@@ -1145,18 +1154,23 @@ fn remove(reference: &str) -> Result<()> {
 /// or after) are on several providers, is confirmed before the commit:
 /// `--yes`, or a question on an interactive terminal. Without either the
 /// current choice stays and the explicit command is printed (`false`).
-fn confirm_route_change(current: &Store, next: &Store, yes: bool, command: &str) -> bool {
+fn confirm_route_change(current: Option<&Store>, next: &Store, yes: bool, command: &str) -> bool {
     println!("此操作会改变 Claude Code 请求按档位发往的服务商：");
     println!("  之前：");
-    for line in store::describe_active_tiers(current) {
-        println!("    {line}");
+    match current {
+        Some(current) => {
+            for line in store::describe_active_tiers(current) {
+                println!("    {line}");
+            }
+        }
+        None => println!("    未知（恢复的存储不是代理当前使用的路由）"),
     }
     println!("  之后：");
     for line in store::describe_active_tiers(next) {
         println!("    {line}");
     }
     println!(
-        "每个请求按它的模型名发往对应档的服务商：主对话（完整对话、system、tools；`/model` 切换主模型后整段对话随之改发）、子代理（其提示和工具结果，可能含文件内容）、count_tokens（messages 与 tools）。不承诺任何缓存；跨服务商复用 thinking 签名未经验证，上游报错原样返回，绝不换服务商重试。"
+        "每个请求按它的模型名发往对应档的服务商：主对话（完整对话、system、tools；`/model` 切换主模型后整段对话随之改发）、子代理（其提示和工具结果，可能含文件内容）、count_tokens（messages 与 tools）、quota 探测（固定文本）。换了服务商的请求没有原来的 prompt 缓存，缓存会重新建立，可能多花钱；AITP 不对任何服务商的缓存作承诺。跨服务商复用 thinking 签名未经验证，上游报错原样返回，绝不换服务商重试。"
     );
     if yes {
         return true;
@@ -1229,10 +1243,10 @@ fn use_profile(reference: &str, adopt_restored: bool, yes: bool) -> Result<()> {
     };
     if store::needs_route_confirmation(Some(&writer.store), &next)
         && !confirm_route_change(
-            &writer.store,
+            Some(&writer.store),
             &next,
             yes,
-            &format!("{} profile use {}", bin(), profile.id),
+            &command_line(&["profile", "use", &profile.id]),
         )
     {
         drop(writer);
@@ -1277,18 +1291,22 @@ fn edit_profile(reference: &str, input: &tx::ProfileEditInput, yes: bool) -> Res
     };
     if store::needs_route_confirmation(Some(&writer.store), &next) {
         let command = edit_command(&profile.id, input);
-        if !confirm_route_change(&writer.store, &next, yes, &command) {
+        if !confirm_route_change(Some(&writer.store), &next, yes, &command) {
             drop(writer);
             drop(initialization_lock);
             exit_with(3, "未修改（需要确认）");
         }
     }
     let upgrade = tx::is_schema_upgrade(Some(&writer.store), &next);
+    // A proxy that answered the capabilities check must confirm the save; it
+    // stopping in between is not "saved only".
+    let mut proxy_was_running = false;
     if upgrade {
         // §2.4: an older proxy refuses the whole store and keeps serving the
         // old revision; ask before the first schema 2 store is written.
         match probe_capabilities(&writer.config) {
-            Capability::Supported | Capability::NotRunning => {}
+            Capability::Supported => proxy_was_running = true,
+            Capability::NotRunning => {}
             Capability::Undeclared => {
                 drop(writer);
                 drop(initialization_lock);
@@ -1338,49 +1356,82 @@ fn edit_profile(reference: &str, input: &tx::ProfileEditInput, yes: bool) -> Res
         );
         return Ok(());
     }
-    finish(edit_line(&profile.name, &target, &wait_applied(&target)));
+    finish(edit_line(
+        &profile.name,
+        &target,
+        &wait_applied(&target),
+        proxy_was_running,
+    ));
     Ok(())
 }
 
 /// The `profile edit` command that repeats `input` (printed for `--yes`).
 fn edit_command(profile: &str, input: &tx::ProfileEditInput) -> String {
-    let quote = |word: &str| {
-        if !word.is_empty()
-            && word
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:@/[]-".contains(&b))
-        {
-            word.to_string()
-        } else {
-            format!("'{}'", word.replace('\'', "'\\''"))
-        }
-    };
-    let mut command = format!("{} profile edit {}", bin(), quote(profile));
+    let mut words: Vec<String> = vec!["profile".into(), "edit".into(), profile.into()];
     if input.reset {
-        command.push_str(" --reset");
+        words.push("--reset".into());
     }
     for (tier, edit) in &input.tiers {
-        let value = match edit {
-            tx::TierEdit::Set(Some(model)) => quote(model),
+        words.push(format!("--{}", tier.key()));
+        words.push(match edit {
+            tx::TierEdit::Set(Some(model)) => model.clone(),
             tx::TierEdit::Set(None) => "-".to_string(),
             tx::TierEdit::Remove => "inherit".to_string(),
-        };
-        command.push_str(&format!(" --{} {value}", tier.key()));
-    }
-    if let Some(passthrough) = input.passthrough {
-        command.push_str(if passthrough {
-            " --passthrough on"
-        } else {
-            " --passthrough off"
         });
     }
-    command
+    if let Some(passthrough) = input.passthrough {
+        words.push("--passthrough".into());
+        words.push(if passthrough { "on" } else { "off" }.into());
+    }
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    command_line(&words)
+}
+
+/// A command of this program for the user's shell: the environment
+/// selector in effect, then `words`, each quoted when needed.
+fn command_line(words: &[&str]) -> String {
+    let mut line = format!("{}{}", bin(), crate::environment_scope::selector_suffix());
+    for word in words {
+        line.push(' ');
+        line.push_str(&shell_quote(word));
+    }
+    line
+}
+
+/// One argument for the shell the setup targets on this platform (POSIX
+/// sh; PowerShell on Windows). Only letters, digits and `._:@/=,+-` stay
+/// bare (no glob or bracket characters: `model[1m]` is quoted).
+fn shell_quote(word: &str) -> String {
+    let bare = !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:@/=,+-".contains(&b));
+    if bare {
+        return word.to_string();
+    }
+    if cfg!(windows) {
+        format!("'{}'", word.replace('\'', "''"))
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 /// The result line of `profile edit` (§7.1 outcomes; never the switch text).
-pub(crate) fn edit_line(name: &str, target: &Target, waited: &Waited) -> ResultLine {
+pub(crate) fn edit_line(
+    name: &str,
+    target: &Target,
+    waited: &Waited,
+    proxy_was_running: bool,
+) -> ResultLine {
     let revision = target.revision;
     match waited {
+        Waited::NotRunning if proxy_was_running => ResultLine {
+            text: format!(
+                "{name}：已保存（revision {revision}），未确认生效：检查时代理在运行，之后不再应答；运行 `{}` 查看",
+                command_line(&["doctor"])
+            ),
+            code: 3,
+        },
         Waited::Applied => {
             ResultLine::ok(format!("{name}：修改已保存，已生效（revision {revision}）"))
         }
@@ -1444,15 +1495,24 @@ fn adopt(
     let before = writer.restored.is_none().then_some(&*writer.store);
     if store::needs_route_confirmation(before, &next)
         && !confirm_route_change(
-            &writer.store,
+            before,
             &next,
             yes,
-            &format!("{} profile use {profile_id} --adopt-restored", bin()),
+            &command_line(&["profile", "use", profile_id, "--adopt-restored"]),
         )
     {
         drop(writer);
         drop(initialization_lock);
         exit_with(3, "未采用（需要确认）");
+    }
+    // Confirmed: an interrupted operation of the restored state is set
+    // aside, never replayed.
+    if writer.restored.is_some() && writer.paths.journal.exists() {
+        store::quarantine_journal(&writer.paths)?;
+        println!(
+            "set aside the journal of an interrupted operation (not replayed) as {}.corrupt-<time>",
+            writer.paths.journal.display()
+        );
     }
     let mut target_config = writer.config.clone();
     target_config.providers.claude = next.projection();
@@ -3040,14 +3100,18 @@ mod tests {
     /// §7.1/§2.4: the outcomes of `profile edit` (never the switch text).
     #[test]
     fn edit_result_lines() {
-        let line = edit_line("A", &target(), &Waited::Applied);
+        let line = edit_line("A", &target(), &Waited::Applied, false);
         assert_eq!(
             (line.code, line.text.as_str()),
             (0, "A：修改已保存，已生效（revision 5）")
         );
-        let line = edit_line("A", &target(), &Waited::NotRunning);
+        let line = edit_line("A", &target(), &Waited::NotRunning, false);
         assert_eq!(line.code, 0);
         assert!(line.text.contains("仅保存"), "{}", line.text);
+        // The proxy answered the capabilities check, then went away.
+        let line = edit_line("A", &target(), &Waited::NotRunning, true);
+        assert_eq!(line.code, 3, "{}", line.text);
+        assert!(line.text.contains("doctor"), "{}", line.text);
         let line = edit_line(
             "A",
             &target(),
@@ -3055,6 +3119,7 @@ mod tests {
                 revision: 6,
                 active_profile: None,
             },
+            true,
         );
         assert_eq!(line.code, 3);
         assert!(line.text.contains("已被更新的修订取代"), "{}", line.text);
@@ -3065,7 +3130,7 @@ mod tests {
             Waited::UserMismatch("uid:2".into()),
             Waited::Unconfirmed("x".into()),
         ] {
-            let line = edit_line("A", &target(), &waited);
+            let line = edit_line("A", &target(), &waited, true);
             assert_eq!(line.code, 3, "{waited:?}");
             assert!(line.text.contains("未确认生效"), "{}", line.text);
             assert!(line.text.contains("doctor"), "{}", line.text);
@@ -3221,7 +3286,13 @@ mod tests {
             &["edit", "A", "B", "--reset"],
             &["edit", "A", "--opus", "--reset"],
         ] {
-            assert!(parse_words(words).is_err(), "{words:?}");
+            assert!(
+                matches!(
+                    parse_words(words),
+                    Ok(ProfileCommand::ProfileEditInvalid(_))
+                ),
+                "{words:?}"
+            );
         }
         assert!(matches!(
             parse_words(&["use", "--yes", "A"]).unwrap(),
@@ -3231,6 +3302,21 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn printed_arguments_are_quoted() {
+        assert_eq!(shell_quote("glm-5"), "glm-5");
+        assert_eq!(shell_quote("c_000000000001"), "c_000000000001");
+        if cfg!(windows) {
+            assert_eq!(shell_quote("glm-5[1m]"), "'glm-5[1m]'");
+            assert_eq!(shell_quote("it's"), "'it''s'");
+        } else {
+            assert_eq!(shell_quote("glm-5[1m]"), "'glm-5[1m]'");
+            assert_eq!(shell_quote("a*b"), "'a*b'");
+            assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        }
+        assert_eq!(shell_quote(""), "''");
     }
 
     #[test]
