@@ -250,6 +250,12 @@ struct UpstreamRoute {
 }
 
 fn validate_route(name: &str, route: RouteConfig) -> Result<UpstreamRoute> {
+    validate_route_with(name, route, crate::provider_profiles::enabled())
+}
+
+/// `profiles`: provider profiles are on. Only then is a base URL with user
+/// information refused (with the feature off the behavior is unchanged).
+fn validate_route_with(name: &str, route: RouteConfig, profiles: bool) -> Result<UpstreamRoute> {
     let base = route.base_url.trim().trim_end_matches('/').to_string();
     let parsed = Url::parse(&base).with_context(|| {
         format!(
@@ -269,6 +275,11 @@ fn validate_route(name: &str, route: RouteConfig) -> Result<UpstreamRoute> {
             "{name} {brand_product} base URL host is required",
             brand_product = BRAND.product_name
         );
+    }
+    // As `init` writes it: credentials travel only as the route key, never
+    // as URL user information (the URL itself is not repeated here).
+    if profiles && (!parsed.username().is_empty() || parsed.password().is_some()) {
+        bail!("{}", crate::provider_store::userinfo_message(name));
     }
     if route.api_key.trim().is_empty() {
         bail!(
@@ -8608,6 +8619,43 @@ mod tests {
                 )]
             );
             assert!(header_value(&request.headers, "x-ktest-client-proof").is_none());
+        }
+    }
+
+    /// With provider profiles on, a route base URL with user information is
+    /// refused at startup for every route, naming the route and the fix,
+    /// without repeating the URL; with the feature off nothing changes.
+    #[test]
+    fn route_base_url_with_user_information_is_refused_with_profiles_only() {
+        let route = |base_url: &str| RouteConfig {
+            base_url: base_url.into(),
+            api_key: "MOCK_ONLY_KEY".into(),
+        };
+        let init = |command: &str| format!("`{} {command} --base-url", BRAND.binary_name);
+        for (name, label, command) in [
+            ("default", "the default route", "init"),
+            ("Claude", "the claude route", "init"),
+            ("Codex", "the codex route", "init-codex"),
+        ] {
+            for base_url in [
+                "https://user:TEST_ONLY_PASSWORD@gateway.example",
+                "https://TEST_ONLY_USER@gateway.example/v1",
+                "http://:TEST_ONLY_PASSWORD@127.0.0.1:9",
+            ] {
+                let error = validate_route_with(name, route(base_url), true)
+                    .err()
+                    .expect(base_url);
+                let text = format!("{error:#}");
+                assert!(text.contains(label), "{text}");
+                assert!(text.contains("remove the user:password"), "{text}");
+                assert!(text.contains("--api-key"), "{text}");
+                assert!(text.contains(&init(command)), "{text}");
+                assert!(!text.contains("TEST_ONLY"), "{text}");
+                assert!(!text.contains("gateway.example"), "{text}");
+                // Feature off: exactly as before.
+                assert!(validate_route_with(name, route(base_url), false).is_ok());
+            }
+            assert!(validate_route_with(name, route("https://gateway.example/v1"), true).is_ok());
         }
     }
 
