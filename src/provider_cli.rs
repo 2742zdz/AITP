@@ -1234,10 +1234,11 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
 }
 
 /// Keys of an instance's providers that uninstall recognizes in Claude
-/// settings: the local secret and the credentials of valid grants.
+/// settings: the local secret and the credentials of valid grants. A pure
+/// check: no mode or DACL is changed (uninstall runs it before asking).
 pub(crate) fn instance_claude_keys(dir: &Path) -> Vec<String> {
     let paths = StorePaths::for_dir(dir);
-    let Loaded::Ok(store, _) = store::load(&paths.store, None) else {
+    let Loaded::Ok(store, _) = store::inspect(&paths.store, None) else {
         return Vec::new();
     };
     let mut keys: Vec<String> = store

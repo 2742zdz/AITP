@@ -46,8 +46,22 @@ pub(crate) fn migrate_legacy_claude_no_proxy_for_instance(listen: &str) -> Resul
 /// local proxy. Drop that bypass from settings this listener manages, so
 /// existing installations follow the user's network without re-running init.
 pub(crate) fn migrate_legacy_claude_no_proxy(settings_path: &Path, listen: &str) -> Result<()> {
-    let original = fs::read(settings_path).ok();
-    let mut settings = load_json_object(settings_path)?;
+    // With provider profiles the settings may hold the local secret: read
+    // only a file this user owns, write it privately.
+    let profiles = crate::provider_profiles::enabled();
+    let read = |path: &Path| -> Result<Option<Vec<u8>>> {
+        if profiles {
+            crate::private_file::read_owned(path)
+        } else {
+            Ok(fs::read(path).ok())
+        }
+    };
+    let original = read(settings_path)?;
+    let mut settings = match (profiles, &original) {
+        (true, Some(raw)) => parse_json_object_bytes(settings_path, raw)?,
+        (true, None) => Map::new(),
+        (false, _) => load_json_object(settings_path)?,
+    };
     // Settings another local proxy program manages are not ours to rewrite.
     if coexistence::claude_settings_evidence(&settings).is_some() {
         return Ok(());
@@ -66,18 +80,21 @@ pub(crate) fn migrate_legacy_claude_no_proxy(settings_path: &Path, listen: &str)
         Value::String(DEFAULT_NO_PROXY.to_string()),
     );
     // Claude may have rewritten the file meanwhile; leave its version.
-    if fs::read(settings_path).ok() != original {
+    if read(settings_path).ok().flatten() != original {
         return Ok(());
     }
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
     // With provider profiles the settings may hold a key: never a backup
     // more readable than the private file it copies.
-    if crate::provider_profiles::enabled() {
+    if profiles {
         crate::private_file::backup(settings_path, &timestamp)?;
+        let mut bytes = serde_json::to_vec_pretty(&Value::Object(settings))?;
+        bytes.push(b'\n');
+        crate::private_file::write(settings_path, &bytes)?;
     } else {
         backup_if_exists(settings_path, &timestamp)?;
+        write_json_object(settings_path, Value::Object(settings))?;
     }
-    write_json_object(settings_path, Value::Object(settings))?;
     eprintln!(
         "Claude updater downloads now follow the {brand_product} upstream proxy ({} updated)",
         settings_path.display(),

@@ -143,6 +143,9 @@ enum Action {
         path: PathBuf,
         original: Vec<u8>,
         replacement: Option<Vec<u8>>,
+        /// A private file (provider profiles: the Claude settings): read only
+        /// when this user owns it and replaced through `private_file`.
+        private: bool,
     },
     RemoveFile(PathBuf),
     RemoveTree(PathBuf),
@@ -340,6 +343,10 @@ pub(crate) fn run(args: Args) -> Result<()> {
         println!("Nothing to remove.");
         return finish(&plan);
     }
+    // A private settings edit cannot be written on this Windows build:
+    // refuse before the confirmation and the first step (stopping the
+    // service).
+    private_write_gate(&plan, crate::private_file::windows_build())?;
     if !args.yes && !confirm()? {
         bail!("Uninstall cancelled; nothing was changed.");
     }
@@ -369,6 +376,26 @@ pub(crate) fn run(args: Args) -> Result<()> {
         schedule_temporary_copy_removal();
     }
     finish(&plan)
+}
+
+/// Refuses a plan that writes a private file on a Windows build without
+/// private files (before 1709).
+fn private_write_gate(plan: &Plan, windows_build: Option<u32>) -> Result<()> {
+    let private_write = plan.items.iter().any(|item| {
+        matches!(
+            item.action,
+            Action::Edit {
+                private: true,
+                replacement: Some(_),
+                ..
+            }
+        )
+    });
+    match windows_build {
+        Some(build) if private_write => crate::private_file::require_windows_build(build)
+            .context("uninstall stopped before changing anything"),
+        _ => Ok(()),
+    }
 }
 
 fn discover_layout(args: &Args) -> Result<Discovery> {
@@ -758,6 +785,15 @@ fn mask_secret(value: &str) -> String {
     format!("****{tail}")
 }
 
+/// [`read_existing`], or for a private file the owner-checked read.
+fn read_settings(path: &Path, private: bool) -> Result<Option<Vec<u8>>> {
+    if private {
+        crate::private_file::read_owned(path)
+    } else {
+        read_existing(path)
+    }
+}
+
 fn read_existing(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -898,7 +934,11 @@ fn plan_claude(discovery: &Discovery, product: &ProductDir, plan: &mut Plan) {
     else {
         return;
     };
-    match read_existing(&path) {
+    // With provider profiles the settings may hold the local secret or a
+    // provider key: only a file this user owns is read, and it is replaced
+    // privately (never with an inherited, wider ACL).
+    let private = crate::provider_profiles::enabled();
+    match read_settings(&path, private) {
         Ok(None) => {}
         Err(error) => plan.note(
             Area::Claude,
@@ -963,6 +1003,7 @@ fn plan_claude(discovery: &Discovery, product: &ProductDir, plan: &mut Plan) {
                             path: path.clone(),
                             original,
                             replacement: Some(json_bytes(&removal.settings)),
+                            private,
                         },
                     );
                 }
@@ -1138,6 +1179,7 @@ fn plan_codex(_discovery: &Discovery, product: &ProductDir, plan: &mut Plan) {
                                 path: env_path.clone(),
                                 original,
                                 replacement: (!delete).then(|| stripped.content.into_bytes()),
+                                private: false,
                             },
                         );
                         }
@@ -1180,6 +1222,7 @@ fn plan_codex(_discovery: &Discovery, product: &ProductDir, plan: &mut Plan) {
                                 path: auth_path.clone(),
                                 original,
                                 replacement: (!delete).then(|| json_bytes(&auth)),
+                                private: false,
                             },
                         );
                     }
@@ -1304,6 +1347,7 @@ fn plan_vscode(discovery: &Discovery, plan: &mut Plan) {
                         path: path.clone(),
                         original,
                         replacement: Some(content.into_bytes()),
+                        private: false,
                     },
                 );
                 if !kept.is_empty() {
@@ -2622,8 +2666,13 @@ fn file_mode(path: &Path) -> u32 {
     }
 }
 
-fn execute_edit(path: &Path, original: &[u8], replacement: Option<&[u8]>) -> Result<Outcome> {
-    let Some(current) = read_existing(path)? else {
+fn execute_edit(
+    path: &Path,
+    original: &[u8],
+    replacement: Option<&[u8]>,
+    private: bool,
+) -> Result<Outcome> {
+    let Some(current) = read_settings(path, private)? else {
         bail!(
             "disappeared since the plan was shown; rerun `{brand_binary} uninstall`",
             brand_binary = BRAND.binary_name
@@ -2636,6 +2685,7 @@ fn execute_edit(path: &Path, original: &[u8], replacement: Option<&[u8]>) -> Res
         );
     }
     match replacement {
+        Some(bytes) if private => crate::private_file::write(path, bytes)?,
         Some(bytes) => crate::write_bytes_atomic(path, bytes, file_mode(path))?,
         None => {
             fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?
@@ -2796,7 +2846,8 @@ fn execute_item(action: &Action, args: &Args) -> Result<Outcome> {
             path,
             original,
             replacement,
-        } => execute_edit(path, original, replacement.as_deref()),
+            private,
+        } => execute_edit(path, original, replacement.as_deref(), *private),
         Action::RemoveFile(path) => execute_remove_file(path, args),
         Action::RemoveTree(path) => match fs::symlink_metadata(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Outcome::Absent),
@@ -3195,6 +3246,79 @@ fn open_terminal() -> std::io::Result<fs::File> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A plan with a private settings edit is refused on Windows before
+    /// 1709 (before anything runs); other plans and builds are not.
+    #[test]
+    fn private_write_gate_refuses_old_windows_before_execution() {
+        let edit = |private: bool| Action::Edit {
+            path: PathBuf::from("settings.json"),
+            original: b"{}".to_vec(),
+            replacement: Some(b"{}".to_vec()),
+            private,
+        };
+        let mut plan = Plan::default();
+        plan.act(Area::Claude, "edit", edit(true));
+        let error = format!("{:#}", private_write_gate(&plan, Some(15063)).unwrap_err());
+        assert!(
+            error.contains("uninstall stopped before changing anything")
+                && error.contains("needs Windows 10 version 1709 or later"),
+            "{error}"
+        );
+        private_write_gate(&plan, Some(16299)).unwrap();
+        private_write_gate(&plan, None).unwrap();
+        let mut plain = Plan::default();
+        plain.act(Area::Claude, "edit", edit(false));
+        private_write_gate(&plain, Some(15063)).unwrap();
+    }
+
+    /// With provider profiles the Claude settings edit is private: the
+    /// replacement is readable by this user only (also when the original
+    /// was wider), and a settings file owned by another user is not edited.
+    #[test]
+    fn private_settings_edit_stays_private_and_checks_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"kept","https_proxy":"x"}}"#;
+        let replacement = br#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"kept"}}"#;
+        fs::write(&path, original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            // Another owner: refused, unchanged.
+            crate::private_file::TEST_OWNER.with(|owner| owner.set(Some(4242)));
+            let refused = execute_edit(&path, original, Some(replacement), true);
+            crate::private_file::TEST_OWNER.with(|owner| owner.set(None));
+            let error = format!("{:#}", refused.unwrap_err());
+            assert!(error.contains("owned by another user"), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        #[cfg(windows)]
+        {
+            crate::private_file::windows::TEST_USER
+                .with(|user| *user.borrow_mut() = Some("S-1-5-18".to_string()));
+            let refused = execute_edit(&path, original, Some(replacement), true);
+            crate::private_file::windows::TEST_USER.with(|user| *user.borrow_mut() = None);
+            assert!(refused.is_err());
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        assert!(matches!(
+            execute_edit(&path, original, Some(replacement), true).unwrap(),
+            Outcome::Done
+        ));
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        #[cfg(windows)]
+        crate::private_file::windows_tests::assert_private(&path);
+    }
 
     fn installation_ca_der(common_name: &str, organization: &str) -> String {
         use base64::Engine;

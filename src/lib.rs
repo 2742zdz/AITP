@@ -355,6 +355,13 @@ pub fn run_with(
     let mut args = env::args().skip(1).collect::<Vec<_>>();
     let selector = environment_scope::parse_selector(&mut args)?;
     let command = parse_command(&args)?;
+    // Before the environment is resolved or anything is written (locks,
+    // CA, a stopped proxy): provider keys need private files.
+    private_state_gate(
+        &command,
+        provider_profiles::enabled(),
+        private_file::windows_build(),
+    )?;
     // Before the environment is resolved or anything is written.
     #[cfg(target_os = "macos")]
     refuse_macos_root(&command, unsafe { libc::geteuid() })?;
@@ -683,6 +690,28 @@ enum DoctorTarget {
     All,
     Claude,
     Codex,
+}
+
+/// Commands that write provider-profile state (the store, its journal, or
+/// config.json / Claude settings as private files) are refused on a
+/// Windows build without private files before their first side effect.
+/// `restart` recovers the store before starting, so it is refused before
+/// it stops the running service.
+fn private_state_gate(command: &Command, profiles: bool, windows_build: Option<u32>) -> Result<()> {
+    let writes_private_state = matches!(
+        command,
+        Command::Init(_)
+            | Command::InitCodex(_)
+            | Command::Profiles(_)
+            | Command::UpstreamProxy(Some(_))
+            | Command::Restart
+    );
+    match windows_build {
+        Some(build) if profiles && writes_private_state => {
+            private_file::require_windows_build(build)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn parse_no_arg_command(command: &str, rest: &[String], parsed: Command) -> Result<Command> {
@@ -11258,6 +11287,78 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             &["uninstall", "--yes"],
         ] {
             refuse_macos_root(&parse(args), 0).unwrap();
+        }
+    }
+
+    /// Commands that write provider-profile state stop on a Windows build
+    /// before 1709 before any side effect; other commands, builds without
+    /// profiles and non-Windows systems are not affected.
+    /// `restart` is refused on Windows before 1709 with profiles on (before
+    /// `run_with` reaches the stop); `start` and builds without profiles
+    /// are not affected.
+    #[test]
+    fn restart_refused_before_stop_on_old_windows() {
+        let restart = parse_command(&["restart".to_string()]).unwrap();
+        let error = private_state_gate(&restart, true, Some(15063))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("needs Windows 10 version 1709 or later"),
+            "{error}"
+        );
+        private_state_gate(&restart, false, Some(15063)).unwrap();
+        private_state_gate(&restart, true, Some(16299)).unwrap();
+        let start = parse_command(&["start".to_string()]).unwrap();
+        private_state_gate(&start, true, Some(15063)).unwrap();
+    }
+
+    #[test]
+    fn private_state_gate_runs_before_side_effects() {
+        let parse = |args: &[&str]| {
+            parse_command(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        let profile_use = Command::Profiles(
+            provider_cli::parse("profile", &["use".to_string(), "b".to_string()]).unwrap(),
+        );
+        let writers = [
+            parse(&[
+                "init",
+                "--base-url",
+                "https://example.com",
+                "--api-key",
+                "sk-test",
+            ]),
+            parse(&[
+                "init-codex",
+                "--base-url",
+                "https://example.com",
+                "--api-key",
+                "sk-test",
+            ]),
+            parse(&["upstream-proxy", "direct"]),
+            parse(&["restart"]),
+            profile_use,
+        ];
+        for command in &writers {
+            let error = private_state_gate(command, true, Some(15063))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("needs Windows 10 version 1709 or later"),
+                "{error}"
+            );
+            private_state_gate(command, true, Some(16299)).unwrap();
+            private_state_gate(command, false, Some(15063)).unwrap();
+            private_state_gate(command, true, None).unwrap();
+        }
+        for args in [
+            &["version"][..],
+            &["doctor"],
+            &["upstream-proxy"],
+            &["uninstall", "--dry-run"],
+            &[],
+        ] {
+            private_state_gate(&parse(args), true, Some(15063)).unwrap();
         }
     }
 
