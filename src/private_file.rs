@@ -29,9 +29,68 @@ pub(crate) enum PrivateRead {
     },
 }
 
-/// Replaces `path` with `data`, readable by the current user only.
+/// Replaces `path` with `data`, readable by the current user only. Unix:
+/// an exclusive temporary file (no link followed) set to 0600 on its own
+/// descriptor, flushed, renamed over `path`, then the directory is synced
+/// (a failure is returned: the journal order depends on it).
+#[cfg(unix)]
+pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let parent = path
+        .parent()
+        .context("failed to resolve the private file's directory")?;
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("file");
+    let temporary = parent.join(format!(
+        ".{name}.{}-{}-{}",
+        crate::brand::BRAND.config.temp_file_infix,
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)
+            .with_context(|| format!("failed to create {}", temporary.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to protect {}", temporary.display()))?;
+        file.write_all(data)
+            .and_then(|_| file.sync_all())
+            .with_context(|| format!("failed to write {}", temporary.display()))?;
+        drop(file);
+        fs::rename(&temporary, path)
+            .with_context(|| format!("failed to replace {}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result?;
+    sync_directory(parent)
+}
+
+#[cfg(not(unix))]
 pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
     crate::write_bytes_atomic(path, data, 0o600)
+}
+
+/// Flushes a directory entry change (rename, removal) to disk.
+#[cfg(unix)]
+pub(crate) fn sync_directory(directory: &Path) -> Result<()> {
+    fs::File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("failed to sync {}", directory.display()))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_directory(_directory: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// A private copy of `source` at `destination` (never the source's
@@ -179,5 +238,47 @@ mod tests {
             fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod write_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn private_write_never_follows_or_widens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        // An existing wide file is replaced by a 0600 one (not chmod'ed by
+        // path after the rename).
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A symlink at the target is replaced, its target untouched.
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        write(&link, b"x").unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert!(
+            !fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // No temporary file is left.
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

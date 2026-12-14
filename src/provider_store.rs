@@ -1265,7 +1265,7 @@ pub(crate) fn commit(
 
 fn remove_journal(paths: &StorePaths) -> Result<()> {
     match fs::remove_file(&paths.journal) {
-        Ok(()) => Ok(()),
+        Ok(()) => private_file::sync_directory(&paths.dir),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).context("failed to remove the provider journal"),
     }

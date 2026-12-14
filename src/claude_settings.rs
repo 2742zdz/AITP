@@ -70,7 +70,13 @@ pub(crate) fn migrate_legacy_claude_no_proxy(settings_path: &Path, listen: &str)
         return Ok(());
     }
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
-    backup_if_exists(settings_path, &timestamp)?;
+    // With provider profiles the settings may hold a key: never a backup
+    // more readable than the private file it copies.
+    if crate::provider_profiles::enabled() {
+        crate::private_file::backup(settings_path, &timestamp)?;
+    } else {
+        backup_if_exists(settings_path, &timestamp)?;
+    }
     write_json_object(settings_path, Value::Object(settings))?;
     eprintln!(
         "Claude updater downloads now follow the {brand_product} upstream proxy ({} updated)",
