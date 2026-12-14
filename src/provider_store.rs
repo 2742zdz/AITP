@@ -1870,6 +1870,8 @@ pub(crate) struct Prepared {
     pub(crate) notices: Vec<String>,
     /// A settings step that did not run (R4).
     pub(crate) settings_error: Option<String>,
+    /// init only: the store migrated from a legacy route, not yet saved.
+    pub(crate) migrated: Option<Store>,
 }
 
 /// Everything a locked writer or the proxy startup does before its own
@@ -1889,6 +1891,7 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
     let recovery = recover(paths, caller, listen)?;
     let mut notices: Vec<String> = recovery.message.iter().cloned().collect();
     let mut settings_error = None;
+    let mut pending_migration = None;
     // init repairs from its own arguments: an unreadable config.json is
     // rebuilt by it, so it must not stop init here.
     let mut config = match preparer {
@@ -1906,23 +1909,22 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
     {
         let (migrated, warning) = migrated_store(current);
         notices.extend(warning);
-        if let Some(migrated) = migrated {
+        if preparer == Preparer::Init {
+            // init commits the migrated store with its own change and the
+            // settings in one journaled operation.
+            pending_migration = migrated;
+        } else if let Some(migrated) = migrated {
             let mut target = current.clone();
             target.providers.claude = migrated.projection();
             // The settings token moves to the secret in the same journaled
-            // operation (init writes the settings itself).
-            let step = if preparer == Preparer::Init {
-                SettingsStep::None
-            } else {
-                SettingsStep::WriteLocalSecret
-            };
+            // operation.
             let outcome = commit(
                 paths,
                 None,
                 Op::Create,
                 migrated,
                 Some(&target),
-                step,
+                SettingsStep::WriteLocalSecret,
                 listen,
             )?;
             notices.extend(outcome.warnings);
@@ -1953,6 +1955,7 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
         loaded,
         notices,
         settings_error,
+        migrated: pending_migration,
     })
 }
 

@@ -1345,3 +1345,32 @@ fn an_unconfirmed_environment_never_migrates() {
     assert!(matches!(prepared.loaded, Loaded::Missing));
     assert_eq!(env.settings_token(), KEY_A);
 }
+
+#[test]
+fn init_migrates_inside_its_own_operation() {
+    // Review round 2, item 9: init's migration is not a separate commit
+    // (an interruption before init's own journal left the settings with
+    // the old key); prepare hands init the migrated store unsaved.
+    let env = Env::new();
+    env.write_config(&app_config(Some((URL_A, KEY_A)), None));
+    env.write_settings(KEY_A);
+    let prepared = prepare(&env.paths, Preparer::Init).unwrap();
+    let migrated = prepared.migrated.expect("migrated store");
+    assert_eq!(migrated.legacy_grants.len(), 1);
+    assert!(!env.paths.store.exists() && !env.journal_exists());
+    // init then commits it with the settings step: one journal.
+    let config = env.config();
+    commit(
+        &env.paths,
+        None,
+        Op::Init,
+        migrated,
+        Some(&config),
+        SettingsStep::WriteLocalSecret,
+        env.listen(),
+    )
+    .unwrap();
+    let (store, _) = env.loaded();
+    assert_eq!(env.settings_token(), store.local_secret.unwrap().expose());
+    assert_eq!(store.legacy_grants.len(), 1);
+}

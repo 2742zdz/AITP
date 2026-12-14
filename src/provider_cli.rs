@@ -364,6 +364,7 @@ impl InitSession {
                 ),
             );
         }
+        let migrated = prepared.migrated;
         let mut loaded = prepared.loaded;
         match &loaded {
             Loaded::Unreadable(_) | Loaded::FutureSchema(_) => {
@@ -387,6 +388,7 @@ impl InitSession {
         let mut next = current
             .as_ref()
             .map(|(store, _)| (**store).clone())
+            .or(migrated)
             .unwrap_or_else(Store::new_empty);
         if next
             .local_secret
