@@ -1999,7 +1999,14 @@ pub(crate) fn quarantine_store(paths: &StorePaths) -> Result<PathBuf> {
     let target = paths
         .dir
         .join(format!("{STORE_FILE}.corrupt-{}", timestamp()));
-    private_file::copy(&paths.store, &target)?;
+    // Removed only once the copy exists (a link or a vanished store is
+    // never copied, so nothing is removed either).
+    if !private_file::copy(&paths.store, &target)? {
+        bail!(
+            "failed to set the corrupt provider store aside: {} is missing or a link",
+            paths.store.display()
+        );
+    }
     fs::remove_file(&paths.store).context("failed to set the corrupt provider store aside")?;
     Ok(target)
 }

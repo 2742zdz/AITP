@@ -1092,6 +1092,32 @@ fn windows_private_files() {
     assert_private_dacl(&env.paths.store);
 }
 
+/// Quarantine removes the store only after a private copy exists.
+#[test]
+fn quarantine_requires_a_copy() {
+    let env = Env::new();
+    fs::create_dir_all(&env.paths.dir).unwrap();
+    assert!(quarantine_store(&env.paths).is_err());
+    #[cfg(unix)]
+    {
+        let outside = env.claude.join("outside.json");
+        fs::write(&outside, b"{").unwrap();
+        std::os::unix::fs::symlink(&outside, &env.paths.store).unwrap();
+        let error = format!("{:#}", quarantine_store(&env.paths).unwrap_err());
+        assert!(error.contains("missing or a link"), "{error}");
+        assert!(fs::symlink_metadata(&env.paths.store).is_ok());
+        assert_eq!(fs::read(&outside).unwrap(), b"{");
+        let corrupt = fs::read_dir(&env.paths.dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("corrupt")
+        });
+        assert!(!corrupt);
+    }
+}
+
 /// Uninstall's key discovery is a pure check: a store readable by others
 /// (and, on Unix, a directory writable by others) are read but not
 /// repaired.
