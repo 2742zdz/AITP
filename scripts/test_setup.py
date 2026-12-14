@@ -80,6 +80,7 @@ if [ "$command" = status ]; then
   if [ -n "$state" ] && [ -e "$state/active-$environment" ]; then echo "service active: yes"; else echo "service active: no"; fi
   exit 0
 fi
+[ -z "${{AITP_STUB_ENV_LOG:-}}" ] || printf 'proxy=%s\n' "${{proxy-unset}}" >> "$AITP_STUB_ENV_LOG"
 {{
   echo "--- call"
   echo "AITP_BINARY_UPDATED=${{AITP_BINARY_UPDATED-unset}}"
@@ -613,7 +614,7 @@ class SetupTests:
     def test_an_invalid_proxy_is_refused_without_showing_it(self):
         for value in (f"socks5://{PROXY_USERINFO}@127.0.0.1:1080", f"http://{PROXY_USERINFO}@127.0.0.1",
                       f"https://{PROXY_USERINFO}@127.0.0.1:8443", f"http://{PROXY_USERINFO}@127.0.0.1:70000",
-                      f"http://{PROXY_USER}:{PROXY_PASSWORD}@127.0.0.1:8080"):
+                      f"http://{PROXY_USER}:{PROXY_PASSWORD}@127.0.0.1:8080", ""):
             result = self.run_setup(proxy=value)
             self.assert_failed(result, "roxy")
             self.assert_no_proxy_secret(result.stdout + result.stderr)
@@ -675,6 +676,25 @@ class BashSetupTests(SetupTests, unittest.TestCase):
     def test_the_key_is_asked_for_without_a_terminal_fails(self):
         result = self.run_setup(key=None)
         self.assert_failed(result, "--api-key is required")
+
+    def test_a_proxy_curl_cannot_parse_is_not_shown(self):
+        # Passes the installer's check, but curl rejects the address (and
+        # its own message would quote the whole URL).
+        result = self.run_setup(proxy=f"http://{PROXY_USERINFO}@[::1::]:8080")
+        self.assert_failed(result, "curl exit status")
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+
+    def test_an_exported_proxy_variable_neither_leaks_nor_changes(self):
+        # A caller's exported `proxy` reaches `aitp init` unchanged, and the
+        # --proxy value never does.
+        environment_log = self.top / "environment.log"
+        proxy, proxied = self.proxied()
+        for environment, value in ((proxied, proxy.url), (self.environment(), None)):
+            environment.update(proxy="caller-value", AITP_STUB_ENV_LOG=str(environment_log))
+            self.assert_ok(self.run_setup(environment=environment, proxy=value))
+            self.assertEqual(environment_log.read_text(encoding="utf-8"), "proxy=caller-value\n")
+            environment_log.unlink()
+            self.installed().unlink()
 
     def test_the_proxy_never_reaches_a_curl_command_line(self):
         # A curl on PATH that records its arguments, then runs the real one.

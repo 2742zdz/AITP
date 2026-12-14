@@ -33,23 +33,25 @@ are two ways to update, and they check different things:
 ## Where AITP keeps keys
 
 AITP stores keys unencrypted in files in your user profile. Since provider
-profiles (added after 0.1.7), these files are private: on macOS and Linux
-mode 0600, written through a new file and an atomic rename, and read only
-if they belong to you (a file or directory others can write to is refused
-or its permissions fixed, with a warning); on Windows a protected ACL that
-grants only your account (Windows 10 version 1709 or later; older Windows
-is refused).
+profiles (added after 0.1.7), AITP writes the files below as private files:
+on macOS and Linux mode 0600, through a new file and an atomic rename; on
+Windows with a protected ACL that grants only your account (Windows 10
+version 1709 or later; older Windows is refused). When it reads them it
+checks that they belong to you; access for others is removed with a
+warning. Files written by an older version keep the permissions they have
+until AITP writes them again.
 
 | File (defaults) | Holds |
 | --- | --- |
-| `~/.aitp/providers.json` | every Claude Code provider key, the local secret, and SHA-256 digests (not copies) of keys that sessions opened before an upgrade may still send |
-| `~/.aitp/providers.journal.json` | only while a change is being saved: the same contents |
-| `~/.aitp/providers.json.corrupt-<time>` | a store AITP could not read, set aside |
+| `~/.aitp/providers.json` | every Claude Code provider key, proxy credentials of a provider's fixed egress, the local secret, and SHA-256 digests (not copies) of keys that sessions opened before an upgrade may still send |
+| `~/.aitp/config.json` | the selected Claude Code provider's URL and key (the copy 0.1.x reads), the Codex key if Codex is set up, and the `aitp upstream-proxy` setting (with its credentials) |
+| `~/.aitp/config.json.bak-<time>` | earlier `config.json`, made by `aitp init` |
+| `~/.aitp/providers.journal.json` | while a change is being saved (or after one was interrupted): the next `config.json`, so possibly keys |
+| `~/.aitp/providers.json.corrupt-<time>`, `providers.journal.json.corrupt-<time>` | a store or journal AITP could not use, set aside |
 | `~/.aitp/providers.applied.json` | ids and digests of what the proxy applied; no key |
-| `~/.aitp/config.json` | the selected Claude Code provider's URL and key (the copy 0.1.x and Codex read) and, with Codex, the Codex key |
 | `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR`) | the local secret as `CLAUDE_CODE_OAUTH_TOKEN`; no provider key |
-| `settings.json.bak-<time>` | earlier settings; a backup from before the upgrade may hold a key and keeps the permissions the original file had |
-| `~/.claude/aitp-ca.key` | the local CA's private key: mode 0600 on macOS and Linux; on Windows it gets the folder's inherited permissions |
+| `settings.json.bak-<time>` | earlier settings; one made before the upgrade (by 0.1.x) may hold a key and keeps the permissions it was written with |
+| `~/.claude/aitp-ca.key` (the `ca_key_path` in `config.json`) | the local CA's private key, written with mode 0600 on macOS and Linux; on Windows it gets the folder's inherited permissions, not the private ACL |
 
 With 0.1.x, the key is in `config.json` and in the `env` section of Claude
 Code's `settings.json` (mode 0600 on macOS and Linux).
@@ -58,19 +60,22 @@ Code's `settings.json` (mode 0600 on macOS and Linux).
 
 `aitp init` writes a random local secret (`aitp-local-…`) into Claude Code's
 settings instead of a provider key. The local proxy listens only on this
-machine's loopback address, accepts a request only with that secret (or,
-for a session opened before the upgrade, the key it started with), and
-replaces it with the selected provider's key before forwarding.
+machine's loopback address. On its Claude Code entry it accepts a request
+only with that secret (forwarded with the selected provider's key) or with
+a key that has a legacy grant (an old provider key that sessions opened
+before the upgrade still send; forwarded to the provider it belongs to).
+This is about Claude Code: Codex and Claude Desktop use their own
+credentials on the proxy.
 
 - It keeps provider keys out of Claude Code's settings: a copy of
   `settings.json` (a screenshot, a synced or shared configuration
   directory) does not reveal a key.
 - It is useless off this machine: no Gateway accepts it, and only the
   loopback proxy turns it into a key.
-- Without it, the proxy refuses requests (401) instead of adding the stored
-  key, so programs and other accounts that cannot read your files cannot
-  spend your keys through it. 0.1.x forwarded such requests with the
-  stored key.
+- Without it (or a granted old key), Claude Code requests are refused
+  (401) instead of being forwarded with the stored key, so programs and
+  other accounts that know neither cannot use your Claude Code providers
+  through the proxy. 0.1.x forwarded such requests with the stored key.
 - It does not protect against programs running as your user: they can read
   `providers.json` (and `config.json`) directly. Another account on the
   same machine that obtains the secret can use the proxy, because loopback
@@ -103,8 +108,10 @@ machine, a backup, a screenshot of a command line):
 3. A key typed on a command line may also be in your shell history; delete
    it there. The installer asks for the key without echo if you leave
    `--api-key` / `-ApiKey` out.
-4. Delete old backups that may hold the key (`settings.json.bak-<time>`,
-   `providers.json.corrupt-<time>`, and your own backups of `~/.aitp`).
+4. Delete old copies that may hold the key: `settings.json.bak-<time>`,
+   `config.json.bak-<time>`, `providers.json.corrupt-<time>`,
+   `providers.journal.json.corrupt-<time>`, and your own backups of
+   `~/.aitp`.
 
 ## Removing AITP and its local CA
 
@@ -131,18 +138,22 @@ Run `--dry-run` first, then read the "kept / needs your attention" list
 and the backups list in the output, and delete what you no longer need.
 Afterwards, revoke the key at your Gateway if you no longer use it.
 
-The local CA (`aitp-ca.crt` and `aitp-ca.key` in Claude Code's configuration
-directory, `~/.claude` by default) is generated per installation, with the
-name `AITP local installation CA <8 hex digits>`. Whoever has its private key
-can impersonate any HTTPS site to programs that trust it. Claude Code trusts
-it only through `NODE_EXTRA_CA_CERTS` in its own settings; it reaches an
-operating system store only if you opted in (Windows `--trust-vscode-ca`:
-CurrentUser Root). If `aitp uninstall` cannot run, remove it by hand: delete
-`aitp-ca.crt`, `aitp-ca.key` and their `.bak-<time>` copies, remove the
-`NODE_EXTRA_CA_CERTS` entry that points to it from Claude Code's
-`settings.json`, and on Windows delete the `AITP local installation CA …`
-certificate from Current User > Trusted Root Certification Authorities
-(`certmgr.msc`).
+The local CA is generated per installation, with the name `AITP local
+installation CA <8 hex digits>`; its files are `ca_cert_path` and
+`ca_key_path` in `~/.aitp/config.json` (by default `aitp-ca.crt` and
+`aitp-ca.key` in `~/.claude`). Whoever has its private key can impersonate
+any HTTPS site to programs that trust it. Claude Code trusts it through
+`NODE_EXTRA_CA_CERTS` in its own settings; it is added to other trust stores
+only by Codex setup or an opt-in (Linux `aitp init-codex` with `certutil`:
+the NSS database `~/.pki/nssdb`; Windows `--trust-vscode-ca`: CurrentUser
+Root). If `aitp uninstall` cannot run, remove it by hand: note the
+certificate's SHA-256 fingerprint (`openssl x509 -in <ca_cert_path>
+-noout -fingerprint -sha256`), delete the two files and their `.bak-<time>`
+copies, remove the `NODE_EXTRA_CA_CERTS` entry that points to it from
+Claude Code's `settings.json`, and remove the certificate with that
+fingerprint from the stores above (Windows: Current User > Trusted Root
+Certification Authorities in `certmgr.msc`; another AITP installation has
+its own CA with another fingerprint).
 
 ## Release signing keys
 
@@ -182,21 +193,22 @@ AITP 由一个人维护，报告按**尽力而为**的方式处理，不承诺�
 ## AITP 把 Key 存在哪里
 
 AITP 把 Key 不加密地保存在你用户目录下的文件里。从多服务商功能（0.1.7 之后加入）
-开始，这些文件是私有文件：macOS 和 Linux 上权限为 0600，先写新文件再原子重命名，
-读取时只接受属于你的文件（其他用户可写的文件或目录会被拒绝，或修正权限并给出警告）；
-Windows 上是只授权给你账户的受保护 ACL（需要 Windows 10 1709 或更高版本，更旧的
-Windows 会被拒绝）。
+开始，AITP 把下表的文件写成私有文件：macOS 和 Linux 上权限为 0600，先写新文件再
+原子重命名；Windows 上是只授权给你账户的受保护 ACL（需要 Windows 10 1709 或更高
+版本，更旧的 Windows 会被拒绝）。读取时会检查文件属于你；其他用户的访问权限会被
+去掉并给出警告。旧版本写的文件在 AITP 重新写入之前保持原来的权限。
 
 | 文件（默认位置） | 内容 |
 | --- | --- |
-| `~/.aitp/providers.json` | 所有 Claude Code 服务商的 Key、本机密钥，以及升级前已打开的会话可能还在发送的旧 Key 的 SHA-256 摘要（不是 Key 本身） |
-| `~/.aitp/providers.journal.json` | 只在保存改动的过程中存在，内容相同 |
-| `~/.aitp/providers.json.corrupt-<时间>` | AITP 无法读取而移到一旁的存储 |
+| `~/.aitp/providers.json` | 所有 Claude Code 服务商的 Key、服务商固定出口代理的凭据、本机密钥，以及升级前已打开的会话可能还在发送的旧 Key 的 SHA-256 摘要（不是 Key 本身） |
+| `~/.aitp/config.json` | 当前选中的 Claude Code 服务商的地址和 Key（供 0.1.x 读取的副本）、配置了 Codex 时的 Codex Key，以及 `aitp upstream-proxy` 的设置（含凭据） |
+| `~/.aitp/config.json.bak-<时间>` | `aitp init` 留下的旧 `config.json` |
+| `~/.aitp/providers.journal.json` | 保存改动的过程中（或改动被中断后）存在：下一版 `config.json`，所以可能含 Key |
+| `~/.aitp/providers.json.corrupt-<时间>`、`providers.journal.json.corrupt-<时间>` | AITP 无法使用而移到一旁的存储或日志 |
 | `~/.aitp/providers.applied.json` | 代理已应用内容的 ID 和摘要，不含 Key |
-| `~/.aitp/config.json` | 当前选中的 Claude Code 服务商的地址和 Key（供 0.1.x 和 Codex 读取的副本），配置了 Codex 时还有 Codex 的 Key |
 | `~/.claude/settings.json`（`$CLAUDE_CONFIG_DIR`） | 作为 `CLAUDE_CODE_OAUTH_TOKEN` 的本机密钥，不含服务商 Key |
-| `settings.json.bak-<时间>` | 旧设置；升级前的备份里可能有 Key，权限沿用原文件 |
-| `~/.claude/aitp-ca.key` | 本地 CA 的私钥：macOS 和 Linux 上权限为 0600；Windows 上沿用所在文件夹继承的权限 |
+| `settings.json.bak-<时间>` | 旧设置；升级前（由 0.1.x）做的备份里可能有 Key，权限保持写入时的设置 |
+| `~/.claude/aitp-ca.key`（`config.json` 里的 `ca_key_path`） | 本地 CA 的私钥：macOS 和 Linux 上写入权限为 0600；Windows 上沿用所在文件夹继承的权限，不是私有 ACL |
 
 0.1.x 把 Key 保存在 `config.json` 和 Claude Code `settings.json` 的 `env` 部分
 （macOS 和 Linux 上权限为 0600）。
@@ -204,14 +216,17 @@ Windows 会被拒绝）。
 ## 本机密钥能防什么
 
 `aitp init` 在 Claude Code 的设置里写入一个随机的本机密钥（`aitp-local-…`），
-而不是服务商的 Key。本地代理只监听本机回环地址，只接受带这个密钥的请求（升级前已
-打开的会话也可以用它启动时的 Key），并在转发前把它换成选中服务商的 Key。
+而不是服务商的 Key。本地代理只监听本机回环地址。在 Claude Code 的入口上，它只接受
+带这个密钥的请求（换成选中服务商的 Key 转发），或者带有旧授权（legacy grant）的
+Key 的请求（升级前已打开的会话还在发送的旧服务商 Key，转发给它所属的服务商）。这里
+只说 Claude Code：Codex 和 Claude Desktop 在代理上使用各自的凭据。
 
 - Claude Code 的设置里不再有服务商 Key：`settings.json` 的副本（截图、同步或共享的
   配置目录）不会泄露 Key。
 - 离开这台机器就没有用：没有 Gateway 接受它，只有本机回环上的代理会把它换成 Key。
-- 不带它的请求会被代理拒绝（401），而不是加上保存的 Key 转发，所以读不到你文件的
-  程序和其他账户无法通过代理使用你的 Key。0.1.x 会用保存的 Key 转发这类请求。
+- 不带它（也不带有授权的旧 Key）的 Claude Code 请求会被拒绝（401），而不是加上
+  保存的 Key 转发，所以两者都不知道的程序和其他账户无法通过代理使用你的 Claude Code
+  服务商。0.1.x 会用保存的 Key 转发这类请求。
 - 它防不了以你的身份运行的程序：它们可以直接读取 `providers.json`（和
   `config.json`）。同一台机器上的其他账户如果拿到这个密钥，可以使用代理，因为回环
   地址是所有账户共用的。
@@ -239,8 +254,9 @@ Windows 会被拒绝）。
    Key。
 3. 在命令行里输入过的 Key 可能还在 shell 历史里，请一并删除。一键命令不带
    `--api-key` / `-ApiKey` 时，安装程序会以不回显的方式询问 Key。
-4. 删除可能含有这个 Key 的旧备份（`settings.json.bak-<时间>`、
-   `providers.json.corrupt-<时间>`，以及你自己备份的 `~/.aitp`）。
+4. 删除可能含有这个 Key 的旧副本：`settings.json.bak-<时间>`、
+   `config.json.bak-<时间>`、`providers.json.corrupt-<时间>`、
+   `providers.journal.json.corrupt-<时间>`，以及你自己备份的 `~/.aitp`。
 
 ## 卸载 AITP 和本地 CA
 
@@ -263,15 +279,18 @@ aitp uninstall             # 卸载（没有终端时加 --yes）
 请先用 `--dry-run` 查看，卸载后再看一遍输出里“保留/需要处理”和备份的清单，删掉不再
 需要的文件。卸载后如果不再使用这个 Key，请到 Gateway 撤销它。
 
-本地 CA（Claude Code 配置目录里的 `aitp-ca.crt` 和 `aitp-ca.key`，默认在
-`~/.claude`）每次安装单独生成，名称为 `AITP local installation CA <8 位十六进制>`。
-拿到它私钥的人，可以对信任它的程序冒充任何 HTTPS 网站。Claude Code 只通过自己设置
-里的 `NODE_EXTRA_CA_CERTS` 信任它；只有你明确选择时它才会进入系统证书存储（Windows
-的 `--trust-vscode-ca`：当前用户的受信任根证书）。如果无法运行 `aitp uninstall`，
-可以手工清理：删除 `aitp-ca.crt`、`aitp-ca.key` 和它们的 `.bak-<时间>` 副本，从
-Claude Code 的 `settings.json` 里删掉指向它的 `NODE_EXTRA_CA_CERTS`，Windows 上再
-从“当前用户 > 受信任的根证书颁发机构”（`certmgr.msc`）删除
-`AITP local installation CA …` 证书。
+本地 CA 每次安装单独生成，名称为 `AITP local installation CA <8 位十六进制>`；它的
+文件是 `~/.aitp/config.json` 里的 `ca_cert_path` 和 `ca_key_path`（默认是
+`~/.claude` 里的 `aitp-ca.crt` 和 `aitp-ca.key`）。拿到它私钥的人，可以对信任它的
+程序冒充任何 HTTPS 网站。Claude Code 通过自己设置里的 `NODE_EXTRA_CA_CERTS` 信任它；
+只有配置 Codex 或你明确选择时它才会加入其他信任库（Linux 上有 `certutil` 时的
+`aitp init-codex`：NSS 数据库 `~/.pki/nssdb`；Windows 的 `--trust-vscode-ca`：当前
+用户的受信任根证书）。如果无法运行 `aitp uninstall`，可以手工清理：先记下证书的
+SHA-256 指纹（`openssl x509 -in <ca_cert_path> -noout -fingerprint -sha256`），
+删除这两个文件和它们的 `.bak-<时间>` 副本，从 Claude Code 的 `settings.json` 里删掉
+指向它的 `NODE_EXTRA_CA_CERTS`，再从上面的信任库里删除这个指纹的证书（Windows：
+`certmgr.msc` 中“当前用户 > 受信任的根证书颁发机构”；另一个 AITP 安装有自己的 CA，
+指纹不同）。
 
 ## 发布签名密钥
 

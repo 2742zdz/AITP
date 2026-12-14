@@ -30,7 +30,8 @@ Auth method / 认证方式:
 | any | any | Linux x86_64 | x-api-key provider, official template | 未验证 / not verified | |
 | any | any | Linux aarch64 | any | 未验证 / not verified | |
 | any | any | macOS x86_64, arm64 | any | 未验证 / not verified | CI only (see below) |
-| any | any | Windows x64, arm64 | any | 未验证 / not verified | CI only (see below) |
+| any | any | Windows x64 | any | 未验证 / not verified | CI only (see below) |
+| any | any | Windows arm64 | any | 未验证 / not verified | release build only |
 
 macOS and Windows: the installers and the program are tested by CI on
 every pull request (macOS x86_64 and arm64; Windows PowerShell 5.1 and

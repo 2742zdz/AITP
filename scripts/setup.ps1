@@ -173,6 +173,8 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         }
         $port = [int]$match.Groups[3].Value
         if ($port -lt 1 -or $port -gt 65535) { throw "-Proxy has no valid port (the value is not shown)." }
+        # Windows PowerShell 5.1 (.NET Framework) still connects directly to a
+        # loopback address (only the test download sources use one).
         $webProxy = New-Object Net.WebProxy -ArgumentList @(("http://" + $match.Groups[2].Value + ":" + $port), $false)
         if ($match.Groups[1].Success) {
             $userInfo = $match.Groups[1].Value
@@ -193,8 +195,18 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             $client.DownloadFile($Url, $Destination)
         }
         catch {
-            $through = if ($DownloadProxy) { ", through the proxy given with -Proxy" } else { "" }
-            throw "Download failed: $Url ($($_.Exception.Message)$through)"
+            if (-not $DownloadProxy) { throw "Download failed: $Url ($($_.Exception.Message))" }
+            # Through -Proxy: no message text that a server or proxy could
+            # have supplied (a status description), only the status code or
+            # the kind of failure.
+            $failure = $_.Exception
+            while ($failure -is [Management.Automation.MethodInvocationException] -and $failure.InnerException) { $failure = $failure.InnerException }
+            $reason = if ($failure -is [Net.WebException] -and $failure.Response -is [Net.HttpWebResponse]) {
+                "HTTP " + [int]$failure.Response.StatusCode
+            }
+            elseif ($failure -is [Net.WebException]) { [string]$failure.Status }
+            else { $failure.GetType().Name }
+            throw "Download failed: $Url ($reason, through the proxy given with -Proxy)"
         }
         finally {
             $client.Dispose()
@@ -460,7 +472,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             throw "-BaseUrl is required."
         }
         if ($BaseUrl) { Assert-Url "-BaseUrl" $BaseUrl }
-        $DownloadProxy = if ($Proxy) { New-DownloadProxy $Proxy } else { $null }
+        $DownloadProxy = if ($ProxyGiven) { New-DownloadProxy $Proxy } else { $null }
         # The manifest of the latest release; the program comes from the release
         # the manifest names (or, for tests, both from one flat directory).
         if ($base) {
@@ -607,7 +619,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             if (-not $defaultDirectory -and -not $onPath) {
                 Write-Setup "$directory is not on your PATH; add it to run aitp by name"
             }
-            if ($Proxy) { Write-Note $proxyHint }
+            if ($ProxyGiven) { Write-Note $proxyHint }
             return
         }
         $skipStart = if ($NoStart) { "1" } else { [string]$env:AITP_SKIP_START }
@@ -644,13 +656,15 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         else { Write-Note "Next: run claude" }
         if ($Codex) { Write-Note "Codex: run aitp codex$newTerminal" }
         Write-Note "Check: aitp doctor    Remove: aitp uninstall$newTerminal"
-        if ($Proxy) { Write-Note $proxyHint }
+        if ($ProxyGiven) { Write-Note $proxyHint }
     }
 
     # The proxies this run stopped to replace the program, started again however
     # the run ends (a hashtable: the functions change its contents, never the
     # variable).
     $State = @{ Stopped = New-Object Collections.ArrayList; Program = $null }
+    # -Proxy given, even empty (an empty value is refused, never ignored).
+    $ProxyGiven = $PSBoundParameters.ContainsKey("Proxy")
     try {
         Invoke-AitpSetup
     }

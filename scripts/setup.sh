@@ -146,19 +146,24 @@ check_proxy() {
   [ "${port}" -ge 1 ] && [ "${port}" -le 65535 ] || die "--proxy has no valid port (the value is not shown)"
 }
 
-# download URL FILE LIMIT (through main's local `proxy` when set)
+# download URL FILE LIMIT (through main's local `download_proxy` when set)
 download() {
-  local protocols='=https'
+  local protocols='=https' status
   case "$1" in
     http://*) protocols='=http,https' ;;
   esac
-  if [ -n "${proxy:-}" ]; then
+  if [ -n "${download_proxy:-}" ]; then
     # The proxy reaches curl as a config on standard input, never in its
-    # arguments; `noproxy = ""` makes it apply despite NO_PROXY.
-    printf 'proxy = "%s"\nnoproxy = ""\n' "${proxy}" |
-      curl -K - -fsSL --proto "${protocols}" --proto-redir "${protocols}" --retry 2 \
-        --connect-timeout 20 --max-filesize "$3" -o "$2" "$1" ||
-      die "download failed: $1 (through the proxy given with --proxy)"
+    # arguments; `noproxy = ""` makes it apply despite NO_PROXY. -q (first)
+    # skips ~/.curlrc (which could trace the proxy credentials to a file),
+    # and without -S curl prints no error of its own: some quote the proxy
+    # URL with its password. The exit status says what failed.
+    status=0
+    printf 'proxy = "%s"\nnoproxy = ""\n' "${download_proxy}" |
+      curl -q -K - -fsL --proto "${protocols}" --proto-redir "${protocols}" --retry 2 \
+        --connect-timeout 20 --max-filesize "$3" -o "$2" "$1" || status=$?
+    [ "${status}" = 0 ] ||
+      die "download failed: $1 (through the proxy given with --proxy; curl exit status ${status}, see https://curl.se/libcurl/c/libcurl-errors.html)"
   else
     curl -fsSL --proto "${protocols}" --proto-redir "${protocols}" --retry 2 \
       --connect-timeout 20 --max-filesize "$3" -o "$2" "$1" </dev/null ||
@@ -249,7 +254,10 @@ main() {
   local base_url="" api_key="" have_key=0
   local download_base="${AITP_SETUP_DOWNLOAD_BASE:-}" install_dir="${AITP_INSTALL_DIR:-}"
   local releases="${AITP_SETUP_RELEASES_URL:-${GITHUB_RELEASES}}"
-  local no_start=0 codex=0 install_only=0 verbose=0 proxy=""
+  local no_start=0 codex=0 install_only=0 verbose=0 proxy_given=0
+  # Not exported, whatever the caller's environment holds under that name:
+  # the proxy must not reach `aitp init` through the environment.
+  local +x download_proxy=""
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -260,7 +268,7 @@ main() {
           --api-key) api_key="$2"; have_key=1 ;;
           --download-base) download_base="$2" ;;
           --install-dir) install_dir="$2" ;;
-          --proxy) proxy="$2" ;;
+          --proxy) download_proxy="$2"; proxy_given=1 ;;
         esac
         shift 2
         ;;
@@ -268,7 +276,7 @@ main() {
       --api-key=*) api_key="${1#*=}"; have_key=1; shift ;;
       --download-base=*) download_base="${1#*=}"; shift ;;
       --install-dir=*) install_dir="${1#*=}"; shift ;;
-      --proxy=*) proxy="${1#*=}"; shift ;;
+      --proxy=*) download_proxy="${1#*=}"; proxy_given=1; shift ;;
       --no-start) no_start=1; shift ;;
       --codex) codex=1; shift ;;
       --install-only) install_only=1; shift ;;
@@ -282,7 +290,7 @@ main() {
     [ -n "${base_url}" ] || { usage >&2; die "--base-url is required"; }
   fi
   [ -z "${base_url}" ] || check_url "--base-url" "${base_url}"
-  [ -z "${proxy}" ] || check_proxy "${proxy}"
+  [ "${proxy_given}" = 0 ] || check_proxy "${download_proxy}"
   # macOS: setup writes the current user's profile and loads a LaunchAgent in
   # that user's login session; root has neither (launchctl gui/0 fails).
   # Without a working `id`, bash's own EUID decides (never "not root").
@@ -465,7 +473,7 @@ main() {
     fi
     note "Check: ${aitp_command} doctor    Remove: ${aitp_command} uninstall"
   fi
-  if [ -n "${proxy}" ]; then
+  if [ "${proxy_given}" = 1 ]; then
     note "Proxy: --proxy was used for the download only; to send AITP's own traffic through a proxy: ${aitp_command} upstream-proxy http://host:port"
   fi
 }
