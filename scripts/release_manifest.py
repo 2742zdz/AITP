@@ -523,7 +523,8 @@ def verify_release(manifest_path: Path, signature_path: Path, dist: Path, artifa
 
 def command_verify(args) -> int:
     signature = args.signature or args.manifest.with_name(args.manifest.name + SIGNATURE_SUFFIX)
-    key_id = verify_release(args.manifest, signature, args.dist, args.artifact)
+    # --version: an older release (default: the version of this checkout).
+    key_id = verify_release(args.manifest, signature, args.dist, args.artifact, version=args.version)
     print(f"{args.manifest} is signed by trusted key {key_id} and matches the release")
     return 0
 
@@ -557,6 +558,7 @@ def main(argv=None) -> int:
     verify.add_argument("--signature", type=Path)
     verify.add_argument("--dist", required=True, type=Path)
     verify.add_argument("--artifact", action="append", default=[], type=Path)
+    verify.add_argument("--version", help="expected release version (default: Cargo.toml's)")
     verify.set_defaults(run=command_verify)
     keys = commands.add_parser("keys")
     keys.add_argument("--require-real", action="store_true")

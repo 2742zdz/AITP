@@ -381,6 +381,10 @@ def leader_exited(proc: subprocess.Popen) -> bool:
     on that group cannot hit an unrelated process."""
     if proc.returncode is not None:
         return True
+    if IS_WINDOWS:
+        # No process groups or zombies to protect there: poll() reaps, and
+        # stop_group() only uses the pid with taskkill /T before reaping.
+        return proc.poll() is not None
     if hasattr(os, "waitid"):
         try:
             info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -448,6 +452,9 @@ class Cleanup:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            # aitp prints UTF-8 (also on Windows, where the locale may be GBK).
+            encoding="utf-8",
+            errors="replace",
             **kwargs,
         )
         output = {"stdout": "", "stderr": ""}
@@ -477,7 +484,10 @@ class Cleanup:
         if IS_WINDOWS:
             if proc.poll() is None:
                 subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, text=True
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",  # taskkill prints in the console code page
                 )
                 try:
                     proc.wait(timeout=10)
@@ -1806,13 +1816,18 @@ class Run:
             return
         old_sha, new_sha = file_sha256(old), file_sha256(new)
         old_version, new_version = self.version(old), self.version(new)
+        # --allow-same-version: an unreleased build that still carries the
+        # last release's version (main before its "Version" commit); the
+        # files must still differ.
+        same_ok = self.args.allow_same_version
         if not self.results.check(
             name,
-            "old and new binaries differ (sha256 and --version)",
+            "old and new binaries differ (sha256 and --version"
+            + (", or the same --version with --allow-same-version)" if same_ok else ")"),
             old_sha != new_sha
             and old_version is not None
             and new_version is not None
-            and old_version != new_version,
+            and (old_version != new_version or same_ok),
             f"old {old_version} sha256={old_sha[:16]}; new {new_version} sha256={new_sha[:16]}",
         ):
             return
@@ -1838,6 +1853,7 @@ class Run:
             snap = {
                 "step": label,
                 "binary": binary,
+                "role": "old" if binary == old else "new",
                 "version": old_version if binary == old else new_version,
                 "proxy_exe": exe,
                 "listen": ws.listen(),
@@ -1855,7 +1871,7 @@ class Run:
             records = self.gateway_a.tagged(tag)
             self.results.check(
                 name,
-                f"step {label} ({snap['version']}): request reaches A with this step's key",
+                f"step {label} ({snap['role']} {snap['version']}): request reaches A with this step's key",
                 response.status == 200
                 and response.completed_stream
                 and bool(records)
@@ -2096,6 +2112,11 @@ def main(argv=None) -> int:
     parser.add_argument("--switch", choices=("reinit", "profile-use", "ui", "all"), default="all")
     parser.add_argument("--scenarios", type=parse_scenarios, default=list(SCENARIOS), help="comma list of 1,2,3,5")
     parser.add_argument("--strict", action="store_true", help="XFAIL (known gaps) also fail the run")
+    parser.add_argument(
+        "--allow-same-version",
+        action="store_true",
+        help="scenario 3: accept a new binary with the old --version (an unreleased build)",
+    )
     parser.add_argument("--keep", action="store_true", help="keep the temp workspace")
     parser.add_argument("--evidence-dir", help="new directory for rollback snapshots (kept; must not exist)")
     parser.add_argument("--tmp-root", help="where to create the workspace (exec-capable filesystem)")

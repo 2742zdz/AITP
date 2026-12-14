@@ -4,11 +4,13 @@ Runs a built `aitp` binary as Claude Code's local proxy against two fake
 Anthropic Gateways (A and B) and checks the release acceptance items for
 provider switching: baseline routing, switching while a response is still
 streaming, and the old → new → old → new rollback drill. Python 3 standard
-library only. Not wired into CI yet.
+library only. Not wired into CI yet. The release candidate's checks on real
+machines (real Gateway, second OS user, documented rollback) build on it:
+[docs/field-acceptance.md](../../docs/field-acceptance.md).
 
 | File | What it does |
 | --- | --- |
-| `mock_gateway.py` | One fake Gateway: `POST /v1/messages` (SSE with a delay between chunks, or JSON), `POST /v1/messages/count_tokens`, `GET /v1/models`, 401 for keys it does not accept. Logs every request as JSONL (method, path, selected headers with credentials reduced to prefix + length + short sha256, body sha256, Gateway id) and a `response_end` line per response (chunks sent, completed or peer gone). |
+| `mock_gateway.py` | One fake Gateway: `POST /v1/messages` (SSE with a delay between chunks, or JSON), `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /health` with `--health`, 401 for keys it does not accept. Logs every request as JSONL (method, path, selected headers with credentials reduced to prefix + length + short sha256, body sha256, Gateway id) and a `response_end` line per response (chunks sent, completed or peer gone). |
 | `run_acceptance.py` | Starts gateways A and B, makes a throwaway profile, runs `aitp init`, starts the proxy, drives requests and prints `PASS/FAIL/XFAIL/XPASS/SKIP/INFO` with evidence. |
 
 ## Run
@@ -27,6 +29,8 @@ python3 -I scripts/e2e/run_acceptance.py \
 ```
 
 Options: `--scenarios 1,2,3,5`, `--switch reinit|profile-use|ui|all`,
+`--allow-same-version` (scenario 3 with an unreleased build that still
+answers the old release's `--version`; the files must still differ),
 `--mode background|foreground`, `--strict`, `--keep`, `--evidence-dir NEW_DIR`,
 `--tmp-root DIR` (exec-capable; the harness refuses a `noexec` mount).
 An old binary for the drill: `agh release download v0.1.6 -R 2742zdz/AITP -p aitp-linux-x86_64`.

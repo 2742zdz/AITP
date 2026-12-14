@@ -10,6 +10,8 @@ Standard library only; run with ``python3 -I``. One process is one Gateway
   the harness switches providers.
 * ``POST /v1/messages/count_tokens``: ``{"input_tokens": N}``.
 * ``GET /v1/models`` (and ``/v1/models/<id>``): a fixed model list.
+* ``GET /health`` with ``--health``: 200 (what ``aitp doctor`` probes; 404
+  without the option, like a Gateway that has no health endpoint).
 * ``POST /__e2e/config`` (direct only; the AITP proxy never forwards it):
   change ``chunk_delay``, ``chunks``, ``reject_keys``, ``accept_keys`` at run
   time.
@@ -92,6 +94,7 @@ class Settings:
         self.chunks = args.chunks
         self.reject_keys = set(args.reject_key or [])
         self.accept_keys = set(args.accept_key or [])
+        self.health = args.health
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -216,6 +219,9 @@ def make_handler(gateway: str, settings: Settings, log: Log, counter):
         def do_GET(self) -> None:
             request_id = self._record_request(b"")
             path = self.path.split("?", 1)[0]
+            if path == "/health" and settings.health:
+                self._json(request_id, 200, {"status": "ok"})
+                return
             if path == "/v1/models" or path.startswith("/v1/models/"):
                 if not self._authorized(request_id):
                     return
@@ -388,6 +394,9 @@ def main(argv=None) -> int:
     parser.add_argument("--reject-key", action="append", help="answer 401 for this key")
     parser.add_argument(
         "--accept-key", action="append", help="if given, answer 401 for every other key"
+    )
+    parser.add_argument(
+        "--health", action="store_true", help="answer GET /health with 200 (what `aitp doctor` probes)"
     )
     args = parser.parse_args(argv)
     try:
