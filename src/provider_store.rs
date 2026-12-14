@@ -34,8 +34,27 @@ pub(crate) fn is_store_file(name: &str) -> bool {
             name == *file
                 || name.starts_with(&format!("{file}.bak-"))
                 || name.starts_with(&format!("{file}.corrupt-"))
-                || name.starts_with(&format!(".{file}."))
+                || name.starts_with(&format!(
+                    ".{file}.{}-",
+                    crate::brand::BRAND.config.temp_file_infix
+                ))
         })
+        || name == RECONCILE_FILE
+}
+
+/// A base URL for messages: scheme, host, port and path only (no userinfo,
+/// query or fragment from a hand-edited file).
+pub(crate) fn display_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.as_str().trim_end_matches('/').to_string()
+        }
+        Err(_) => "<invalid URL>".to_string(),
+    }
 }
 
 pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -1713,7 +1732,7 @@ pub(crate) fn migrated_store(config: &AppConfig) -> (Option<Store>, Option<Strin
             None,
             Some(format!(
                 "warning: the Claude route {} is not a valid base URL; providers were not migrated",
-                route.base_url
+                display_url(&route.base_url)
             )),
         );
     };
@@ -1779,9 +1798,9 @@ pub(crate) fn check_projection(
     let notice = || {
         Mismatch::Notice(format!(
             "检测到本版本之外的修改: config.json names {}; to use it run `{} init --base-url {} --api-key <key>`",
-            current.base_url,
+            display_url(&current.base_url),
             bin(),
-            current.base_url
+            display_url(&current.base_url)
         ))
     };
     let Some(last) = last else {

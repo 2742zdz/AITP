@@ -2471,6 +2471,10 @@ mod profiles {
         let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
         let (code, text) = add(&["--base-url", URL_B, "--egress", &format!("http://{listen}")]);
         assert_eq!(code, Some(2), "{text}");
+        // A mistyped option never echoes its value.
+        let (code, text) = add(&["--api-key=TEST_ONLY_ECHOED_KEY"]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(!text.contains("ECHOED"), "{text}");
         let (code, text) = add(&["--template", "official", "--egress", "direct"]);
         assert_eq!(code, Some(0), "{text}");
         let store = sandbox.store();

@@ -1259,3 +1259,17 @@ fn recovery_writes_only_the_settings_the_operation_targeted() {
     assert!(!env.journal_exists());
     assert!(env.settings_path().exists());
 }
+
+#[test]
+fn owned_file_names_and_displayed_urls() {
+    let infix = crate::brand::BRAND.config.temp_file_infix;
+    assert!(is_store_file(&format!(".providers.json.{infix}-12-abc")));
+    assert!(is_store_file("providers.json.bak-1") && is_store_file(RECONCILE_FILE));
+    // A user's file next to the store is not the program's.
+    assert!(!is_store_file(".providers.json.notes"));
+    assert!(!is_store_file("providers.json.mine"));
+    assert_eq!(
+        display_url("https://user:pw@gw.example/v1?key=sk-test-x#f"),
+        "https://gw.example/v1"
+    );
+}

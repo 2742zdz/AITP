@@ -88,9 +88,12 @@ pub(crate) fn parse(group: &str, args: &[String]) -> Result<ProfileCommand> {
                     "--auth" => parsed.auth = Some(value("--auth")?),
                     "--egress" => parsed.egress = Some(value("--egress")?),
                     "--use" => parsed.activate = true,
+                    // Only the option's name: `--api-key=<key>` must not
+                    // echo the key.
                     other => bail!(
-                        "Unknown option for `{} provider add`: {other}\n{}",
+                        "Unknown option for `{} provider add`: {}\n{}",
                         bin(),
+                        other.split('=').next().unwrap_or_default(),
                         usage()
                     ),
                 }
@@ -655,10 +658,7 @@ fn add(args: AddArgs) -> Result<()> {
     let template = match args.template.as_deref() {
         None | Some("custom") => Template::Custom,
         Some("official") => Template::Official,
-        Some(other) => exit_with(
-            2,
-            &format!("unknown template {other}; use official or custom"),
-        ),
+        Some(_) => exit_with(2, "unknown template; use official or custom"),
     };
     let (base_url, auth, egress) = match template {
         Template::Official => {
@@ -700,9 +700,7 @@ fn add(args: AddArgs) -> Result<()> {
                 Some("setup-token") => {
                     exit_with(2, "setup-token auth is only for --template official")
                 }
-                Some(other) => {
-                    exit_with(2, &format!("unknown auth {other}; use bearer or x-api-key"))
-                }
+                Some(_) => exit_with(2, "unknown auth; use bearer or x-api-key"),
             };
             (
                 url,
@@ -1036,9 +1034,9 @@ fn mismatch_notice(store: &Store, config: &AppConfig) -> Option<String> {
     }
     Some(format!(
         "检测到本版本之外的修改: config.json names {}; to use it run `{} init --base-url {} --api-key <key>`",
-        current.base_url,
+        store::display_url(&current.base_url),
         bin(),
-        current.base_url
+        store::display_url(&current.base_url)
     ))
 }
 
