@@ -179,10 +179,16 @@ impl Sandbox {
 
     /// `aitp ui` (non-TTY, the launch file opened by the recording opener).
     fn ui(&self) -> Ui {
+        self.ui_with(&[])
+    }
+
+    /// `aitp ui` with extra environment variables.
+    fn ui_with(&self, env: &[(&str, String)]) -> Ui {
         let opened = self.root.join("opened.log");
         let _ = std::fs::remove_file(&opened);
         let mut child = retry_busy(|| {
             self.command(&["ui"])
+                .envs(env.iter().map(|(name, value)| (name, value)))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -979,6 +985,213 @@ fn repair_mode_refuses_writes_and_network_actions() {
     );
     assert_eq!(*gw.count.lock().unwrap(), requests_before);
     assert_eq!(sandbox.store()["providers"].as_array().unwrap().len(), 2);
+}
+
+/// Gate 1d: `aitp ui` over another user's data (`HOME` pointing at their
+/// home). Repair mode that names the owner and offers no command (never a
+/// `chown` to the current user); every write and network action is a
+/// definite refusal (409 `repair`, "未写入", never 500 "unknown"); the
+/// data's bytes and entries are unchanged and nothing is sent upstream.
+/// As root the data really belongs to another uid; otherwise the debug
+/// build is told it runs as another uid (`AITP_TEST_EUID`).
+#[test]
+fn another_users_data_is_refused_with_the_owner_named() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    sandbox.run(&[
+        "provider",
+        "add",
+        "--base-url",
+        &gw.url,
+        "--api-key",
+        OTHER_KEY,
+        "--name",
+        "owner-provider-name",
+    ]);
+    // The ids and the baseline as the owner's page sees them.
+    let (baseline, other_id, profile) = {
+        let mut ui = sandbox.ui();
+        ui.login();
+        let snapshot = ui.snapshot();
+        assert_eq!(snapshot["mode"], "ok", "{snapshot}");
+        let other = ui.provider("owner-provider-name");
+        let profile = snapshot["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["provider_id"] == other["id"])
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (
+            snapshot["baseline"].as_str().unwrap().to_string(),
+            other["id"].as_str().unwrap().to_string(),
+            profile,
+        )
+    };
+    let dir = sandbox.aitp_dir();
+    let entries = || {
+        let mut names: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = if path.is_file() {
+                    std::fs::read(&path).unwrap()
+                } else {
+                    Vec::new()
+                };
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    bytes,
+                )
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let own = unsafe { libc::geteuid() };
+    // A debug build told to compare owners with another uid (`cargo test
+    // --release` builds the program without that hook). As root, the data
+    // really owned by another uid: changed after the page started, since
+    // the launch file goes into the state directory; first only
+    // providers.json, inside this user's own directory made too wide
+    // (another account's file comes before that chmod hint), then the
+    // directory and every file in it, so the write locks would fail.
+    let mut scenarios = Vec::new();
+    if cfg!(debug_assertions) {
+        scenarios.push((
+            "simulated",
+            own,
+            vec![("AITP_TEST_EUID", (own + 4242).to_string())],
+        ));
+    }
+    if own == 0 {
+        scenarios.push(("chown", 4242, Vec::new()));
+    }
+    for (scenario, owner, env) in scenarios {
+        let settings_before = std::fs::read(sandbox.home.join(".claude/settings.json")).unwrap();
+        let requests_before = *gw.count.lock().unwrap();
+        let mut ui = sandbox.ui_with(&env);
+        ui.login();
+        if scenario == "chown" {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            std::os::unix::fs::chown(dir.join("providers.json"), Some(owner), None).unwrap();
+            let snapshot = ui.snapshot();
+            assert_eq!(snapshot["repair"]["code"], "foreign_owner", "{snapshot}");
+            let message = snapshot["repair"]["message"].as_str().unwrap();
+            assert!(message.contains("providers.json"), "{message}");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::os::unix::fs::chown(&dir, Some(owner), None).unwrap();
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                std::os::unix::fs::lchown(entry.unwrap().path(), Some(owner), None).unwrap();
+            }
+        }
+        let before = entries();
+        let snapshot = ui.snapshot();
+        assert_eq!(snapshot["mode"], "repair", "{snapshot}");
+        let repair = &snapshot["repair"];
+        assert_eq!(repair["code"], "foreign_owner", "{snapshot}");
+        let message = repair["message"].as_str().unwrap();
+        assert!(message.contains(&format!("uid {owner}")), "{message}");
+        assert!(message.contains("请以该用户身份运行 aitp ui"), "{message}");
+        assert!(
+            repair["command"].is_null() && repair["manual"].is_null(),
+            "{snapshot}"
+        );
+        assert!(snapshot["providers"].as_array().unwrap().is_empty());
+        assert!(snapshot["baseline"].is_null(), "{snapshot}");
+        for text in [snapshot.to_string(), ui.get("/api/diagnostics").text()] {
+            for word in ["chown", "takeown", "icacls", "chmod"] {
+                assert!(!text.contains(word), "{word}: {text}");
+            }
+            for secret in [
+                "owner-provider-name",
+                STORED_KEY,
+                OTHER_KEY,
+                gw.url.as_str(),
+            ] {
+                assert!(!text.contains(secret), "the owner's data is shown: {text}");
+            }
+        }
+        let mapping = format!("/api/profiles/{profile}");
+        let replies = [
+            (
+                "add",
+                ui.add_custom_at(&baseline, &gw.url, "SENTINEL-NEW-KEY-123456", "new"),
+            ),
+            (
+                "edit",
+                ui.post(
+                    &format!("/api/providers/{other_id}/edit"),
+                    &json!({"baseline": baseline, "name": "renamed", "credential": null}),
+                ),
+            ),
+            (
+                "delete",
+                ui.post(
+                    &format!("/api/providers/{other_id}/delete"),
+                    &json!({"baseline": baseline}),
+                ),
+            ),
+            (
+                "use",
+                ui.post(
+                    &format!("/api/profiles/{profile}/use"),
+                    &json!({"baseline": baseline}),
+                ),
+            ),
+            (
+                "mapping",
+                ui.post(
+                    &mapping,
+                    &json!({"baseline": baseline, "tiers": {"haiku": {"op": "set", "model": "x"}}}),
+                ),
+            ),
+            (
+                "use (absent baseline)",
+                ui.post(
+                    &format!("/api/profiles/{profile}/use"),
+                    &json!({"baseline": "absent"}),
+                ),
+            ),
+            (
+                "test",
+                ui.post(
+                    &format!("/api/providers/{other_id}/test"),
+                    &json!({"baseline": baseline}),
+                ),
+            ),
+            (
+                "models",
+                ui.post(
+                    &format!("/api/providers/{other_id}/models"),
+                    &json!({"baseline": baseline}),
+                ),
+            ),
+        ];
+        for (what, reply) in &replies {
+            assert_eq!(reply.status, 409, "{what}: {}", reply.text());
+            let body = reply.json();
+            assert_eq!(body["error"], "repair", "{what}: {body}");
+            assert_eq!(body["repair"]["code"], "foreign_owner", "{what}: {body}");
+            assert!(
+                body["message"].as_str().unwrap().starts_with("未写入："),
+                "{what}: {body}"
+            );
+            assert!(!reply.text().contains("chown"), "{what}: {body}");
+        }
+        let output = ui.output();
+        assert!(!output.contains("chown"), "{output}");
+        drop(ui);
+        assert_eq!(entries(), before, "the owner's data changed");
+        assert_eq!(
+            std::fs::read(sandbox.home.join(".claude/settings.json")).unwrap(),
+            settings_before
+        );
+        assert_eq!(*gw.count.lock().unwrap(), requests_before);
+    }
 }
 
 /// §4 writes: add (never activates), the baseline 409, the credential

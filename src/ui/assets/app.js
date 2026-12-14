@@ -537,8 +537,12 @@
     return true;
   }
 
-  /** 修复方法：命令和手动步骤恰好有一个（路径无法安全放进命令时只有手动步骤）。 */
+  /**
+   * 修复方法：命令和手动步骤恰好有一个（路径无法安全放进命令时只有手动步骤）；
+   * 数据属于另一个用户（foreign_owner）时两者都没有：当前用户没有可运行的修复。
+   */
   function validFix(repair) {
+    if (repair.code === "foreign_owner") return repair.command === null && repair.manual === null;
     return (isStr(repair.command) && repair.manual === null) || (repair.command === null && isStr(repair.manual));
   }
 
@@ -954,10 +958,25 @@
     }
   }
 
+  /** 修复模式页面；上方保留本次写操作的结论（例如对话框被关闭时的“未写入”）。 */
   function renderRepair(repair) {
+    if (repair.code === "foreign_owner")
+      return el(
+        "div",
+        { class: "page" },
+        noticeBanner(),
+        el(
+          "div",
+          { class: "repair-card" },
+          el("h1", { text: "这份 AITP 数据属于另一个用户" }),
+          el("p", { text: repair.message }),
+          el("p", { text: "网页不显示其中的内容，也不能修改。" }),
+        ),
+      );
     return el(
       "div",
       { class: "page" },
+      noticeBanner(),
       el(
         "div",
         { class: "repair-card" },
@@ -1233,6 +1252,12 @@
     S.writeReturnedSeq = S.seq;
     await refresh();
     if (S.dead) return null;
+    // 明确拒绝（repair）且页面已进入修复模式：发起写的对话框已被关闭，结论放到页面横幅上
+    // （切换等仍持有页面的调用方随后会换成自己的结论）。
+    if (result.status === 409 && result.data && result.data.error === "repair" && S.snap.mode === "repair") {
+      S.notice = { kind: "bad", label: "本次修改", revision: null, text: `本次修改${errorText(result)}` };
+      render();
+    }
     // 期间已经采用了一份更新的快照也算确认（writeReturnedSeq 已清空）。
     const confirmed = S.writeReturnedSeq === null;
     if (!confirmed && !S.unconfirmed) {
@@ -1260,9 +1285,14 @@
     return { kind: "bad", label, revision: null, text: `${label}：${errorText(result)}` };
   }
 
-  function errorText(result) {
+  /** 失败的说明；refused 是明确拒绝（什么都没做）时的开头：写操作“未写入”，测试与拉取“未执行”。 */
+  function errorText(result, refused = "未写入") {
     const data = result.data || {};
-    if (data.error === "repair" && data.repair && isStr(data.repair.message)) return isStr(data.repair.command) ? `${data.repair.message}；在终端运行：${data.repair.command}` : `${data.repair.message}；手动处理：${data.repair.manual}`;
+    if (data.error === "repair" && data.repair && isStr(data.repair.message)) {
+      const r = data.repair;
+      const how = isStr(r.command) ? `；在终端运行：${r.command}` : isStr(r.manual) ? `；手动处理：${r.manual}` : "";
+      return `${refused}：${r.message}${how}`;
+    }
     if (isStr(data.message)) return data.message;
     if (result.status === 500) return "本次修改的结果未知；页面已重新读取状态。";
     return `请求失败（HTTP ${result.status}）`;
@@ -1538,7 +1568,7 @@
   /** 网络动作的响应形状。 */
   function readNetwork(action, result) {
     const data = result.data;
-    if (result.status !== 200 || !data || !isBool(data.ok)) return { ok: null, error: errorText(result) };
+    if (result.status !== 200 || !data || !isBool(data.ok)) return { ok: null, error: errorText(result, "未执行") };
     if (data.ok === false) return isStr(data.stage) ? { ok: false, failure: { stage: data.stage, status: isNum(data.status) ? data.status : null } } : { ok: null, error: "结果未知（响应不完整）" };
     // 成功的形状按动作逐项校验；不完整就是“结果未知”，从不算“可用”。
     const unknownResult = { ok: null, error: "结果未知（响应不完整）" };

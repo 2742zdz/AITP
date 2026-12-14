@@ -15,10 +15,11 @@ use serde_json::{Map, Value};
 #[derive(Serialize)]
 pub(crate) struct RepairDto {
     pub(crate) code: &'static str,
-    pub(crate) message: &'static str,
+    pub(crate) message: String,
     /// `null` when the path could not be put in a command safely.
     pub(crate) command: Option<String>,
-    /// The manual steps instead (`null` when there is a command).
+    /// The manual steps instead (`null` when there is a command). Both
+    /// `null` only for `foreign_owner` (nothing for this user to run).
     pub(crate) manual: Option<String>,
 }
 
@@ -26,7 +27,7 @@ impl From<&Repair> for RepairDto {
     fn from(repair: &Repair) -> Self {
         Self {
             code: repair.code,
-            message: repair.message,
+            message: repair.message.to_string(),
             command: repair.command.clone(),
             manual: repair.manual.clone(),
         }

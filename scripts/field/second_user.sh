@@ -19,7 +19,8 @@
 #   refuses reads, writes and a guessed code (owner and other user alike).
 #   The other user can neither list nor read the launch file, and its own
 #   `aitp ui` with the owner's HOME either fails or serves a page that shows
-#   none of the owner's data and refuses writes. Then the owner's code still
+#   none of the owner's data, names the owner without offering a command,
+#   and refuses writes with a definite 409 ("未写入"). Then the owner's code still
 #   logs in (it was not consumed), the launch file is gone, and the code
 #   cannot be used twice; providers.json and the active profile never
 #   changed.
@@ -497,14 +498,27 @@ else
              || fail "other: its page shows the owner's data (mode ${mode%% *})" ;;
         *) fail "other: its page is not a readable repair-mode page (mode: ${mode:-unreadable}): $(printf '%s' "$dump" | head -c 300)" ;; esac
       info "other: its page's snapshot fields: ${mode#* }"
-      # Refused by the store checks (repair, or the owner's lock), not by
-      # the body checks: any status but 2xx, and not `bad_request`.
+      # The repair hint says whose data it is (the owner's name and uid) and
+      # offers no command: never a chown to the other user.
+      hint=$(printf '%s' "$dump" | python3 -I -c '
+import json,sys
+d=json.load(sys.stdin); r=(d.get("body") or {}).get("repair") or {}; m=r.get("message") or ""
+ok = r.get("code") == "foreign_owner" and r.get("command") is None and r.get("manual") is None and ("uid " + sys.argv[1]) in m and "chown" not in json.dumps(d)
+print("named" if ok else "NOT", json.dumps(r, ensure_ascii=False)[:300])' "$(id -u "$OWNER")" 2>/dev/null)
+      case "$hint" in named*) pass "other: its page's hint names the owner and has no command (${hint#* })" ;;
+        *) fail "other: its page's hint: ${hint:-unreadable}" ;; esac
+      text=$(as_other cat "$OH/ui.out" 2>/dev/null | tr -d '\r')  # the notice follows the code
+      case "$text" in *chown*) fail "other: \`aitp ui\` printed a chown hint" ;;
+        *"uid $(id -u "$OWNER")"*) pass "other: \`aitp ui\` names the owner in the terminal and prints no chown" ;;
+        *) fail "other: \`aitp ui\` did not name the owner in the terminal" ;; esac
+      # Refused by the eligibility check, definitely: 409 `repair`,
+      # "未写入" (nothing written), never 500 "unknown".
       wrote=$(printf '%s' "$dump" | python3 -I -c '
 import json,sys
 d=json.load(sys.stdin); b=d.get("write_body") or {}
-refused = d.get("session") == 200 and isinstance(d.get("write"), int) and not 200 <= d["write"] < 300 and b.get("error") not in (None, "bad_request")
+refused = d.get("session") == 200 and d.get("write") == 409 and b.get("error") == "repair" and str(b.get("message")).startswith("未写入：")
 print("refused" if refused else "NOT", d.get("write"), d.get("baseline"), json.dumps(b, ensure_ascii=False)[:200])' 2>/dev/null)
-      case "$wrote" in refused*) pass "other: a write (profile use) through its page is refused by the store checks (HTTP ${wrote#* })" ;;
+      case "$wrote" in refused*) pass "other: a write (profile use) through its page is refused, not written (HTTP ${wrote#* })" ;;
         *) fail "other: a write through its page: ${wrote:-unreadable}" ;; esac
       [ "$opened" = no ] || fail "other: \`aitp ui\` opened a launch file with the owner's HOME"
     else
