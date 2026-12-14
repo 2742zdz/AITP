@@ -28,8 +28,10 @@
 # manifest must name it; checked before the old program runs at all).
 # --foreground: the macOS proxy mode on Linux too (to rehearse it).
 # --claude: README step 5 also starts Claude Code again (`claude -p`), on the
-# old program and after each upgrade; without it a request through the
-# proxy stands in for it (reported).
+# old program (s3) and after the installer-path upgrade (s4b); without it a
+# request through the proxy stands in for it (reported).
+# Every aitp / Claude Code call has a timeout (TMO seconds, default 180;
+# exit 124 = timed out, counted as a failure).
 # --old-release-dir: the old release's assets with aitp-manifest.json and
 # aitp-manifest.json.minisig (README step 3 checks the program against them).
 # Exit status: 0 every check passed; 1 a check failed; 2 setup error; 3
@@ -79,7 +81,7 @@ W= GW_PID= FG_PID= CLEANUP_FAILED=0
 cleanup() {
   set +e
   trap '' INT TERM
-  if [ -n "$FG_PID" ]; then kill "$FG_PID" 2>/dev/null; wait "$FG_PID" 2>/dev/null; fi
+  stop_fg
   if [ "$OS" = linux ] && [ -n "$W" ] && [ -x "$W/home/.local/bin/aitp" ]; then
     run_env "$W/home/.local/bin/aitp" --environment claude stop >/dev/null 2>&1
     run_env "$W/home/.local/bin/aitp" --environment codex stop >/dev/null 2>&1
@@ -122,7 +124,29 @@ run_env() {
     AITP_HOME="$H/.aitp" CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" AITP_UPSTREAM_PROXY=direct \
     ${EXTRA_ENV:-} "$@"
   if [ "${RUN_EXEC:-0}" = 1 ]; then exec "$@"; fi
-  "$@"
+  python3 -I -B -c "$TIMEOUT_PY" "${TMO:-180}" "$@"
+}
+# A timeout wrapper that also exists on macOS (no coreutils `timeout`).
+TIMEOUT_PY='
+import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    print("TIMEOUT after %s s" % sys.argv[1], file=sys.stderr)
+    sys.exit(124)
+'
+# 0 only when nothing listens (connection refused); 1 when it accepts; 2 otherwise.
+refused() {
+  python3 -I -B -c '
+import socket, sys
+h, p = sys.argv[1].rsplit(":", 1)
+try:
+    socket.create_connection((h, int(p)), 2).close()
+except ConnectionRefusedError:
+    sys.exit(0)
+except OSError:
+    sys.exit(2)
+sys.exit(1)' "$1"
 }
 if [ "$OS" = linux ]; then
   printf '#!/bin/sh\necho FIELD-SHIM >&2\nexit 1\n' > "$W/shim/systemctl"
@@ -157,7 +181,8 @@ ca_path() { json_get "$H/.aitp/config.json" 'd["ca_cert_path"]'; }
 token() { json_get "$H/.claude/settings.json" 'd["env"]["CLAUDE_CODE_OAUTH_TOKEN"]'; }
 listening() { python3 -I -c 'import socket,sys; h,p=sys.argv[1].rsplit(":",1); socket.create_connection((h,int(p)),1).close()' "$1" 2>/dev/null; }
 wait_listening() { for _ in $(seq 150); do listening "$1" && return 0; sleep 0.1; done; return 1; }
-codex_digest() { # sha256 of every file under CODEX_HOME (path + content)
+codex_digest() { # sha256 of every file under CODEX_HOME (path + content); empty when there is none
+  [ -n "$(find "$H/.codex" -type f ! -name '*.log' ! -name '*.lock' 2>/dev/null | head -n 1)" ] || return 0
   (cd "$H/.codex" 2>/dev/null && find . -type f ! -name '*.log' ! -name '*.lock' | LC_ALL=C sort | while read -r f; do
     printf '%s %s\n' "$f" "$(sha "$f")"; done) | { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi; } | cut -c1-16
 }
@@ -165,7 +190,7 @@ providers_ids() { # "id:name" of every provider; field-keep with a digest of its
   python3 -I -B "$REPO/scripts/field/probe.py" store-ids --store "$H/.aitp/providers.json" --whole field-keep 2>/dev/null
 }
 codex_route() { # digest of the Codex route AITP keeps in config.json (providers.codex)
-  python3 -I -B -c 'import json,sys,hashlib; d=json.load(open(sys.argv[1])); c=(d.get("providers") or {}).get("codex"); print(hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()[:16] if c else "none")' "$H/.aitp/config.json" 2>/dev/null
+  python3 -I -B -c 'import json,sys,hashlib; d=json.load(open(sys.argv[1])); c=(d.get("providers") or {}).get("codex"); print(hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()[:16] if c else "")' "$H/.aitp/config.json" 2>/dev/null
 }
 active_key_tail() { # last four characters shown for the active provider
   run_env "$INSTALLED" provider list --json 2>/dev/null | python3 -I -B -c 'import json,sys; print(",".join(p["key"] for p in json.load(sys.stdin)["providers"] if p["active"]))' 2>/dev/null
@@ -178,7 +203,7 @@ claude_turn() { # claude_turn LABEL KEY: README step 5 "start Claude Code again"
   [ -n "$CLAUDE" ] || { info "$1: no --claude: the request through the proxy stands in for starting Claude Code"; return; }
   local before after got
   before=$(wc -l < "$GW_LOG")
-  run_env env DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 "$CLAUDE" -p "Reply with ok." > "$W/evidence/$1-claude.out" 2>&1
+  TMO=300 run_env env DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 "$CLAUDE" -p "Reply with ok." > "$W/evidence/$1-claude.out" 2>&1
   local rc=$?
   got=$(tail -n +"$((before + 1))" "$GW_LOG" | python3 -I -B -c '
 import json,sys
@@ -217,7 +242,14 @@ start_fg() { # macOS: the proxy in the foreground mode (no launchd)
   FG_PID=$!
   wait_listening "$(listen)" || fail "foreground proxy listens on $(listen)"
 }
-stop_fg() { if [ -n "$FG_PID" ]; then kill "$FG_PID" 2>/dev/null; wait "$FG_PID" 2>/dev/null; FG_PID=; fi; }
+stop_fg() { # SIGTERM, then SIGKILL after 10 s; a survivor is a failure
+  [ -n "$FG_PID" ] || return 0
+  kill "$FG_PID" 2>/dev/null
+  for _ in $(seq 100); do kill -0 "$FG_PID" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$FG_PID" 2>/dev/null; then kill -9 "$FG_PID" 2>/dev/null; sleep 0.5; fi
+  kill -0 "$FG_PID" 2>/dev/null && { fail "foreground proxy $FG_PID did not stop"; CLEANUP_FAILED=1; }
+  wait "$FG_PID" 2>/dev/null; FG_PID=
+}
 init_installed() { # init_installed KEY [VAR=value...]  (as the installer and README step 4 run it)
   local key=$1; shift
   local skip=; [ "$MODE" = foreground ] && skip=AITP_SKIP_START=1
@@ -226,16 +258,17 @@ init_installed() { # init_installed KEY [VAR=value...]  (as the installer and RE
 }
 record() { # record LABEL: listen, CA, Codex digest, provider store
   eval "LISTEN_$1=\$(listen)"; eval "CA_$1=\$(ca_path)"
-  eval "CASHA_$1=\$(sha \"\$(ca_path)\")"; eval "CODEX_$1=\"\$(codex_digest) route=\$(codex_route)\""
+  eval "CASHA_$1=\$(sha \"\$(ca_path)\")"; eval "CODEXF_$1=\$(codex_digest)"; eval "CODEXR_$1=\$(codex_route)"
   if [ -f "$H/.aitp/providers.json" ]; then eval "STORE_$1=\$(sha \"$H/.aitp/providers.json\")"; else eval "STORE_$1=none"; fi
   info "$1: listen=$(listen) ca=$(ca_path) ca_sha=$(sha "$(ca_path)" | cut -c1-16) codex=$(codex_digest) codex_route=$(codex_route) providers.json=$(eval echo \$STORE_$1 | cut -c1-16) providers=[$(providers_ids)]"
 }
-same_as_first() { # CA path + digest, listen port, Codex files
-  local l c s x
-  eval "l=\$LISTEN_$1 c=\$CA_$1 s=\$CASHA_$1 x=\$CODEX_$1"
+same_as_first() { # CA path + digest, listen port, Codex files and route
+  local l c s xf xr
+  eval "l=\$LISTEN_$1 c=\$CA_$1 s=\$CASHA_$1 xf=\$CODEXF_$1 xr=\$CODEXR_$1"
   check "$1: CA path and sha256 unchanged since step 1" [ "$c" = "$CA_s1" -a "$s" = "$CASHA_s1" -a -n "$s" ]
   check "$1: listen port unchanged since step 1 ($LISTEN_s1 -> $l)" [ "$l" = "$LISTEN_s1" ]
-  check "$1: Codex files unchanged since step 1" [ "$x" = "$CODEX_s1" ]
+  check "$1: Codex files and route captured and unchanged since step 1" \
+    [ -n "$CODEXF_s1" -a -n "$CODEXR_s1" -a "$xf" = "$CODEXF_s1" -a "$xr" = "$CODEXR_s1" ]
 }
 
 # doctor must exit 0 (the mock Gateway answers GET /health, as doctor expects).
@@ -286,13 +319,14 @@ check "s1 (old): init-codex exit 0 (Codex config to carry through)" [ $? = 0 ]
 [ "$MODE" = background ] && { wait_listening "$(listen)" || fail "s1: background proxy listens"; }
 request_with "$KA" s1-old
 check "s1: Codex is configured (config.toml present, AITP keeps a Codex route)" \
-  [ -s "$H/.codex/config.toml" -a "$(codex_route)" != none ]
+  [ -s "$H/.codex/config.toml" -a -n "$(codex_route)" -a -n "$(codex_digest)" ]
 record s1
 
 # ------------------------------------------- step 2: upgrade (as setup.sh does)
 STEP=s2
 stop_fg
 cp "$INSTALLED" "$H/.local/bin/aitp-previous"
+check "s2: the previous program is kept as aitp-previous" cmp -s "$OLD" "$H/.local/bin/aitp-previous"
 install_program "$NEW"
 init_installed "$KA" AITP_BINARY_UPDATED=1; rc=$?
 check "s2 (new): init exit 0" [ "$rc" = 0 ]
@@ -304,6 +338,7 @@ request_with "$KA" s2-new
 run_env "$INSTALLED" provider add --name field-keep --base-url "$GW" --api-key "$KM" > "$W/evidence/provider-add.out" 2>&1
 check "s2 (new): a manual provider field-keep is added (the catalogue to carry through)" [ $? = 0 ]
 run_env "$INSTALLED" provider list > "$W/evidence/s2-provider-list.out" 2>&1
+check "s2 (new): \`aitp provider list\` exits 0" [ $? = 0 ]
 IDS_s2=$(providers_ids)
 check "s2 (new): providers.json lists the one-click provider and field-keep" \
   sh -c 'case "$1" in *field-keep:?*) [ "$(echo "$1" | wc -w)" -ge 2 ] ;; *) false ;; esac' _ "$IDS_s2"
@@ -316,7 +351,7 @@ info "README step 1: no Claude Code session is open in this drill"
 if [ "$MODE" = background ]; then
   run_env "$INSTALLED" --environment claude stop > "$W/evidence/s3-stop.out" 2>&1; rc=$?
   check "README step 2: \`aitp --environment claude stop\` with the new program exits 0" [ "$rc" = 0 ]
-  check "README step 2: the proxy no longer listens" sh -c '! python3 -I -c "import socket,sys; h,p=sys.argv[1].rsplit(\":\",1); socket.create_connection((h,int(p)),1).close()" "$1" 2>/dev/null' _ "$(listen)"
+  check "README step 2: the proxy no longer listens (connection refused)" refused "$(listen)"
 else
   stop_fg
   info "README step 2 (foreground proxy): replaced by stopping the foreground proxy; no service manager is used"
@@ -345,7 +380,13 @@ check "s3 (old): providers.json byte-identical to step 2 (the old program leaves
 # 4a: the new program starts on the old program's config (no init): the key
 # changed under 0.1.x must be imported (README "Going back", last paragraph).
 STEP=s4a
-if [ "$MODE" = background ]; then run_env "$INSTALLED" --environment claude stop > /dev/null 2>&1; else stop_fg; fi
+if [ "$MODE" = background ]; then
+  run_env "$INSTALLED" --environment claude stop > "$W/evidence/s4a-stop.out" 2>&1; rc=$?
+  if [ "$rc" = 0 ] && refused "$(listen)"; then pass "s4a: the old program's proxy stops (exit 0, connection refused)"
+  else fail "s4a: the old program's proxy stops (stop exit $rc; still listening or unknown)"; fi
+else
+  stop_fg
+fi
 install_program "$NEW"
 if [ "$MODE" = background ]; then
   run_env "$INSTALLED" --environment claude start > "$W/evidence/s4a-start.out" 2>&1
@@ -360,7 +401,7 @@ check "s4a (new, no init): the active provider carries the key changed under 0.1
   [ "$(active_key_tail)" = "****${KA2: -4}" ]
 request_with "$KA2" s4a-new-start
 IDS_s4a=$(providers_ids)
-check "s4a: provider catalogue intact (same ids and names as step 2; field-keep entry byte-equal)" [ "$IDS_s4a" = "$IDS_s2" ]
+check "s4a: provider catalogue intact (same ids and names as step 2; field-keep entry content-equivalent)" [ "$IDS_s4a" = "$IDS_s2" ]
 record s4a
 same_as_first s4a
 # 4b: the installer path (init with the same key, AITP_BINARY_UPDATED=1).
@@ -372,7 +413,7 @@ check "s4b (new): init exit 0" [ "$rc" = 0 ]
 [ "$MODE" = background ] && { wait_listening "$(listen)" || fail "s4b: proxy listens"; }
 request_with "$KA2" s4b-new-init
 IDS_s4b=$(providers_ids)
-check "s4b: provider catalogue intact (same ids and names as step 2; field-keep entry byte-equal)" [ "$IDS_s4b" = "$IDS_s2" ]
+check "s4b: provider catalogue intact (same ids and names as step 2; field-keep entry content-equivalent)" [ "$IDS_s4b" = "$IDS_s2" ]
 record s4b
 same_as_first s4b
 doctor_check "s4b (new)"
