@@ -48,9 +48,13 @@ pub(crate) fn is_identity_encoding<'a>(values: impl IntoIterator<Item = &'a [u8]
     })
 }
 
-/// The top-level `model` member of a checked body.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ModelToken {
+/// The top-level `model` member of a checked body, tied to that body.
+/// `Debug` shows lengths only: the body and the requested name are the
+/// client's data.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ModelToken<'a> {
+    /// The body [`read_model`] checked.
+    body: &'a [u8],
     /// The byte range of the value token in the body (quotes included for a
     /// string; no surrounding whitespace).
     pub(crate) range: Range<usize>,
@@ -58,9 +62,27 @@ pub(crate) struct ModelToken {
     pub(crate) value: Result<String, InvalidModel>,
 }
 
+impl fmt::Debug for ModelToken<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelToken")
+            .field("body_len", &self.body.len())
+            .field("range", &self.range)
+            .field("value_len", &self.value.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+impl ModelToken<'_> {
+    /// The checked body with only this token replaced by `new_model` as a
+    /// JSON string.
+    pub(crate) fn replaced(&self, new_model: &str) -> Vec<u8> {
+        replace_range(self.body, self.range.clone(), new_model)
+    }
+}
+
 /// Checks a whole body and finds its top-level `model`. `Ok(None)`: a valid
 /// object without one.
-pub(crate) fn read_model(body: &[u8]) -> Result<Option<ModelToken>, Rejection> {
+pub(crate) fn read_model(body: &[u8]) -> Result<Option<ModelToken<'_>>, Rejection> {
     if body.len() > MAX_PARSE_BYTES {
         return Err(Rejection::BodyTooLarge);
     }
@@ -105,7 +127,7 @@ pub(crate) fn read_model(body: &[u8]) -> Result<Option<ModelToken>, Rejection> {
     } else {
         serde_json::from_str::<String>(token).map_err(|_| InvalidModel::BadEscape)
     };
-    Ok(Some(ModelToken { range, value }))
+    Ok(Some(ModelToken { body, range, value }))
 }
 
 const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
@@ -203,14 +225,19 @@ fn locate_model(body: &[u8]) -> Option<Range<usize>> {
     }
 }
 
+/// The longest key token that can decode to `model`: every character
+/// written as a six-byte `\uXXXX`, plus quotes.
+const MAX_MODEL_KEY_TOKEN_BYTES: usize = 6 * "model".len() + 2;
+
 fn key_is_model(token: &[u8]) -> bool {
     token == b"\"model\""
-        || (token.contains(&b'\\')
+        || (token.len() <= MAX_MODEL_KEY_TOKEN_BYTES
+            && token.contains(&b'\\')
             && serde_json::from_slice::<String>(token).is_ok_and(|key| key == "model"))
 }
 
-/// The body with only `range` replaced by `new_model` as a JSON string.
-pub(crate) fn replace_model(body: &[u8], range: Range<usize>, new_model: &str) -> Vec<u8> {
+/// `body` with only `range` replaced by `new_model` as a JSON string.
+fn replace_range(body: &[u8], range: Range<usize>, new_model: &str) -> Vec<u8> {
     let token = serde_json::to_string(new_model).expect("a string always serializes");
     let mut out = Vec::with_capacity(body.len() - range.len() + token.len());
     out.extend_from_slice(&body[..range.start]);

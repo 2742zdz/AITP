@@ -5,7 +5,7 @@
 //! snapshot's route ([`ModelPlan::pin`]) until the response ends or is
 //! cancelled. Nothing in a plan changes after it is built.
 
-use super::body::{is_identity_encoding, read_model, replace_model};
+use super::body::{is_identity_encoding, read_model};
 use super::decide::{Rule, decide};
 use super::reject::Rejection;
 use super::{MappingProfile, Tier};
@@ -36,7 +36,8 @@ pub(crate) enum Basis {
 }
 
 /// The fixed plan of one request: the provider it goes to and the exact body
-/// it sends. `Debug` shows the body's length only, never its content.
+/// it sends. `Debug` shows the body's length and whether a rename happened,
+/// never the body or the model names.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ModelPlan {
     provider: String,
@@ -52,7 +53,7 @@ impl std::fmt::Debug for ModelPlan {
             .field("provider", &self.provider)
             .field("basis", &self.basis)
             .field("body_len", &self.body.len())
-            .field("renamed", &self.renamed)
+            .field("renamed", &self.renamed.is_some())
             .finish()
     }
 }
@@ -144,7 +145,7 @@ pub(crate) fn plan<'h>(
         return Err(Rejection::ContentEncoding);
     }
     let token = read_model(body)?.ok_or(Rejection::MissingModel)?;
-    let requested = token.value.map_err(Rejection::InvalidModel)?;
+    let requested = token.value.clone().map_err(Rejection::InvalidModel)?;
     let decision = decide(profile, &requested)?;
     let basis = Basis::Model {
         tier: decision.tier,
@@ -160,7 +161,7 @@ pub(crate) fn plan<'h>(
         });
     };
     debug_assert_ne!(output, requested);
-    let rewritten = replace_model(body, token.range, &output);
+    let rewritten = token.replaced(&output);
     Ok(ModelPlan {
         provider,
         basis,

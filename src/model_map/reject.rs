@@ -4,6 +4,7 @@
 use super::body::{MAX_DEPTH, MAX_PARSE_BYTES};
 use super::{MAX_MODEL_BYTES, Tier};
 use serde_json::json;
+use std::fmt;
 
 /// Why a request's top-level `model` is not a usable name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +30,9 @@ impl InvalidModel {
 }
 
 /// A request a mapping profile refuses before any provider sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` shows model names by length only; [`Rejection::message`] is the
+/// text meant for the user.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Rejection {
     /// A `Content-Encoding` other than identity: the body cannot be read.
     ContentEncoding,
@@ -62,6 +65,46 @@ pub(crate) enum Rejection {
     AmbiguousTarget {
         model: String,
     },
+}
+
+impl fmt::Debug for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidModel(why) => f.debug_tuple("InvalidModel").field(why).finish(),
+            Self::NotMapped { tier, model } => f
+                .debug_struct("NotMapped")
+                .field("tier", tier)
+                .field("model_len", &model.len())
+                .finish(),
+            Self::MarkerConflict {
+                tier,
+                model,
+                target,
+            } => f
+                .debug_struct("MarkerConflict")
+                .field("tier", tier)
+                .field("model_len", &model.len())
+                .field("target_len", &target.len())
+                .finish(),
+            Self::OutputTooLong { tier, model } => f
+                .debug_struct("OutputTooLong")
+                .field("tier", tier)
+                .field("model_len", &model.len())
+                .finish(),
+            Self::AmbiguousTarget { model } => f
+                .debug_struct("AmbiguousTarget")
+                .field("model_len", &model.len())
+                .finish(),
+            Self::ContentEncoding => f.write_str("ContentEncoding"),
+            Self::BodyTooLarge => f.write_str("BodyTooLarge"),
+            Self::InvalidUtf8 => f.write_str("InvalidUtf8"),
+            Self::TooDeep => f.write_str("TooDeep"),
+            Self::NotJson => f.write_str("NotJson"),
+            Self::NotObject => f.write_str("NotObject"),
+            Self::DuplicateModel => f.write_str("DuplicateModel"),
+            Self::MissingModel => f.write_str("MissingModel"),
+        }
+    }
 }
 
 impl Rejection {

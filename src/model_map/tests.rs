@@ -1060,3 +1060,78 @@ fn plan_debug_never_shows_the_body() {
     assert!(!shown.contains("do-not-log"), "{shown}");
     assert!(shown.contains("body_len"), "{shown}");
 }
+
+#[test]
+fn long_escaped_keys_are_not_decoded_as_model() {
+    let p = profile_p();
+    // Long escaped keys that are not `model`, before and after the real one.
+    let escaped = "\\u006d".repeat(1 << 18);
+    let body = format!("{{\"{escaped}\":1,\"model\":\"claude-opus-5-5\",\"{escaped}l\":2}}");
+    let expected = body.replacen("\"claude-opus-5-5\"", "\"glm-5\"", 1);
+    let out = run(&p, &Bytes::from(body)).unwrap();
+    assert!(out.body().as_ref() == expected.as_bytes());
+    // The longest escaped spelling of `model` is still `model`.
+    let longest = r#""\u006d\u006f\u0064\u0065\u006c""#;
+    assert_eq!(longest.len(), 32);
+    let out = run(
+        &p,
+        &Bytes::from(format!("{{{longest}:\"claude-opus-5-5\"}}")),
+    )
+    .unwrap();
+    assert_eq!(
+        std::str::from_utf8(out.body()).unwrap(),
+        format!("{{{longest}:\"glm-5\"}}")
+    );
+}
+
+#[test]
+fn debug_output_never_shows_model_names() {
+    const SECRET: &str = "claude-opus-5-5";
+    const ODD: &str = "zq-distinctive-model-71";
+    let profile = MappingProfile {
+        opus: Some(TierTarget::new(A, Some("glm-target-xq9"))),
+        ..profile_p()
+    };
+    let body = body_of(&format!("\"{SECRET}\""));
+    let out = run(&profile, &body).unwrap();
+    let shown = format!("{out:?}");
+    for hidden in [SECRET, "glm-target-xq9", "hi \\\"model"] {
+        assert!(!shown.contains(hidden), "{shown}");
+    }
+    assert!(shown.contains("renamed: true"), "{shown}");
+    let odd_body = body_of(&format!("\"{ODD}\""));
+    let token = read_model(odd_body.as_ref()).unwrap().unwrap();
+    assert!(!format!("{token:?}").contains(ODD));
+    let rejections = [
+        Rejection::NotMapped {
+            tier: Tier::Sonnet,
+            model: ODD.to_string(),
+        },
+        Rejection::MarkerConflict {
+            tier: Tier::Opus,
+            model: ODD.to_string(),
+            target: ODD.to_string(),
+        },
+        Rejection::OutputTooLong {
+            tier: Tier::Opus,
+            model: ODD.to_string(),
+        },
+        Rejection::AmbiguousTarget {
+            model: ODD.to_string(),
+        },
+    ];
+    for rejection in rejections {
+        let shown = format!("{rejection:?}");
+        assert!(!shown.contains(ODD), "{shown}");
+        assert!(shown.contains("model_len: 23"), "{shown}");
+        // The user-facing text keeps the name.
+        assert!(rejection.message("tool", "p").contains(ODD));
+    }
+    // Through a real request too.
+    let open = MappingProfile {
+        passthrough: false,
+        ..profile_p()
+    };
+    let rejected = run(&open, &body_of(&format!("\"{ODD}\""))).unwrap_err();
+    assert!(!format!("{rejected:?}").contains(ODD));
+}

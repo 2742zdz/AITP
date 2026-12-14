@@ -251,6 +251,39 @@ fn run(body: &[u8]) -> Result<super::plan::ModelPlan, Rejection> {
     )
 }
 
+/// Counts the top-level keys that decode to `model`, independently of the
+/// code under test: serde decodes every key to a `String` and every value is
+/// skipped. It stops at the second one, since a duplicate is refused before
+/// the rest of the body is read (the rest may well be malformed).
+fn top_level_model_keys(body: &[u8]) -> usize {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use std::cell::Cell;
+
+    struct Count<'c>(&'c Cell<usize>);
+    impl<'de> Visitor<'de> for Count<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "model" {
+                    self.0.set(self.0.get() + 1);
+                    if self.0.get() == 2 {
+                        return Ok(());
+                    }
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+    let count = Cell::new(0);
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let _ = (&mut deserializer).deserialize_map(Count(&count));
+    count.get()
+}
+
 #[test]
 fn random_bodies_change_only_the_top_level_token() {
     let mut rng = Rng(0x5eed_0001);
@@ -300,6 +333,7 @@ fn random_duplicates_and_missing_models_fail() {
             "{}{}{}{}",
             generated.prefix, generated.token, extra, generated.suffix
         );
+        assert_eq!(top_level_model_keys(duplicated.as_bytes()), 2);
         assert_eq!(
             run(duplicated.as_bytes()).unwrap_err(),
             Rejection::DuplicateModel,
@@ -393,7 +427,13 @@ fn random_mutations_never_panic_and_agree_with_serde() {
                     }
                 }
             }
-            Err(Rejection::DuplicateModel) => {}
+            Err(Rejection::DuplicateModel) => {
+                assert!(
+                    top_level_model_keys(&body) >= 2,
+                    "round {round}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
             Err(other) => {
                 // A body serde reads, with one usable model, is never
                 // refused for any other reason under this profile.
