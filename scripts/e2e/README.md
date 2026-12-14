@@ -4,11 +4,13 @@ Runs a built `aitp` binary as Claude Code's local proxy against two fake
 Anthropic Gateways (A and B) and checks the release acceptance items for
 provider switching: baseline routing, switching while a response is still
 streaming, and the old → new → old → new rollback drill. Python 3 standard
-library only. Not wired into CI yet.
+library only. Not wired into CI yet. The release candidate's checks on real
+machines (real Gateway, second OS user, documented rollback) build on it:
+[docs/field-acceptance.md](../../docs/field-acceptance.md).
 
 | File | What it does |
 | --- | --- |
-| `mock_gateway.py` | One fake Gateway: `POST /v1/messages` (SSE with a delay between chunks, or JSON), `POST /v1/messages/count_tokens`, `GET /v1/models`, 401 for keys it does not accept. Logs every request as JSONL (method, path, selected headers with credentials reduced to prefix + length + short sha256, body sha256, Gateway id) and a `response_end` line per response (chunks sent, completed or peer gone). |
+| `mock_gateway.py` | One fake Gateway: `POST /v1/messages` (SSE with a delay between chunks, or JSON), `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /health` with `--health`, 401 for keys it does not accept. Logs every request as JSONL (method, path, selected headers with credentials reduced to prefix + length + short sha256, body sha256, Gateway id) and a `response_end` line per response (chunks sent, completed or peer gone). |
 | `run_acceptance.py` | Starts gateways A and B, makes a throwaway profile, runs `aitp init`, starts the proxy, drives requests and prints `PASS/FAIL/XFAIL/XPASS/SKIP/INFO` with evidence. |
 
 ## Run

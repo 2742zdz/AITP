@@ -374,6 +374,10 @@ def leader_exited(proc: subprocess.Popen) -> bool:
     on that group cannot hit an unrelated process."""
     if proc.returncode is not None:
         return True
+    if IS_WINDOWS:
+        # No process groups or zombies to protect there: poll() reaps, and
+        # stop_group() only uses the pid with taskkill /T before reaping.
+        return proc.poll() is not None
     if hasattr(os, "waitid"):
         try:
             info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -441,6 +445,9 @@ class Cleanup:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            # aitp prints UTF-8 (also on Windows, where the locale may be GBK).
+            encoding="utf-8",
+            errors="replace",
             **kwargs,
         )
         output = {"stdout": "", "stderr": ""}
@@ -470,7 +477,10 @@ class Cleanup:
         if IS_WINDOWS:
             if proc.poll() is None:
                 subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, text=True
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",  # taskkill prints in the console code page
                 )
                 try:
                     proc.wait(timeout=10)
@@ -1652,14 +1662,15 @@ class Run:
             return
         old_sha, new_sha = file_sha256(old), file_sha256(new)
         old_version, new_version = self.version(old), self.version(new)
+        # An unreleased build may still carry the last release's version
+        # (main before its "Version" commit): the files must differ, the
+        # version strings are evidence only.
         if not self.results.check(
             name,
-            "old and new binaries differ (sha256 and --version)",
-            old_sha != new_sha
-            and old_version is not None
-            and new_version is not None
-            and old_version != new_version,
-            f"old {old_version} sha256={old_sha[:16]}; new {new_version} sha256={new_sha[:16]}",
+            "old and new binaries differ (sha256; both answer --version)",
+            old_sha != new_sha and old_version is not None and new_version is not None,
+            f"old {old_version} sha256={old_sha[:16]}; new {new_version} sha256={new_sha[:16]}"
+            + (" (same --version string)" if old_version == new_version else ""),
         ):
             return
         ws = self.workspace("rollback")
@@ -1684,7 +1695,7 @@ class Run:
             snap = {
                 "step": label,
                 "binary": binary,
-                "version": old_version if binary == old else new_version,
+                "version": f"{'old' if binary == old else 'new'} {old_version if binary == old else new_version}",
                 "proxy_exe": exe,
                 "listen": ws.listen(),
                 "ca_path": ca_path,
