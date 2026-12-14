@@ -695,6 +695,8 @@ enum DoctorTarget {
 /// Commands that write provider-profile state (the store, its journal, or
 /// config.json / Claude settings as private files) are refused on a
 /// Windows build without private files before their first side effect.
+/// `restart` recovers the store before starting, so it is refused before
+/// it stops the running service.
 fn private_state_gate(command: &Command, profiles: bool, windows_build: Option<u32>) -> Result<()> {
     let writes_private_state = matches!(
         command,
@@ -702,6 +704,7 @@ fn private_state_gate(command: &Command, profiles: bool, windows_build: Option<u
             | Command::InitCodex(_)
             | Command::Profiles(_)
             | Command::UpstreamProxy(Some(_))
+            | Command::Restart
     );
     match windows_build {
         Some(build) if profiles && writes_private_state => {
@@ -11290,6 +11293,25 @@ HTTPS_PROXY="http://127.0.0.1:1111"
     /// Commands that write provider-profile state stop on a Windows build
     /// before 1709 before any side effect; other commands, builds without
     /// profiles and non-Windows systems are not affected.
+    /// `restart` is refused on Windows before 1709 with profiles on (before
+    /// `run_with` reaches the stop); `start` and builds without profiles
+    /// are not affected.
+    #[test]
+    fn restart_refused_before_stop_on_old_windows() {
+        let restart = parse_command(&["restart".to_string()]).unwrap();
+        let error = private_state_gate(&restart, true, Some(15063))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("needs Windows 10 version 1709 or later"),
+            "{error}"
+        );
+        private_state_gate(&restart, false, Some(15063)).unwrap();
+        private_state_gate(&restart, true, Some(16299)).unwrap();
+        let start = parse_command(&["start".to_string()]).unwrap();
+        private_state_gate(&start, true, Some(15063)).unwrap();
+    }
+
     #[test]
     fn private_state_gate_runs_before_side_effects() {
         let parse = |args: &[&str]| {
@@ -11314,6 +11336,7 @@ HTTPS_PROXY="http://127.0.0.1:1111"
                 "sk-test",
             ]),
             parse(&["upstream-proxy", "direct"]),
+            parse(&["restart"]),
             profile_use,
         ];
         for command in &writers {
