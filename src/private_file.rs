@@ -173,12 +173,17 @@ pub(crate) fn create_dir_all(directory: &Path) -> std::io::Result<()> {
     fs::create_dir_all(directory)
 }
 
-/// Unix: removes every group and other permission from a directory of this
-/// program's own state when this user owns it (0755 becomes 0700; the
-/// owner bits are kept). Opened once without following a link; owner, mode
-/// and the change are on that descriptor. A missing directory, a link, a
-/// non-directory or one owned by another user is left as it is. Nothing
-/// elsewhere (Windows files carry their own DACL).
+/// Unix: removes group and other access from a directory of this
+/// program's own state when this user owns it (`mode & 0o7700`: 0755
+/// becomes 0700; owner and special bits are kept). Opened once without
+/// following a link; owner, mode and the change are on that descriptor.
+///
+/// Failure semantics (the caller warns and goes on writing; nothing here
+/// is a precondition of the write): `Ok` when there is nothing to do (a
+/// missing directory, one owned by another user, no group/other bits);
+/// `Err` naming the directory when it could not be opened (a link
+/// included), inspected or changed. Nothing elsewhere (Windows files carry
+/// their own DACL).
 #[cfg(unix)]
 pub(crate) fn narrow_own_directory(directory: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -188,17 +193,33 @@ pub(crate) fn narrow_own_directory(directory: &Path) -> Result<()> {
         .open(directory)
     {
         Ok(handle) => handle,
-        Err(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "{} was left as it is: it cannot be opened as a directory without following a link",
+                    directory.display()
+                )
+            });
+        }
     };
     let metadata = handle
         .metadata()
         .with_context(|| format!("failed to inspect {}", directory.display()))?;
-    if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o077 == 0 {
+    if !metadata.is_dir() {
+        bail!("{} was left as it is: not a directory", directory.display());
+    }
+    if metadata.uid() != effective_uid() || metadata.mode() & 0o077 == 0 {
         return Ok(());
     }
     handle
         .set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o7700))
-        .with_context(|| format!("failed to protect {}", directory.display()))
+        .with_context(|| {
+            format!(
+                "failed to remove group and other access from {}",
+                directory.display()
+            )
+        })
 }
 
 #[cfg(not(unix))]
@@ -1642,18 +1663,24 @@ mod tests {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
         narrow_own_directory(&state).unwrap();
         assert_eq!(mode(&state), 0o700);
-        // Another user's directory, a link (and its target) and a missing
-        // directory are left as they are.
+        // Another user's directory and a missing directory: nothing to do.
         fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
         TEST_OWNER.with(|owner| owner.set(Some(4242)));
         let foreign = narrow_own_directory(&state);
         TEST_OWNER.with(|owner| owner.set(None));
         foreign.unwrap();
         assert_eq!(mode(&state), 0o755);
+        // A link is left as it is (and its target), with an error naming
+        // it (the caller's warning); a file too.
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&state, &link).unwrap();
-        narrow_own_directory(&link).unwrap();
+        let error = format!("{:#}", narrow_own_directory(&link).unwrap_err());
+        assert!(error.contains(&link.display().to_string()), "{error}");
         assert_eq!(mode(&state), 0o755);
+        let file = dir.path().join("file");
+        fs::write(&file, b"").unwrap();
+        let error = format!("{:#}", narrow_own_directory(&file).unwrap_err());
+        assert!(error.contains(&file.display().to_string()), "{error}");
         narrow_own_directory(&dir.path().join("absent")).unwrap();
     }
 }
