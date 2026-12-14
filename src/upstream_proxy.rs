@@ -329,6 +329,12 @@ impl Bypass {
     }
 }
 
+/// Whether a `NO_PROXY`-style list sends `host:port` around a proxy (the
+/// same rules as the program's own egress: subdomains, globs, ports).
+pub(crate) fn no_proxy_matches(list: &str, host: &str, port: u16) -> bool {
+    Bypass::parse(list.split(','), true).matches(host, port)
+}
+
 /// Splits `host:port`, `[v6]:port` and `[v6]`; bare IPv6 literals and CIDR
 /// ranges keep their colons. `None` for a malformed port.
 fn split_entry_port(entry: &str) -> Option<(&str, Option<u16>)> {

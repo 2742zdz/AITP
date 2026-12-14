@@ -1426,10 +1426,10 @@ pub(crate) fn migrate_settings_token(store: &Store, config: &AppConfig) -> Resul
             bin()
         );
     }
-    if value("no_proxy")
-        .iter()
-        .any(|list| list.split(',').any(bypasses_anthropic))
-    {
+    if value("no_proxy").iter().any(|list| {
+        list.split(',').any(bypasses_anthropic)
+            || crate::upstream_proxy::no_proxy_matches(list, "api.anthropic.com", 443)
+    }) {
         bail!(
             "Claude Code settings bypass the proxy for api.anthropic.com (no_proxy); run `{} init …`",
             bin()
