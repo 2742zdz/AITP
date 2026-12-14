@@ -718,16 +718,15 @@ impl State {
             return;
         };
         // Credential headers are redacted whole, and their values wherever
-        // else they appear in the record (method, path, header names and
-        // values, body).
-        let secrets = trace_credential_values(&request.headers);
-        let scrub = |text: &str| redact_trace_values(text, &secrets);
+        // else they appear in the record (see `TraceRedactor`).
+        let redactor = TraceRedactor::from_headers(&request.headers);
         if is_chatgpt_upload_target(&request.target)
             || is_chatgpt_device_cookie_target(&request.target)
         {
             trace.write(json!({
-                "event": event, "direction": direction, "method": scrub(&request.method),
-                "path": request.target.split('?').next().map(scrub),
+                "event": event, "direction": direction,
+                "method": redactor.token(&request.method),
+                "path": redactor.text(request.target.split('?').next().unwrap_or_default()),
                 "bytes": request.body.len(),
                 "sha256": format!("{:x}", Sha256::digest(&request.body)),
             }));
@@ -736,52 +735,38 @@ impl State {
         let mut headers = Map::new();
         for (name, value) in &request.headers {
             let value = if is_credential_header(name) {
-                TRACE_REDACTED.to_string()
+                Value::String(TRACE_REDACTED.to_string())
             } else {
-                scrub(value)
+                redactor.text(value)
             };
-            headers.insert(scrub(&name.to_ascii_lowercase()), Value::String(value));
+            headers.insert(redactor.token(&name.to_ascii_lowercase()), value);
         }
         trace.write(json!({
             "event": event,
             "direction": direction,
-            "method": scrub(&request.method),
-            "path": scrub(&request.target),
+            "method": redactor.token(&request.method),
+            "path": redactor.text(&request.target),
             "headers": headers,
-            "body": scrub(&String::from_utf8_lossy(&request.body)),
+            "body": redactor.bytes(&request.body),
         }));
     }
 
-    fn trace_openai_frame(&self, direction: &str, message: &Message) {
+    /// Records one relayed WebSocket frame. Text and close reasons go
+    /// through the redactor built from the connection's handshake headers.
+    fn trace_openai_frame(&self, direction: &str, message: &Message, redactor: &TraceRedactor) {
         let Some(trace) = &self.openai_trace else {
             return;
         };
         let (kind, body) = match message {
-            Message::Text(text) => ("text", Value::String(text.to_string())),
-            Message::Binary(bytes) => (
-                "binary",
-                json!({
-                    "bytes": bytes.len(),
-                    "sha256": format!("{:x}", Sha256::digest(bytes)),
-                }),
-            ),
-            Message::Ping(bytes) => (
-                "ping",
-                json!({
-                    "bytes": bytes.len(),
-                    "sha256": format!("{:x}", Sha256::digest(bytes)),
-                }),
-            ),
-            Message::Pong(bytes) => (
-                "pong",
-                json!({
-                    "bytes": bytes.len(),
-                    "sha256": format!("{:x}", Sha256::digest(bytes)),
-                }),
-            ),
+            Message::Text(text) => ("text", redactor.text(text.as_str())),
+            Message::Binary(bytes) => ("binary", trace_digest(bytes)),
+            Message::Ping(bytes) => ("ping", trace_digest(bytes)),
+            Message::Pong(bytes) => ("pong", trace_digest(bytes)),
             Message::Close(frame) => (
                 "close",
-                json!(frame.as_ref().map(|value| value.reason.to_string())),
+                frame
+                    .as_ref()
+                    .map_or(Value::Null, |value| redactor.text(value.reason.as_str())),
             ),
             Message::Frame(_) => ("frame", Value::Null),
         };
@@ -1778,8 +1763,9 @@ async fn serve_openai_websocket(
         .context("failed to acknowledge Codex WebSocket")?;
 
     let client_ws = WebSocketStream::from_raw_socket(client_stream, Role::Server, None).await;
+    let redactor = TraceRedactor::from_headers(&request.headers);
     relay_openai_websocket(client_ws, upstream_ws, |direction, message| {
-        state.trace_openai_frame(direction, message)
+        state.trace_openai_frame(direction, message, &redactor)
     })
     .await
 }
@@ -3974,87 +3960,154 @@ fn desktop_account_id_fallback() -> Option<String> {
 
 const TRACE_REDACTED: &str = "<redacted>";
 
-/// Shorter values are not searched for elsewhere in a trace record: they
-/// would redact ordinary text and are no meaningful secret.
+/// Credential values shorter than this are never searched for in text: a
+/// request carrying one is recorded as metadata only instead.
 const TRACE_MIN_SECRET_LEN: usize = 8;
 
-/// The secret values carried by a request's credential headers: each whole
-/// value, the token after an Authorization scheme and each cookie value
-/// (also without its optional double quotes).
-fn trace_credential_values(headers: &[(String, String)]) -> Vec<String> {
-    let mut values = Vec::new();
-    for (name, value) in headers
-        .iter()
-        .filter(|(name, _)| is_credential_header(name))
-    {
-        let value = value.trim();
-        values.push(value);
-        if let Some((_, token)) = value.split_once(' ') {
-            values.push(token.trim());
-        }
-        if name.eq_ignore_ascii_case("cookie") {
-            for (_, cookie) in value.split(';').filter_map(|pair| pair.split_once('=')) {
-                let cookie = cookie.trim();
-                values.push(cookie);
-                if let Some(bare) = cookie
-                    .strip_prefix('"')
-                    .and_then(|cookie| cookie.strip_suffix('"'))
-                {
-                    values.push(bare);
-                }
-            }
-        }
-    }
-    let mut values: Vec<String> = values
-        .into_iter()
-        .filter(|value| value.chars().count() >= TRACE_MIN_SECRET_LEN)
-        .map(str::to_string)
-        .collect();
-    values.sort();
-    values.dedup();
-    values
+/// Longer bodies and frames are recorded as metadata only, never scanned.
+const TRACE_SCAN_BUDGET: usize = 8 * 1024 * 1024;
+
+fn trace_digest(bytes: &[u8]) -> Value {
+    json!({
+        "bytes": bytes.len(),
+        "sha256": format!("{:x}", Sha256::digest(bytes)),
+    })
 }
 
-/// Replaces every occurrence of any secret in `text`. Matches are found in
-/// the original text and overlapping or adjacent ones merged, so one
-/// secret's replacement never hides part of another from the search.
-fn redact_trace_values(text: &str, secrets: &[String]) -> String {
-    let mut ranges: Vec<(usize, usize)> = secrets
-        .iter()
-        .flat_map(|secret| {
-            text.match_indices(secret.as_str())
-                .map(|(start, found)| (start, start + found.len()))
-        })
-        .collect();
-    if ranges.is_empty() {
-        return text.to_string();
-    }
-    ranges.sort_unstable();
-    let mut redacted = String::with_capacity(text.len());
-    let mut copied = 0;
-    let mut current: Option<(usize, usize)> = None;
-    for (start, end) in ranges {
-        match &mut current {
-            Some((_, current_end)) if start <= *current_end => {
-                *current_end = (*current_end).max(end);
+/// Keeps one request's (or WebSocket connection's) credential values out of
+/// its trace records.
+///
+/// The values are those of the credential headers: each whole value, the
+/// token after an Authorization scheme and each cookie value (also without
+/// its optional double quotes). When every value has at least
+/// `TRACE_MIN_SECRET_LEN` characters, text is recorded with each occurrence
+/// replaced; when any is shorter, text is recorded as length and digest only,
+/// since searching for a short value would match ordinary text. Tokens (the
+/// method, header names) that contain any value are replaced whole.
+struct TraceRedactor {
+    secrets: Vec<String>,
+    opaque: bool,
+}
+
+impl TraceRedactor {
+    fn from_headers(headers: &[(String, String)]) -> Self {
+        let mut values = Vec::new();
+        for (name, value) in headers
+            .iter()
+            .filter(|(name, _)| is_credential_header(name))
+        {
+            let value = value.trim();
+            values.push(value);
+            if let Some((_, token)) = value.split_once(' ') {
+                values.push(token.trim());
             }
-            _ => {
-                if let Some((current_start, current_end)) = current.take() {
-                    redacted.push_str(&text[copied..current_start]);
-                    redacted.push_str(TRACE_REDACTED);
-                    copied = current_end;
+            if name.eq_ignore_ascii_case("cookie") {
+                for (_, cookie) in value.split(';').filter_map(|pair| pair.split_once('=')) {
+                    let cookie = cookie.trim();
+                    values.push(cookie);
+                    if let Some(bare) = cookie
+                        .strip_prefix('"')
+                        .and_then(|cookie| cookie.strip_suffix('"'))
+                    {
+                        values.push(bare);
+                    }
                 }
-                current = Some((start, end));
             }
         }
+        let mut secrets: Vec<String> = values
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+        secrets.sort();
+        secrets.dedup();
+        let opaque = secrets
+            .iter()
+            .any(|secret| secret.chars().count() < TRACE_MIN_SECRET_LEN);
+        Self { secrets, opaque }
     }
-    if let Some((current_start, current_end)) = current {
-        redacted.push_str(&text[copied..current_start]);
-        redacted.push_str(TRACE_REDACTED);
-        copied = current_end;
+
+    /// Text as recorded: redacted, or length and digest only.
+    fn text(&self, text: &str) -> Value {
+        if self.opaque || text.len() > TRACE_SCAN_BUDGET {
+            return trace_digest(text.as_bytes());
+        }
+        Value::String(self.redact(text))
     }
-    redacted.push_str(&text[copied..]);
-    redacted
+
+    /// A body as recorded; one over the budget is never decoded or scanned.
+    fn bytes(&self, bytes: &[u8]) -> Value {
+        if self.opaque || bytes.len() > TRACE_SCAN_BUDGET {
+            return trace_digest(bytes);
+        }
+        Value::String(self.redact(&String::from_utf8_lossy(bytes)))
+    }
+
+    /// A method or header name: kept, or replaced whole when it contains a
+    /// credential value of any length.
+    fn token(&self, token: &str) -> String {
+        if self
+            .secrets
+            .iter()
+            .any(|secret| token.contains(secret.as_str()))
+        {
+            TRACE_REDACTED.to_string()
+        } else {
+            token.to_string()
+        }
+    }
+
+    /// Replaces every occurrence of any value, overlapping ones included
+    /// (the search advances one character at a time). Matches are found in
+    /// the original text and merged, so one replacement never hides part of
+    /// another value from the search.
+    fn redact(&self, text: &str) -> String {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for secret in &self.secrets {
+            let mut from = 0;
+            while let Some(offset) = text[from..].find(secret.as_str()) {
+                let start = from + offset;
+                let end = start + secret.len();
+                // Matches of one value arrive in order: extend the last run.
+                match ranges.last_mut() {
+                    Some((run_start, run_end)) if *run_start <= start && start <= *run_end => {
+                        *run_end = (*run_end).max(end);
+                    }
+                    _ => ranges.push((start, end)),
+                }
+                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        if ranges.is_empty() {
+            return text.to_string();
+        }
+        ranges.sort_unstable();
+        let mut redacted = String::with_capacity(text.len());
+        let mut copied = 0;
+        let mut current: Option<(usize, usize)> = None;
+        for (start, end) in ranges {
+            match &mut current {
+                Some((_, current_end)) if start <= *current_end => {
+                    *current_end = (*current_end).max(end);
+                }
+                _ => {
+                    if let Some((current_start, current_end)) = current.take() {
+                        redacted.push_str(&text[copied..current_start]);
+                        redacted.push_str(TRACE_REDACTED);
+                        copied = current_end;
+                    }
+                    current = Some((start, end));
+                }
+            }
+        }
+        if let Some((current_start, current_end)) = current {
+            redacted.push_str(&text[copied..current_start]);
+            redacted.push_str(TRACE_REDACTED);
+            copied = current_end;
+        }
+        redacted.push_str(&text[copied..]);
+        redacted
+    }
 }
 
 fn is_managed_host(host: &str) -> bool {
