@@ -868,7 +868,10 @@
     }
     const active = snap.saved_active ? profileById(snap.saved_active) : null;
     const now = `当前已是 ${revText(snap.revision)}${active ? ` / ${active.name}` : ""}`;
-    const history = `${notice.label}的请求：操作时${PROXY_SHORT[notice.proxy] || "结果未知"}（r${notice.revision}）；${now}。`;
+    const history =
+      notice.disk === "unchanged"
+        ? `${notice.label}的请求：操作时没有改变，未提交；${now}。`
+        : `${notice.label}的请求：操作时${PROXY_SHORT[notice.proxy] || "结果未知"}（r${notice.revision}）；${now}。`;
     return el("div", { class: "banner info" }, icon("doc"), el("span", { class: "grow", text: history }), dismiss);
   }
 
@@ -2069,7 +2072,7 @@
   function mappingNotice(label, result) {
     const data = result.data;
     if (result.status === 200 && validWrite(data)) {
-      if (data.disk === "unchanged") return { kind: "ok", label, revision: data.target.revision, proxy: "not_waited", text: `${label}：没有改变，未提交。` };
+      if (data.disk === "unchanged") return { kind: "ok", label, revision: data.target.revision, proxy: "not_waited", disk: "unchanged", text: `${label}：没有改变，未提交。` };
       const known = MAPPING_RESULT[data.proxy];
       const [kind, text] = known || ["warn", (r) => `已保存（r${r}），未确认生效：${proxyLine(data.proxy, data.observed_revision, r)}`];
       return { kind, label, revision: data.target.revision, proxy: data.proxy, text: `${label}：${text(data.target.revision, data.observed_revision)}` };

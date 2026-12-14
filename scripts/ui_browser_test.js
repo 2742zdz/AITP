@@ -24,7 +24,8 @@
 //     tiers listed, a stale confirmation refused, the resubmitted request
 //     being the first plus the token; a provider edit's confirmation
 //     resubmitting the validated request; a pulled list dropped when the
-//     data changes; a dialog closed mid-request never confirming;
+//     data changes; a dialog closed mid-request never confirming; an
+//     unchanged save keeping its wording as history;
 //   - repair mode starting while a dialog is open: dialog closed, inputs
 //     cleared;
 //   - disconnect: the page goes dead, every input empty and disabled;
@@ -918,6 +919,19 @@ async function chromeSession(page, ws, results, gateway) {
         assert.equal(await page.evaluate('document.getElementById("dlg-route").open'), false, 'no confirmation for a closed dialog');
         assert.equal(posts.length, 1, 'never resubmitted');
         assert.equal(gatewayProfile().tiers.haiku.model, 'kimi-x');
+    });
+    // M8. An unchanged mapping save keeps its own wording, also as history.
+    await check(results, 'chrome', 'an unchanged mapping save stays "not changed" after a later revision', async () => {
+        await openMappingDialog();
+        await page.evaluate(`(() => { document.querySelector('#dlg-mapping form').requestSubmit(); return true; })()`);
+        await waitFor('the dialog to close', async () => !(await page.evaluate('document.getElementById("dlg-mapping").open')));
+        await waitFor('the unchanged notice', () => page.evaluate(`document.body.innerText.includes('没有改变，未提交')`));
+        const moved = ws.store();
+        moved.providers.find((p) => p.name === 'gateway').updated_at = '2026-01-03T00:00:00Z';
+        moved.revision += 1;
+        ws.writeStore(moved);
+        await waitFor('the history wording', () => page.evaluate(`document.body.innerText.includes('操作时没有改变，未提交')`), 12000);
+        assert.ok(!(await page.evaluate('document.body.innerText')).includes('操作时未使用中的配置'));
     });
     // 9. Repair mode while the dialog is open: closed, inputs cleared.
     await check(results, 'chrome', 'repair mode closes an open dialog and clears its inputs', async () => {
