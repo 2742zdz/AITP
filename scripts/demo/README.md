@@ -7,20 +7,36 @@ right. Two fake providers on loopback answer; every answer starts with
 
 1. `aitp init` points Claude Code at provider A (before the view opens).
 2. Right: `aitp provider add --name B …` saves provider B.
-3. Left: `claude` starts and gets a prompt. A answers slowly (8 paragraphs,
-   about 8 s).
-4. Right, while A is still streaming: `aitp profile use B`.
+3. Left: `exec claude` (the pane's shell becomes Claude Code) gets a prompt.
+   A answers slowly (8 paragraphs, about 8 s).
+4. Right, once A's first line is on screen and while A is still streaming:
+   `aitp profile use B`.
 5. Left: A's answer finishes from A. The next prompt in the same Claude Code
    session is answered by B, with B's key. Nothing is restarted.
 
 The script then prints `PASS`/`FAIL` for what it checked from the fake
-providers' logs and the process table: the switch landed while A was still
-streaming, A's stream completed, no later turn reached A, B answered with B's
-key, and the Claude Code process is the same one throughout. Exit status: 0
-when every check passed, 1 when one failed, 2 for a setup error.
+providers' logs, the screen and the process table:
+
+- when `profile use` confirmed the switch, A's response had not ended and its
+  last line was not on screen (a proxy that buffers the whole response shows
+  A's first line only after A has finished, and fails here);
+- the screen later shows A's answer up to its last line, and A streamed the
+  request carrying the first prompt to the end; no later turn reached A;
+- B streamed the request whose last user message is the second prompt to the
+  end (matched by request id), and the screen shows B's answer;
+- every request to A or B (also for an unknown path, which is listed) carried
+  exactly one credential header, `Authorization: Bearer <that provider's key>`;
+- the Claude Code process in the left pane (pid, start time, name) is the
+  same before the first prompt and at the end.
+
+Exit status: 0 when every check passed, 1 when one failed, 2 for a setup
+error, 3 when cleanup failed.
 
 Needs `aitp` 0.2.0 or later (provider profiles), Claude Code, `tmux` and
-`python3` (standard library). Tested on Linux with Claude Code 2.1.326.
+`python3` (standard library). Tested on Linux with Claude Code 2.1.326; on
+macOS not yet. A Claude Code entry that is a `#!/usr/bin/env node` script
+gets the directory of `node` on its `PATH`; the script stops if `claude
+--version` fails in the isolated environment.
 
 ## Run
 
@@ -44,12 +60,19 @@ agg --font-family "DejaVu Sans Mono,Noto Sans Mono CJK SC" --idle-time-limit 1.5
 
 ## Isolation
 
-- Everything runs in a new temporary directory: `HOME`, `TMPDIR`,
-  `XDG_*`, `AITP_HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point into it,
-  and proxy variables and Anthropic credentials from your shell are unset.
-  Your own `~/.claude`, `~/.aitp` and `~/.codex` are not read or written.
-- The tmux server runs with the temporary `HOME` and its own config file,
-  and both panes start from the same environment (`bash --norc`).
+- Everything runs in a new temporary directory. AITP, Claude Code, the
+  providers and the tmux server (so both panes) start from an empty
+  environment (`env -i`) with an allowlist, as in `sanitized_env()` of
+  `scripts/e2e/run_acceptance.py`: `HOME`, `TMPDIR`, `XDG_*`, `AITP_HOME`,
+  `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point into it, plus `PATH`, `USER`,
+  `LOGNAME`, `SHELL`, `TERM`, `LANG`/`LC_ALL` (UTF-8),
+  `AITP_SKIP_START=1`, `AITP_UPSTREAM_PROXY=direct`, `DISABLE_AUTOUPDATER`,
+  `DISABLE_TELEMETRY` and `PS1`. Nothing else of your shell gets in (proxy
+  variables, `ANTHROPIC_*`, `CLAUDE_CODE_*`, `AWS_*`, `AITP_*`). Your own
+  `~/.claude`, `~/.aitp` and `~/.codex` are not read or written.
+- tmux runs as a private server on a socket in the temporary directory
+  (`-S`), with its own config file; your tmux server is never touched. The
+  attaching terminal (live or asciinema) also starts from `env -i`.
 - No service is installed. The proxy runs in the foreground mode of
   `scripts/e2e` (`AITP_SKIP_START=1`, started and stopped by the script), and
   on Linux a `systemctl` that always fails comes first on `PATH` (the script
@@ -61,6 +84,10 @@ agg --font-family "DejaVu Sans Mono,Noto Sans Mono CJK SC" --idle-time-limit 1.5
   reach.
 - The script marks the demo folder as trusted in the temporary
   `.claude.json`, so Claude Code shows no first-run dialog.
-- On exit (also on Ctrl-C or an error) it stops the tmux server it started,
-  the providers and the proxy, on Linux kills anything left whose
-  `AITP_HOME` is the temporary one, and removes the temporary directory.
+- On exit (also on Ctrl-C or an error) it stops its tmux server, then
+  signals only its own children (providers, proxy, driver) that it can still
+  confirm as its own (parent is the script, start time unchanged), waits for
+  each, and sends `SIGKILL` only to one confirmed again right before. On
+  Linux it then reports (does not kill) any process still running with the
+  temporary `AITP_HOME` as `CLEANUP FAILED` (exit 3), and removes the
+  temporary directory.

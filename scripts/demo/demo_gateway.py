@@ -14,11 +14,16 @@ answered.
   once, so only the visible turn is slow.
 * ``POST /v1/messages/count_tokens`` and ``GET /v1/models``: small fixed
   answers.
-* Only the key given with ``--accept-key`` is accepted (401 otherwise), so
-  a request that reached the wrong provider with the wrong key fails loudly.
+* Every request, also one for an unknown path (404), is checked for its
+  credentials: exactly one credential header (``Authorization``,
+  ``x-api-key`` or ``Cookie``, duplicates counted) and it must be
+  ``Authorization: Bearer <--accept-key>``. Anything else is logged with
+  ``key_ok: false`` and answered 401, so a request that reached the wrong
+  provider, with the wrong key or with a second credential fails loudly.
 
-Every request is logged as one JSON line (``--log``): path, credential as
-length + short sha256 (never characters of it), whether it was a turn, and
+Every request is logged as one JSON line (``--log``): path, the credential
+headers as length + short sha256 (never characters of them), whether it was
+a turn, the text of its last user message (only the demo's own prompts), and
 the provider id. On start it prints ``READY port=<port>``.
 """
 
@@ -36,7 +41,25 @@ import time
 import http.server
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e"))
-from mock_gateway import Server, presented_key, redact_secret  # noqa: E402
+from mock_gateway import Server, redact_secret  # noqa: E402
+
+CREDENTIAL_HEADERS = ("authorization", "x-api-key", "cookie")
+
+
+def last_user_text(request: dict) -> str:
+    """Text of the last user message (string content or its text blocks)."""
+    for message in reversed(request.get("messages") or []):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "\n".join(
+                block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text"
+            )
+        return ""
+    return ""
 
 
 def pieces_of(text: str, size: int) -> list[str]:
@@ -85,10 +108,11 @@ def make_handler(args: argparse.Namespace, log: Log, counter):
             self.wfile.write(data)
 
         def _authorized(self, record: dict) -> bool:
-            key = presented_key(self.headers)
-            auth = self.headers.get("authorization") or self.headers.get("x-api-key") or ""
-            record["auth"] = redact_secret("authorization", auth) if auth else None
-            record["key_ok"] = key == args.accept_key
+            presented = [
+                (name, value) for name in CREDENTIAL_HEADERS for value in (self.headers.get_all(name) or [])
+            ]
+            record["credentials"] = [f"{name}: {redact_secret(name, value)}" for name, value in presented]
+            record["key_ok"] = presented == [("authorization", f"Bearer {args.accept_key}")]
             if record["key_ok"]:
                 return True
             record["status"] = 401
@@ -105,12 +129,12 @@ def make_handler(args: argparse.Namespace, log: Log, counter):
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             record = {"event": "request", "id": next(counter), "method": "GET", "path": path}
+            if not self._authorized(record):
+                return
             if not path.startswith("/v1/models"):
                 record["status"] = 404
                 log.write(record)
                 self._send_json(404, {"type": "error", "error": {"type": "not_found_error"}})
-                return
-            if not self._authorized(record):
                 return
             record["status"] = 200
             log.write(record)
@@ -121,18 +145,30 @@ def make_handler(args: argparse.Namespace, log: Log, counter):
             else:
                 self._send_json(200, model)
 
+        def _other_method(self) -> None:
+            """Any other method: logged and checked like the rest, then 404."""
+            path = self.path.split("?", 1)[0]
+            record = {"event": "request", "id": next(counter), "method": self.command, "path": path}
+            if not self._authorized(record):
+                return
+            record["status"] = 404
+            log.write(record)
+            self._send_json(404, {"type": "error", "error": {"type": "not_found_error"}})
+
+        do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = _other_method
+
         def do_POST(self) -> None:
             length = int(self.headers.get("content-length") or 0)
             body = self.rfile.read(length) if length else b""
             path = self.path.split("?", 1)[0]
             record = {"event": "request", "id": next(counter), "method": "POST", "path": path,
                       "body_sha256": hashlib.sha256(body).hexdigest()[:12]}
+            if not self._authorized(record):
+                return
             if path not in ("/v1/messages", "/v1/messages/count_tokens"):
                 record["status"] = 404
                 log.write(record)
                 self._send_json(404, {"type": "error", "error": {"type": "not_found_error"}})
-                return
-            if not self._authorized(record):
                 return
             if path == "/v1/messages/count_tokens":
                 record["status"] = 200
@@ -147,7 +183,7 @@ def make_handler(args: argparse.Namespace, log: Log, counter):
                 self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error"}})
                 return
             turn = bool(request.get("stream")) and bool(request.get("tools"))
-            record.update(status=200, turn=turn, model=request.get("model"))
+            record.update(status=200, turn=turn, model=request.get("model"), last_user=last_user_text(request)[-2000:])
             log.write(record)
             model = request.get("model", "claude-demo")
             if turn:
