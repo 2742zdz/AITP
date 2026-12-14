@@ -2419,9 +2419,16 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
 /// settings step. It is finished before any restored-store classification
 /// (the settings still hold the secret it replaced).
 fn journal_finishes_adopt(paths: &StorePaths, store: &Store, digest: &str) -> bool {
-    let Ok(bytes) = fs::read(&paths.journal) else {
+    // The recovery's checked read: one handle, a regular file of this user,
+    // at most the journal cap (a FIFO or an oversized file is not read).
+    let private_file::PrivateRead::Bytes { bytes, .. } =
+        private_file::read(&paths.journal, MAX_JOURNAL_BYTES)
+    else {
         return false;
     };
+    if bytes.len() > MAX_JOURNAL_BYTES {
+        return false;
+    }
     serde_json::from_slice::<Journal>(&bytes).is_ok_and(|journal| {
         journal.schema == 1
             && journal.op == Op::Adopt

@@ -2467,3 +2467,33 @@ fn a_new_secret_needs_an_adoption_from_exactly_the_floor() {
         }
     }
 }
+
+/// Review B2 round 3 (5): the adopt-journal pre-check uses the recovery's
+/// checked, bounded read: a journal path that is a FIFO without a writer
+/// never blocks the writer (it is reported as unreadable instead).
+#[cfg(unix)]
+#[test]
+fn a_fifo_journal_never_blocks_the_pre_check() {
+    let env = Env::new();
+    env.migrated();
+    let path = std::ffi::CString::new(env.paths.journal.to_str().unwrap()).unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let dir = env.paths.dir.clone();
+    let claude = env.claude.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = Some(claude));
+        let result = prepare(&StorePaths::for_dir(&dir), Preparer::Writer);
+        let _ = sender.send(result.err().map(|error| format!("{error:#}")));
+    });
+    let outcome = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the journal pre-check blocked");
+    assert!(
+        outcome
+            .as_deref()
+            .is_some_and(|error| error.contains("journal is unreadable")),
+        "{outcome:?}"
+    );
+}
