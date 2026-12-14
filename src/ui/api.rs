@@ -66,6 +66,20 @@ fn not_written() -> Response {
     )
 }
 
+/// Nothing of a failed commit persisted: no journal (exactly: `NotFound`)
+/// and the store as read before it (`before`: its digest, or `None` for no
+/// store, again exactly `NotFound`). Any read error is "not proven".
+fn untouched(paths: &store::StorePaths, before: Option<&str>) -> bool {
+    let missing = |path: &std::path::Path| matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    missing(&paths.journal)
+        && match before {
+            None => missing(&paths.store),
+            Some(digest) => {
+                std::fs::read(&paths.store).is_ok_and(|bytes| store::sha256_hex(&bytes) == digest)
+            }
+        }
+}
+
 /// The write locks could not be taken: nothing was written. The reason
 /// the page would show (repair mode, e.g. another user's data) when there
 /// is one, else the lock refusal.
@@ -915,19 +929,26 @@ async fn write(
                 _ => Ok(()),
             }
         };
-        let commit_error = |error: anyhow::Error| {
-            let text = format!("{error:#}");
-            if text.contains("refusing to save an invalid") {
-                Failed::Response(tx_error(&TxError::Invalid(error)))
-            } else if [" is unreadable (", " is not a valid receipt"]
-                .iter()
-                .any(|refusal| text.contains(&format!("{}{refusal}", store::APPLIED_FILE)))
-                && !store::journal_present(&paths)
-            {
-                // Refused before anything was written.
-                Failed::Response(repair_response(&state::receipt_repair()))
+        // A failed commit is a definite refusal only when the disk proves
+        // that nothing persisted (still under the locks): no journal (no
+        // writer will finish it later) and the store exactly as it was
+        // read. Anything else, whatever the error says, is unknown.
+        let before = classified.current().map(|(_, digest)| digest.to_string());
+        let commit_error = |failure: anyhow::Error| {
+            if !untouched(&paths, before.as_deref()) {
+                return Failed::Unknown;
+            }
+            if format!("{failure:#}").contains("refusing to save an invalid") {
+                Failed::Response(tx_error(&TxError::Invalid(failure)))
+            } else if let Some(repair) = state::classify(&paths).repair {
+                // e.g. a receipt that became unreadable.
+                Failed::Response(repair_response(&repair))
             } else {
-                Failed::Unknown
+                Failed::Response(error(
+                    409,
+                    "not_committed",
+                    "未写入：保存被拒绝，数据没有改变（例如配置文件会超过 1 MiB）；运行 aitp doctor 查看",
+                ))
             }
         };
         let (target, disk, wait, was_running) = match plan(&classified).map_err(Failed::Response)? {

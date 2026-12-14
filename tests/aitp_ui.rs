@@ -1194,6 +1194,55 @@ fn another_users_data_is_refused_with_the_owner_named() {
     }
 }
 
+/// A commit the store refuses before its journal (here: the store would
+/// pass 1 MiB) is a definite refusal: 409 "未写入", the bytes unchanged.
+#[test]
+fn a_commit_refused_before_its_journal_is_not_written() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    // A valid store just under 1 MiB: copies of the provider with long
+    // credentials (hand-written, as a restore would).
+    let mut store = sandbox.store();
+    let template = store["providers"][0].clone();
+    let mut copies = Vec::new();
+    for index in 0..1000u32 {
+        let mut copy = template.clone();
+        copy["id"] = json!(format!("p_{:012x}", 0xb000 + index));
+        copy["name"] = json!(format!("bulk-{index}"));
+        copy["credential"] = json!("K".repeat(4000));
+        copy["source"] = json!({"kind": "manual"});
+        copies.push(copy);
+        store["providers"] = json!([vec![template.clone()], copies.clone()].concat());
+        if serde_json::to_vec_pretty(&store).unwrap().len() > 1024 * 1024 - 3000 {
+            break;
+        }
+    }
+    let path = sandbox.aitp_dir().join("providers.json");
+    let mut bytes = serde_json::to_vec_pretty(&store).unwrap();
+    bytes.push(b'\n');
+    assert!(bytes.len() < 1024 * 1024, "{}", bytes.len());
+    std::fs::write(&path, &bytes).unwrap();
+    let mut ui = sandbox.ui();
+    ui.login();
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["mode"], "ok", "{snapshot}");
+    let reply = ui.add_custom(&gw.url, &"N".repeat(4000), "one-more");
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "not_committed", "{}", reply.text());
+    assert!(
+        reply.json()["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("未写入："),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(!sandbox.aitp_dir().join("providers.journal.json").exists());
+    assert_eq!(ui.snapshot()["mode"], "ok");
+}
+
 /// §4 writes: add (never activates), the baseline 409, the credential
 /// keep rule, the one-click lock, delete as the CLI, use outcomes.
 #[test]
