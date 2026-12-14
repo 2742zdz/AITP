@@ -24,7 +24,8 @@
 # AITP's own file modes can protect anything.
 #
 # Usage: second_user.sh --aitp PATH [--other USER] [--owner USER] [--keep]
-# Exit status: 0 every check passed; 1 a check failed; 2 setup error.
+# Exit status: 0 every check passed and the cleanup succeeded; 1 a check
+# failed; 2 setup error (STOP); 3 checks passed but the cleanup failed.
 set -u -o pipefail
 
 AITP= OTHER= OWNER= KEEP=0
@@ -64,17 +65,24 @@ fail() { FAIL=$((FAIL + 1)); echo "[FAIL] $*"; }
 info() { echo "[INFO] $*"; }
 skip() { echo "[SKIP] $*"; }
 
-W= GW_PID= PROXY_PID= OH=
+W= GW_PID= PROXY_PID= OH= CLEANUP_FAILED=0
+stop_pid() { # SIGTERM, SIGKILL after 5 s; confirm the process is gone
+  [ -n "$1" ] || return 0
+  as_owner kill "$1" 2>/dev/null
+  for _ in $(seq 50); do as_owner kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done
+  as_owner kill -9 "$1" 2>/dev/null; sleep 0.5
+  if as_owner kill -0 "$1" 2>/dev/null; then echo "CLEANUP FAILED: pid $1 still runs"; CLEANUP_FAILED=1; fi
+}
 cleanup() {
   set +e
   trap '' INT TERM
-  case "$OH" in /tmp/aitp-field-other.*) as_other rm -rf -- "$OH" ;; esac
-  [ -n "$PROXY_PID" ] && as_owner kill "$PROXY_PID" 2>/dev/null
-  [ -n "$GW_PID" ] && as_owner kill "$GW_PID" 2>/dev/null
-  sleep 0.3
+  case "$OH" in /tmp/aitp-field-other.*) as_other rm -rf -- "$OH"; [ -e "$OH" ] && { echo "CLEANUP FAILED: $OH remains"; CLEANUP_FAILED=1; } ;; esac
+  stop_pid "$PROXY_PID"; stop_pid "$GW_PID"; PROXY_PID= GW_PID=
   case "$W" in
     */aitp-field-2user.*)
-      if [ "$KEEP" = 1 ]; then echo "kept: $W"; else as_owner rm -rf -- "$W"; fi ;;
+      if [ "$KEEP" = 1 ]; then echo "kept: $W"; else
+        as_owner rm -rf -- "$W"; [ -e "$W" ] && { echo "CLEANUP FAILED: $W remains"; CLEANUP_FAILED=1; }
+      fi ;;
   esac
 }
 trap 'exit 130' INT TERM
@@ -141,13 +149,16 @@ proxy_code() {
   $runner env -i PATH=/usr/bin:/bin curl -q -sS -m 30 -k -o /dev/null -w '%{http_code}' --noproxy '' -x "http://$LISTEN" \
     -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' "$@" \
     --data '{"model":"claude-field","max_tokens":8,"messages":[{"role":"user","content":"field"}]}' \
-    https://api.anthropic.com/v1/messages 2>/dev/null || true
+    https://api.anthropic.com/v1/messages 2>/dev/null
+  local rc=$?
+  [ "$rc" = 0 ] || printf '(curl exit %s)' "$rc"   # never a bare code when curl failed
 }
 
 # ------------------------------------------------------------- control
 code=$(as_owner env -i PATH=/usr/bin:/bin curl -q -sS -m 30 -o /dev/null -w '%{http_code}' --noproxy '' -x "http://$LISTEN" \
-  --cacert "$CA" -H "authorization: Bearer $SECRET" -H 'anthropic-version: 2023-06-01' https://api.anthropic.com/v1/models || true)
-[ "$code" = 200 ] || { echo "STOP control: the owner got '$code' through the proxy, expected 200"; exit 2; }
+  --cacert "$CA" -H "authorization: Bearer $SECRET" -H 'anthropic-version: 2023-06-01' https://api.anthropic.com/v1/models)
+rc=$?
+[ "$rc" = 0 ] && [ "$code" = 200 ] || { echo "STOP control: the owner got '$code' (curl exit $rc) through the proxy, expected 200"; exit 2; }
 pass "control: the owner, with the local secret, gets 200 through the proxy and the Gateway"
 
 # ------------------------------------------------------------- owner side
@@ -200,7 +211,10 @@ after=$(gw_count)
 same_count "$before" "$after" && pass "owner: none of the refused requests reached the Gateway ($before -> $after)" \
   || fail "owner: refused requests reached the Gateway ($before -> $after)"
 STATE_PATH="/.well-known/aitp-local-proxy/state"
-state=$(as_owner env -i PATH=/usr/bin:/bin curl -q -sS -m 30 -k --noproxy '' -x "http://$LISTEN" "https://api.anthropic.com$STATE_PATH" 2>/dev/null || true)
+state_code=$(as_owner env -i PATH=/usr/bin:/bin curl -q -sS -m 30 -k -o "$W/evidence/state.json" -w '%{http_code}' \
+  --noproxy '' -x "http://$LISTEN" "https://api.anthropic.com$STATE_PATH" 2>/dev/null); rc=$?
+state=$(as_owner cat "$W/evidence/state.json" 2>/dev/null)
+[ "$rc" = 0 ] && [ "$state_code" = 200 ] || { fail "owner: the state endpoint answered '$state_code' (curl exit $rc), expected 200"; state=; }
 leak=0; for s in "$KA" "$KB" "$SECRET"; do case "$state" in *"$s"*) leak=1 ;; esac; done
 fields=$(printf %s "$state" | python3 -I -B -c 'import json,sys; d=json.load(sys.stdin); assert "applied" in d; print(sorted(d), "applied:", sorted(d["applied"] or {}))' 2>/dev/null)
 [ "$leak" = 0 ] && [ -n "$fields" ] && pass "owner: the state endpoint (no credential, no CA check) answers its JSON and carries no credential" \
@@ -233,14 +247,19 @@ else
   else pass "other: cannot create files in .aitp"; fi
   if as_other sh -c ': >> "$1/.aitp/providers.json"' _ "$H" 2>/dev/null; then fail "other: can open providers.json for writing"
   else pass "other: cannot open providers.json for writing"; fi
+  # Expected refusal reasons: aitp refuses the other user's directory, or
+  # the OS denies access. Any other failure proves nothing.
+  REFUSED='owned by another user|[Pp]ermission denied'
   out=$(other_run "$W/bin/aitp" provider list 2>&1); rc=$?
   leaked=no; for s in "$KA" "$KB"; do case "$out" in *"${s: -4}"*) leaked=yes ;; esac; done
-  [ "$rc" != 0 ] && [ "$leaked" = no ] && pass "other: \`aitp provider list\` with the owner's AITP_HOME fails (exit $rc) and shows no key" \
-    || fail "other: \`aitp provider list\` with the owner's AITP_HOME: exit $rc, key tail shown: $leaked"
+  reason=no; printf '%s' "$out" | grep -Eq "$REFUSED" && reason=yes
+  [ "$rc" != 0 ] && [ "$leaked" = no ] && [ "$reason" = yes ] && pass "other: \`aitp provider list\` with the owner's AITP_HOME is refused (exit $rc) and shows no key" \
+    || fail "other: \`aitp provider list\` with the owner's AITP_HOME: exit $rc, refusal reason: $reason, key tail shown: $leaked"
   echo "        ${out##*$'\n'}"
   out=$(other_run "$W/bin/aitp" profile use field-second 2>&1); rc=$?
   for s in "$KA" "$KB"; do case "$out" in *"${s: -4}"*) rc="$rc+keytail" ;; esac; done
-  [ "$rc" != 0 ] && [ "${rc%+keytail}" = "$rc" ] && [ "$(active)" = "$ACTIVE0" ] && pass "other: \`aitp profile use\` with the owner's AITP_HOME fails (exit $rc); the active profile is unchanged" \
+  printf '%s' "$out" | grep -Eq "$REFUSED" || rc="$rc+noreason"
+  [ "$rc" != 0 ] && [ "${rc%+*}" = "$rc" ] && [ "$(active)" = "$ACTIVE0" ] && pass "other: \`aitp profile use\` with the owner's AITP_HOME fails (exit $rc); the active profile is unchanged" \
     || fail "other: \`aitp profile use\`: exit $rc, active $ACTIVE0 -> $(active)"
   echo "        ${out##*$'\n'}"
   before=$(gw_count)
@@ -259,6 +278,9 @@ else
 fi
 skip "aitp ui (one-time code, management API): not in this build; re-run after the ui PR merges"
 
+[ "$FAIL" = 0 ] && [ "$PASS" -gt 0 ]; status=$?
+cleanup; trap - EXIT
 echo
-echo "summary: PASS=$PASS FAIL=$FAIL"
-[ "$FAIL" = 0 ] && [ "$PASS" -gt 0 ]
+echo "summary: PASS=$PASS FAIL=$FAIL CLEANUP_FAILED=$CLEANUP_FAILED"
+[ "$status" = 0 ] && [ "$CLEANUP_FAILED" = 1 ] && exit 3
+exit $status
