@@ -2435,7 +2435,11 @@ fn without_query(error: anyhow::Error, full_url: Option<&str>, upstream: &str) -
 /// with the request target and normalized, accepted only when the final
 /// method and path (below the base path) are a Messages, count_tokens or
 /// Models request. Errors are fixed reason codes.
-fn provider_upstream_url(base_url: &str, method: &str, target: &str) -> Result<Url, &'static str> {
+pub(crate) fn provider_upstream_url(
+    base_url: &str,
+    method: &str,
+    target: &str,
+) -> Result<Url, &'static str> {
     let path_query = path_query_from_target(target).map_err(|_| "invalid_target")?;
     if path_query.contains('#') {
         return Err("invalid_target");

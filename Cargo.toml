@@ -71,6 +71,7 @@ windows-sys = { version = "0.61", features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
@@ -80,7 +81,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+# The management page's listener: SO_EXCLUSIVEADDRUSE before bind (already
+# in the lock file through tokio).
+socket2 = "0.6"
 
 [dev-dependencies]
 tempfile = "3"

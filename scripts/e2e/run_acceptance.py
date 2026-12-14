@@ -16,7 +16,7 @@ Scenarios (see README.md):
 
 1. baseline: requests through the proxy reach Gateway A with A's key and the
    exact request bytes;
-2. switch while a stream is in flight (``--switch reinit|profile-use|all``);
+2. switch while a stream is in flight (``--switch reinit|profile-use|ui|all``);
 3. rollback drill old -> new -> old (new key) -> new (needs ``--old-aitp``);
 5. upgrade with a running Claude Code session: the session started on the old
    binary follows ``aitp profile use`` after the upgrade (needs ``--old-aitp``
@@ -210,6 +210,7 @@ def sanitized_env(profile: Path, **extra) -> dict:
         CODEX_HOME=str(home / ".codex"),
         AITP_UPSTREAM_PROXY="direct",
         E2E_SHIM_LOG=str(profile / "service-manager-shim.log"),
+        E2E_OPENED_LOG=str(profile / "opened.log"),
     )
     for name in PROXY_ENV:
         env.pop(name, None)
@@ -238,6 +239,12 @@ def make_profile(profile: Path) -> None:
             f"echo '{SHIM_MARKER}: service managers are disabled' >&2\n"
             "exit 1\n",
         )
+        script.chmod(0o700)
+    # `aitp ui` opens its launch file with the platform opener: these only
+    # record the path (no browser is ever started).
+    for opener in ("xdg-open", "open"):
+        script = profile / "shim" / opener
+        write_private(script, '#!/bin/sh\nprintf \'%s\\n\' "$1" >> "${E2E_OPENED_LOG:-/dev/null}"\n')
         script.chmod(0o700)
     env = sanitized_env(profile)
     tools = ("systemctl", "launchctl") if not sys.platform == "darwin" else ("systemctl",)
@@ -1143,6 +1150,8 @@ class Run:
         self.args = args
         self.results = Results()
         self.cleanup = cleanup
+        # `aitp ui` sessions made ready before a stream starts (by workspace).
+        self.ui_prepared: dict[str, dict] = {}
         with Signals.critical():
             self.base = Path(tempfile.mkdtemp(prefix="aitp-e2e-", dir=args.tmp_root))
             if args.keep:
@@ -1343,6 +1352,120 @@ class Run:
             return "yes", output[:200]
         return "error", f"exit {probe.returncode}: {output[:300]}"
 
+    def ui_prepare(self, ws: Workspace) -> dict:
+        """Before A's stream starts (so the switch itself is one request):
+        `aitp provider add` for B, then `aitp ui` with the opener shims, the
+        code from the launch file (the shim records its path) and the session
+        exchange with the page's Origin, as the page does it."""
+        add = ws.aitp(
+            self.args.aitp,
+            "provider",
+            "add",
+            "--name",
+            "e2e-b",
+            "--base-url",
+            self.gateway_b.url,
+            "--api-key",
+            self.keys["B"],
+        )
+        if add.returncode != 0:
+            raise RuntimeError(f"provider add failed: {add.returncode} {add.stderr.strip()[:200]}")
+        opened = ws.root / "opened.log"
+        opened.unlink(missing_ok=True)
+        log_path = ws.root / f"ui-{uuid.uuid4().hex[:6]}.log"
+        log = open(log_path, "wb")
+        label = f"aitp ui in {ws.root}"
+        proc = self.cleanup.spawn(
+            label,
+            [self.args.aitp, "ui"],
+            env=ws.env(),
+            cwd=ws.work,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        log.close()
+        try:
+            deadline = time.monotonic() + 20
+            port = launch = None
+            while time.monotonic() < deadline and not (port and launch):
+                text = log_path.read_text(errors="replace")
+                if text.startswith("http://127.0.0.1:"):
+                    port = int(text.split("\n", 1)[0].rsplit(":", 1)[1].strip("/"))
+                if opened.exists() and opened.read_text().strip():
+                    launch = Path(opened.read_text().strip().splitlines()[-1])
+                time.sleep(0.05)
+            if not (port and launch):
+                raise RuntimeError(f"aitp ui did not start: {log_path.read_text(errors='replace')[:300]}")
+            code = launch.read_text().split("#k=", 1)[1].split('"', 1)[0]
+            origin = f"http://127.0.0.1:{port}"
+
+            def api(method: str, path: str, body=None, session=None, timeout=30):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+                headers = {"Host": f"127.0.0.1:{port}"}
+                payload = None
+                if body is not None:
+                    payload = json.dumps(body).encode()
+                    headers.update({"Origin": origin, "Content-Type": "application/json"})
+                if session:
+                    headers["X-AITP-Session"] = session
+                conn.request(method, path, body=payload, headers=headers)
+                response = conn.getresponse()
+                data = json.loads(response.read() or b"null")
+                conn.close()
+                return response.status, data
+
+            # As the page does it: a hello for a short-lived challenge, then the
+            # HMAC of the challenge keyed by the normalized code (the code
+            # itself is never sent). The harness does not check the ECDSA
+            # signatures (the browser script does).
+            import base64
+            import hmac
+
+            def b64url(raw: bytes) -> str:
+                return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+            nonce = b64url(os.urandom(32))
+            status, hello = api("POST", "/api/hello", {"nonce": nonce})
+            if status != 200:
+                raise RuntimeError(f"hello: HTTP {status} {hello}")
+            challenge = hello["challenge"]
+            normalized = code.replace("-", "").upper()
+            proof = b64url(hmac.new(normalized.encode(), f"aitp-ui-code\n{challenge}\n{nonce}".encode(), hashlib.sha256).digest())
+            status, data = api("POST", "/api/session", {"nonce": nonce, "challenge": challenge, "proof": proof})
+            if status != 200:
+                raise RuntimeError(f"session exchange: HTTP {status} {data}")
+            return {"api": api, "session": data["session"], "proc": proc, "label": label}
+        except BaseException:
+            self.cleanup.stop_group(label, proc)
+            raise
+
+    def ui_use(self, prepared: dict, profile_name: str) -> str:
+        """`GET /api/snapshot` for the baseline, then `POST
+        /api/profiles/<id>/use`; the ui process is stopped afterwards."""
+        api, session = prepared["api"], prepared["session"]
+        try:
+            status, snap = api("GET", "/api/snapshot", session=session)
+            if status != 200 or snap.get("mode") != "ok":
+                raise RuntimeError(f"snapshot: HTTP {status} mode={snap.get('mode') if snap else None}")
+            target = [p for p in snap["profiles"] if p["name"] == profile_name]
+            if len(target) != 1:
+                raise RuntimeError(f"profile {profile_name} not in the snapshot")
+            status, data = api(
+                "POST",
+                f"/api/profiles/{target[0]['id']}/use",
+                {"baseline": snap["baseline"]},
+                session=session,
+            )
+            if status != 200 or data.get("disk") != "committed" or data.get("proxy") != "applied":
+                raise RuntimeError(f"ui switch: HTTP {status} {data}")
+            return (
+                f"aitp ui: POST /api/profiles/<{profile_name}>/use -> disk={data['disk']} "
+                f"proxy={data['proxy']} revision={data['target']['revision']}"
+            )
+        finally:
+            self.cleanup.stop_group(prepared["label"], prepared["proc"])
+
     def switch(self, strategy: str, ws: Workspace) -> str:
         """Point Claude Code at B; returns evidence (raises on failure)."""
         if strategy == "reinit":
@@ -1352,6 +1475,11 @@ class Run:
                 ws.restart_foreground(self.args.aitp)
             lines = [l for l in (result.stdout + result.stderr).splitlines() if "proxy" in l.lower()]
             return f"aitp init (B); listen {before} -> {ws.listen()}; " + " | ".join(lines)
+        if strategy == "ui":
+            prepared = self.ui_prepared.pop(str(ws.root), None)
+            if prepared is None:
+                raise RuntimeError("the ui session was not prepared")
+            return "aitp provider add + aitp ui (prepared before the stream) + " + self.ui_use(prepared, "e2e-b")
         # Provisional CLI shape from the plan (`aitp provider add`,
         # `aitp profile use`); adjust when the command lands.
         add = ws.aitp(
@@ -1383,7 +1511,7 @@ class Run:
         # With provider profiles a session holds the local secret, which
         # follows any switch (also a re-init): B's key is on the wire.
         profiles = support == "yes"
-        if strategy == "profile-use":
+        if strategy in ("profile-use", "ui"):
             if support == "unknown-command":
                 self.results.add(name, "switch", "SKIP", f"this build has no `aitp profile`: {evidence}")
                 return
@@ -1391,6 +1519,13 @@ class Run:
                 self.results.add(name, "`aitp profile list` works", "FAIL", evidence)
                 return
         self.bring_up(ws, self.args.aitp, self.gateway_a.url, self.keys["A"])
+        if strategy == "ui":
+            try:
+                self.ui_prepared[str(ws.root)] = self.ui_prepare(ws)
+            except Exception as error:
+                self.results.add(name, "aitp ui session", "FAIL", f"{type(error).__name__}: {error}")
+                ws.stop_proxy()
+                return
         # What a session started now holds: proxy address, CA and token.
         session_listen = ws.listen()
         session_key = ws.session_key()
@@ -1444,7 +1579,20 @@ class Run:
             self.results.add(name, "switch command", "FAIL", f"{type(error).__name__}: {error}")
             ws.stop_proxy()
             return
-        self.results.add(name, "switch performed", "INFO", f"{how}\nswitch took {time.monotonic() - switch_at:.2f}s")
+        after_switch = response.deltas
+        self.results.add(
+            name,
+            "switch performed",
+            "INFO",
+            f"{how}\nswitch took {time.monotonic() - switch_at:.2f}s; A deltas when it returned={after_switch}/{chunks}",
+        )
+        if strategy == "ui":
+            self.results.check(
+                name,
+                "A was still streaming when the switch was confirmed",
+                after_switch < chunks and not response.complete,
+                f"deltas before={before_switch} after={after_switch}/{chunks} complete={response.complete}",
+            )
         thread.join(chunks * delay_ms / 1000 + 20)
         # Gateway A notices a vanished peer only at its next write.
         deadline = time.monotonic() + delay_ms / 1000 * 3
@@ -1555,6 +1703,12 @@ class Run:
         name = f"2 switch ({strategy}, {self.args.mode}, Claude Code)"
         ws = self.workspace(f"switch-{strategy}-claude")
         self.bring_up(ws, self.args.aitp, self.gateway_a.url, self.keys["A"])
+        if strategy == "ui":
+            try:
+                self.ui_prepared[str(ws.root)] = self.ui_prepare(ws)
+            except Exception as error:
+                self.results.add(name, "aitp ui session", "FAIL", f"{type(error).__name__}: {error}")
+                return
         chunks = 12
         self.gateway_a.configure(chunk_delay=0.5, chunks=chunks)
         self.gateway_b.configure(chunk_delay=0.0, chunks=4)
@@ -1900,7 +2054,7 @@ class Run:
         if "1" in self.args.scenarios:
             self.scenario_baseline()
         if "2" in self.args.scenarios:
-            strategies = ["reinit", "profile-use"] if self.args.switch == "all" else [self.args.switch]
+            strategies = ["reinit", "profile-use", "ui"] if self.args.switch == "all" else [self.args.switch]
             for strategy in strategies:
                 self.scenario_switch(strategy)
         if "3" in self.args.scenarios:
@@ -1939,7 +2093,7 @@ def main(argv=None) -> int:
         help="background: aitp starts its own background proxy (Linux only); "
         "foreground: AITP_SKIP_START=1 and the harness runs `aitp` itself",
     )
-    parser.add_argument("--switch", choices=("reinit", "profile-use", "all"), default="all")
+    parser.add_argument("--switch", choices=("reinit", "profile-use", "ui", "all"), default="all")
     parser.add_argument("--scenarios", type=parse_scenarios, default=list(SCENARIOS), help="comma list of 1,2,3,5")
     parser.add_argument("--strict", action="store_true", help="XFAIL (known gaps) also fail the run")
     parser.add_argument("--keep", action="store_true", help="keep the temp workspace")

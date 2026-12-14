@@ -172,7 +172,17 @@ aitp provider add --template official --api-key-stdin --egress <egress> [--use]
 aitp provider rm <id|name>
 aitp profile list [--json]
 aitp profile use <id|name> [--adopt-restored]
+aitp ui [--no-open]                            # local management page (127.0.0.1)
 ```
+
+`aitp ui` opens a local page to add, edit, test and remove providers and to
+switch profiles. It runs as its own short-lived process (Ctrl-C ends it; it
+also ends after 30 minutes without an action), prints the address and a
+one-time code, and opens the browser through a file only you can read. It
+never writes Claude Code's settings: adding a provider does not select it,
+and switching needs Claude Code already connected (one-line setup or
+`aitp init`). Models are sent as Claude Code chose them. See `SECURITY.md`
+for what the page protects against.
 
 - Claude Code's settings no longer hold a provider key: `init` writes a
   random local secret (`aitp-local-…`) as `CLAUDE_CODE_OAUTH_TOKEN`. The

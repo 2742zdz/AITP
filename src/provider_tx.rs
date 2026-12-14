@@ -1,0 +1,456 @@
+//! Typed provider/profile transactions shared by the command line and the
+//! local management page (`ui`): they compute the next store and return
+//! results; they never print, read standard input or exit. Each caller
+//! holds the locks, renders the errors in its own words and reports.
+
+use super::*;
+use crate::provider_profiles::bin;
+use crate::provider_store::{
+    self as store, AuthStyle, CommitOutcome, EgressSetting, OFFICIAL_BASE_URL, Op, Secret,
+    SettingsStep, Source, Store, StorePaths, Template,
+};
+
+// ------------------------------------------------------------------ Add
+
+/// What `provider add` was asked for (before the key is read).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct AddInput {
+    pub(crate) template: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) base_url: Option<String>,
+    pub(crate) auth: Option<String>,
+    pub(crate) egress: Option<String>,
+}
+
+/// The checked fields of an add.
+#[derive(Debug, Clone)]
+pub(crate) struct AddFields {
+    pub(crate) template: Template,
+    pub(crate) name: Option<String>,
+    pub(crate) base_url: String,
+    pub(crate) auth: AuthStyle,
+    pub(crate) egress: EgressSetting,
+}
+
+/// Why an add (or an edit) is refused. The command line prints
+/// [`TxError::cli_message`]; the page shows fixed text per variant.
+#[derive(Debug)]
+pub(crate) enum TxError {
+    UnknownTemplate,
+    OfficialBaseUrl,
+    OfficialAuth,
+    OfficialEgressMissing,
+    CustomBaseUrlMissing,
+    BaseUrl(anyhow::Error),
+    SetupTokenCustom,
+    UnknownAuth,
+    Egress(anyhow::Error),
+    KeyShape,
+    LocalSecret,
+    NameTaken(String),
+    NameInvalid,
+    /// The store would not validate (for example an egress proxy that is
+    /// this local proxy).
+    Invalid(anyhow::Error),
+    // Edit only.
+    ProviderMissing,
+    /// A one-click record keeps its address (another address is a new
+    /// manual record).
+    OneClickLocked,
+    /// Address or auth changed: the stored credential is not reused.
+    CredentialRequired,
+    /// `keep` asked for an egress proxy address that is not stored.
+    EgressKeepWithoutProxy,
+    // Remove only.
+    ActiveProvider(String),
+}
+
+impl TxError {
+    /// The command line's message (unchanged wording).
+    pub(crate) fn cli_message(&self) -> String {
+        let bin = bin();
+        match self {
+            Self::UnknownTemplate => "unknown template; use official or custom".to_string(),
+            Self::OfficialBaseUrl => format!(
+                "the official template always uses {OFFICIAL_BASE_URL}; remove --base-url"
+            ),
+            Self::OfficialAuth => {
+                "the official template always uses its setup-token; remove --auth".to_string()
+            }
+            Self::OfficialEgressMissing => "the official template needs an explicit --egress (inherit, system, direct or http://host:port)".to_string(),
+            Self::CustomBaseUrlMissing => {
+                "--base-url is required for a custom provider".to_string()
+            }
+            Self::BaseUrl(error) | Self::Egress(error) | Self::Invalid(error) => {
+                format!("{error:#}")
+            }
+            Self::SetupTokenCustom => {
+                "setup-token auth is only for --template official".to_string()
+            }
+            Self::UnknownAuth => "unknown auth; use bearer or x-api-key".to_string(),
+            Self::KeyShape => {
+                "the key must be one non-empty line without surrounding spaces".to_string()
+            }
+            Self::LocalSecret => {
+                format!("that is {bin}'s local secret (from Claude settings), not a provider key")
+            }
+            Self::NameTaken(name) => format!("a provider named {name} already exists"),
+            Self::NameInvalid => "the name must be 1 to 64 characters without control characters or surrounding spaces".to_string(),
+            Self::ProviderMissing => "no such provider".to_string(),
+            Self::OneClickLocked => "a one-click provider keeps its address; add another address as a new provider".to_string(),
+            Self::CredentialRequired => {
+                "the address or auth changed; enter the key again".to_string()
+            }
+            Self::EgressKeepWithoutProxy => "no egress proxy address is saved".to_string(),
+            Self::ActiveProvider(name) => format!(
+                "{name} is used by the active profile; switch to another profile first"
+            ),
+        }
+    }
+}
+
+fn parse_custom_auth(auth: Option<&str>) -> Result<AuthStyle, TxError> {
+    match auth {
+        None | Some("bearer") => Ok(AuthStyle::Bearer),
+        Some("x-api-key") => Ok(AuthStyle::XApiKey),
+        Some("setup-token") => Err(TxError::SetupTokenCustom),
+        Some(_) => Err(TxError::UnknownAuth),
+    }
+}
+
+/// The checks `provider add` runs before its key is read, in its order.
+pub(crate) fn add_fields(input: &AddInput) -> Result<AddFields, TxError> {
+    let template = match input.template.as_deref() {
+        None | Some("custom") => Template::Custom,
+        Some("official") => Template::Official,
+        Some(_) => return Err(TxError::UnknownTemplate),
+    };
+    let (base_url, auth, egress) = match template {
+        Template::Official => {
+            if input.base_url.is_some() {
+                return Err(TxError::OfficialBaseUrl);
+            }
+            if input.auth.is_some() {
+                return Err(TxError::OfficialAuth);
+            }
+            let Some(egress) = &input.egress else {
+                return Err(TxError::OfficialEgressMissing);
+            };
+            (
+                OFFICIAL_BASE_URL.to_string(),
+                AuthStyle::SetupToken,
+                egress.clone(),
+            )
+        }
+        Template::Custom => {
+            let Some(url) = &input.base_url else {
+                return Err(TxError::CustomBaseUrlMissing);
+            };
+            let url = normalize_base_url(url).map_err(TxError::BaseUrl)?;
+            let auth = parse_custom_auth(input.auth.as_deref())?;
+            (
+                url,
+                auth,
+                input
+                    .egress
+                    .clone()
+                    .unwrap_or_else(|| "inherit".to_string()),
+            )
+        }
+    };
+    let egress = EgressSetting::parse(&egress).map_err(TxError::Egress)?;
+    Ok(AddFields {
+        template,
+        name: input.name.clone(),
+        base_url,
+        auth,
+        egress,
+    })
+}
+
+/// A provider key: one non-empty line without surrounding spaces.
+pub(crate) fn check_key(key: &Secret) -> Result<(), TxError> {
+    if validate_api_key(key.expose()).is_err() || key.expose().trim() != key.expose() {
+        return Err(TxError::KeyShape);
+    }
+    Ok(())
+}
+
+/// The store after an add.
+pub(crate) struct Added {
+    pub(crate) next: Store,
+    pub(crate) name: String,
+}
+
+/// Adds a provider and its 1:1 profile (`activate`: also selects it).
+/// The local secret is issued if the store has none. The result is
+/// validated with the revision its commit gives it.
+pub(crate) fn add(
+    current: &Store,
+    fields: &AddFields,
+    key: &Secret,
+    activate: bool,
+    listen: Option<SocketAddr>,
+) -> Result<Added, TxError> {
+    let mut next = current.clone();
+    next.ensure_local_secret();
+    if next
+        .local_secret
+        .as_ref()
+        .is_some_and(|secret| secret.expose() == key.expose())
+    {
+        return Err(TxError::LocalSecret);
+    }
+    let wanted = fields
+        .name
+        .clone()
+        .unwrap_or_else(|| match fields.template {
+            Template::Official => "Claude official".to_string(),
+            Template::Custom => store::host_name(&fields.base_url),
+        });
+    if fields.name.is_some()
+        && next
+            .providers
+            .iter()
+            .any(|provider| provider.name.eq_ignore_ascii_case(&wanted))
+    {
+        return Err(TxError::NameTaken(wanted));
+    }
+    let provider = next.new_provider(
+        &wanted,
+        fields.template,
+        &fields.base_url,
+        key.expose(),
+        fields.auth,
+        fields.egress.clone(),
+        Source::manual(),
+    );
+    let name = provider.name.clone();
+    let profile = next.add_provider_with_profile(provider);
+    if activate {
+        next.active.claude = Some(profile);
+    }
+    let mut checked = next.clone();
+    checked.revision = checked.revision.max(1);
+    checked.validate(listen).map_err(TxError::Invalid)?;
+    Ok(Added { next, name })
+}
+
+// ------------------------------------------------------------------ Edit
+
+/// The egress part of an edit: a mode, or the proxy address kept or
+/// replaced (the redacted address shown is never sent back as a value).
+#[derive(Debug)]
+pub(crate) enum EgressEdit {
+    /// `inherit`, `system` or `direct`.
+    Mode(String),
+    ProxyKeep,
+    ProxyReplace(Secret),
+}
+
+/// An edit of one provider; `None` keeps a field.
+#[derive(Debug, Default)]
+pub(crate) struct EditInput {
+    pub(crate) name: Option<String>,
+    pub(crate) base_url: Option<String>,
+    pub(crate) auth: Option<String>,
+    /// `None`: keep the stored credential (only when the origin and the
+    /// auth style stay the same).
+    pub(crate) credential: Option<Secret>,
+    pub(crate) egress: Option<EgressEdit>,
+}
+
+/// `scheme://host:port` of a URL (the credential's destination).
+fn origin(url: &str) -> Option<String> {
+    Url::parse(url)
+        .ok()
+        .map(|url| url.origin().ascii_serialization())
+}
+
+/// Edits provider `provider_id` (name, address, credential, auth,
+/// egress). The official template keeps its address and auth; a one-click
+/// record keeps its address and auth and egress (only its name and key
+/// change).
+pub(crate) fn edit(
+    current: &Store,
+    provider_id: &str,
+    input: EditInput,
+    listen: Option<SocketAddr>,
+) -> Result<Store, TxError> {
+    let mut next = current.clone();
+    let Some(old) = current.provider(provider_id).cloned() else {
+        return Err(TxError::ProviderMissing);
+    };
+    let official = old.template == Template::Official;
+    let one_click = old.source.slot().is_some();
+    let base_url = match &input.base_url {
+        None => old.base_url.clone(),
+        Some(_) if official => return Err(TxError::OfficialBaseUrl),
+        Some(url) => {
+            let url = normalize_base_url(url).map_err(TxError::BaseUrl)?;
+            if one_click && url != old.base_url {
+                return Err(TxError::OneClickLocked);
+            }
+            url
+        }
+    };
+    let auth = match &input.auth {
+        None => old.auth_style,
+        Some(_) if official => return Err(TxError::OfficialAuth),
+        Some(auth) => {
+            let auth = parse_custom_auth(Some(auth))?;
+            if one_click && auth != old.auth_style {
+                return Err(TxError::OneClickLocked);
+            }
+            auth
+        }
+    };
+    let same_destination = origin(&base_url).is_some()
+        && origin(&base_url) == origin(&old.base_url)
+        && auth == old.auth_style;
+    let credential = match input.credential {
+        Some(key) => {
+            check_key(&key)?;
+            if next
+                .local_secret
+                .as_ref()
+                .is_some_and(|secret| secret.expose() == key.expose())
+            {
+                return Err(TxError::LocalSecret);
+            }
+            key
+        }
+        None if same_destination => old.credential.clone(),
+        None => return Err(TxError::CredentialRequired),
+    };
+    let egress = match input.egress {
+        None => old.egress.clone(),
+        Some(_) if one_click => return Err(TxError::OneClickLocked),
+        Some(EgressEdit::Mode(mode)) => match mode.as_str() {
+            "inherit" | "system" | "direct" => {
+                EgressSetting::parse(&mode).map_err(TxError::Egress)?
+            }
+            _ => {
+                return Err(TxError::Egress(anyhow::anyhow!(
+                    "egress must be inherit, system, direct or an http:// proxy URL"
+                )));
+            }
+        },
+        Some(EgressEdit::ProxyKeep) => {
+            if old.egress.mode != "proxy" || old.egress.url.is_none() {
+                return Err(TxError::EgressKeepWithoutProxy);
+            }
+            old.egress.clone()
+        }
+        Some(EgressEdit::ProxyReplace(url)) => {
+            let parsed = EgressSetting::parse(url.expose()).map_err(TxError::Egress)?;
+            if parsed.mode != "proxy" {
+                return Err(TxError::Egress(anyhow::anyhow!(
+                    "egress proxy must be an http:// URL"
+                )));
+            }
+            parsed
+        }
+    };
+    let name =
+        match input.name {
+            None => old.name.clone(),
+            Some(name) => {
+                if !store::valid_name(&name) {
+                    return Err(TxError::NameInvalid);
+                }
+                if current.providers.iter().any(|provider| {
+                    provider.id != old.id && provider.name.eq_ignore_ascii_case(&name)
+                }) {
+                    return Err(TxError::NameTaken(name));
+                }
+                name
+            }
+        };
+    let provider = next
+        .providers
+        .iter_mut()
+        .find(|provider| provider.id == old.id)
+        .expect("the provider exists");
+    let changed = provider.name != name
+        || provider.base_url != base_url
+        || provider.auth_style != auth
+        || provider.credential != credential
+        || provider.egress != egress;
+    provider.name = name;
+    provider.base_url = base_url;
+    provider.auth_style = auth;
+    provider.credential = credential;
+    provider.egress = egress;
+    if changed {
+        provider.updated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    }
+    let mut checked = next.clone();
+    checked.revision = checked.revision.max(1);
+    checked.validate(listen).map_err(TxError::Invalid)?;
+    Ok(next)
+}
+
+// ------------------------------------------------------------------ Remove and use
+
+/// `provider rm`: the provider, every profile that uses it and its legacy
+/// grant go; the active provider is refused.
+pub(crate) fn remove(current: &Store, provider_id: &str) -> Result<Store, TxError> {
+    let Some(provider) = current.provider(provider_id) else {
+        return Err(TxError::ProviderMissing);
+    };
+    if current.active_provider_id() == Some(provider.id.as_str()) {
+        return Err(TxError::ActiveProvider(provider.name.clone()));
+    }
+    let mut next = current.clone();
+    next.providers.retain(|p| p.id != provider_id);
+    next.profiles
+        .retain(|profile| profile.tiers.default.provider != provider_id);
+    next.legacy_grants
+        .retain(|grant| grant.provider != provider_id);
+    Ok(next)
+}
+
+/// `profile use`: nothing to commit when the profile is already selected.
+pub(crate) enum UsePlan {
+    AlreadySelected,
+    Switch(Box<Store>),
+}
+
+pub(crate) fn use_profile(current: &Store, profile_id: &str) -> UsePlan {
+    if current.active.claude.as_deref() == Some(profile_id) {
+        return UsePlan::AlreadySelected;
+    }
+    let mut next = current.clone();
+    next.active.claude = Some(profile_id.to_string());
+    UsePlan::Switch(Box::new(next))
+}
+
+// ------------------------------------------------------------------ Commit
+
+/// Commits `next` with config.json's Claude route following the
+/// projection (the caller holds both locks). Nothing is printed: warnings
+/// and a settings step that did not run are in the outcome.
+pub(crate) fn commit(
+    paths: &StorePaths,
+    current: Option<(&Store, &str)>,
+    config: &AppConfig,
+    op: Op,
+    next: Store,
+    settings_step: SettingsStep,
+    floor_read: store::FloorRead,
+) -> Result<CommitOutcome> {
+    let mut target = config.clone();
+    target.providers.claude = next.projection();
+    let config_target = (target != *config).then_some(&target);
+    store::commit_with(
+        paths,
+        current,
+        op,
+        next,
+        config_target,
+        settings_step,
+        config.listen.parse().ok(),
+        floor_read,
+    )
+}

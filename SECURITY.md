@@ -103,7 +103,54 @@ credentials on the proxy.
   secret or key can come back this way, which is one more reason to revoke
   a leaked key where it was issued.
 
-<!-- TODO(aitp ui): trust boundary of the local management page (`aitp ui`), to be filled in by the PR that adds it. -->
+## The local management page (`aitp ui`, unreleased)
+
+`aitp ui` runs its own short-lived process that serves the page on
+`127.0.0.1` at a random port; the background proxy gets no management
+listener. The process ends on Ctrl-C, after 30 minutes without an action
+on the page, or when its one-time code expires unused (10 minutes).
+
+- **Login:** a one-time code (80 random bits) is handed to the browser
+  through a file only your user can read (a new 0700 / owner-only
+  directory in the AITP state directory, used only when no other user can
+  rename or replace any directory on its path; on macOS the launch
+  directory and file must also carry no access-list entry that allows
+  anyone else anything, while the directories above may grant others read
+  or search but not write, delete or permission changes), or typed from the
+  terminal. The page exchanges it once for a session kept only in the
+  page's memory; reloading the page or losing the connection ends it (run
+  `aitp ui` again).
+- **Requests:** only `Host: 127.0.0.1:<port>` exactly, the page's own
+  `Origin` on every write, a JSON body, and the session header; no CORS
+  headers are ever sent. Provider keys and proxy passwords are encrypted
+  in the browser before they are sent, with a key the page receives once
+  at login and never sends back (a program that later takes over the port
+  sees only ciphertext), and are never shown again (only the last four
+  characters). The code itself is never sent: the page first checks a
+  signature over its own random nonce and a short-lived challenge against
+  the process's public key (ECDSA P-256, generated at start and embedded
+  in every copy of the page), then proves the code with an HMAC bound to
+  that challenge, and it accepts a session only with a signature over the
+  exchange; the page's script and stylesheet are pinned by Subresource
+  Integrity. A program that takes the port after `aitp ui` exits, even
+  between those two steps, never receives a code typed into a page left
+  open.
+- **Repair mode:** the page reads its configuration by path. When another
+  user could change the state directory, its files or any directory on
+  the way to them, the page refuses every change and only shows how to
+  fix it (by hand when the path cannot be put into a command safely); it
+  never changes a permission itself.
+- **Covered:** other ordinary users of the computer and web pages. They
+  can open a TCP connection to the port and load the page's static files,
+  and nothing more: no code, no data, no writes, no test request with a
+  stored key.
+- **Not covered:** browser extensions with access to the page, other
+  processes of your own account, administrators, and a program that takes
+  the same address before `aitp ui` starts. SSH or WSL port forwards to
+  the page are unsupported; a valid code is still required.
+- "Test connection" and "fetch the model list" run from the `aitp ui`
+  process with its own environment; the result can differ from the
+  background proxy's egress.
 
 ## If your API key may have leaked
 
@@ -282,7 +329,36 @@ Key 的请求（升级前已打开的会话还在发送的旧服务商 Key，转
   和服务商 Key 就是那份备份里的。旧的密钥或 Key 可能这样回来，这也是泄露的 Key 要到
   签发方撤销的原因之一。
 
-<!-- TODO(aitp ui)：本机管理页面（`aitp ui`）的信任边界，由加入该功能的 PR 补充。 -->
+## 本地管理页（`aitp ui`，尚未发布）
+
+`aitp ui` 自己启动一个短时进程，在 `127.0.0.1` 的随机端口上提供页面；后台代理不增加
+任何管理端口。按 Ctrl-C、页面 30 分钟没有操作、或一次性登录码 10 分钟内未使用时，进程
+退出。
+
+- **登录：** 一次性登录码（80 位随机数）通过只有当前用户能读的文件交给浏览器（AITP
+  状态目录里新建的 0700 / 仅本人可访问的目录；只在路径上每一级目录都不能被其他用户改名
+  或替换时使用；在 macOS 上，这个目录和文件还不能有允许其他任何人任何权限的访问控制项，
+  上级目录可以允许其他人读取或进入，但不能允许写入、删除或修改权限），或在终端里看到后
+  手动输入。页面用它换
+  一次会话，会话只保存在页面内存里；刷新页面或连接断开后会话结束（重新运行 `aitp ui`）。
+- **请求：** Host 必须正好是 `127.0.0.1:<端口>`，每个写操作必须带页面自己的
+  `Origin`、JSON 请求体和会话头；从不返回 CORS 头。服务商 Key 和代理密码在浏览器里加密
+  后才发送，密钥只在登录时交给页面一次、之后从不随请求发出（之后抢占这个端口的程序只能
+  看到密文）；保存后不再显示（只显示后四位）。登录码本身从不发送：页面先用本进程的公钥
+  （启动时生成的 ECDSA P-256，每份页面都带着）校验服务端对页面随机数和短时有效挑战的签名，
+  再用绑定这个挑战的 HMAC 证明自己知道登录码；登录结果也必须带签名才被接受；页面的脚本
+  和样式表用 Subresource Integrity 固定。`aitp ui` 退出后占用这个端口的程序（即使发生在
+  这两步之间），收不到留在页面里输入的登录码。
+- **修复模式：** 页面按路径读取配置。只要其他用户能修改状态目录、其中的文件，或通往它们
+  的任何一级目录，页面就拒绝一切修改，只显示修复方法（路径无法安全放进命令时只给手动
+  步骤）；页面自己从不修改权限。
+- **能防：** 本机其他普通用户和网页。它们能连上这个端口、加载页面的静态文件，仅此而已：
+  拿不到登录码和数据，不能修改，也不能让页面用保存的 Key 发测试请求。
+- **不能防：** 能访问该页面的浏览器扩展、你自己账户下的其他进程、管理员，以及在
+  `aitp ui` 启动前抢占同一地址的程序。不支持通过 SSH 或 WSL 转发访问；即使转发，仍需要
+  有效的登录码。
+- “测试连接”和“拉取模型列表”由 `aitp ui` 进程按它自己的环境发出，结果可能与后台代理
+  的出口不同。
 
 ## API Key 可能泄露时
 

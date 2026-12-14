@@ -26,7 +26,7 @@ python3 -I scripts/e2e/run_acceptance.py \
   --claude ~/.local/bin/claude
 ```
 
-Options: `--scenarios 1,2,3,5`, `--switch reinit|profile-use|all`,
+Options: `--scenarios 1,2,3,5`, `--switch reinit|profile-use|ui|all`,
 `--mode background|foreground`, `--strict`, `--keep`, `--evidence-dir NEW_DIR`,
 `--tmp-root DIR` (exec-capable; the harness refuses a `noexec` mount).
 An old binary for the drill: `agh release download v0.1.6 -R 2742zdz/AITP -p aitp-linux-x86_64`.
@@ -152,6 +152,17 @@ means a known gap now passes: update the expectation.
      e2e-b`. SKIP while `aitp profile list` is an unknown command. All its
      checks are hard requirements (the in-flight stream and Claude Code's
      turn 1 must finish from A).
+   - `ui`: before A's stream starts, `aitp provider add --name e2e-b …` and
+     an `aitp ui` session as the page makes one: `aitp ui` runs with the
+     opener shims (`xdg-open`/`open` first on PATH only record the launch
+     file's path), the harness reads the code from that file and exchanges
+     it with the page's `Origin` the way the page does (a hello for a
+     short-lived challenge, then an HMAC of it keyed by the code; the code
+     itself is never sent). The switch during the stream is then
+     `/api/snapshot` (baseline) + `POST /api/profiles/<id>/use`, which must
+     answer `disk=committed`, `proxy=applied`, and A must still be
+     streaming when it returns. The `aitp ui` process is stopped right
+     after. Same hard requirements as `profile-use`.
    With `--claude`, the same with a real Claude Code stream-json session (turn
    1 streams slowly from A during the switch, turn 2 is sent afterwards).
 3. **Rollback drill** (acceptance item 3, needs `--old-aitp`): init with old

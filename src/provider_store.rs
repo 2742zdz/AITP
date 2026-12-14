@@ -383,7 +383,7 @@ fn is_hex_id(value: &str, prefix: &str) -> bool {
     })
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let count = name.chars().count();
     (1..=64).contains(&count) && !name.chars().any(char::is_control) && name.trim() == name
 }
@@ -1041,6 +1041,17 @@ pub(crate) fn lock_providers(paths: &StorePaths) -> Result<fs::File> {
     Ok(file)
 }
 
+/// [`lock_providers`] that never changes a permission (the management
+/// page; its eligibility check refuses a directory others may write).
+pub(crate) fn lock_providers_inspect(paths: &StorePaths) -> Result<fs::File> {
+    private_file::check_directory_with(&paths.dir, private_file::Repair::Inspect)?;
+    fs::create_dir_all(&paths.dir)?;
+    private_file::check_directory_with(&paths.dir, private_file::Repair::Inspect)?;
+    let file = private_file::open_lock(&paths.lock)?;
+    file.lock().context("failed to lock the provider store")?;
+    Ok(file)
+}
+
 /// The lock file, in a directory of this user only, never through a link.
 fn open_lock(paths: &StorePaths) -> Result<fs::File> {
     private_file::check_directory(&paths.dir)?;
@@ -1213,7 +1224,16 @@ pub(crate) fn receipt_path(paths: &StorePaths) -> PathBuf {
 /// The receipt on disk: `Ok(None)` when missing, `Err` when present but
 /// unreadable or invalid.
 pub(crate) fn read_receipt(paths: &StorePaths) -> Result<Option<Receipt>> {
-    match private_file::read(&receipt_path(paths), MAX_RECEIPT_BYTES) {
+    read_receipt_with(paths, private_file::Repair::Fix)
+}
+
+/// [`read_receipt`]; with `Repair::Inspect` nothing is changed (the local
+/// management page reads without repairing).
+pub(crate) fn read_receipt_with(
+    paths: &StorePaths,
+    repair: private_file::Repair,
+) -> Result<Option<Receipt>> {
+    match private_file::read_with(&receipt_path(paths), MAX_RECEIPT_BYTES, repair) {
         private_file::PrivateRead::Missing => Ok(None),
         private_file::PrivateRead::Unreadable(reason) => {
             bail!("{APPLIED_FILE} is unreadable ({reason})")
@@ -1451,6 +1471,11 @@ pub(crate) fn crash_point(step: Step) -> Result<()> {
     Ok(())
 }
 
+/// Whether a journal entry exists (a link is not followed).
+pub(crate) fn journal_present(paths: &StorePaths) -> bool {
+    fs::symlink_metadata(&paths.journal).is_ok()
+}
+
 /// What a commit saved. The applied-state check (a later change) waits on
 /// exactly `(store_id, revision, digest)`.
 pub(crate) struct CommitOutcome {
@@ -1470,18 +1495,77 @@ pub(crate) fn commit(
     paths: &StorePaths,
     current: Option<(&Store, &str)>,
     op: Op,
-    mut next: Store,
+    next: Store,
     config_target: Option<&AppConfig>,
     settings_step: SettingsStep,
     listen: Option<SocketAddr>,
 ) -> Result<CommitOutcome> {
+    commit_with(
+        paths,
+        current,
+        op,
+        next,
+        config_target,
+        settings_step,
+        listen,
+        FloorRead::Repair,
+    )
+}
+
+/// How a commit reads the trusted floor (the receipt).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FloorRead {
+    /// As every CLI writer: permissions repaired, an unreadable receipt
+    /// warned about and treated as no floor.
+    Repair,
+    /// The management page: nothing changed, an unreadable receipt is an
+    /// error (a repair state).
+    Inspect,
+}
+
+/// [`commit`] with the floor read by `floor_read`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_with(
+    paths: &StorePaths,
+    current: Option<(&Store, &str)>,
+    op: Op,
+    mut next: Store,
+    config_target: Option<&AppConfig>,
+    settings_step: SettingsStep,
+    listen: Option<SocketAddr>,
+    floor_read: FloorRead,
+) -> Result<CommitOutcome> {
+    let read_floor = |paths: &StorePaths| -> Result<Option<Trusted>> {
+        match floor_read {
+            FloorRead::Repair => Ok(read_floor(paths)),
+            FloorRead::Inspect => Ok(read_receipt_with(paths, private_file::Repair::Inspect)?
+                .and_then(|receipt| receipt.trusted)),
+        }
+    };
     let warnings = next.drop_invalid_grants();
     // §2.5: a store that looks restored is never healed by an ordinary
     // commit, and the local secret never changes behind the floor.
     if let Some((store, digest)) = current
         && op != Op::Adopt
     {
-        if let Some(kind) = restored_kind(paths, store, digest) {
+        let restored = match floor_read {
+            FloorRead::Repair => restored_kind(paths, store, digest),
+            FloorRead::Inspect => {
+                let settings = claude_paths()
+                    .ok()
+                    .and_then(|claude| settings_secret_sha256(&claude.settings_path));
+                match check_floor(
+                    store,
+                    digest,
+                    read_floor(paths)?.as_ref(),
+                    settings.as_deref(),
+                ) {
+                    FloorCheck::Accept => None,
+                    FloorCheck::Restored(kind) => Some(kind),
+                }
+            }
+        };
+        if let Some(kind) = restored {
             bail!(restored_message(kind));
         }
         // The secret never changes in an ordinary commit. The store's own
@@ -1496,7 +1580,7 @@ pub(crate) fn commit(
         // A secret other than the floor's is trusted only through an
         // adoption recorded from exactly this floor (store id, revision and
         // digest); any other `adopted_from` is not evidence.
-        if let Some(floor) = read_floor(paths)
+        if let Some(floor) = read_floor(paths)?
             && floor.store_id == store.store_id
             && let Some(expected) = &floor.secret_sha256
             && current_secret.as_ref() != Some(expected)
@@ -1513,11 +1597,15 @@ pub(crate) fn commit(
     // until the floor on disk names this store (the proxy confirmed it):
     // the proxy accepts a store of another id only through it.
     if !(op == Op::Adopt || (op == Op::Init && current.is_none())) {
+        let floor = match current {
+            Some(_) => read_floor(paths)?,
+            None => None,
+        };
         next.adopted_from = current.and_then(|(store, _)| {
             // Confirmed: the floor names this store with its secret (an
             // adoption of the same id that issued a new secret is not
             // confirmed by a floor that still names the old one).
-            let confirmed = read_floor(paths).is_some_and(|floor| {
+            let confirmed = floor.as_ref().is_some_and(|floor| {
                 floor.store_id == store.store_id
                     && floor.secret_sha256 == store.local_secret.as_ref().map(secret_digest)
             });
@@ -1730,7 +1818,7 @@ pub(crate) fn is_user_model_env(key: &str) -> bool {
 }
 
 /// A `no_proxy` entry that sends api.anthropic.com around the proxy.
-fn bypasses_anthropic(entry: &str) -> bool {
+pub(crate) fn bypasses_anthropic(entry: &str) -> bool {
     let entry = entry.trim().to_ascii_lowercase();
     if entry == "*" {
         return true;
@@ -1786,9 +1874,13 @@ pub(crate) enum TokenRule {
     LocalPrefix,
 }
 
-pub(crate) fn migrate_settings_token_for(
+/// The guards of [`migrate_settings_token_for`] on settings already read,
+/// without writing: `Ok(true)` when it would replace the token, `Ok(false)`
+/// when there is nothing to do, an error when it would refuse.
+pub(crate) fn settings_token_migratable(
     store: &Store,
     config: &AppConfig,
+    settings: &Map<String, Value>,
     rule: TokenRule,
 ) -> Result<bool> {
     let Some(secret) = store.local_secret.as_ref() else {
@@ -1797,15 +1889,10 @@ pub(crate) fn migrate_settings_token_for(
     let Some(active) = store.active_provider() else {
         return Ok(false);
     };
-    let paths = claude_paths()?;
-    let Some(original) = private_file::read_owned(&paths.settings_path)? else {
-        return Ok(false);
-    };
-    let mut settings = parse_json_object_bytes(&paths.settings_path, &original)?;
-    if coexistence::claude_settings_evidence(&settings).is_some() {
+    if coexistence::claude_settings_evidence(settings).is_some() {
         bail!("Claude Code settings are managed by another program");
     }
-    let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) else {
+    let Some(env) = settings.get("env").and_then(Value::as_object) else {
         return Ok(false);
     };
     let token = env
@@ -1873,6 +1960,31 @@ pub(crate) fn migrate_settings_token_for(
             }
         }
     }
+    Ok(true)
+}
+
+pub(crate) fn migrate_settings_token_for(
+    store: &Store,
+    config: &AppConfig,
+    rule: TokenRule,
+) -> Result<bool> {
+    let Some(secret) = store.local_secret.as_ref() else {
+        return Ok(false);
+    };
+    if store.active_provider().is_none() {
+        return Ok(false);
+    }
+    let paths = claude_paths()?;
+    let Some(original) = private_file::read_owned(&paths.settings_path)? else {
+        return Ok(false);
+    };
+    let mut settings = parse_json_object_bytes(&paths.settings_path, &original)?;
+    if !settings_token_migratable(store, config, &settings, rule)? {
+        return Ok(false);
+    }
+    let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
     env.insert(
         "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
         Value::String(secret.expose().to_string()),
@@ -2187,27 +2299,30 @@ pub(crate) enum Mismatch {
     Notice(String),
 }
 
-/// §1.8: compares `config.json`'s Claude route with the last projection;
-/// imports a key-only change on the active one-click slot. The caller holds
-/// both locks.
-pub(crate) fn check_projection(
-    paths: &StorePaths,
-    store: &Store,
-    digest: &str,
-    config: &AppConfig,
-    listen: Option<SocketAddr>,
-) -> Result<Mismatch> {
+/// `config.json`'s Claude route compared with the store's last projection
+/// (§1.8), without changing anything.
+pub(crate) enum ProjectionCheck {
+    /// No route, or the route is the last projection.
+    Same,
+    /// A key-only change on the active one-click slot: the next locked
+    /// writer imports it.
+    Importable,
+    /// Another change: only reported.
+    Notice(String),
+}
+
+pub(crate) fn projection_check(store: &Store, config: &AppConfig) -> ProjectionCheck {
     let Some(current) = &config.providers.claude else {
-        return Ok(Mismatch::None);
+        return ProjectionCheck::Same;
     };
     let last = store.last_projection.claude.as_ref();
     if last.is_some_and(|last| {
         last.base_url == current.base_url && last.api_key.expose() == current.api_key
     }) {
-        return Ok(Mismatch::None);
+        return ProjectionCheck::Same;
     }
     let notice = || {
-        Mismatch::Notice(format!(
+        ProjectionCheck::Notice(format!(
             "检测到本版本之外的修改: config.json names {}; to use it run `{} init --base-url {} --api-key <key>`",
             display_url(&current.base_url),
             bin(),
@@ -2215,10 +2330,10 @@ pub(crate) fn check_projection(
         ))
     };
     let Some(last) = last else {
-        return Ok(notice());
+        return notice();
     };
     let Some(active) = store.active_provider() else {
-        return Ok(notice());
+        return notice();
     };
     let importable = current.base_url == last.base_url
         && active.template == Template::Custom
@@ -2231,9 +2346,31 @@ pub(crate) fn check_projection(
         && validate_api_key(&current.api_key).is_ok()
         && current.api_key.trim() == current.api_key
         && current.api_key.len() <= MAX_CREDENTIAL_BYTES;
-    if !importable {
-        return Ok(notice());
+    if importable {
+        ProjectionCheck::Importable
+    } else {
+        notice()
     }
+}
+
+/// §1.8: compares `config.json`'s Claude route with the last projection;
+/// imports a key-only change on the active one-click slot. The caller holds
+/// both locks.
+pub(crate) fn check_projection(
+    paths: &StorePaths,
+    store: &Store,
+    digest: &str,
+    config: &AppConfig,
+    listen: Option<SocketAddr>,
+) -> Result<Mismatch> {
+    let (current, active) = match projection_check(store, config) {
+        ProjectionCheck::Same => return Ok(Mismatch::None),
+        ProjectionCheck::Notice(text) => return Ok(Mismatch::Notice(text)),
+        ProjectionCheck::Importable => (
+            config.providers.claude.as_ref().expect("a route to import"),
+            store.active_provider().expect("an active provider"),
+        ),
+    };
     let mut next = store.clone();
     let id = active.id.clone();
     let name = active.name.clone();

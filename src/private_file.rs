@@ -1075,6 +1075,297 @@ pub(crate) mod windows {
         }
     }
 
+    impl Security {
+        /// `(type, flags, mask, sid)` of every ACE; `None` for a null DACL.
+        /// Only allowed and denied ACEs carry a mask and a SID.
+        pub(crate) fn ace_entries(&self) -> Option<Vec<(u8, u8, u32, String)>> {
+            if self.dacl.is_null() {
+                return None;
+            }
+            let mut size = ACL_SIZE_INFORMATION::default();
+            // SAFETY: a valid ACL from GetSecurityInfo.
+            if unsafe {
+                GetAclInformation(
+                    self.dacl,
+                    (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            } == 0
+            {
+                return None;
+            }
+            let mut entries = Vec::new();
+            for index in 0..size.AceCount {
+                let mut ace = null_mut();
+                // SAFETY: `index` < AceCount of a valid ACL.
+                if unsafe { GetAce(self.dacl, index, &mut ace) } == 0 {
+                    return None;
+                }
+                // SAFETY: every ACE starts with an ACE_HEADER.
+                let header = unsafe { &*(ace as *const ACE_HEADER) };
+                if header.AceType > ACCESS_DENIED_ACE_TYPE {
+                    entries.push((header.AceType, header.AceFlags, 0, String::new()));
+                    continue;
+                }
+                // ACCESS_ALLOWED_ACE / ACCESS_DENIED_ACE: header, mask, SID.
+                // SAFETY: as in `aces`.
+                let (mask, sid) = unsafe {
+                    let mask_ptr = (ace as *const u8).add(std::mem::size_of::<ACE_HEADER>());
+                    let mask = std::ptr::read_unaligned(mask_ptr as *const u32);
+                    (mask, mask_ptr.add(4) as PSID)
+                };
+                entries.push((
+                    header.AceType,
+                    header.AceFlags,
+                    mask,
+                    sid_string(sid).unwrap_or_default(),
+                ));
+            }
+            Some(entries)
+        }
+    }
+
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
+    const SYSTEM_SID: &str = "S-1-5-18";
+    const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+    /// Rights that let a principal change, rename, replace or delete a
+    /// directory or its entries.
+    const WRITE_RIGHTS: u32 = 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x0000_0010 // FILE_WRITE_EA
+        | 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x4000_0000; // GENERIC_WRITE
+
+    fn open_directory(dir: &Path) -> Result<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .with_context(|| format!("failed to open {}", dir.display()))
+    }
+
+    /// Only this user, SYSTEM and Administrators may write, rename or
+    /// delete in `dir` (its owner too: an owner can change the DACL).
+    /// Anything that cannot be read or recognized is a refusal.
+    pub(crate) fn verify_directory_writers(dir: &Path) -> Result<()> {
+        let handle = open_directory(dir)?;
+        if !handle.metadata()?.is_dir() {
+            bail!("{} is not a directory", dir.display());
+        }
+        verify_handle_writers(&handle, dir)
+    }
+
+    /// Who besides this user, SYSTEM and Administrators may change a
+    /// routing input (read-only).
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum WriterCheck {
+        /// Not there (only `NotFound` counts).
+        Missing,
+        Fine,
+        Untrusted {
+            /// The owner, when it is not a trusted account.
+            owner: Option<String>,
+            /// Accounts an allow entry grants write rights to.
+            writers: Vec<String>,
+            /// An entry of a kind this check does not read.
+            unchecked: bool,
+        },
+    }
+
+    /// [`WriterCheck`] of a file or directory; an error is "unknown",
+    /// never "missing".
+    pub(crate) fn writer_check(path: &Path) -> std::io::Result<WriterCheck> {
+        let handle = match open_directory_io(path) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(WriterCheck::Missing);
+            }
+            Err(error) => return Err(error),
+        };
+        let other = |error: anyhow::Error| std::io::Error::other(format!("{error:#}"));
+        let security = Security::of(&handle).map_err(other)?;
+        let user = process_user_sid().map_err(other)?;
+        let trusted = |sid: &str| sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
+        let owner = security.owner_sid().map_err(other)?;
+        let entries = security
+            .ace_entries()
+            .ok_or_else(|| std::io::Error::other("no access list"))?;
+        let mut writers = Vec::new();
+        let mut unchecked = false;
+        for (kind, flags, mask, sid) in entries {
+            match kind {
+                ACCESS_DENIED_ACE_TYPE => {}
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if flags & INHERIT_ONLY_ACE == 0
+                        && mask & WRITE_RIGHTS != 0
+                        && !trusted(&sid)
+                        && !writers.contains(&sid)
+                    {
+                        writers.push(sid);
+                    }
+                }
+                _ => unchecked = true,
+            }
+        }
+        let owner = (!trusted(&owner)).then_some(owner);
+        Ok(if owner.is_none() && writers.is_empty() && !unchecked {
+            WriterCheck::Fine
+        } else {
+            WriterCheck::Untrusted {
+                owner,
+                writers,
+                unchecked,
+            }
+        })
+    }
+
+    fn open_directory_io(path: &Path) -> std::io::Result<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    fn verify_handle_writers(handle: &fs::File, dir: &Path) -> Result<()> {
+        let security = Security::of(handle)?;
+        let user = process_user_sid()?;
+        let trusted = |sid: &str| sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
+        let owner = security.owner_sid()?;
+        if !trusted(&owner) {
+            bail!("{} is owned by another account", dir.display());
+        }
+        let entries = security
+            .ace_entries()
+            .with_context(|| format!("{} has no access list", dir.display()))?;
+        for (kind, flags, mask, sid) in entries {
+            match kind {
+                ACCESS_DENIED_ACE_TYPE => {}
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if flags & INHERIT_ONLY_ACE == 0 && mask & WRITE_RIGHTS != 0 && !trusted(&sid) {
+                        bail!("another account may change {}", dir.display());
+                    }
+                }
+                _ => bail!("{} has an access entry that is not checked", dir.display()),
+            }
+        }
+        Ok(())
+    }
+
+    /// NT SERVICE\\TrustedInstaller (owns the system drive's root).
+    const TRUSTED_INSTALLER_SID: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    /// Rights that let a principal delete, rename or re-permission a
+    /// directory, or delete or rename its entries.
+    const REPLACE_RIGHTS: u32 = 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x1000_0000; // GENERIC_ALL
+
+    /// A directory above the state directory: no account other than this
+    /// user, SYSTEM, Administrators and TrustedInstaller may delete,
+    /// rename or re-permission it, or delete or rename its entries.
+    pub(crate) fn verify_directory_not_replaceable(dir: &Path) -> Result<()> {
+        let handle = open_directory(dir)?;
+        let security = Security::of(&handle)?;
+        let user = process_user_sid()?;
+        let trusted = |sid: &str| {
+            sid == user
+                || sid == SYSTEM_SID
+                || sid == ADMINISTRATORS_SID
+                || sid == TRUSTED_INSTALLER_SID
+        };
+        if !trusted(&security.owner_sid()?) {
+            bail!("{} is owned by another account", dir.display());
+        }
+        let entries = security
+            .ace_entries()
+            .with_context(|| format!("{} has no access list", dir.display()))?;
+        for (kind, flags, mask, sid) in entries {
+            match kind {
+                ACCESS_DENIED_ACE_TYPE => {}
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if flags & INHERIT_ONLY_ACE == 0 && mask & REPLACE_RIGHTS != 0 && !trusted(&sid)
+                    {
+                        bail!("another account may replace {}", dir.display());
+                    }
+                }
+                _ => bail!("{} has an access entry that is not checked", dir.display()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates `dir` with the private descriptor (owner = user, one
+    /// full-access ACE for the user, protected) and checks it back.
+    pub(crate) fn create_private_directory(dir: &Path) -> Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+        let descriptor = PrivateDescriptor::new()?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.as_ptr(),
+            bInheritHandle: 0,
+        };
+        let name = wide(dir.as_os_str());
+        // SAFETY: a NUL-terminated path and a valid SECURITY_ATTRIBUTES.
+        if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
+            return Err(last_error("CreateDirectoryW"))
+                .with_context(|| format!("failed to create {}", dir.display()));
+        }
+        let verified = (|| -> Result<()> {
+            let handle = open_directory(dir)?;
+            if volume_flags(&handle)? & FILE_PERSISTENT_ACLS == 0 {
+                bail!("this drive does not keep file permissions");
+            }
+            let user = process_user_sid()?;
+            let security = Security::of(&handle)?;
+            if security.owner_sid()? != user || !security.is_private(&user) {
+                bail!("{} did not get private permissions", dir.display());
+            }
+            Ok(())
+        })();
+        if verified.is_err() {
+            let _ = fs::remove_dir(dir);
+        }
+        verified
+    }
+
+    /// `ShellExecuteW("open", path)`: the default handler of the file,
+    /// without a command interpreter.
+    pub(crate) fn shell_open(path: &Path) -> Result<()> {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let verb = wide(OsStr::new("open"));
+        let file = wide(path.as_os_str());
+        // SAFETY: NUL-terminated strings; no parameters or directory.
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                null(),
+                null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if (result as isize) <= 32 {
+            bail!("ShellExecuteW failed ({})", result as isize);
+        }
+        Ok(())
+    }
+
     /// Replaces the DACL of an open handle (WRITE_DAC) with the private one.
     pub(crate) fn make_private(file: &fs::File) -> Result<()> {
         let descriptor = PrivateDescriptor::new()?;
