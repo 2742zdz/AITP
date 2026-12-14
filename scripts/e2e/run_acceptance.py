@@ -1210,10 +1210,14 @@ class Run:
         ws = self.workspace("baseline")
         self.bring_up(ws, self.args.aitp, self.gateway_a.url, self.keys["A"])
         key = ws.session_key()
+        # With provider profiles the settings hold the local secret
+        # (aitp-local-…), which the proxy replaces with A's key.
+        profiles = key.startswith("aitp-local-")
         self.results.check(
             name,
-            "settings.json gives Claude Code A's key and the local proxy",
-            key == self.keys["A"] and ws.settings_env().get("https_proxy") == f"http://{ws.listen()}",
+            "settings.json gives Claude Code A's key (or the local secret) and the local proxy",
+            (key == self.keys["A"] or profiles)
+            and ws.settings_env().get("https_proxy") == f"http://{ws.listen()}",
             f"https_proxy={ws.settings_env().get('https_proxy')} listen={ws.listen()} "
             f"token sha256={key_hash(key)} expected={key_hash(self.keys['A'])}",
         )
@@ -1257,21 +1261,31 @@ class Run:
                 ok,
                 f"client: {response.describe()} sent_sha256={expected_sha[:16]}\n{gateway_evidence(record)}",
             )
-        # A client without a credential: the proxy adds the configured key.
+        # A client without a credential: before provider profiles the proxy
+        # adds the configured key; with them it refuses (401) and forwards
+        # nothing.
         tag = f"baseline-noauth-{uuid.uuid4().hex[:8]}"
         response = self.send(ws, tag, "POST", "/v1/messages", message_body(False), None)
         records = self.gateway_a.tagged(tag)
         record = records[0] if records else None
-        self.results.check(
-            name,
-            "request without Authorization gets A's configured key",
-            response.status == 200
-            and response.complete
-            and isinstance(response.json(), dict)
-            and record is not None
-            and auth_hash_of(record) == key_hash(self.keys["A"]),
-            f"client: {response.describe()}\n{gateway_evidence(record)}",
-        )
+        if profiles:
+            self.results.check(
+                name,
+                "request without Authorization is refused (401), nothing forwarded",
+                response.status == 401 and not records and not self.gateway_b.tagged(tag),
+                f"client: {response.describe()}\n{gateway_evidence(record)}",
+            )
+        else:
+            self.results.check(
+                name,
+                "request without Authorization gets A's configured key",
+                response.status == 200
+                and response.complete
+                and isinstance(response.json(), dict)
+                and record is not None
+                and auth_hash_of(record) == key_hash(self.keys["A"]),
+                f"client: {response.describe()}\n{gateway_evidence(record)}",
+            )
         if self.args.claude:
             self.claude_baseline(ws)
         self.results.add(
@@ -1315,6 +1329,10 @@ class Run:
             return "yes", output[:200]
         if "Unknown command: profile" in output:
             return "unknown-command", output.splitlines()[0]
+        # Before the first init there is no provider store yet: exit 1 with
+        # "run `aitp init` first" still means the command exists.
+        if probe.returncode == 1 and "init` first" in output:
+            return "yes", output[:200]
         return "error", f"exit {probe.returncode}: {output[:300]}"
 
     def switch(self, strategy: str, ws: Workspace) -> str:
@@ -1420,7 +1438,10 @@ class Run:
             time.sleep(0.05)
         ends = self.gateway_a.tagged(tag, "response_end")
         end = ends[0] if ends else {}
+        # profile-use applies a switch by restarting the proxy until the hot
+        # switch lands (provider profiles B2): a cut stream is a known gap.
         gap = strategy == "reinit"
+        stream_gap = gap or strategy == "profile-use"
         foreground_reinit = gap and ws.mode == "foreground"
         self.results.check(
             name,
@@ -1433,7 +1454,7 @@ class Run:
             f"client: {response.describe()}; deltas before switch={before_switch}/{chunks}\n"
             f"gateway A: chunks_sent={end.get('chunks_sent')} completed={end.get('completed')} "
             f"error={end.get('error')}",
-            gap=gap,
+            gap=stream_gap,
             known_failure=stream_cut(response, end),
         )
         listen_now = ws.listen()
@@ -1566,7 +1587,8 @@ class Run:
             exit_evidence = session.close()
             self.gateway_a.configure(chunk_delay=0.0, chunks=4)
         end = (self.gateway_a.by_id(request_id, "response_end") or [{}])[0]
-        gap = strategy == "reinit"
+        # profile-use restarts the proxy until the hot switch (B2) lands.
+        gap = strategy in ("reinit", "profile-use")
         # The known failure: A's stream to the proxy was cut by the restart AND
         # the client's own turn-1 result shows the known retry outcome: the
         # retry answered by B (background: same port) or ECONNREFUSED on the

@@ -46,7 +46,13 @@ timeout or another error is FAIL);
 any other failure of the same check is `FAIL`. A precondition (a stream from
 A is really in flight: first chunk logged, at least 2 deltas received, not
 finished) must PASS before the harness switches. `profile-use` is SKIP only
-when aitp answers `Unknown command: profile`; any other error is `FAIL`.
+when aitp answers `Unknown command: profile` (an exit 1 asking for `aitp init`
+first, before any provider is saved, counts as supported); any other error is
+`FAIL`. With provider profiles the baseline expects the local secret
+(`aitp-local-…`) in settings.json and a 401 (nothing forwarded) for a request
+without a credential. Until the hot switch lands, `profile-use` restarts the
+proxy, so its in-flight stream (and the Claude Code turn streaming during the
+switch) is a known gap (XFAIL when the run shows exactly the restart cut).
 Use `--strict` as the release gate once `aitp profile use` exists. `XPASS`
 means a known gap now passes: update the expectation.
 
