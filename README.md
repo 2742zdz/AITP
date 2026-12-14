@@ -205,8 +205,8 @@ settings with the local secret. Claude Code sessions that were already open
 keep working: until they read the new setting they hold the old key, which
 the proxy still accepts for the provider it belongs to (a legacy grant) until
 that provider's key changes. Claude Code 2.1.326 was seen to re-read its
-settings within one or two requests; if a session does not follow a switch,
-restart it once.
+settings a moment after they change (under 3 s in our tests); if a session
+does not follow a switch, restart it once.
 
 **Going back to 0.1.x.** 0.1.x does not know the local secret and forwards
 it as a key (401). Close every Claude Code session, stop the proxy with the

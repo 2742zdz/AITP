@@ -171,7 +171,11 @@ means a known gap now passes: update the expectation.
    hold the local secret and turn 2 is answered by A with A's key (the
    secret, or the old key through its legacy grant). After `aitp provider
    add` + `aitp profile use e2e-b`, turn 3 of the same session must be
-   answered by B with B's key and nothing more reaches A.
+   answered by B with B's key and nothing more reaches A. Turn 3 is sent at
+   least `UPGRADE_SETTLE_S` (3 s) after the upgrade: Claude Code 2.1.326
+   re-reads settings.json from a file watcher a moment after the write, not
+   at its next request (sent 0.6 s after the upgrade, turns 2 and 3 both
+   still carried the old key and went to A through its legacy grant).
 
 ## Local-user isolation (acceptance item 2, manual)
 

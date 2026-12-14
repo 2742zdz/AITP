@@ -591,8 +591,8 @@ impl ProfileRuntime {
         }
     }
 
-    /// Keeps the routes in effect (a proxy with none yet reports the
-    /// store broken) and records the refusal.
+    /// Keeps the routes in effect (a proxy without a store yet reports it
+    /// broken) and records the refusal.
     fn refuse(
         &self,
         ledger: &mut Ledger,
@@ -630,7 +630,8 @@ impl ProfileRuntime {
         );
         ledger.last_refused = Some(refused);
         ledger.recheck = true;
-        if matches!(current.status, StoreStatus::Unknown) {
+        // A store now exists: never fall back to Preserve.
+        if matches!(current.status, StoreStatus::Unknown | StoreStatus::Inactive) {
             let broken = match reason {
                 "revision_regressed" | "store_replaced" | "digest_conflict" => "store_restored",
                 other => other,
@@ -781,7 +782,7 @@ impl ProfileRuntime {
                 if carries_secret {
                     return unavailable(
                         format!(
-                            "{bin} is switching to provider profiles; retry after the proxy restarts (`{bin} restart`)"
+                            "{bin} is switching to provider profiles; retry in a moment, or run `{bin} restart`"
                         ),
                         "restart_pending",
                     );

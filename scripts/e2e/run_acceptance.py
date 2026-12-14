@@ -61,6 +61,9 @@ IS_WINDOWS = os.name == "nt"
 POSIX = os.name == "posix"
 SCENARIOS = ("1", "2", "3", "5")
 SHIM_MARKER = "E2E-SERVICE-MANAGER-SHIM"
+# Scenario 5: seconds between the upgrade writing settings.json and the
+# first turn that must follow the switch (Claude Code's settings watcher).
+UPGRADE_SETTLE_S = 3.0
 PROXY_ENV = (
     "http_proxy",
     "https_proxy",
@@ -1374,8 +1377,11 @@ class Run:
     def scenario_switch(self, strategy: str) -> None:
         name = f"2 switch ({strategy}, {self.args.mode})"
         ws = self.workspace(f"switch-{strategy}")
+        support, evidence = self.profile_support(ws)
+        # With provider profiles a session holds the local secret, which
+        # follows any switch (also a re-init): B's key is on the wire.
+        profiles = support == "yes"
         if strategy == "profile-use":
-            support, evidence = self.profile_support(ws)
             if support == "unknown-command":
                 self.results.add(name, "switch", "SKIP", f"this build has no `aitp profile`: {evidence}")
                 return
@@ -1515,7 +1521,7 @@ class Run:
             f"session token sha256={key_hash(session_key)} (A={key_hash(self.keys['A'])}, "
             f"B={key_hash(self.keys['B'])}); B saw "
             f"{b_records[0]['headers'].get('authorization') if b_records else None}; status={nxt.status}",
-            gap=gap,
+            gap=(gap and not profiles) or foreground_reinit,
             known_failure=stale or (foreground_reinit and refused),
         )
         # A new session re-reads settings.json.
@@ -1779,6 +1785,7 @@ class Run:
                 ws.init(new, self.gateway_a.url, self.keys["A"], binary_updated=True)
                 if ws.mode == "foreground":
                     ws.start_foreground(new)
+                marks["upgraded_at"] = time.monotonic()
                 token = ws.session_key()
                 session.send("Turn 2: reply with anything.")
                 turn2 = session.wait_result(2, 120)
@@ -1790,6 +1797,13 @@ class Run:
                 )
                 use = ws.aitp(new, "profile", "use", "e2e-b")
                 marks["b2"] = len(self.gateway_b.messages())
+                # Claude Code re-reads settings.json from a file watcher, a
+                # moment after the write (not at the next request): give the
+                # session that moment since the upgrade wrote the secret.
+                settle = UPGRADE_SETTLE_S - (time.monotonic() - marks["upgraded_at"])
+                if settle > 0:
+                    time.sleep(settle)
+                marks["turn3_after"] = time.monotonic() - marks["upgraded_at"]
                 session.send("Turn 3: reply with anything.")
                 turn3 = session.wait_result(3, 120)
                 marks["a3"] = len(self.gateway_a.messages())
@@ -1837,7 +1851,8 @@ class Run:
             and all(auth_hash_of(r) == key_hash(self.keys["B"]) for r in turn3_b)
             and not turn3_a
             and session.clean_exit,
-            f"turn 3: {short_result(turn3)}; session {exit_evidence}\n"
+            f"turn 3: {short_result(turn3)}; session {exit_evidence}; sent "
+            f"{marks.get('turn3_after', 0):.1f} s after the upgrade\n"
             f"B received {len(turn3_b)}, A received {len(turn3_a)} request(s) during turn 3\n"
             + "\n".join(gateway_evidence(r) for r in (turn3_b + turn3_a)[:4]),
         )

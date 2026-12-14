@@ -1331,10 +1331,15 @@ async fn serve_managed_tls_on(
                                             "inbound credential rejected path={path} kind={kind} status={status}"
                                         );
                                     }
-                                    // A 503 here is a local state the
-                                    // user must fix: Claude Code shows it
-                                    // at once instead of retrying.
-                                    let headers: &[(&str, &str)] = if status == 503 {
+                                    // No profile selected, or a store that
+                                    // cannot be used: a local state the user
+                                    // must fix, so Claude Code shows it at
+                                    // once instead of retrying. (`unknown`
+                                    // and `restart_pending` clear by
+                                    // themselves: retries help there.)
+                                    let headers: &[(&str, &str)] = if status == 503
+                                        && matches!(kind, "no_active_profile" | "broken")
+                                    {
                                         &[("x-should-retry", "false")]
                                     } else {
                                         &[]

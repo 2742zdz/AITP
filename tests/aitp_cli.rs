@@ -3271,6 +3271,7 @@ mod profiles {
 
     /// The local-only state path over the TLS connection verified against
     /// this environment's CA.
+    #[cfg(target_os = "linux")]
     fn proxy_state(sandbox: &Sandbox) -> serde_json::Value {
         let response = through_proxy(
             sandbox,

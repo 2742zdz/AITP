@@ -610,15 +610,17 @@ async fn no_active_profile_and_broken_never_preserve() {
     let secret = secret(&store);
     let no_active = ActiveRoutes::from_store(&store, false).unwrap();
     assert_eq!(no_active.status, StoreStatus::NoActiveProfile);
-    for (routes, text) in [
-        (no_active, "no Claude profile is selected"),
+    for (routes, text, retry) in [
+        (no_active, "no Claude profile is selected", false),
         (
             ActiveRoutes::with_status(StoreStatus::Broken("corrupt: syntax".into())),
             "provider store is unreadable (corrupt: syntax)",
+            false,
         ),
         (
             ActiveRoutes::with_status(StoreStatus::Unknown),
             "cannot confirm the provider configuration yet",
+            true,
         ),
     ] {
         let state = with_routes(base_state(&default.url, None), routes, None);
@@ -630,9 +632,11 @@ async fn no_active_profile_and_broken_never_preserve() {
         .await;
         assert_eq!(status(&response), 503, "{response}");
         assert!(response.contains(text), "{response}");
-        // Claude Code shows a local 503 at once instead of retrying it.
-        assert!(
-            response.contains("\r\nx-should-retry: false\r\n"),
+        // Claude Code shows a state the user must fix at once instead of
+        // retrying it; a state that clears by itself is retried.
+        assert_eq!(
+            !response.contains("\r\nx-should-retry: false\r\n"),
+            retry,
             "{response}"
         );
     }
