@@ -2312,6 +2312,7 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
     // is the evidence that tells the restore apart).
     let before = load(&paths.store, listen);
     if let Loaded::Ok(store, digest) = &before
+        && !journal_finishes_adopt(paths, store, digest)
         && let Some(kind) = restored_kind(paths, store, digest)
     {
         let config = match preparer {
@@ -2404,6 +2405,23 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
         settings_error,
         migrated: pending_migration,
         restored: None,
+    })
+}
+
+/// A pending journal of `--adopt-restored` whose target is exactly the
+/// store on disk (same id, same bytes): an adoption interrupted before its
+/// settings step. It is finished before any restored-store classification
+/// (the settings still hold the secret it replaced).
+fn journal_finishes_adopt(paths: &StorePaths, store: &Store, digest: &str) -> bool {
+    let Ok(bytes) = fs::read(&paths.journal) else {
+        return false;
+    };
+    serde_json::from_slice::<Journal>(&bytes).is_ok_and(|journal| {
+        journal.schema == 1
+            && journal.op == Op::Adopt
+            && journal.store_id == store.store_id
+            && journal.target_revision == store.revision
+            && journal.target_store_sha256 == digest
     })
 }
 

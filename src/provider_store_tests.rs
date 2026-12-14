@@ -2325,3 +2325,41 @@ fn startup_enables_routes_only_after_the_floor_is_written() {
     assert_eq!(runtime.snapshot().status, StoreStatus::Active);
     assert_eq!(receipt(&env).trusted.unwrap().revision, 1);
 }
+
+/// Review B2 round 2 (D): a legitimate `--adopt-restored` interrupted
+/// after writing its store (new secret) and before the settings step is
+/// resumed by the next writer: the journal's target is exactly the store on
+/// disk, so it is finished before the store is classified (the settings
+/// still hold the secret it replaced).
+#[test]
+fn an_interrupted_adopt_is_finished_before_classification() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let mut next = store.clone();
+    next.local_secret = Some(new_local_secret());
+    let new_secret = next.local_secret.as_ref().unwrap().expose().to_string();
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    crash_after(Some(Step::Store));
+    assert!(
+        commit(
+            &env.paths,
+            Some((&store, &digest)),
+            Op::Adopt,
+            next,
+            Some(&target),
+            SettingsStep::WriteLocalSecret,
+            env.listen(),
+        )
+        .is_err()
+    );
+    crash_after(None);
+    assert!(env.journal_exists());
+    let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+    assert_eq!(prepared.restored, None);
+    assert!(!env.journal_exists());
+    assert_eq!(env.settings_token(), new_secret);
+    let (disk, disk_digest) = env.loaded();
+    assert_eq!(restored_kind(&env.paths, &disk, &disk_digest), None);
+}
