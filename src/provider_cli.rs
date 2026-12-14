@@ -1614,51 +1614,64 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
         .and_then(store::settings_secret_sha256);
     let config = store::read_config(&paths).ok().flatten();
     let listen = listen_of(config.as_ref());
-    match store::try_lock_bounded(&paths)? {
-        Some(_locks) => {
-            let prepared = store::prepare(&paths, store::Preparer::Proxy)?;
-            for notice in &prepared.notices {
-                eprintln!("provider store: {notice}");
-            }
-            if let Some(error) = &prepared.settings_error {
-                eprintln!("provider store: Claude Code settings not migrated: {error}");
-            }
-            if prepared.recovery.settings_pending {
-                eprintln!(
-                    "provider store: Claude Code settings are pending; the next `{}` command finishes them",
-                    bin()
-                );
-            }
-            if prepared.recovery.refuse_writes {
-                eprintln!(
-                    "provider store: config.json and providers.json disagree; run `{} init …`",
-                    bin()
-                );
-            } else if !store::identity_confirmed(&paths) {
-                eprintln!(
-                    "provider store: this process cannot confirm its environment; Claude Code settings are left as they are"
-                );
-            } else if let (Some(config), Loaded::Ok(store, digest)) =
-                (&prepared.config, &prepared.loaded)
-                && store::check_floor(store, digest, floor.as_ref(), None) == FloorCheck::Accept
-            {
-                // A key imported (or migrated earlier) for the active
-                // provider: the settings follow it to the local secret.
-                match store::migrate_settings_token(store, config) {
-                    Ok(true) => {
-                        eprintln!("provider store: Claude Code settings now use the local secret")
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        eprintln!("provider store: Claude Code settings not migrated: {error:#}")
+    // A failure here (a journal that cannot be read now, a lock error)
+    // leaves the store on disk to the checks below and the poller, which
+    // keeps its source: the proxy recovers once the file is readable.
+    let prepare = || -> Result<()> {
+        match store::try_lock_bounded(&paths)? {
+            Some(_locks) => {
+                let prepared = store::prepare(&paths, store::Preparer::Proxy)?;
+                for notice in &prepared.notices {
+                    eprintln!("provider store: {notice}");
+                }
+                if let Some(error) = &prepared.settings_error {
+                    eprintln!("provider store: Claude Code settings not migrated: {error}");
+                }
+                if prepared.recovery.settings_pending {
+                    eprintln!(
+                        "provider store: Claude Code settings are pending; the next `{}` command finishes them",
+                        bin()
+                    );
+                }
+                if prepared.recovery.refuse_writes {
+                    eprintln!(
+                        "provider store: config.json and providers.json disagree; run `{} init …`",
+                        bin()
+                    );
+                } else if !store::identity_confirmed(&paths) {
+                    eprintln!(
+                        "provider store: this process cannot confirm its environment; Claude Code settings are left as they are"
+                    );
+                } else if let (Some(config), Loaded::Ok(store, digest)) =
+                    (&prepared.config, &prepared.loaded)
+                    && store::check_floor(store, digest, floor.as_ref(), None) == FloorCheck::Accept
+                {
+                    // A key imported (or migrated earlier) for the active
+                    // provider: the settings follow it to the local secret.
+                    match store::migrate_settings_token(store, config) {
+                        Ok(true) => {
+                            eprintln!(
+                                "provider store: Claude Code settings now use the local secret"
+                            )
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!(
+                                "provider store: Claude Code settings not migrated: {error:#}"
+                            )
+                        }
                     }
                 }
             }
+            None => eprintln!(
+                "provider store: busy (another {} command is running); using the store on disk",
+                bin()
+            ),
         }
-        None => eprintln!(
-            "provider store: busy (another {} command is running); using the store on disk",
-            bin()
-        ),
+        Ok(())
+    };
+    if let Err(error) = prepare() {
+        eprintln!("provider store: startup recovery failed: {error:#}; using the store on disk");
     }
     // 3–4: the store on disk against the floor (the settings token only
     // when no floor is recorded).
@@ -1688,15 +1701,28 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
             };
             match store::check_floor(&store, &digest, floor.as_ref(), settings.as_deref()) {
                 FloorCheck::Accept => {
-                    let routes = ActiveRoutes::from_loaded(
+                    match ActiveRoutes::from_loaded(
                         &store,
                         &digest,
                         settings_path.as_deref().is_none_or(|path| {
                             store::settings_has_local_token(path).unwrap_or(true)
                         }),
-                    )?;
-                    trusted = Some(Trusted::of(&store, &digest));
-                    (routes, Some(store))
+                    ) {
+                        Ok(routes) => {
+                            trusted = Some(Trusted::of(&store, &digest));
+                            (routes, Some(store))
+                        }
+                        Err(error) => {
+                            eprintln!("provider store: not applied: {error:#}");
+                            last_refused = Some(refused("corrupt", Some((&store, &digest))));
+                            (
+                                ActiveRoutes::with_status(StoreStatus::Broken(
+                                    "corrupt".to_string(),
+                                )),
+                                None,
+                            )
+                        }
+                    }
                 }
                 FloorCheck::Restored(kind) => {
                     eprintln!("provider store: {}", store::restored_message(kind));

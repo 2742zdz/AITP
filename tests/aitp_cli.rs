@@ -3919,6 +3919,45 @@ mod profiles {
         assert!(elapsed < Duration::from_millis(9500), "{elapsed:?}");
     }
 
+    /// Review B2 (should): a startup whose recovery fails (a journal that
+    /// cannot be read at that moment) still runs the poller and publishes
+    /// receipts, so a later switch is applied without a restart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_startup_recovery_keeps_the_poller() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        sandbox.run_managed(&["stop"]);
+        let journal = sandbox.aitp_dir().join("providers.journal.json");
+        std::fs::create_dir(&journal).unwrap();
+        sandbox.run_managed(&["start"]);
+        let secret = sandbox.token();
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        std::fs::remove_dir(&journal).unwrap();
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+            "--use",
+        ]);
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
+    }
+
     /// B2: init with a skipped start is still applied by the running
     /// proxy (its poller), and reported as such.
     #[cfg(target_os = "linux")]

@@ -370,7 +370,8 @@ pub(crate) struct StartupState {
 }
 
 impl ProfileRuntime {
-    /// A runtime without a store on disk (tests, or a failed startup).
+    /// Tests: a runtime without a store on disk.
+    #[cfg(test)]
     pub(crate) fn new(routes: ActiveRoutes, desktop_block: Option<String>) -> Self {
         Self::started(
             StartupState {

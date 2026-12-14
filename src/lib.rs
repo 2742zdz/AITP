@@ -4585,18 +4585,11 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
     let (cfg, profiles) = if let Some(startup) = startup {
         // The Desktop guard and the proxy state come from this one read.
         let cfg = read_app_config()?;
-        let profiles = match startup {
-            Ok(startup) => startup.into_runtime(cfg.providers.claude.as_ref()),
-            Err(error) => {
-                eprintln!("provider store: {error:#}");
-                provider_profiles::ProfileRuntime::new(
-                    provider_profiles::ActiveRoutes::with_status(
-                        provider_profiles::StoreStatus::Broken("startup".to_string()),
-                    ),
-                    Some("the provider store could not be loaded".to_string()),
-                )
-            }
-        };
+        // A runtime that could not even locate its store would never
+        // poll or publish a receipt: the start fails instead.
+        let profiles = startup
+            .context("provider store: the proxy cannot start without its store directory")?
+            .into_runtime(cfg.providers.claude.as_ref());
         (cfg, Some(profiles))
     } else {
         (cfg, None)
