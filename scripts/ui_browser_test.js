@@ -509,12 +509,31 @@ async function chromeSession(page, ws, results, gateway) {
     });
     // 4. Code entry on a fresh tab-less navigation (new process, new origin).
     ui = await ws.startUi();
-    await check(results, 'chrome', 'code-entry fallback', async () => {
+    // S6: the code submitted twice at once (one attempt wins, the other's
+    // late "code used" must not bring the login form back) and the first
+    // snapshot after login failing (the app shows the unconfirmed error
+    // state, not the login form, until the poll reads one).
+    await check(results, 'chrome', 'code-entry fallback; a losing attempt and a failed first read keep the app', async () => {
         await page.navigate(`http://127.0.0.1:${ui.port}/`);
         await waitFor('code entry', () => page.evaluate('Boolean(document.getElementById("code"))'));
+        let failedReads = 0;
+        const gate = await page.intercept([{urlPattern: '*/api/snapshot', requestStage: 'Request'}], () => {
+            if (failedReads === 0) {
+                failedReads += 1;
+                return 'fail500';
+            }
+            return 'continue';
+        });
         const typed = ui.code.toLowerCase().replace(/-/g, ' ');
-        await page.evaluate(`(() => { const input = document.getElementById('code'); input.value = ${JSON.stringify(typed)}; input.form.requestSubmit(); return true; })()`);
-        await waitFor('logged in from the typed code', () => page.evaluate(LOGGED_IN));
+        await page.evaluate(`(() => { const input = document.getElementById('code');
+            input.value = ${JSON.stringify(typed)}; input.form.requestSubmit();
+            input.value = ${JSON.stringify(typed)}; input.form.requestSubmit(); return true; })()`);
+        await waitFor('the unconfirmed state after login', () => page.evaluate(`document.body.innerText.includes('已登录，但读取当前状态失败')`));
+        assert.equal(await page.evaluate('Boolean(document.getElementById("code"))'), false, 'no login form once the session is accepted');
+        assert.equal(failedReads, 1);
+        await waitFor('logged in from the typed code', () => page.evaluate(LOGGED_IN), 15000);
+        await gate.stop();
+        assert.equal(await page.evaluate('Boolean(document.getElementById("code"))'), false, 'the losing attempt did not bring the form back');
         const box = await page.evaluate(`(() => { const r = document.querySelector('.strip').getBoundingClientRect(); return r.width; })()`);
         assert.ok(box > 0);
     });

@@ -123,6 +123,9 @@
     // POST 返回时的请求序号；之后发出的快照才能确认这次写入（null = 无待确认）。
     writeReturnedSeq: null,
     poll: null,
+    // 登录：每次尝试一个编号；会话一旦被接受，之后的尝试和迟到的回调都不再生效。
+    loginGen: 0,
+    loggedIn: false,
     dialogs: new Set(),
     afterValidSnapshot: [],
   };
@@ -307,6 +310,7 @@
   }
 
   function showLogin(message) {
+    if (S.loggedIn || S.dead) return;
     setLoggedIn(false);
     const main = clear($("main"));
     const input = el("input", {
@@ -370,13 +374,17 @@
   }
 
   async function login(typed) {
+    if (S.loggedIn || S.dead) return;
+    const gen = ++S.loginGen;
+    // 只有最新一次、且尚未登录时的结果才能改动页面（迟到的失败回调不能清掉已登录的页面）。
+    const latest = () => !S.loggedIn && !S.dead && gen === S.loginGen;
     const code = normalizeCode(typed);
     if (!code) {
       showLogin("登录码格式不对（16 个字母或数字，形如 XXXX-XXXX-XXXX-XXXX）。");
       return;
     }
-    // 先确认服务端就是本进程（端口可能已被后来的程序占用）：校验它对随机数和一次性挑战的
-    // 签名。登录码本身从不发送：只发送以登录码为密钥、绑定这个挑战的 HMAC。
+    // 先确认服务端就是本进程（端口可能已被后来的程序占用）：校验它对随机数和挑战的签名。
+    // 登录码本身从不发送：只发送以登录码为密钥、绑定这个挑战的 HMAC。
     const nonce = b64urlEncode(crypto.getRandomValues(new Uint8Array(32)));
     let hello;
     try {
@@ -385,12 +393,11 @@
       if (error instanceof Dead) return;
       throw error;
     }
-    if (hello.status === 429) {
-      showLogin("尝试过于频繁，请稍后再试。");
-      return;
-    }
-    const challenge = hello.data && isStr(hello.data.challenge) && hello.data.challenge.length <= 64 ? hello.data.challenge : null;
-    if (hello.status !== 200 || !challenge || !(await signedByServer(`aitp-ui-hello\n${nonce}\n${challenge}`, hello.data.signature))) {
+    if (!latest()) return;
+    const challenge = hello.data && isStr(hello.data.challenge) && hello.data.challenge.length <= 128 ? hello.data.challenge : null;
+    const helloSigned = hello.status === 200 && challenge && (await signedByServer(`aitp-ui-hello\n${nonce}\n${challenge}`, hello.data.signature));
+    if (!latest()) return;
+    if (!helloSigned) {
       goDead("服务端校验失败，请重新运行 aitp ui");
       return;
     }
@@ -402,6 +409,7 @@
     } finally {
       keyBytes.fill(0);
     }
+    if (!latest()) return;
     let result;
     try {
       result = await call("POST", "/api/session", { nonce, challenge, proof });
@@ -409,15 +417,21 @@
       if (error instanceof Dead) return;
       throw error;
     }
+    if (S.loggedIn || S.dead) return;
     const data = result.data;
     if (result.status === 200 && data && isStr(data.session) && isStr(data.seal)) {
+      // 服务端只发出一个会话：签名有效就接受，不论它来自哪一次尝试。
       const signed = await signedByServer(`aitp-ui-exchange\n${nonce}\n${challenge}\n${data.session}\n${data.seal}`, data.signature);
+      if (S.loggedIn || S.dead) return;
       if (!signed) {
         data.seal = null;
         goDead("服务端校验失败，请重新运行 aitp ui");
         return;
       }
+      // 从这一刻起登录表单立即消失，之后的登录尝试和回调都被忽略。
+      S.loggedIn = true;
       S.session = data.session;
+      showPending("正在读取状态…");
       // 凭证密钥只在这里交付一次，之后从不随请求发送。
       S.key = await deriveKey(data.seal);
       data.seal = null;
@@ -426,14 +440,16 @@
       } catch (_) {
         /* 无法记录也没关系：刷新时仍按 navigation 类型判断 */
       }
-      setLoggedIn(true);
-      await refresh();
       if (S.dead) return;
       S.poll = setInterval(() => {
         refresh().catch(() => {});
       }, 5000);
+      const ok = await refresh();
+      // 第一次读取失败：已登录，显示“未确认”的错误状态（不是登录表单），轮询会继续重试。
+      if (!ok && !S.snap && !S.dead) showPending("已登录，但读取当前状态失败；当前状态未确认，稍后会自动重试。", true);
       return;
     }
+    if (!latest()) return;
     const messages = {
       challenge_unknown: "登录请求已过期；请重新输入登录码。",
       code_refused: "登录码不对。",
@@ -444,6 +460,15 @@
         ? "尝试过于频繁，请稍后再试。"
         : (data && messages[data.error]) || "登录失败；重新运行 aitp ui。";
     showLogin(message);
+  }
+
+  /** 已登录、还没有有效快照时的主区域（替换登录表单）。 */
+  function showPending(text, failed) {
+    setLoggedIn(true);
+    clear($("strip"));
+    clear($("rail"));
+    const main = clear($("main"));
+    main.append(el("div", { class: "page", id: "pending" }, failed ? banner("warn", "alert", text) : el("p", { class: "muted", text })));
   }
 
   // ---------------------------------------------------------------- 快照
@@ -487,6 +512,11 @@
     return true;
   }
 
+  /** 修复方法：命令和手动步骤恰好有一个（路径无法安全放进命令时只有手动步骤）。 */
+  function validFix(repair) {
+    return (isStr(repair.command) && repair.manual === null) || (repair.command === null && isStr(repair.manual));
+  }
+
   /** 快照必须带齐这些键；缺键不当成空、0 或 false。 */
   function validSnapshot(data) {
     if (!data || data.ok !== true || (data.mode !== "ok" && data.mode !== "repair")) return false;
@@ -495,7 +525,7 @@
     const proxy = data.proxy;
     if (!proxy || !isStr(proxy.state) || !numOrNull(proxy.applied_revision) || !strOrNull(proxy.applied_profile)) return false;
     if (!data.receipt || !isStr(data.receipt.status)) return false;
-    if (data.mode === "repair" && (!data.repair || !isStr(data.repair.message) || !isStr(data.repair.command))) return false;
+    if (data.mode === "repair" && (!data.repair || !isStr(data.repair.message) || !validFix(data.repair))) return false;
     if (!Array.isArray(data.providers) || !Array.isArray(data.profiles)) return false;
     for (const p of data.providers) {
       if (!p || !isStr(p.id) || !isStr(p.name) || !isStr(p.template) || !isStr(p.base_url) || !isStr(p.auth)) return false;
@@ -862,8 +892,9 @@
         { class: "repair-card" },
         el("h1", { text: "需要先在终端修复" }),
         el("p", { text: repair.message }),
-        el("p", { text: "网页不会替你恢复或修改。请在终端运行：" }),
-        el("div", { class: "cmd" }, el("code", { text: repair.command }), copyButton(repair.command, "repair-copy")),
+        ...(isStr(repair.command)
+          ? [el("p", { text: "网页不会替你恢复或修改。请在终端运行：" }), el("div", { class: "cmd" }, el("code", { text: repair.command }), copyButton(repair.command, "repair-copy"))]
+          : [el("p", { text: "网页不会替你恢复或修改。这个路径无法安全地放进命令里，请手动处理：" }), el("p", { class: "manual", text: repair.manual })]),
         el("p", { text: "修复后，重新运行 aitp ui。" }),
       ),
     );
@@ -1097,7 +1128,7 @@
 
   function errorText(result) {
     const data = result.data || {};
-    if (data.error === "repair" && data.repair && isStr(data.repair.message)) return `${data.repair.message}；在终端运行：${data.repair.command}`;
+    if (data.error === "repair" && data.repair && isStr(data.repair.message)) return isStr(data.repair.command) ? `${data.repair.message}；在终端运行：${data.repair.command}` : `${data.repair.message}；手动处理：${data.repair.manual}`;
     if (isStr(data.message)) return data.message;
     if (result.status === 500) return "本次修改的结果未知；页面已重新读取状态。";
     return `请求失败（HTTP ${result.status}）`;
@@ -1387,6 +1418,8 @@
       dialog.sync = () => {
         if (my !== instance) return;
         for (const seg of node.querySelectorAll(".seg")) if (!editing) seg.disabled = writePending() || S.dead || saving !== 0;
+        // “按最新数据继续”与换模板同一条件：写入进行中或等待确认（saving = -1）时不能按。
+        for (const adopt of node.querySelectorAll("[data-adopt]")) adopt.disabled = writePending() || S.dead || saving !== 0;
         const blocked = writeHeld() || S.dead || stale || saving !== 0;
         saveButton.disabled = writeHeld() || S.dead || saving !== 0;
         if (testButton) testButton.disabled = blocked || busy.test;
@@ -1398,9 +1431,12 @@
           type: "button",
           class: "btn ghost",
           text: "按最新数据继续",
+          "data-adopt": "1",
+          disabled: writePending() || S.dead || saving !== 0,
           on: {
             click: () => {
-              if (my !== instance || !S.snap || S.dead || writeHeld()) return;
+              // 写入未确认时按下会换掉对话框实例，等待确认的回调就再也关不掉它。
+              if (my !== instance || !S.snap || S.dead || writePending() || saving !== 0) return;
               if (S.snap.mode === "repair") return;
               const latest = editing ? providerById(providerId) : null;
               if (editing && !latest) {
