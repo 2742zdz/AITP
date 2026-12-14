@@ -1325,3 +1325,23 @@ fn the_reconcile_marker_is_written_before_the_journal_moves() {
         "never imported"
     );
 }
+
+#[test]
+fn an_unconfirmed_environment_never_migrates() {
+    // Review round 2, item 8: a process serving an isolated environment
+    // from its directory (product-dir record, not isolated itself) cannot
+    // prove "never enabled": the store stays missing (Unknown).
+    let env = Env::new();
+    env.write_config(&app_config(Some((URL_A, KEY_A)), None));
+    env.write_settings(KEY_A);
+    fs::write(
+        env.paths.dir.join(environment_scope::PRODUCT_DIR_FILENAME),
+        env.claude.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    assert!(!identity_confirmed(&env.paths));
+    assert!(!never_enabled(&env.paths));
+    let prepared = prepare(&env.paths, Preparer::Proxy).unwrap();
+    assert!(matches!(prepared.loaded, Loaded::Missing));
+    assert_eq!(env.settings_token(), KEY_A);
+}

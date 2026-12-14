@@ -984,6 +984,10 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
                     "provider store: config.json and providers.json disagree; run `{} init …`",
                     bin()
                 );
+            } else if !store::identity_confirmed(&paths) {
+                eprintln!(
+                    "provider store: this process cannot confirm its environment; Claude Code settings are left as they are"
+                );
             } else if let (Some(config), Loaded::Ok(store, _)) =
                 (&prepared.config, &prepared.loaded)
             {
@@ -1016,7 +1020,10 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
             None,
         ),
         Loaded::Ok(store, _) => (
-            ActiveRoutes::from_store(&store, store::settings_local_token().unwrap_or(true))?,
+            ActiveRoutes::from_store(
+                &store,
+                !store::identity_confirmed(&paths) || store::settings_local_token().unwrap_or(true),
+            )?,
             Some(store),
         ),
         other => (

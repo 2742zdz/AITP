@@ -920,7 +920,23 @@ pub(crate) fn classify(bytes: &[u8], listen: Option<SocketAddr>) -> Loaded {
 
 /// Proof that profiles were never enabled in this environment: no store
 /// file of any kind, and Claude settings without a local secret.
+/// Whether this process knows which environment it serves. A background
+/// process for an isolated environment runs with that directory as its
+/// home and looks like the default environment; the product-dir record in
+/// it tells otherwise, and then no "never enabled" proof (which reads the
+/// Claude settings) can be trusted.
+pub(crate) fn identity_confirmed(paths: &StorePaths) -> bool {
+    environment_scope::isolated()
+        || !paths
+            .dir
+            .join(environment_scope::PRODUCT_DIR_FILENAME)
+            .exists()
+}
+
 pub(crate) fn never_enabled(paths: &StorePaths) -> bool {
+    if !identity_confirmed(paths) {
+        return false;
+    }
     let Ok(entries) = fs::read_dir(&paths.dir) else {
         return false;
     };
