@@ -57,6 +57,13 @@ Gateway。
 | `--codex` | `-Codex` | 同时配置 Codex（`aitp init-codex`） |
 | `--install-only` | `-InstallOnly` | 只安装或更新程序 |
 | `--verbose` | `-Verbose` | 显示每一步和完整的 `aitp init` 输出（默认只显示简短摘要；警告和错误总会显示） |
+| `--proxy URL` | `-Proxy URL` | 通过这个 HTTP 代理下载，`http://host:port` 或 `http://user:password@host:port`（0.1.7 之后的安装程序） |
+
+`--proxy` / `-Proxy` 只用于安装程序自己的下载。它不会传给 `aitp init`（`aitp init`
+没有代理选项），也不会被保存；安装程序从不打印它，setup.sh 通过标准输入把它交给
+curl，不放在命令行里。AITP 自己的流量按 `aitp upstream-proxy` 的设置走（默认
+`system`：所在环境或操作系统的代理）；指定了 `--proxy` 时，安装程序最后会多一行，
+提示用 `aitp upstream-proxy http://host:port` 设置。
 
 Windows 上正在运行的 `aitp.exe` 无法被替换：安装程序会停止正在运行的本地代理，
 替换程序后再启动它们（使用 `-NoStart` 时、以及安装失败时也会这样做）。替换分两次
@@ -120,6 +127,63 @@ aitp --help                         # 全部命令和选项
 初始化时使用各提供方专用的 CA 文件；除非你明确选择（`--configure-vscode-editor`；
 Windows 上还有 `--trust-vscode-ca`，它会把本地 CA 加入当前用户的根证书存储），否则
 不改动编辑器设置。
+
+### 多个 Claude Code 服务商（0.1.7 之后加入，尚未发布）
+
+AITP 把 Claude Code 的服务商（兼容 Anthropic 接口的 Gateway）列表保存在
+`config.json` 旁边的 `providers.json` 里，只有当前用户可读（Windows 上是只授权给你
+账户的受保护 ACL，需要 Windows 10 1709 或更高版本）。每次 `aitp init` 按地址对应一个
+服务商：用同一地址再运行会更新它的 Key 并切换回去；换一个 Gateway 的命令会新增一个
+并切换过去。
+
+```sh
+aitp provider list [--json]                    # 从不显示 Key（只显示 ****后四位）
+aitp provider add --base-url <地址> --api-key <Key> [--name <名称>] \
+    [--auth bearer|x-api-key] [--egress inherit|system|direct|http://host:port] [--use]
+aitp provider add --template official --api-key-stdin --egress <出口> [--use]
+aitp provider rm <id|名称>
+aitp profile list [--json]
+aitp profile use <id|名称> [--adopt-restored]
+```
+
+- Claude Code 的设置里不再保存服务商 Key：`init` 写入一个随机的本机密钥
+  （`aitp-local-…`）作为 `CLAUDE_CODE_OAUTH_TOKEN`。代理只接受以
+  `Authorization: Bearer` 发来的这个密钥，把它换成选中服务商的 Key，其他请求一律
+  拒绝（401；升级前已打开的会话发来的、属于同一服务商的旧 Key 除外，直到这个
+  服务商的 Key 改变）。
+- 切换由正在运行的代理直接应用，不用重启 Claude Code：每个请求在响应结束前都留在
+  原来的服务商，下一个请求走新的服务商。
+- 每个服务商有自己的出口：`inherit`（默认，跟随 `aitp upstream-proxy`）、`system`、
+  `direct` 或固定的 `http://[user:password@]host:port` 代理。
+- `providers.json` 比代理之前应用的旧、或者是另一个存储（例如从备份恢复的）时不会被
+  使用：Claude Code 收到带修复方法的 503，`aitp doctor` 会指出问题，只有
+  `aitp profile use <名称> --adopt-restored` 能接受它。`init` 从不接受恢复的存储。
+- Key 和本机密钥存在哪里、权限如何、Key 泄露时怎么办，见 [SECURITY.md](SECURITY.md)。
+  更多细节（升级时已打开的会话、Claude Desktop 等）见英文版 README。
+
+**回退到 0.1.x。** 0.1.x 不认识本机密钥，会把它当作 Key 转发（401）。重新运行一键
+命令不能回退：它安装的是最新发布版（而且 Gateway 生成的命令里可能带有只能用一次的
+安装码）。请使用那个旧版本的程序，并且每一步都带同样的 `--environment` 选择（如果
+用了的话）：
+
+1. 关闭所有 Claude Code 会话。
+2. 用**新**程序停止代理：`aitp stop`。不停止的话，新代理会继续运行，旧版的 `init`
+   不会动它（“local proxy left running”），而设置里已经换成 Key 而不是本机密钥，
+   所有请求都会 401。
+3. 用核对过的 0.1.x 程序替换当前程序：`~/.local/bin/aitp-previous`（Windows 上是
+   `aitp-previous.exe`，先用 `aitp-previous --version` 确认是 0.1.x），或者按
+   v0.1.7 发布版的 `aitp-manifest.json`（及其签名，见“自己核对密钥”）核对过的发布
+   文件。把它复制到 `~/.local/bin/aitp`（`aitp.exe`）上，让服务和 PATH 里的 `aitp`
+   都运行旧程序。
+4. 运行这个程序的 `aitp init --base-url <地址> --api-key <Key>`，配置自定义的
+   Bearer 服务商（0.1.x 没有官方模板、`x-api-key` 和按服务商的出口；需要时先设置
+   `aitp upstream-proxy`）。它会把 Key 写进 Claude Code 的设置并启动旧代理。
+5. 用 `aitp doctor claude` 检查，然后重新打开 Claude Code。
+
+`providers.json` 会保留；再次升级时，0.1.x 下为同一地址换过的 Key 会被自动导入，
+其他地址会提示要运行的 `aitp init` 命令。这些步骤在 Linux 上实际跑过（main →
+v0.1.7 → main，后台代理，模拟 Gateway，Claude Code 2.1.326）：第 5 步之后和再次
+升级之后请求都正常。
 
 ## 更新与签名
 

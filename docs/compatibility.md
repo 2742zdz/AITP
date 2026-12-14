@@ -1,26 +1,36 @@
 # Client compatibility / 客户端兼容性
 
 Which Claude Code versions have been verified with AITP, on which systems
-and with which kind of credential. A row is added only after a real run
-(the real client program, not a mock), with the date of that run.
-Unverified combinations are left out rather than guessed.
+and with which kind of credential. A combination is marked verified only
+after a real run (the real client program, not a mock), with the date of
+that run; everything else is marked **未验证 / not verified**.
 
 记录哪些 Claude Code 版本在哪些系统、哪种凭证下用 AITP 实际验证过。只有用真实客户端
-（不是模拟程序）跑过一次才加一行，并写上那次运行的日期。没验证过的组合不写，也不猜。
+（不是模拟程序）跑过一次才算验证过，并写上那次运行的日期；其余组合一律标为
+**未验证**。
 
-Auth mode / 认证方式:
+Auth method / 认证方式:
 
-- **API key**: a Gateway API key given to `aitp init --base-url <url> --api-key <key>`
-  (the one-line installer does this). / 交给 `aitp init` 的 Gateway API Key（一键
-  安装就是这种）。
+- **API key in settings** (0.1.x): `aitp init --base-url <url> --api-key <key>`
+  (the one-line installer does this) writes the Gateway key into Claude
+  Code's settings. / 0.1.x：`aitp init` 把 Gateway Key 写进 Claude Code 设置。
+- **Local secret** (provider profiles, added after 0.1.7): the same `aitp
+  init` writes a random local secret into Claude Code's settings; the proxy
+  replaces it with the provider's key (Bearer). / 0.1.7 之后：设置里是本机
+  密钥，代理换成服务商 Key（Bearer）。
+- **x-api-key provider**, **official template** (setup-token): providers
+  added with `aitp provider add`. / 用 `aitp provider add` 添加的服务商。
 
 ## Claude Code
 
-| Claude Code | AITP | OS | Auth mode | Last verified (UTC) | What was checked |
+| Claude Code | AITP | OS | Auth method | Last verified (UTC) | What was checked |
 | --- | --- | --- | --- | --- | --- |
-| 2.1.326 | 0.1.7 | Linux x86_64 | API key | 2026-12-13 | `aitp init --base-url <relay> --api-key <key>` in a throwaway `HOME`/`CLAUDE_CONFIG_DIR`, then real requests through a local relay: a simple prompt, a multi-turn conversation with tools, MCP tools; the request bodies arrived unchanged |
-| | | macOS | | | not yet recorded |
-| | | Windows | | | not yet recorded |
+| 2.1.326 | 0.1.7 | Linux x86_64 | API key in settings | 2026-12-13 | `aitp init --base-url <relay> --api-key <key>` in a throwaway `HOME`/`CLAUDE_CONFIG_DIR`, then real requests through a local relay: a simple prompt, a multi-turn conversation with tools, MCP tools; the request bodies arrived unchanged |
+| 2.1.326 | main `df41bb5` (unreleased) | Linux x86_64 | Local secret | 2026-12-14 | `aitp init` against the mock Gateway of `scripts/e2e` in a throwaway `HOME`/`CLAUDE_CONFIG_DIR` (background proxy, no system service): one `claude -p` turn answered through the proxy with the provider key; the same after rolling back to v0.1.7 (README, "Going back to 0.1.x") and upgrading again |
+| any | any | Linux x86_64 | x-api-key provider, official template | 未验证 / not verified | |
+| any | any | Linux aarch64 | any | 未验证 / not verified | |
+| any | any | macOS x86_64, arm64 | any | 未验证 / not verified | CI only (see below) |
+| any | any | Windows x64, arm64 | any | 未验证 / not verified | CI only (see below) |
 
 macOS and Windows: the installers and the program are tested by CI on
 every pull request (macOS x86_64 and arm64; Windows PowerShell 5.1 and

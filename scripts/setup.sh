@@ -15,6 +15,12 @@
 # HTTPS from GitHub. This script does not check the manifest's minisign
 # signature; `aitp update` does (see README).
 #
+# --proxy http://[user:password@]host:port is used only for these downloads
+# (handed to curl in a config on standard input, so the URL is in no
+# command line); it is never printed or stored, and `aitp init` does not get
+# it. AITP's own traffic follows `aitp upstream-proxy` (default: the system
+# proxy).
+#
 # For tests only: --download-base URL (or AITP_SETUP_DOWNLOAD_BASE) reads the
 # manifest and the program from one flat directory instead, and
 # AITP_SETUP_RELEASES_URL replaces https://github.com/2742zdz/AITP/releases.
@@ -36,6 +42,10 @@ Usage: setup.sh --base-url URL --api-key KEY [options]
   --codex              Also configure Codex (`aitp init-codex`).
   --install-only       Only install or update the program; configure nothing
                        (--base-url and --api-key are then optional).
+  --proxy URL          Download through this HTTP proxy
+                       (http://host:port or http://user:password@host:port).
+                       Only for the download: AITP itself then follows
+                       `aitp upstream-proxy` (default: the system proxy).
   --verbose            Show every step (default: a short summary; warnings
                        and errors are always shown).
   -h, --help           Show this help.
@@ -122,15 +132,38 @@ check_download_scheme() {
   die "refusing to download over plain http from $1"
 }
 
-# download URL FILE LIMIT
+# --proxy: http://[user:password@]host:port. The value is never printed (it
+# may hold a password); it has no quote, backslash or space, so it can be
+# written into a double-quoted curl config value as it is.
+check_proxy() {
+  local port
+  if ! printf '%s\n' "$1" | grep -Eq "^http://([A-Za-z0-9._~%!\$&'()*+,;=:-]+@)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}/?\$"; then
+    die "--proxy must be http://host:port or http://user:password@host:port (the value is not shown)"
+  fi
+  [ "$(printf '%s\n' "$1" | wc -l | tr -d '[:space:]')" = 1 ] || die "--proxy is not a single line"
+  port="${1%/}"
+  port="${port##*:}"
+  [ "${port}" -ge 1 ] && [ "${port}" -le 65535 ] || die "--proxy has no valid port (the value is not shown)"
+}
+
+# download URL FILE LIMIT (through main's local `proxy` when set)
 download() {
   local protocols='=https'
   case "$1" in
     http://*) protocols='=http,https' ;;
   esac
-  curl -fsSL --proto "${protocols}" --proto-redir "${protocols}" --retry 2 \
-    --connect-timeout 20 --max-filesize "$3" -o "$2" "$1" </dev/null ||
-    die "download failed: $1"
+  if [ -n "${proxy:-}" ]; then
+    # The proxy reaches curl as a config on standard input, never in its
+    # arguments; `noproxy = ""` makes it apply despite NO_PROXY.
+    printf 'proxy = "%s"\nnoproxy = ""\n' "${proxy}" |
+      curl -K - -fsSL --proto "${protocols}" --proto-redir "${protocols}" --retry 2 \
+        --connect-timeout 20 --max-filesize "$3" -o "$2" "$1" ||
+      die "download failed: $1 (through the proxy given with --proxy)"
+  else
+    curl -fsSL --proto "${protocols}" --proto-redir "${protocols}" --retry 2 \
+      --connect-timeout 20 --max-filesize "$3" -o "$2" "$1" </dev/null ||
+      die "download failed: $1"
+  fi
   [ -f "$2" ] || die "download failed: $1"
   [ "$(file_size "$2")" -le "$3" ] || die "$1 is larger than $3 bytes"
 }
@@ -216,17 +249,18 @@ main() {
   local base_url="" api_key="" have_key=0
   local download_base="${AITP_SETUP_DOWNLOAD_BASE:-}" install_dir="${AITP_INSTALL_DIR:-}"
   local releases="${AITP_SETUP_RELEASES_URL:-${GITHUB_RELEASES}}"
-  local no_start=0 codex=0 install_only=0 verbose=0
+  local no_start=0 codex=0 install_only=0 verbose=0 proxy=""
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --base-url|--api-key|--download-base|--install-dir)
+      --base-url|--api-key|--download-base|--install-dir|--proxy)
         [ "$#" -ge 2 ] || die "missing value for $1"
         case "$1" in
           --base-url) base_url="$2" ;;
           --api-key) api_key="$2"; have_key=1 ;;
           --download-base) download_base="$2" ;;
           --install-dir) install_dir="$2" ;;
+          --proxy) proxy="$2" ;;
         esac
         shift 2
         ;;
@@ -234,6 +268,7 @@ main() {
       --api-key=*) api_key="${1#*=}"; have_key=1; shift ;;
       --download-base=*) download_base="${1#*=}"; shift ;;
       --install-dir=*) install_dir="${1#*=}"; shift ;;
+      --proxy=*) proxy="${1#*=}"; shift ;;
       --no-start) no_start=1; shift ;;
       --codex) codex=1; shift ;;
       --install-only) install_only=1; shift ;;
@@ -247,6 +282,7 @@ main() {
     [ -n "${base_url}" ] || { usage >&2; die "--base-url is required"; }
   fi
   [ -z "${base_url}" ] || check_url "--base-url" "${base_url}"
+  [ -z "${proxy}" ] || check_proxy "${proxy}"
   # macOS: setup writes the current user's profile and loads a LaunchAgent in
   # that user's login session; root has neither (launchctl gui/0 fails).
   # Without a working `id`, bash's own EUID decides (never "not root").
@@ -428,6 +464,9 @@ main() {
       note "Codex: run ${aitp_command} codex"
     fi
     note "Check: ${aitp_command} doctor    Remove: ${aitp_command} uninstall"
+  fi
+  if [ -n "${proxy}" ]; then
+    note "Proxy: --proxy was used for the download only; to send AITP's own traffic through a proxy: ${aitp_command} upstream-proxy http://host:port"
   fi
 }
 
