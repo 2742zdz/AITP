@@ -1,6 +1,7 @@
 // AITP setup command generator. Everything happens in this page: the API key
 // is never sent anywhere, never stored and never put into the URL. The only
-// thing remembered (localStorage) is the Gateway base URL and the language.
+// thing remembered (localStorage) is the Gateway base URL. The page's own
+// language (<html lang>: / is Chinese, /en/ English) picks the messages.
 //
 // The pure functions (quoting, validation, command building) are exported
 // for scripts/test_site.js when this file runs under Node.
@@ -162,28 +163,12 @@
 
   var TEXT = {
     en: {
-      title: 'AITP - one-line setup',
-      tagline: 'A local proxy for Claude Code and Codex.',
-      heading: 'Generate your one-line setup command',
-      intro: 'Enter your Gateway and API key; AITP is installed from its latest signed release and configured in one step.',
-      baseUrl: 'Gateway base URL',
-      baseUrlHint: 'The address your Gateway gives you, e.g. https://gateway.example.com',
-      apiKey: 'API key',
-      apiKeyHint: 'Optional. Leave it empty and the installer asks for it without echo, so it stays out of your shell history.',
       show: 'Show',
       hide: 'Hide',
       showKey: 'Show the API key',
       hideKey: 'Hide the API key',
-      options: 'Options',
-      codex: 'Also configure Codex',
-      noStart: 'Do not start the local proxy yet',
-      github: 'Download the installer from GitHub instead of aitp.lol',
-      shellLabel: 'Your system',
-      bash: 'macOS / Linux',
-      windows: 'Windows',
       bashWhere: 'Paste into Terminal.',
       windowsWhere: 'Paste into Command Prompt or PowerShell.',
-      copy: 'Copy',
       copied: 'Copied',
       copyFailed: 'Copy failed. Press Show first (the key is masked), then select the command and copy it.',
       keyMasked: 'The key is masked here; Copy copies the full command.',
@@ -201,42 +186,14 @@
       'warn-http': 'Plain http: the API key would travel unencrypted. Use https unless the Gateway runs on this machine.',
       'warn-v1': 'The URL ends in /v1. Usually the Gateway root without /v1 is meant; check your Gateway\'s instructions.',
       'from-link': 'This address was filled in by the link you opened ({host}); AITP does not check it. Continue only if this is your Gateway: your key and requests will go there.',
-      afterTitle: 'Afterwards',
-      afterClaude: 'Run Claude Code as usual; it now goes through the local proxy:',
-      afterCodex: 'Codex goes through the proxy with:',
-      afterStart: 'Start the proxy later with:',
-      uninstallTitle: 'Uninstall',
-      uninstallText: 'Removes the services, settings, data and the program AITP installed:',
-      privacyTitle: 'Your key stays here',
-      privacyText: 'This page builds the command in your browser. It sends nothing anywhere, stores no key and loads nothing from other sites.',
-      trustText: 'How the installer and updates are checked',
-      repo: 'Source on GitHub',
-      lang: '中文',
-      langLabel: 'Switch to Chinese'
     },
     zh: {
-      title: 'AITP - 一键配置',
-      tagline: 'Claude Code 与 Codex 的本地代理。',
-      heading: '生成一键配置命令',
-      intro: '填入 Gateway 地址和 API Key，一条命令即可从最新的签名发布版安装 AITP 并完成配置。',
-      baseUrl: 'Gateway 地址',
-      baseUrlHint: '你的 Gateway 提供的地址，例如 https://gateway.example.com',
-      apiKey: 'API Key',
-      apiKeyHint: '可不填。留空时安装程序会以不回显的方式询问，Key 不会留在命令历史里。',
       show: '显示',
       hide: '隐藏',
       showKey: '显示 API Key',
       hideKey: '隐藏 API Key',
-      options: '选项',
-      codex: '同时配置 Codex',
-      noStart: '暂不启动本地代理',
-      github: '从 GitHub 而不是 aitp.lol 下载安装程序',
-      shellLabel: '你的系统',
-      bash: 'macOS / Linux',
-      windows: 'Windows',
       bashWhere: '粘贴到“终端”中运行。',
       windowsWhere: '粘贴到“命令提示符”或 PowerShell 中运行。',
-      copy: '复制',
       copied: '已复制',
       copyFailed: '复制失败。请先点“显示”（Key 被遮住了），再手动选中命令复制。',
       keyMasked: '此处遮住了 Key；“复制”会复制完整命令。',
@@ -254,24 +211,11 @@
       'warn-http': '这是明文 http：API Key 将不加密传输。除非 Gateway 就在本机，请使用 https。',
       'warn-v1': '地址以 /v1 结尾。通常应填不带 /v1 的 Gateway 根地址，请核对 Gateway 的说明。',
       'from-link': '此地址由你打开的链接预填（{host}），AITP 不对它做任何核实。确认这是你自己的 Gateway 再继续：你的 Key 和请求都会发往它。',
-      afterTitle: '之后',
-      afterClaude: '照常运行 Claude Code，它已经通过本地代理连接：',
-      afterCodex: 'Codex 通过代理运行：',
-      afterStart: '稍后启动代理：',
-      uninstallTitle: '卸载',
-      uninstallText: '删除 AITP 安装的服务、设置、数据和程序：',
-      privacyTitle: 'Key 只留在本页',
-      privacyText: '命令在你的浏览器里生成。本页不发送任何数据、不保存 Key，也不加载其他网站的内容。',
-      trustText: '安装程序和更新如何校验',
-      repo: 'GitHub 源代码',
-      lang: 'English',
-      langLabel: '切换到英文'
     }
   };
 
   var SHELLS = ['bash', 'windows'];
   var STORE_URL = 'aitp.base_url';
-  var STORE_LANG = 'aitp.lang';
 
   var state = {
     lang: 'en',
@@ -302,21 +246,6 @@
 
   function t(name) {
     return TEXT[state.lang][name] || TEXT.en[name] || name;
-  }
-
-  function applyLanguage() {
-    document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
-    document.title = t('title');
-    var nodes = document.querySelectorAll('[data-i18n]');
-    for (var i = 0; i < nodes.length; i++) {
-      nodes[i].textContent = t(nodes[i].getAttribute('data-i18n'));
-    }
-    var lang = $('lang');
-    lang.textContent = t('lang');
-    lang.setAttribute('aria-label', t('langLabel'));
-    lang.setAttribute('lang', state.lang === 'zh' ? 'en' : 'zh-CN');
-    updateKeyToggle();
-    render();
   }
 
   function updateKeyToggle() {
@@ -446,12 +375,7 @@
   }
 
   function init() {
-    var lang = load(STORE_LANG);
-    if (lang !== 'en' && lang !== 'zh') {
-      var languages = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en'];
-      lang = /^zh\b/i.test(languages[0]) ? 'zh' : 'en';
-    }
-    state.lang = lang;
+    state.lang = /^zh\b/i.test(document.documentElement.lang) ? 'zh' : 'en';
 
     var fromLink = fragmentBaseUrl(window.location.hash);
     var remembered = load(STORE_URL);
@@ -474,11 +398,6 @@
     });
     ['opt-codex', 'opt-no-start', 'opt-github'].forEach(function (id) {
       $(id).addEventListener('change', render);
-    });
-    $('lang').addEventListener('click', function () {
-      state.lang = state.lang === 'zh' ? 'en' : 'zh';
-      store(STORE_LANG, state.lang);
-      applyLanguage();
     });
     SHELLS.forEach(function (shell, index) {
       var tab = $('tab-' + shell);
@@ -508,7 +427,7 @@
     }
 
     state.shell = defaultShell();
-    applyLanguage();
+    updateKeyToggle();
     selectShell(state.shell, false);
     document.documentElement.classList.add('ready');
   }

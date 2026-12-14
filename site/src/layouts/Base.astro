@@ -1,0 +1,34 @@
+---
+import '../styles/site.css';
+import { TEXT, type Lang } from '../i18n';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const t = TEXT[lang];
+const canonical = new URL(lang === 'zh' ? '/' : '/en/', Astro.site).href;
+---
+<!doctype html>
+<html lang={t.htmlLang}>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="description" content={t.description}>
+<title>{t.title}</title>
+<link rel="canonical" href={canonical}>
+<link rel="alternate" hreflang="zh-CN" href={new URL('/', Astro.site).href}>
+<link rel="alternate" hreflang="en" href={new URL('/en/', Astro.site).href}>
+<link rel="alternate" hreflang="x-default" href={new URL('/', Astro.site).href}>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<script is:inline src="/app.js" defer></script>
+</head>
+<body>
+<slot />
+</body>
+</html>

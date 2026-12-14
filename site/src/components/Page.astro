@@ -1,0 +1,266 @@
+---
+import Base from '../layouts/Base.astro';
+import { REPO, TEXT, type Lang } from '../i18n';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const t = TEXT[lang];
+const home = lang === 'zh' ? '/' : '/en/';
+---
+<Base lang={lang}>
+<a class="skip" href="#install">{t.skip}</a>
+<header class="top">
+  <div class="wrap top-row">
+    <a class="brand" href={home} aria-label="AITP">
+      <img src="/favicon.svg" alt="" width="24" height="24">
+      <span>AITP</span>
+    </a>
+    <nav class="top-nav" aria-label={lang === 'zh' ? '页面目录' : 'Sections'}>
+      <a href="#install">{t.nav.install}</a>
+      <a href="#commands">{t.nav.commands}</a>
+      <a href="#updates">{t.nav.updates}</a>
+      <a href="#uninstall">{t.nav.uninstall}</a>
+      <a href="#privacy">{t.nav.privacy}</a>
+    </nav>
+    <div class="top-end">
+      <a class="pill" href={t.other.href} hreflang={t.other.hreflang} lang={t.other.hreflang} aria-label={t.other.aria}>{t.other.label}</a>
+      <a class="pill" href={REPO} rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="hero wrap">
+    <div class="hero-copy">
+      <p class="eyebrow"><span class="dot ok" aria-hidden="true"></span>{t.hero.eyebrow}</p>
+      <h1>{t.hero.title}</h1>
+      <p class="lead">{t.hero.lead}</p>
+      <div class="cta">
+        <a class="button primary" href="#install">{t.hero.primary}</a>
+        <a class="button" href={REPO} rel="noopener noreferrer">{t.hero.secondary}</a>
+      </div>
+    </div>
+    <figure class="term" aria-label={lang === 'zh' ? '示例：安装后运行 Claude Code' : 'Example: set up, then run Claude Code'}>
+      <div class="term-bar" aria-hidden="true">
+        <span></span><span></span><span></span>
+        <em>{lang === 'zh' ? '终端' : 'Terminal'}</em>
+      </div>
+<pre class="term-body"><code><span class="c"># macOS / Linux</span>
+<span class="p">$</span> curl -fsSL https://aitp.lol/setup.sh | bash -s -- \
+    --base-url 'https://gateway.example.com'
+<span class="c"># {lang === 'zh' ? '然后照常使用' : 'then, as usual'}</span>
+<span class="p">$</span> claude</code></pre>
+    </figure>
+    <ul class="facts">
+      {t.hero.facts.map((fact, index) => (
+        <li><span class:list={['dot', ['ok', 'busy', 'ok', 'warn'][index]]} aria-hidden="true"></span>{fact}</li>
+      ))}
+    </ul>
+  </section>
+
+  <section id="install" class="section wrap" aria-labelledby="install-title">
+    <header class="section-head">
+      <p class="kicker">{t.install.kicker}</p>
+      <h2 id="install-title">{t.install.title}</h2>
+      <p class="section-lead">{t.install.lead}</p>
+    </header>
+
+    <div class="gen">
+      <div class="card inputs">
+        <div class="field">
+          <label for="base-url">{t.install.baseUrl}</label>
+          <input id="base-url" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+            placeholder="https://gateway.example.com" aria-describedby="base-url-hint url-from-link url-error url-warning url-warning-2">
+          <p id="base-url-hint" class="hint">{t.install.baseUrlHint}</p>
+          <p id="url-from-link" class="message warning" hidden></p>
+          <p id="url-error" class="message error" role="alert" hidden></p>
+          <p id="url-warning" class="message warning" hidden></p>
+          <p id="url-warning-2" class="message warning" hidden></p>
+        </div>
+
+        <div class="field">
+          <label for="api-key">{t.install.apiKey}</label>
+          <div class="input-row">
+            <input id="api-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
+              data-1p-ignore data-lpignore="true" aria-describedby="api-key-hint key-error">
+            <button type="button" id="key-toggle" class="button ghost" aria-pressed="false" aria-controls="api-key">{t.install.show}</button>
+          </div>
+          <p id="api-key-hint" class="hint">{t.install.apiKeyHint}</p>
+          <p id="key-error" class="message error" role="alert" hidden></p>
+        </div>
+
+        <fieldset class="options">
+          <legend>{t.install.options}</legend>
+          <label class="check"><input type="checkbox" id="opt-codex"> <span>{t.install.codex}</span></label>
+          <label class="check"><input type="checkbox" id="opt-no-start"> <span>{t.install.noStart}</span></label>
+          <label class="check"><input type="checkbox" id="opt-github"> <span>{t.install.github}</span></label>
+        </fieldset>
+
+        <div class="note">
+          <p class="note-title"><span class="dot ok" aria-hidden="true"></span>{t.install.privacyTitle}</p>
+          <p>{t.install.privacy}</p>
+        </div>
+      </div>
+
+      <div class="card output">
+        <h3 id="shell-title" class="label">{t.install.shell}</h3>
+        <div class="tabs" role="tablist" aria-labelledby="shell-title">
+          <button type="button" role="tab" id="tab-bash" aria-controls="panel" aria-selected="true">{t.install.bash}</button>
+          <button type="button" role="tab" id="tab-windows" aria-controls="panel" aria-selected="false" tabindex="-1">{t.install.windows}</button>
+        </div>
+        <div id="panel" role="tabpanel" aria-labelledby="tab-bash" tabindex="0">
+          <p id="shell-where" class="hint">{t.install.where}</p>
+          <div class="command-box">
+            <pre hidden><code id="command"></code></pre>
+            <p id="command-status" class="status" aria-live="polite">{t.install.waiting}</p>
+            <div class="command-actions">
+              <span id="copy-status" class="copy-status" aria-live="polite"></span>
+              <button type="button" id="copy" class="button primary" disabled>{t.install.copy}</button>
+            </div>
+          </div>
+          <p id="key-note" class="hint" hidden></p>
+        </div>
+
+        <div class="after">
+          <h3 class="label">{t.after.title}</h3>
+          <p>{t.after.claude}</p>
+          <div class="mini">
+            <code>claude</code>
+            <span id="copy-claude-status" class="copy-status" aria-live="polite"></span>
+            <button type="button" class="button ghost small" data-copy="claude" data-status="copy-claude-status">{t.install.copy}</button>
+          </div>
+          <div id="after-codex" hidden>
+            <p>{t.after.codex}</p>
+            <div class="mini">
+              <code>aitp codex</code>
+              <span id="copy-codex-status" class="copy-status" aria-live="polite"></span>
+              <button type="button" class="button ghost small" data-copy="aitp codex" data-status="copy-codex-status">{t.install.copy}</button>
+            </div>
+          </div>
+          <div id="after-start" hidden>
+            <p>{t.after.start}</p>
+            <div class="mini">
+              <code id="start-command">aitp --environment claude start</code>
+              <span id="copy-start-status" class="copy-status" aria-live="polite"></span>
+              <button type="button" id="copy-start" class="button ghost small" data-copy="aitp --environment claude start" data-status="copy-start-status">{t.install.copy}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section wrap" aria-labelledby="how-title">
+    <header class="section-head">
+      <p class="kicker">{t.how.kicker}</p>
+      <h2 id="how-title">{t.how.title}</h2>
+    </header>
+    <ol class="steps">
+      {t.how.steps.map((step, index) => (
+        <li class="card step">
+          <span class="step-no" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
+          <h3>{step.title}</h3>
+          <p>{step.text}</p>
+        </li>
+      ))}
+    </ol>
+  </section>
+
+  <section id="commands" class="section wrap" aria-labelledby="commands-title">
+    <header class="section-head">
+      <p class="kicker">{t.commands.kicker}</p>
+      <h2 id="commands-title">{t.commands.title}</h2>
+      <p class="section-lead">{t.commands.lead}</p>
+    </header>
+    <div class="card table-card">
+      <table class="cmds">
+        <thead><tr><th scope="col">{t.commands.head[0]}</th><th scope="col">{t.commands.head[1]}</th></tr></thead>
+        <tbody>
+          {t.commands.rows.map((row) => (
+            <tr><td><code>{row.cmd}</code></td><td>{row.text}</td></tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    <p class="hint after-table">{t.commands.more}{lang === 'zh' ? '：' : ': '}<code>aitp --help</code></p>
+  </section>
+
+  <section id="updates" class="section wrap" aria-labelledby="updates-title">
+    <header class="section-head">
+      <p class="kicker">{t.updates.kicker}</p>
+      <h2 id="updates-title">{t.updates.title}</h2>
+      <p class="section-lead">{t.updates.lead}</p>
+    </header>
+    <div class="card table-card">
+      <table class="keys">
+        <thead><tr>{t.updates.head.map((head) => <th scope="col">{head}</th>)}</tr></thead>
+        <tbody>
+          {t.updates.keys.map((key) => (
+            <tr><th scope="row">{key.name}</th><td><code>{key.id}</code></td><td><code class="key">{key.key}</code></td></tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    <ul class="points">
+      {t.updates.points.map((point) => <li>{point}</li>)}
+    </ul>
+    <div class="note wide">
+      <p>{t.updates.trust}</p>
+      <p><a href={t.updates.checkHref} rel="noopener noreferrer">{t.updates.check} →</a></p>
+    </div>
+  </section>
+
+  <div class="pair wrap">
+    <section id="uninstall" class="card section-card" aria-labelledby="uninstall-title">
+      <p class="kicker">{t.uninstall.kicker}</p>
+      <h2 id="uninstall-title">{t.uninstall.title}</h2>
+      <p>{t.uninstall.lead}</p>
+      <div class="mini">
+        <code>aitp uninstall</code>
+        <span id="copy-uninstall-status" class="copy-status" aria-live="polite"></span>
+        <button type="button" class="button ghost small" data-copy="aitp uninstall" data-status="copy-uninstall-status">{t.install.copy}</button>
+      </div>
+      <ul class="points">
+        {t.uninstall.points.map((point) => <li>{point}</li>)}
+      </ul>
+    </section>
+
+    <section id="privacy" class="card section-card" aria-labelledby="privacy-title">
+      <p class="kicker">{t.privacy.kicker}</p>
+      <h2 id="privacy-title">{t.privacy.title}</h2>
+      <ul class="points">
+        {t.privacy.points.map((point) => <li>{point}</li>)}
+      </ul>
+    </section>
+  </div>
+
+  <section class="section wrap" aria-labelledby="soon-title">
+    <div class="soon">
+      <p class="badge"><span class="dot warn" aria-hidden="true"></span>{t.soon.badge}</p>
+      <h2 id="soon-title">{t.soon.title}</h2>
+      <p>{t.soon.lead}</p>
+      <ul class="points">
+        {t.soon.points.map((point) => <li>{point}</li>)}
+      </ul>
+      <p class="hint">{t.soon.note}</p>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-row">
+    <span class="brand small"><img src="/favicon.svg" alt="" width="18" height="18"><span>AITP</span></span>
+    <nav aria-label={lang === 'zh' ? '更多链接' : 'More links'}>
+      <a href={REPO} rel="noopener noreferrer">{t.footer.source}</a>
+      <a href={t.footer.readmeHref} rel="noopener noreferrer">{t.footer.readme}</a>
+      <a href={`${REPO}/blob/main/SECURITY.md`} rel="noopener noreferrer">{t.footer.security}</a>
+      <a href={`${REPO}/blob/main/docs/compatibility.md`} rel="noopener noreferrer">{t.footer.compat}</a>
+      <a href={`${REPO}/blob/main/LICENSE`} rel="noopener noreferrer">{t.footer.license}</a>
+      <a href={t.other.href} hreflang={t.other.hreflang} lang={t.other.hreflang}>{t.other.label}</a>
+    </nav>
+  </div>
+</footer>
+</Base>

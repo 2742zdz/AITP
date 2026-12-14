@@ -1,7 +1,8 @@
 name: Pages
 
-# The site https://aitp.lol: the setup command generator (site/) and copies
-# of the latest release's installers (setup.sh, setup.ps1). The installers
+# The site https://aitp.lol: the pages built with Astro from site/ (the
+# setup command generator among them) and copies of the latest release's
+# installers (setup.sh, setup.ps1). The installers
 # are taken from the latest published release only after its manifest's
 # signature verifies with a key built into the program and both match the
 # manifest (scripts/pages_installers.py); otherwise nothing is deployed.
@@ -67,8 +68,29 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
       - name: Test the command generator
         run: node scripts/test_site.js
+
+      # The pages, from the committed lockfile, without dependency install
+      # scripts and without Astro's telemetry. Output: site/dist.
+      - name: Build the pages
+        working-directory: site
+        env:
+          ASTRO_TELEMETRY_DISABLED: '1'
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          test -f dist/index.html && test -f dist/en/index.html && test -f dist/CNAME
+          for name in setup.sh setup.ps1; do
+            if [ -e "dist/$name" ]; then
+              echo "::error::the built pages carry their own $name" >&2
+              exit 1
+            fi
+          done
 
       # The latest release (the one the installers themselves install from),
       # by its tag, so that a release published meanwhile cannot mix in.
@@ -88,15 +110,41 @@ jobs:
             --pattern setup.sh --pattern setup.ps1
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Check the installers and build the site
+      - name: Check the installers and assemble the site
         env:
           TAG: ${{ steps.release.outputs.tag }}
         run: |
           site="$RUNNER_TEMP/site"
-          cp -R site "$site"
+          cp -R site/dist "$site"
           python3 -B scripts/pages_installers.py --release "$RUNNER_TEMP/release" --output "$site" --tag "$TAG"
           (cd "$site" && sha256sum setup.sh setup.ps1) | tee -a "$GITHUB_STEP_SUMMARY"
           echo "Installers of $TAG." >> "$GITHUB_STEP_SUMMARY"
+
+      # The artifact as it is uploaded: /setup.sh and /setup.ps1 must be the
+      # bytes of the release (checked above against the signed manifest) and
+      # match the manifest's size and SHA-256; otherwise nothing is deployed.
+      - name: Check the final artifact's installers
+        run: |
+          site="$RUNNER_TEMP/site"
+          test -f "$site/CNAME" && test -f "$site/index.html"
+          for name in setup.sh setup.ps1; do
+            if [ -L "$site/$name" ] || ! cmp -- "$RUNNER_TEMP/release/$name" "$site/$name"; then
+              echo "::error::$name in the site differs from the verified release copy" >&2
+              exit 1
+            fi
+          done
+          python3 -B - "$RUNNER_TEMP/release/aitp-manifest.json" "$site" <<'PY'
+          import hashlib, json, pathlib, sys
+          manifest = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
+          site = pathlib.Path(sys.argv[2])
+          for name in ("setup.sh", "setup.ps1"):
+              data = (site / name).read_bytes()
+              expected = manifest["assets"][name]
+              actual = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+              if actual != {"sha256": expected["sha256"], "size": expected["size"]}:
+                  sys.exit(f"::error::{name} in the site does not match the manifest")
+              print(f"{name}: {actual['sha256']} ({actual['size']} bytes) = manifest")
+          PY
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

@@ -33,6 +33,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
           toolchain: '1.97.0'
@@ -72,11 +76,16 @@ jobs:
           python3 scripts/test_release_tools.py
           node --test scripts/test_vscode_certificates.js
 
-      # The site (site/): the setup command generator, and the check that
+      # The site (site/): the setup command generator, the Astro build of
+      # the pages (as the Pages workflow builds them), and the check that
       # copies a release's installers into it.
       - name: Test the site
+        env:
+          ASTRO_TELEMETRY_DISABLED: '1'
         run: |
           node scripts/test_site.js
+          (cd site && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+          test -f site/dist/index.html && test -f site/dist/en/index.html && test -f site/dist/CNAME
           python3 scripts/test_pages_installers.py
 
       # The installers against a fake release server: setup.sh under bash,

@@ -22,6 +22,10 @@ target/
 __pycache__/
 *.py[cod]
 
+# Node (site/): dependencies and Astro's cache
+node_modules/
+.astro/
+
 # Build outputs, logs and captures
 dist/
 *.log

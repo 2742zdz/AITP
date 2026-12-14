@@ -1,0 +1,125 @@
+# Security policy
+
+中文说明在后半部分。
+
+## Reporting a vulnerability
+
+Please report security problems privately through GitHub Security
+Advisories: <https://github.com/2742zdz/AITP/security/advisories/new>
+(the repository's **Security** tab, "Report a vulnerability"). Do not open a
+public issue, pull request or discussion for a vulnerability.
+
+Useful in a report: the AITP version (`aitp --version`), the operating
+system, what an attacker needs (local user, network position, a malicious
+Gateway, a crafted link), and the steps to reproduce. Leave out real API
+keys, tokens and private request contents.
+
+AITP is maintained by one person. Reports are handled on a **best-effort**
+basis: there is no guaranteed response or fix time. A confirmed problem is
+fixed in a new release, and the advisory is published when the release is
+out.
+
+## Supported versions
+
+Only the **latest release** is supported. Fixes are not backported: update
+with `aitp update` (or run the one-line installer again), which installs the
+latest release.
+
+## If your API key may have leaked
+
+AITP stores the Gateway API key unencrypted in files in your user profile
+(on macOS and Linux with mode 0600, readable only by your user): its
+configuration (`~/.aitp/config.json` by default) and, for Claude Code, the
+`env` section of `~/.claude/settings.json`. Backups that setup makes of
+earlier settings (`settings.json.bak-<time>`) may hold an earlier key. That is
+why revoking the key at the Gateway matters most. If you think the key was
+exposed (a shared machine, a backup, a screenshot of a command line):
+
+1. Revoke or rotate the key **at your Gateway**. AITP cannot revoke a key;
+   only the service that issued it can.
+2. Configure the new key: run the one-line setup again, or
+   `aitp init --base-url <url> --api-key <new key>` (and `aitp init-codex`
+   if you use Codex).
+3. A key typed on a command line may also be in your shell history; delete
+   it there. The installer asks for the key without echo if you leave
+   `--api-key` / `-ApiKey` out.
+
+## Removing AITP and its local CA
+
+```sh
+aitp uninstall --dry-run   # list what would be removed, change nothing
+aitp uninstall             # remove it (add --yes without a terminal)
+```
+
+`aitp uninstall` removes the services, the client settings it wrote, its
+data (including the stored API key), the program, and the local CA it
+generated together with the certificate trust it added (for example the
+Windows CurrentUser root store entry from `--trust-vscode-ca`). It removes
+only files AITP created and settings exactly equal to what it wrote.
+Afterwards, revoke the key at your Gateway if you no longer use it.
+
+## Release signing keys
+
+Updates are accepted only if the release manifest verifies with one of the
+two minisign keys built into the program (README, "Updates and their
+signatures"). If the release key is lost or compromised, the maintainer
+signs a release with the offline recovery key; that release can drop the
+compromised key, and programs that have installed it no longer accept
+releases signed with that key. The affected versions and the replacement
+will be announced in a security advisory.
+
+---
+
+## 报告安全问题
+
+请通过 GitHub Security Advisories 私下报告：
+<https://github.com/2742zdz/AITP/security/advisories/new>（仓库的
+**Security** 页，“Report a vulnerability”）。请不要用公开的 issue、PR 或讨论
+报告漏洞。
+
+报告里最好写明：AITP 版本（`aitp --version`）、操作系统、攻击者需要的条件（本机
+用户、网络位置、恶意 Gateway、构造的链接等）和复现步骤。不要附上真实的 API Key、
+令牌或请求内容。
+
+AITP 由一个人维护，报告按**尽力而为**的方式处理，不承诺响应或修复时间。确认的问题
+会在新版本中修复，发布后再公开安全公告。
+
+## 支持的版本
+
+只支持**最新发布版**，不向旧版本回移修复。请用 `aitp update`（或重新运行一键安装
+命令）更新到最新版。
+
+## API Key 可能泄露时
+
+AITP 把 Gateway 的 API Key 不加密地保存在你的用户目录下（macOS 和 Linux 上文件
+权限为 0600，只有当前用户可读）：它自己的配置（默认 `~/.aitp/config.json`），以及
+Claude Code 的 `~/.claude/settings.json` 的 `env` 部分。配置时为旧设置做的备份
+（`settings.json.bak-<时间>`）里可能还有以前的 Key。所以最重要的是到 Gateway 撤销
+Key。如果你认为 Key 已经泄露（共用电脑、备份、命令行截图等）：
+
+1. 到**你的 Gateway** 撤销或更换这个 Key。AITP 无法撤销 Key，只有签发它的服务
+   可以。
+2. 配置新的 Key：重新运行一键安装命令，或运行
+   `aitp init --base-url <地址> --api-key <新 Key>`（使用 Codex 时再运行
+   `aitp init-codex`）。
+3. 在命令行里输入过的 Key 可能还在 shell 历史里，请一并删除。一键命令不带
+   `--api-key` / `-ApiKey` 时，安装程序会以不回显的方式询问 Key。
+
+## 卸载 AITP 和本地 CA
+
+```sh
+aitp uninstall --dry-run   # 只列出将要删除的内容，不做改动
+aitp uninstall             # 卸载（没有终端时加 --yes）
+```
+
+`aitp uninstall` 删除服务、它写入的客户端设置、它的数据（包括保存的 API Key）、
+程序本身，以及它生成的本地 CA 和它添加过的证书信任（例如 `--trust-vscode-ca`
+加入的 Windows 当前用户根证书）。它只删除 AITP 自己创建的文件，以及与它写入的值
+完全一致的设置项。卸载后如果不再使用这个 Key，请到 Gateway 撤销它。
+
+## 发布签名密钥
+
+程序只接受能用内置的两把 minisign 公钥之一验证通过的发布清单（见 README
+“Updates and their signatures”）。如果 Release 密钥丢失或泄露，维护者会用离线
+保存的 Recovery 密钥签发新版本；新版本可以去掉出问题的密钥，装上它之后的程序就不
+再接受用该密钥签名的发布。受影响的版本和替换方案会通过安全公告说明。
