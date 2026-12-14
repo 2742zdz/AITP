@@ -1493,13 +1493,19 @@ pub(crate) fn commit(
         if current_secret.is_some() && next_secret != current_secret {
             bail!("refusing to change the local secret of a trusted store");
         }
+        // A secret other than the floor's is trusted only through an
+        // adoption recorded from exactly this floor (store id, revision and
+        // digest); any other `adopted_from` is not evidence.
         if let Some(floor) = read_floor(paths)
             && floor.store_id == store.store_id
             && let Some(expected) = &floor.secret_sha256
             && current_secret.as_ref() != Some(expected)
-            && store.adopted_from.is_none()
+            && store.adopted_from.as_ref() != Some(&floor.adopted_from())
         {
-            bail!("refusing to change the local secret of a trusted store");
+            bail!(
+                "the local secret of providers.json is not the trusted one; run `{bin} init …` or `{bin} profile use <name> --adopt-restored`",
+                bin = bin()
+            );
         }
     }
     // Written by the commit that adopts a store (`--adopt-restored`, or init

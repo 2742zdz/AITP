@@ -2397,3 +2397,73 @@ fn a_store_that_cannot_be_applied_ends_preserve() {
     runtime.poll_once();
     assert_eq!(runtime.snapshot().status, StoreStatus::Active);
 }
+
+fn write_floor(env: &Env, floor: Trusted) {
+    let receipt = Receipt {
+        schema: 1,
+        run_id: "r".to_string(),
+        pid: 1,
+        listen: LISTEN.to_string(),
+        user: current_user(),
+        applied: AppliedBlock::default(),
+        trusted: Some(floor),
+        last_refused: None,
+        pending_journal: false,
+        written_at: String::new(),
+    };
+    private_file::write(&receipt_path(&env.paths), &receipt.to_bytes().unwrap()).unwrap();
+}
+
+/// Review B2 round 3 (3): a store of the floor's id whose secret is not the
+/// floor's is written to only when it records an adoption from exactly that
+/// floor (id, revision, digest); any other `adopted_from` is refused with
+/// the repair hint.
+#[test]
+fn a_new_secret_needs_an_adoption_from_exactly_the_floor() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let floor = Trusted::of(&store, &digest);
+    write_floor(&env, floor.clone());
+    for (adopted_from, allowed) in [
+        (
+            {
+                let mut forged = floor.adopted_from();
+                forged.digest = "0".repeat(64);
+                Some(forged)
+            },
+            false,
+        ),
+        (
+            {
+                let mut forged = floor.adopted_from();
+                forged.revision += 1;
+                Some(forged)
+            },
+            false,
+        ),
+        (Some(floor.adopted_from()), true),
+    ] {
+        let mut swapped = store.clone();
+        swapped.revision = 5;
+        swapped.local_secret = Some(new_local_secret());
+        swapped.adopted_from = adopted_from;
+        private_file::write(&env.paths.store, &swapped.to_bytes().unwrap()).unwrap();
+        let (disk, disk_digest) = env.loaded();
+        let result = commit(
+            &env.paths,
+            Some((&disk, &disk_digest)),
+            Op::Switch,
+            disk.clone(),
+            None,
+            SettingsStep::None,
+            env.listen(),
+        );
+        match result {
+            Ok(_) => assert!(allowed),
+            Err(error) => {
+                assert!(!allowed, "{error:#}");
+                assert!(error.to_string().contains("--adopt-restored"), "{error:#}");
+            }
+        }
+    }
+}
