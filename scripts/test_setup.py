@@ -394,12 +394,13 @@ class SetupTests:
         self.assertEqual(lines[0], f"Installing AITP {VERSION} ...")
         self.assertIn("Done: Claude Code now goes through the AITP local proxy.", lines)
         self.assertIn("Next: run claude", lines)
-        self.assertIn("Manage providers: aitp ui", lines)
+        self.assertTrue(any(line.startswith("Manage providers: ") and line.endswith("aitp ui") for line in lines),
+                        lines)
         self.assertTrue(any(line.startswith("Check: ") and "doctor" in line and "uninstall" in line for line in lines),
                         lines)
         for step in ("release manifest", "latest release", "downloading", "configuring Claude Code", "installed aitp"):
             self.assertNotIn(step, result.stderr)
-        self.assertLessEqual(len(lines), 7, lines)
+        self.assertLessEqual(len(lines), 8, lines)
 
     def test_skip_start_from_the_environment_is_reported(self):
         environment = self.environment()

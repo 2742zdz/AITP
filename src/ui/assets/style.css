@@ -359,10 +359,18 @@ dialog[open] { animation: rise 220ms var(--ease); }
 }
 .toast.show { transform: none; opacity: 1; }
 .toast .icon { color: var(--ok); }
+.toast.bad .icon { color: var(--bad); }
+.toast.warn .icon { color: var(--warn); }
 
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* ---------- 管理页补充 ---------- */
+/* 未登录：单列单行，登录框居中且完整可见。 */
+.app.logged-out { grid-template-columns: 1fr; grid-template-rows: 1fr; }
+.app.logged-out .main { grid-column: 1 / -1; grid-row: 1 / -1; display: grid; place-items: center; }
+.app.logged-out .login { margin: 0; width: min(440px, 100%); }
+.test-results { display: grid; gap: 8px; }
+.test-results:empty { display: none; }
 [hidden] { display: none !important; }
 .sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
 .banner.bad { background: var(--bad-soft); color: var(--fg-2); border-color: color-mix(in srgb, var(--bad) 30%, transparent); }
