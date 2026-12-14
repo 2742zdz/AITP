@@ -1715,7 +1715,10 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
         store_sha256: store.map(|(_, digest)| digest.to_string()),
         reason: kind.to_string(),
     };
-    let mut trusted = floor.clone();
+    // Only the floor read from disk is history: the store read here is a
+    // candidate, applied (and only then recorded) once this process holds
+    // the receipt lock and re-read it.
+    let trusted = floor.clone();
     let mut last_refused = None;
     let (routes, store) = match loaded {
         Loaded::Missing => (
@@ -1741,10 +1744,7 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
                             store::settings_has_local_token(path).unwrap_or(true)
                         }),
                     ) {
-                        Ok(routes) => {
-                            trusted = Some(Trusted::of(&store, &digest));
-                            (routes, Some(store))
-                        }
+                        Ok(routes) => (routes, Some(store)),
                         Err(error) => {
                             eprintln!("provider store: not applied: {error:#}");
                             last_refused = Some(refused("corrupt", Some((&store, &digest))));

@@ -4283,6 +4283,69 @@ mod profiles {
         assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
     }
 
+    /// Review B2 round 3 (2): with no receipt yet, the store a proxy read at
+    /// startup is only a candidate. A legitimate rebuild (init over a
+    /// missing store) that lands before the proxy holds the receipt lock is
+    /// applied on takeover, and the never-applied first store is never
+    /// recorded as the floor.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rebuild_before_the_first_takeover_is_applied() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        sandbox.init(&a.url, "TEST_ONLY_KEY_A1");
+        let first_id = sandbox.store()["store_id"].clone();
+        assert!(!sandbox.aitp_dir().join("providers.applied.json").exists());
+        // Something else holds the receipt lock (an exiting proxy).
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(sandbox.aitp_dir().join("providers.applied.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        let log = std::fs::File::create(sandbox.root.join("proxy.log")).unwrap();
+        let mut proxy = sandbox
+            .command(&[])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::net::TcpStream::connect(&listen).is_err() {
+            assert!(Instant::now() < deadline, "proxy did not listen");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // A rebuild to B while the proxy waits for the lock.
+        std::fs::remove_file(sandbox.store_path()).unwrap();
+        sandbox.init(&b.url, "TEST_ONLY_KEY_B1");
+        let rebuilt = sandbox.store()["store_id"].clone();
+        assert_ne!(rebuilt, first_id);
+        drop(lock);
+        let secret = sandbox.token();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let response = through_listen(
+                &sandbox,
+                &listen,
+                "api.anthropic.com",
+                &claude_request(&secret),
+            );
+            if response.contains(r#"{"gw":"B"}"#) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{response}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let receipt = sandbox.receipt();
+        assert_eq!(receipt["trusted"]["store_id"], rebuilt);
+        assert!(a.seen.lock().unwrap().is_empty());
+        let _ = proxy.kill();
+        let _ = proxy.wait();
+    }
+
     /// B2: init with a skipped start is still applied by the running
     /// proxy (its poller), and reported as such.
     #[cfg(target_os = "linux")]
