@@ -343,6 +343,10 @@ pub(crate) fn run(args: Args) -> Result<()> {
         println!("Nothing to remove.");
         return finish(&plan);
     }
+    // A private settings edit cannot be written on this Windows build:
+    // refuse before the confirmation and the first step (stopping the
+    // service).
+    private_write_gate(&plan, crate::private_file::windows_build())?;
     if !args.yes && !confirm()? {
         bail!("Uninstall cancelled; nothing was changed.");
     }
@@ -372,6 +376,26 @@ pub(crate) fn run(args: Args) -> Result<()> {
         schedule_temporary_copy_removal();
     }
     finish(&plan)
+}
+
+/// Refuses a plan that writes a private file on a Windows build without
+/// private files (before 1709).
+fn private_write_gate(plan: &Plan, windows_build: Option<u32>) -> Result<()> {
+    let private_write = plan.items.iter().any(|item| {
+        matches!(
+            item.action,
+            Action::Edit {
+                private: true,
+                replacement: Some(_),
+                ..
+            }
+        )
+    });
+    match windows_build {
+        Some(build) if private_write => crate::private_file::require_windows_build(build)
+            .context("uninstall stopped before changing anything"),
+        _ => Ok(()),
+    }
 }
 
 fn discover_layout(args: &Args) -> Result<Discovery> {
@@ -3222,6 +3246,31 @@ fn open_terminal() -> std::io::Result<fs::File> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A plan with a private settings edit is refused on Windows before
+    /// 1709 (before anything runs); other plans and builds are not.
+    #[test]
+    fn private_write_gate_refuses_old_windows_before_execution() {
+        let edit = |private: bool| Action::Edit {
+            path: PathBuf::from("settings.json"),
+            original: b"{}".to_vec(),
+            replacement: Some(b"{}".to_vec()),
+            private,
+        };
+        let mut plan = Plan::default();
+        plan.act(Area::Claude, "edit", edit(true));
+        let error = format!("{:#}", private_write_gate(&plan, Some(15063)).unwrap_err());
+        assert!(
+            error.contains("uninstall stopped before changing anything")
+                && error.contains("needs Windows 10 version 1709 or later"),
+            "{error}"
+        );
+        private_write_gate(&plan, Some(16299)).unwrap();
+        private_write_gate(&plan, None).unwrap();
+        let mut plain = Plan::default();
+        plain.act(Area::Claude, "edit", edit(false));
+        private_write_gate(&plain, Some(15063)).unwrap();
+    }
 
     /// With provider profiles the Claude settings edit is private: the
     /// replacement is readable by this user only (also when the original
