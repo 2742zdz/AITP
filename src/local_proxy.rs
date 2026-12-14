@@ -1237,24 +1237,36 @@ async fn serve_managed_tls_on(
             }
             continue;
         }
-        if host == ANTHROPIC_HOST
+        let local_path = if host == ANTHROPIC_HOST
             && entry == EntryPoint::Main
-            && let Some(profiles) = &state.profiles
             && request.method == "GET"
-            && request_path(&request.target).ok().as_deref() == Some(state_path().as_str())
+            && state.profiles.is_some()
+        {
+            request_path(&request.target).ok()
+        } else {
+            None
+        };
+        if let Some(profiles) = &state.profiles
+            && let Some(path) = local_path.as_deref()
+            && (path == state_path() || path == capabilities_path())
             && state_request_names_this_host(&request)
             && state_request_has_token(&request, &state.ca_key_pem)
         {
-            // Provider profiles: the proxy's applied state, only over a TLS
-            // connection verified against this environment's CA, and only
-            // to a process of this user (the token). Never forwarded; with
-            // profiles off, or without the token, this path is the 204
-            // fallback.
+            // Provider profiles: the proxy's applied state or capabilities,
+            // only over a TLS connection verified against this
+            // environment's CA, and only to a process of this user (the
+            // token bound to the path). Never forwarded; with profiles off,
+            // or without the token, these paths are the 204 fallback.
+            let body = if path == state_path() {
+                profiles.state_body()
+            } else {
+                profiles.capabilities_body()
+            };
             write_static_response_with_headers(
                 reader.get_mut(),
                 StatusCode::OK,
                 "application/json",
-                &profiles.state_body(),
+                &body,
                 close_after,
                 &[("Cache-Control", "no-store")],
             )
@@ -1314,7 +1326,7 @@ async fn serve_managed_tls_on(
                         (Some(profiles), EntryPoint::Main) => {
                             match profiles.decide(&request.headers) {
                                 MainDecision::Preserve => None,
-                                MainDecision::Forward(route) => Some(route),
+                                MainDecision::Forward(grant) => Some(grant),
                                 MainDecision::Reply { status, body, kind } => {
                                     if state.verbose {
                                         eprintln!(
@@ -1369,8 +1381,8 @@ async fn serve_managed_tls_on(
                         }
                         _ => None,
                     };
-                    if let Some(route) = provider {
-                        forward_to_provider(&state, reader.get_mut(), request, close_after, route)
+                    if let Some(grant) = provider {
+                        forward_to_provider(&state, reader.get_mut(), request, close_after, grant)
                             .await?;
                         if close_after {
                             return Ok(());
@@ -2307,28 +2319,42 @@ where
 }
 
 /// Forwards a Claude request to the provider the profile check selected
-/// (provider profiles). The route is fixed until the response ends; the
-/// caller's credential headers and cookies never leave: exactly one
-/// credential header for the provider is added, and the body is unchanged.
+/// (provider profiles). The plan (route, URL and body) is fixed from one
+/// snapshot until the response ends; the caller's credential headers and
+/// cookies never leave: exactly one credential header for the provider is
+/// added. The body is the client's, except that a mapping profile may
+/// replace the top-level `model` string.
 async fn forward_to_provider<W>(
     state: &State,
     writer: &mut W,
     request: IncomingRequest,
     close_after: bool,
-    route: Arc<crate::provider_profiles::ProviderRoute>,
+    grant: crate::provider_profiles::Grant,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
+    let IncomingRequest {
+        method: request_method_text,
+        target: request_target_text,
+        headers: request_headers,
+        body: request_body,
+        ..
+    } = request;
     // The URL the credential is sent to is checked after normalization
     // (dot segments and their encodings), and exactly that URL is used.
-    let url = match provider_upstream_url(&route.base_url, &request.method, &request.target) {
-        Ok(url) => url,
-        Err(reason) => {
+    let pinned = match grant.pin(
+        &request_method_text,
+        &request_target_text,
+        &request_headers,
+        request_body,
+    ) {
+        Ok(pinned) => pinned,
+        Err(crate::provider_profiles::Refusal::Path(reason)) => {
             if state.verbose {
                 eprintln!(
                     "provider request refused method={} reason={reason}",
-                    request.method
+                    request_method_text
                 );
             }
             let body = serde_json::to_vec(&json!({
@@ -2345,46 +2371,75 @@ where
             .await?;
             return Ok(());
         }
+        Err(crate::provider_profiles::Refusal::Mapping { body, kind }) => {
+            if state.verbose {
+                eprintln!(
+                    "provider request refused method={} reason={kind}",
+                    request_method_text
+                );
+            }
+            // A setting the user must change: Claude Code shows it at once
+            // instead of retrying.
+            write_static_response_with_headers(
+                writer,
+                StatusCode::from_u16(crate::model_map::reject::Rejection::STATUS)?,
+                "application/json",
+                &body,
+                close_after,
+                &[("x-should-retry", "false")],
+            )
+            .await?;
+            return Ok(());
+        }
     };
+    let route = Arc::clone(pinned.route());
+    let url = pinned.url.clone();
     let upstream_url = url
         .as_str()
         .split('?')
         .next()
         .unwrap_or_default()
         .to_string();
-    let method = Method::from_bytes(request.method.as_bytes())
-        .with_context(|| format!("unsupported HTTP method {}", request.method))?;
+    let method = Method::from_bytes(request_method_text.as_bytes())
+        .with_context(|| format!("unsupported HTTP method {}", request_method_text))?;
     let client = state.http.for_url_with(url.as_str(), &route.egress).await?;
     let mut builder = client.request(method, url);
-    for (name, value) in provider_request_headers(&request.headers, route.auth_style, state.gateway)
+    for (name, value) in provider_request_headers(&request_headers, route.auth_style, state.gateway)
     {
         builder = builder.header(name, value);
     }
     let (name, value) = provider_credential_header(route.auth_style, &route.credential)?;
     builder = builder.header(name, value);
-    let request_method = request.method.clone();
+    let request_method = request_method_text.clone();
     // Logs and errors never carry the query.
-    let request_target = request
-        .target
+    let request_target = request_target_text
         .split('?')
         .next()
         .unwrap_or_default()
         .to_string();
     if state.verbose {
+        let mapped = match pinned.model_plan().basis() {
+            crate::model_map::plan::Basis::Model { tier, rule } => format!(
+                " tier={} rule={rule:?} renamed={}",
+                tier.key(),
+                pinned.model_plan().renamed().is_some()
+            ),
+            _ => String::new(),
+        };
         eprintln!(
-            "forward request method={} target={} provider={} upstream={} bytes={} close_after={}",
+            "forward request method={} target={} provider={} upstream={} bytes={}{mapped} close_after={}",
             request_method,
             request_target,
             route.provider_id,
             upstream_url,
-            request.body.len(),
+            pinned.model_plan().body().len(),
             close_after
         );
     }
     let started = Instant::now();
-    let full_url = url_with_query(&request.target, &upstream_url);
+    let full_url = url_with_query(&request_target_text, &upstream_url);
     let response = builder
-        .body(request.body)
+        .body(pinned.model_plan().body().clone())
         .send()
         .await
         // The client error carries the full URL (with the query).
@@ -2412,6 +2467,7 @@ where
         );
     }
     drop(route);
+    drop(pinned);
     Ok(())
 }
 
@@ -2443,6 +2499,17 @@ pub(crate) fn provider_upstream_url(
     method: &str,
     target: &str,
 ) -> Result<Url, &'static str> {
+    provider_upstream(base_url, method, target).map(|(url, _)| url)
+}
+
+/// [`provider_upstream_url`] with the request kind it accepted, derived from
+/// the same normalized method and relative path (model mapping reads only
+/// the bodies of Messages and count_tokens).
+pub(crate) fn provider_upstream(
+    base_url: &str,
+    method: &str,
+    target: &str,
+) -> Result<(Url, crate::model_map::plan::Operation), &'static str> {
     let path_query = path_query_from_target(target).map_err(|_| "invalid_target")?;
     if path_query.contains('#') {
         return Err("invalid_target");
@@ -2476,7 +2543,9 @@ pub(crate) fn provider_upstream_url(
     if !allowed {
         return Err("path_not_forwarded");
     }
-    Ok(url)
+    let operation =
+        crate::provider_profiles::operation_of(method, relative).ok_or("path_not_forwarded")?;
+    Ok((url, operation))
 }
 
 /// The one credential header a provider receives.
@@ -3037,24 +3106,35 @@ fn state_request_names_this_host(request: &IncomingRequest) -> bool {
     })
 }
 
-/// The header that carries [`state_token`] on the state path.
+/// The header that carries [`local_path_token`] on the state and
+/// capabilities paths.
 pub(crate) const STATE_TOKEN_HEADER: &str = "x-local-proxy-state-token";
 
 /// What a process of this user presents on the state path: SHA-256 (hex)
 /// of the path, a newline and this environment's CA private key, which
 /// only this user can read. Another local user cannot form it and gets the
 /// 204 fallback. The key changes only with a new CA (and a restart).
+#[cfg(test)]
 pub(crate) fn state_token(ca_key_pem: &str) -> String {
+    local_path_token(&state_path(), ca_key_pem)
+}
+
+/// [`state_token`] for any local-only path (`path`, a newline and the CA
+/// private key): a token for one path does not open another.
+pub(crate) fn local_path_token(path: &str, ca_key_pem: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(state_path().as_bytes());
+    hasher.update(path.as_bytes());
     hasher.update(b"\n");
     hasher.update(ca_key_pem.as_bytes());
     format!("{:x}", hasher.finalize())
 }
 
-/// Exactly one [`STATE_TOKEN_HEADER`], equal to this proxy's token
-/// (compared in constant time).
+/// Exactly one [`STATE_TOKEN_HEADER`], equal to this proxy's token for the
+/// request's path (compared in constant time).
 fn state_request_has_token(request: &IncomingRequest, ca_key_pem: &str) -> bool {
+    let Ok(path) = request_path(&request.target) else {
+        return false;
+    };
     use subtle::ConstantTimeEq;
     let mut values = request
         .headers
@@ -3064,10 +3144,19 @@ fn state_request_has_token(request: &IncomingRequest, ca_key_pem: &str) -> bool 
     match (values.next(), values.next()) {
         (Some(value), None) => value
             .as_bytes()
-            .ct_eq(state_token(ca_key_pem).as_bytes())
+            .ct_eq(local_path_token(&path, ca_key_pem).as_bytes())
             .into(),
         _ => false,
     }
+}
+
+/// The local-only path that reports which store schemas a
+/// provider-profiles proxy reads (§2.4).
+pub(crate) fn capabilities_path() -> String {
+    format!(
+        "/.well-known/{}-local-proxy/capabilities",
+        crate::provider_profiles::bin()
+    )
 }
 
 /// The local-only path that reports a provider-profiles proxy's state.

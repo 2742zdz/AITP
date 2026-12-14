@@ -178,7 +178,9 @@ aitp provider add --base-url <url> --api-key <key> [--name <name>] \
 aitp provider add --template official --api-key-stdin --egress <egress> [--use]
 aitp provider rm <id|name>
 aitp profile list [--json]
-aitp profile use <id|name> [--adopt-restored]
+aitp profile use <id|name> [--adopt-restored] [--yes]
+aitp profile edit <id|name> [--opus|--sonnet|--haiku|--fable|--default <model>|-|inherit] \
+    [--passthrough on|off] [--reset] [--yes]   # model mapping (see below)
 aitp ui [--no-open]                            # local management page (127.0.0.1)
 ```
 
@@ -188,8 +190,11 @@ also ends after 30 minutes without an action), prints the address and a
 one-time code, and opens the browser through a file only you can read. It
 never writes Claude Code's settings: adding a provider does not select it,
 and switching needs Claude Code already connected (one-line setup or
-`aitp init`). Models are sent as Claude Code chose them. See `SECURITY.md`
-for what the page protects against.
+`aitp init`). The page does not edit model mapping yet (use `aitp profile
+edit`), refuses a change that needs the cross-provider confirmation
+below, and refuses to delete a provider a mapping tier of another profile
+uses (`aitp provider rm` lists those profiles). See `SECURITY.md` for what
+the page protects against.
 
 - Claude Code's settings no longer hold a provider key: `init` writes a
   random local secret (`aitp-local-…`) as `CLAUDE_CODE_OAUTH_TOKEN`. The
@@ -198,7 +203,8 @@ for what the page protects against.
   naming the environment variable that probably overrides the setting
   (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`;
   `aitp doctor` lists them).
-- Request bodies are forwarded unchanged. Outbound, the client's
+- Request bodies are forwarded unchanged (model mapping, below, changes
+  only the top-level `model` string). Outbound, the client's
   `Authorization`, `x-api-key` and cookies are removed and exactly one
   credential header is added (`Authorization: Bearer` or `x-api-key`); for an
   `x-api-key` provider only the `oauth-2025-04-20` token is removed from
@@ -214,8 +220,10 @@ for what the page protects against.
   the proxy is not running; exit 3 when a running proxy did not confirm it).
   Changing the listener, the CA or the egress, or the default route while
   Codex has no route of its own, still restarts the proxy.
-- The state endpoint answers only a process of your user: the request
-  carries a token derived from the local CA's private key (other local
+- The state endpoint (and the capabilities endpoint model mapping asks
+  before its first schema 2 save) answers only a process of your user: the
+  request carries a token derived from the local CA's private key and the
+  path (other local
   users get the same empty 204 as any unknown path). `init` keeps a valid
   CA, so the token stays the same; it makes a new CA only when the old one
   is missing or invalid, and then restarts the proxy, which loads the new
@@ -251,6 +259,58 @@ for what the page protects against.
   switch.
 - Where the keys and the local secret are stored, their permissions, and
   what to do when a key leaks: [SECURITY.md](SECURITY.md).
+
+**Model mapping.** By default AITP forwards Claude Code's model requests
+unchanged. With model mapping, when a name needs to change, AITP replaces
+only the top-level `model` string in `/v1/messages` and
+`/v1/messages/count_tokens` request bodies; every other byte of the body is
+kept. (Authentication headers follow the rules above.)
+
+- A profile has five tiers: Opus, Sonnet, Haiku, Fable and "other"
+  (`--default`). A request's top-level `model` picks the tier: a Claude
+  family name (`claude-opus-5-5`, `claude-haiku-4-5-20251001`, …, ASCII
+  case-insensitive) its family's tier, a name some tier already sends that
+  tier's provider (sent as it is), anything else "other". Request headers
+  play no part.
+- `--<tier> <model>` sends that name instead; `-` keeps the requested name;
+  `inherit` removes a family tier's override. A family tier without a
+  model never takes the "other" tier's model.
+- `--passthrough on` (the default) sends a name no tier maps as it is.
+  With `off`, such a request is answered locally with 400 and
+  `x-should-retry: false`; so is a body that cannot be read (not JSON, a
+  `Content-Encoding` other than identity, more than 64 MiB or deeper than
+  128 levels). No provider sees these requests.
+- Nothing else is changed: Claude Code still sets `max_tokens`, effort and
+  beta headers for the Claude model it thinks it uses, and a provider's
+  refusal is returned as it is (no retry, never another provider). For a
+  target that needs other values, use Claude Code's own
+  `ANTHROPIC_DEFAULT_*_MODEL`; AITP never writes settings for mapping
+  (`aitp doctor` only comments on them). Only targets checked end to end
+  are listed in [docs/compatibility.md](docs/compatibility.md).
+- `/v1/models` goes to the "other" tier's provider unchanged. Each request
+  keeps the plan (provider and body) it was given until its response ends.
+- A store with mapping is written as `providers.json` schema 2; a store
+  without any is written exactly as before (schema 1). Before the first
+  schema 2 save, `profile edit` asks the running proxy whether it reads
+  schema 2: an older proxy (no answer) is refused with `aitp restart`; a
+  proxy that is not running gives "saved only". `aitp doctor` shows the
+  schema and which profiles need schema 2.
+- A profile whose tiers go to several providers can be stored and is
+  routed, but nothing creates one yet. Enabling one, or changing where an
+  active one sends (including `--reset`, a tier that starts or stops
+  forwarding, and a provider's URL path or egress), asks first on a
+  terminal; elsewhere it needs `--yes`, and without it nothing is saved
+  and the current choice stays (also for the one-line `init`, which then
+  keeps config.json's routes as they are).
+
+**Going back to a version without model mapping (0.2.x).** Run any write
+command or `aitp restart` with the **new** program (it finishes an
+interrupted operation), run `aitp profile edit <name> --reset` for each
+profile `aitp doctor` lists under "store schema", check with `aitp doctor`
+that the store is schema 1 and nothing is pending, then replace the
+program. An older program refuses a schema 2 store as a whole (a running
+older proxy keeps serving the last store it applied; started, it answers
+503).
 
 **Upgrading.** The first start of the new proxy moves the Claude route of
 `config.json` into `providers.json` and replaces the key in Claude Code's

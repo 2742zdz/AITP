@@ -608,8 +608,12 @@ fn tx_error(failure: &TxError) -> Response {
         TxError::ActiveProvider(_) => (
             409,
             "provider_active",
-            "正在使用的服务商不能删除；先切换到其他配置",
+            "正在使用的配置用到了这个服务商，不能删除；先切换到其他配置",
         ),
+        TxError::ProfileMissing => (404, "profile_missing", "配置不存在（可能已被删除）"),
+        TxError::DefaultInherit | TxError::CrossProviderRemove(_) | TxError::Mapping(_) => {
+            (400, "mapping_invalid", "模型映射无效")
+        }
     };
     error(status, code, message)
 }
@@ -669,6 +673,24 @@ async fn write(
                 )
             }
             Plan::Commit(op, next) => {
+                // Tiers on several providers (§5): the page cannot confirm
+                // a change of where the active profile sends yet; the
+                // command line can (`profile use <name> --yes`).
+                if store::needs_route_confirmation(
+                    classified.current().map(|(store, _)| store),
+                    &next,
+                ) {
+                    // A refused switch can be done on the command line with
+                    // `--yes`; any other change (a provider's address or
+                    // egress under an active cross-provider profile) only
+                    // after switching away from that profile.
+                    let message = if op == Op::Switch {
+                        "这个配置的档位分属多个服务商，启用前需要确认，网页暂不支持。请在命令行运行 aitp profile use <配置名> --yes"
+                    } else {
+                        "正在使用的配置的档位分属多个服务商，这个修改会改变请求的去向，网页暂不支持确认。请在命令行先切换到单服务商的配置（aitp profile use <其他配置>），回到网页修改，再用 aitp profile use <原配置> --yes 切回"
+                    };
+                    return Err(Failed::Response(error(409, "route_confirmation", message)));
+                }
                 let outcome = tx::commit(
                     &paths,
                     classified.current(),
@@ -678,6 +700,8 @@ async fn write(
                     SettingsStep::None,
                     // Nothing repaired; an unreadable receipt refuses.
                     store::FloorRead::Inspect,
+                    // The page's writes never map models (stage 3b-2).
+                    tx::Upgrade::Refuse,
                 )
                 .map_err(|error| {
                     let text = format!("{error:#}");
@@ -925,6 +949,25 @@ async fn delete(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
         let (current, _) = classified
             .current()
             .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
+        // A profile that sends a non-default tier to this provider would be
+        // removed with it, and the page cannot show that link yet: the
+        // command line lists those profiles before removing them.
+        if current.profiles.iter().any(|profile| {
+            current.active.claude.as_deref() != Some(profile.id.as_str())
+                && profile.tiers.default.provider != id
+                && profile
+                    .tiers
+                    .iter()
+                    .any(|(tier, target)| {
+                        tier != crate::model_map::Tier::Default && target.provider == id
+                    })
+        }) {
+            return Err(error(
+                409,
+                "provider_tier_reference",
+                "有配置的模型映射档位用到了这个服务商，删除会连带删除那些配置，网页暂不支持列出。请在命令行运行 aitp provider rm <名称>，它会先列出要一并删除的配置",
+            ));
+        }
         tx::remove(current, &id)
             .map(|next| Plan::Commit(Op::ProviderRm, Box::new(next)))
             .map_err(|error| tx_error(&error))

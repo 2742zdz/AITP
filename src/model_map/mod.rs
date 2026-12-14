@@ -13,10 +13,6 @@
 //! Everything here is pure: no I/O, no store, no clock. The proxy pins one
 //! [`plan::ModelPlan`] per request from one snapshot of the store.
 
-// The proxy, the store and the management page use these types in the next
-// stage; until then only the tests do.
-#![allow(dead_code)]
-
 pub(crate) mod body;
 pub(crate) mod classify;
 pub(crate) mod decide;

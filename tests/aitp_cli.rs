@@ -2746,6 +2746,305 @@ mod profiles {
         assert_projection(&sandbox);
     }
 
+    /// Stage 3 model mapping on the command line, without a proxy: `profile
+    /// edit` saves (schema 2, "saved only"), `--reset` goes back to the
+    /// schema 1 bytes, validation exits 2, lists and doctor show the tiers;
+    /// a profile with a tier on another provider (hand-edited) is enabled
+    /// only with `--yes`, never by a non-interactive `init`.
+    #[test]
+    fn profile_edit_and_cross_provider_confirmation() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let a = "127.0.0.1:9";
+        let schema1 = std::fs::read(sandbox.aitp_dir().join("providers.json")).unwrap();
+        let text = sandbox.run(&["profile", "edit", a, "--opus", "glm-5"]);
+        assert!(text.contains("仅保存"), "{text}");
+        let store = sandbox.store();
+        assert_eq!(store["schema"], 2, "{store}");
+        assert_eq!(store["profiles"][0]["passthrough"], true);
+        assert_eq!(store["profiles"][0]["tiers"]["opus"]["model"], "glm-5");
+        let text = sandbox.run(&["profile", "edit", a, "--opus", "glm-5"]);
+        assert!(text.contains("未改变"), "{text}");
+        let (code, text) = sandbox.exit(&["profile", "edit", a, "--opus", " glm-5"]);
+        assert_eq!(code, Some(2), "{text}");
+        let (code, text) = sandbox.exit(&["profile", "edit", a, "--default", "inherit"]);
+        assert_eq!(code, Some(2), "{text}");
+        let (code, text) = sandbox.exit(&["profile", "edit", "nobody", "--opus", "x"]);
+        assert_eq!(code, Some(2), "{text}");
+        let profiles: serde_json::Value =
+            serde_json::from_str(&sandbox.run(&["profile", "list", "--json"])).unwrap();
+        let row = &profiles["profiles"][0];
+        assert_eq!(row["passthrough"], true);
+        assert_eq!(row["tiers"]["opus"]["model"], "glm-5");
+        assert_eq!(row["tiers"]["opus"]["override"], true);
+        assert_eq!(row["tiers"]["sonnet"]["model"], serde_json::Value::Null);
+        assert_eq!(row["preview"][0]["model"], "claude-opus-5-5");
+        assert_eq!(row["preview"][0]["sent"], "glm-5");
+        assert_eq!(row["preview"][1]["sent"], "claude-sonnet-5-5");
+        let providers: serde_json::Value =
+            serde_json::from_str(&sandbox.run(&["provider", "list", "--json"])).unwrap();
+        assert_eq!(
+            providers["providers"][0]["tiers"].as_array().unwrap().len(),
+            5
+        );
+        let text = sandbox.run(&["profile", "list"]);
+        assert!(text.contains("Opus: 127.0.0.1:9"), "{text}");
+        let (_, text) = sandbox.exit(&["doctor"]);
+        assert!(text.contains("schema 2 on disk"), "{text}");
+        assert!(
+            text.contains("schema 2 is needed by: 127.0.0.1:9"),
+            "{text}"
+        );
+        sandbox.run(&["profile", "edit", a, "--passthrough", "off"]);
+        assert_eq!(sandbox.store()["profiles"][0]["passthrough"], false);
+        let text = sandbox.run(&["profile", "edit", a, "--reset"]);
+        assert!(text.contains("仅保存"), "{text}");
+        let store = sandbox.store();
+        assert_eq!(store["schema"], 1);
+        assert!(store["profiles"][0].get("passthrough").is_none());
+        // The same layout as before the edits (only the revision moved).
+        let reset = std::fs::read(sandbox.aitp_dir().join("providers.json")).unwrap();
+        let strip = |bytes: &[u8]| {
+            let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            value["revision"] = 0.into();
+            value
+        };
+        assert_eq!(strip(&reset), strip(&schema1));
+
+        // A tier on another provider (only a hand-edited store has one).
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        let path = sandbox.aitp_dir().join("providers.json");
+        let mut store = sandbox.store();
+        let b_id = store["providers"][1]["id"].as_str().unwrap().to_string();
+        store["schema"] = 2.into();
+        for profile in store["profiles"].as_array_mut().unwrap() {
+            profile["passthrough"] = true.into();
+        }
+        store["profiles"][0]["tiers"]["haiku"] =
+            serde_json::json!({"provider": b_id, "model": "kimi-x"});
+        std::fs::write(&path, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+        // Enabling it needs a confirmation; without a terminal the choice
+        // stays and the command is printed.
+        sandbox.run(&["profile", "use", "B"]);
+        let (code, text) = sandbox.exit(&["profile", "use", a]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("保持当前选择"), "{text}");
+        assert!(text.contains("--yes"), "{text}");
+        assert!(text.contains("Haiku: B"), "{text}");
+        let b_profile = sandbox.store()["profiles"][1]["id"].clone();
+        assert_eq!(sandbox.store()["active"]["claude"], b_profile);
+        // A non-interactive init of A's slot keeps the choice too (the key
+        // is still updated).
+        let text = sandbox.init(URL_A, "TEST_ONLY_KEY_A2");
+        assert!(text.contains("init 不会启用它"), "{text}");
+        let store = sandbox.store();
+        assert_eq!(store["active"]["claude"], b_profile);
+        assert_eq!(store["providers"][0]["credential"], "TEST_ONLY_KEY_A2");
+        // config.json follows the kept choice (B), not the init arguments.
+        let config = sandbox.config();
+        assert_eq!(config["providers"]["claude"]["base_url"], URL_B);
+        assert_eq!(config["providers"]["claude"]["api_key"], "TEST_ONLY_KEY_B1");
+        // The default route stays (neither the skipped slot's new key nor B).
+        assert_eq!(config["base_url"], URL_A);
+        assert_eq!(config["api_key"], "TEST_ONLY_KEY_A1");
+        assert_projection(&sandbox);
+        let (_, text) = sandbox.exit(&["doctor"]);
+        assert!(!text.contains("检测到本版本之外的修改"), "{text}");
+        let text = sandbox.run(&["profile", "use", a, "--yes"]);
+        assert!(text.contains(&format!("已在磁盘选中 {a}")), "{text}");
+        // A restored store (another local secret than the settings hold)
+        // whose active profile is the cross one: adopting it enables that
+        // profile, so it needs the confirmation too.
+        let mut restored = sandbox.store();
+        restored["local_secret"] = format!("aitp-local-{}", "R".repeat(43)).into();
+        std::fs::write(&path, serde_json::to_vec_pretty(&restored).unwrap()).unwrap();
+        let (code, text) = sandbox.exit(&["profile", "use", a, "--adopt-restored"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("--adopt-restored --yes"), "{text}");
+        let text = sandbox.run(&["profile", "use", a, "--adopt-restored", "--yes"]);
+        assert!(
+            text.contains("adopted the restored providers.json"),
+            "{text}"
+        );
+        // Its tier on B is never removed by inherit, B is in use, and a
+        // reset moves Haiku back to A (confirmed).
+        let (code, text) = sandbox.exit(&["profile", "edit", a, "--haiku", "inherit"]);
+        assert_eq!(code, Some(2), "{text}");
+        let (code, text) = sandbox.exit(&["provider", "rm", "B"]);
+        assert_eq!(code, Some(2), "{text}");
+        let (code, text) = sandbox.exit(&["profile", "edit", a, "--reset"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert_eq!(sandbox.store()["schema"], 2);
+        sandbox.run(&["profile", "edit", a, "--reset", "--yes"]);
+        assert_eq!(sandbox.store()["schema"], 1);
+        sandbox.run(&["provider", "rm", "B"]);
+        sandbox.assert_only_aitp_names();
+    }
+
+    /// Writes `change`d providers.json (a hand edit; no proxy, so no floor).
+    fn hand_edit(sandbox: &Sandbox, change: impl FnOnce(&mut serde_json::Value)) {
+        let mut store = sandbox.store();
+        change(&mut store);
+        std::fs::write(
+            sandbox.aitp_dir().join("providers.json"),
+            serde_json::to_vec_pretty(&store).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A one-click A whose profile also sends Haiku to B (hand-edited:
+    /// nothing creates such a profile), and B.
+    fn cross_slot(sandbox: &Sandbox, haiku_model: serde_json::Value, passthrough: bool) {
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        hand_edit(sandbox, |store| {
+            let b = store["providers"][1]["id"].clone();
+            store["schema"] = 2.into();
+            for profile in store["profiles"].as_array_mut().unwrap() {
+                profile["passthrough"] = true.into();
+            }
+            store["profiles"][0]["passthrough"] = passthrough.into();
+            store["profiles"][0]["tiers"]["haiku"] =
+                serde_json::json!({"provider": b, "model": haiku_model});
+        });
+    }
+
+    /// Review of 3b-1 (B1): in strict mode a tier without a model is refused
+    /// locally; making it forward (`--passthrough on`, or a model, even a
+    /// family name) sends that traffic to B, so it needs `--yes`; without
+    /// it nothing is committed.
+    #[test]
+    fn strict_refused_tier_starting_to_forward_needs_yes() {
+        let sandbox = Sandbox::new();
+        cross_slot(&sandbox, serde_json::Value::Null, false);
+        let a = "127.0.0.1:9";
+        let path = sandbox.aitp_dir().join("providers.json");
+        for args in [
+            &["profile", "edit", a, "--passthrough", "on"][..],
+            &["profile", "edit", a, "--haiku", "claude-sonnet-5-5"],
+        ] {
+            let before = std::fs::read(&path).unwrap();
+            let (code, text) = sandbox.exit(args);
+            assert_eq!(code, Some(3), "{args:?}: {text}");
+            assert!(text.contains("保持当前选择"), "{text}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{args:?}");
+        }
+        let text = sandbox.run(&["profile", "edit", a, "--passthrough", "on", "--yes"]);
+        assert!(text.contains("仅保存"), "{text}");
+        assert_eq!(sandbox.store()["profiles"][0]["passthrough"], true);
+    }
+
+    /// Review of 3b-1 (B2): the official provider is active; `init` for a
+    /// slot whose profile is cross-provider keeps that choice. config.json
+    /// keeps its default route (never the setup token, never the skipped
+    /// slot's new key) and names the official provider as the Claude route.
+    #[test]
+    fn init_that_keeps_an_official_choice_never_moves_the_default_route() {
+        let sandbox = Sandbox::new();
+        cross_slot(&sandbox, "kimi-x".into(), true);
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--template",
+            "official",
+            "--egress",
+            "direct",
+            "--api-key",
+            "TEST_ONLY_SETUP_TOKEN",
+            "--use",
+        ]);
+        let before = sandbox.config();
+        let text = sandbox.init(URL_A, "TEST_ONLY_KEY_A2");
+        assert!(text.contains("init 不会启用它"), "{text}");
+        let config = sandbox.config();
+        assert_eq!(config["base_url"], before["base_url"]);
+        assert_eq!(config["api_key"], before["api_key"]);
+        assert_eq!(config["api_key"], "TEST_ONLY_KEY_A1");
+        assert_eq!(
+            config["providers"]["claude"]["api_key"],
+            "TEST_ONLY_SETUP_TOKEN"
+        );
+        assert_eq!(
+            config["providers"]["claude"]["base_url"],
+            "https://api.anthropic.com"
+        );
+        assert!(config["providers"]["codex"].is_null());
+        assert_projection(&sandbox);
+        // The slot's key still moved.
+        assert_eq!(
+            sandbox.store()["providers"][0]["credential"],
+            "TEST_ONLY_KEY_A2"
+        );
+    }
+
+    /// Review of 3b-1 (S4): every argument error of `profile edit` exits 2
+    /// and changes nothing.
+    #[test]
+    fn profile_edit_argument_errors_exit_2() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let a = "127.0.0.1:9";
+        let path = sandbox.aitp_dir().join("providers.json");
+        let before = std::fs::read(&path).unwrap();
+        for args in [
+            &["profile", "edit", a, "--passthrough", "invalid"][..],
+            &["profile", "edit", a, "--reset", "--opus", "x"],
+            &["profile", "edit", a, "--opus"],
+            &["profile", "edit", a, "--opus", "--reset"],
+            &["profile", "edit", a, "--opus", "x", "--opus", "y"],
+            &["profile", "edit", a],
+            &["profile", "edit", a, "--default", "inherit"],
+            &["profile", "edit", a, "--opus", " x"],
+        ] {
+            let (code, text) = sandbox.exit(args);
+            assert_eq!(code, Some(2), "{args:?}: {text}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{args:?}");
+        }
+        // Other commands keep their parse errors.
+        let (code, _) = sandbox.exit(&["profile", "use"]);
+        assert_eq!(code, Some(1));
+    }
+
+    /// Review of 3b-1 (S5): adopting a restored store whose active profile
+    /// is cross-provider needs `--yes` first; a refused run leaves the
+    /// pending journal where it is, and the confirmed one sets it aside.
+    #[test]
+    fn a_refused_adoption_keeps_the_journal() {
+        let sandbox = Sandbox::new();
+        cross_slot(&sandbox, "kimi-x".into(), true);
+        let a = "127.0.0.1:9";
+        hand_edit(&sandbox, |store| {
+            store["local_secret"] = format!("aitp-local-{}", "R".repeat(43)).into();
+        });
+        let journal = sandbox.aitp_dir().join("providers.journal.json");
+        std::fs::write(&journal, b"{\"schema\":1}").unwrap();
+        let (code, text) = sandbox.exit(&["profile", "use", a, "--adopt-restored"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("未知"), "{text}");
+        assert!(journal.exists());
+        let text = sandbox.run(&["profile", "use", a, "--adopt-restored", "--yes"]);
+        assert!(text.contains("set aside the journal"), "{text}");
+        assert!(!journal.exists());
+    }
+
     #[test]
     fn init_top_level_change_matches_017_and_is_never_official() {
         let sandbox = Sandbox::new();
@@ -3324,6 +3623,8 @@ mod profiles {
     struct Gateway {
         url: String,
         seen: Arc<Mutex<Vec<Seen>>>,
+        /// The request bodies, in order.
+        bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     }
 
     #[cfg(target_os = "linux")]
@@ -3332,6 +3633,8 @@ mod profiles {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let body_log = Arc::clone(&bodies);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
@@ -3364,6 +3667,7 @@ mod profiles {
                 let mut body = vec![0; length];
                 let _ = reader.read_exact(&mut body);
                 log.lock().unwrap().push((path, headers));
+                body_log.lock().unwrap().push(body);
                 let reply = format!("{{\"gw\":\"{name}\"}}");
                 let _ = reader.get_mut().write_all(
                     format!(
@@ -3374,7 +3678,7 @@ mod profiles {
                 );
             }
         });
-        Gateway { url, seen }
+        Gateway { url, seen, bodies }
     }
 
     #[cfg(target_os = "linux")]
@@ -3558,6 +3862,94 @@ mod profiles {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         let body = &response[response.find("\r\n\r\n").unwrap() + 4..];
         serde_json::from_str(body).unwrap()
+    }
+
+    /// Stage 3 through the real program and its background proxy: the
+    /// first schema 2 store is saved after the capabilities check and
+    /// reported applied; requests are renamed on the wire (only the
+    /// top-level `model`); strict mode refuses locally; `--reset` goes back
+    /// to schema 1, applied too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn model_mapping_is_applied_by_the_running_proxy() {
+        let a = gateway("A");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let name = a.url.trim_start_matches("http://").to_string();
+        let secret = sandbox.token();
+        let request = |model: &str| {
+            let body = format!(r#"{{"model": "{model}","messages":[{{"model":"{model}"}}]}}"#);
+            format!(
+                "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {secret}\r\nanthropic-beta: oauth-2025-04-20\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let text = sandbox.run_managed(&["profile", "edit", &name, "--opus", "glm-5"]);
+        assert!(text.contains("已生效"), "{text}");
+        assert_eq!(sandbox.store()["schema"], 2);
+        let response = through_proxy(&sandbox, "api.anthropic.com", &request("claude-opus-5-5"));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        let response = through_proxy(&sandbox, "api.anthropic.com", &request("claude-sonnet-5-5"));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        {
+            let bodies = a.bodies.lock().unwrap();
+            assert_eq!(
+                bodies[0],
+                br#"{"model": "glm-5","messages":[{"model":"claude-opus-5-5"}]}"#
+            );
+            assert_eq!(
+                bodies[1],
+                br#"{"model": "claude-sonnet-5-5","messages":[{"model":"claude-sonnet-5-5"}]}"#
+            );
+        }
+        let text = sandbox.run_managed(&["profile", "edit", &name, "--passthrough", "off"]);
+        assert!(text.contains("已生效"), "{text}");
+        let response = through_proxy(&sandbox, "api.anthropic.com", &request("claude-sonnet-5-5"));
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("x-should-retry: false"), "{response}");
+        assert_eq!(a.bodies.lock().unwrap().len(), 2, "never forwarded");
+        let (_, text) = sandbox.output(&mut sandbox.managed(&["doctor"]));
+        assert!(text.contains("the last record shows revision"), "{text}");
+        let text = sandbox.run_managed(&["profile", "edit", &name, "--reset"]);
+        assert!(text.contains("已生效"), "{text}");
+        assert_eq!(sandbox.store()["schema"], 1);
+        let response = through_proxy(&sandbox, "api.anthropic.com", &request("claude-sonnet-5-5"));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        assert_eq!(
+            proxy_state(&sandbox)["applied"]["revision"],
+            sandbox.store()["revision"]
+        );
+        // Saved offline (only a refused connection is "saved only"), then
+        // applied by the next start.
+        sandbox.run_managed(&["stop"]);
+        let text = sandbox.run_managed(&["profile", "edit", &name, "--haiku", "glm-4.5-air"]);
+        assert!(text.contains("仅保存"), "{text}");
+        let (_, text) = sandbox.output(&mut sandbox.managed(&["doctor"]));
+        assert!(
+            text.contains("is not confirmed by the applied record"),
+            "{text}"
+        );
+        sandbox.run_managed(&["start"]);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (_, text) = sandbox.output(&mut sandbox.managed(&["doctor"]));
+            if text.contains(&format!(
+                "the last record shows revision {} applied",
+                sandbox.store()["revision"]
+            )) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{text}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        sandbox.assert_only_aitp_names();
     }
 
     /// B2 hot switch: `provider add --use` and `profile use` are applied by
@@ -4843,5 +5235,6 @@ mod profiles {
         let tail = text.find("aitp provider list").unwrap();
         assert!(tail > usage_end, "{text}");
         assert!(text.contains("aitp profile use <id|name>"), "{text}");
+        assert!(text.contains("aitp profile edit <id|name>"), "{text}");
     }
 }

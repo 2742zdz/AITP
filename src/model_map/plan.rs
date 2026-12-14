@@ -70,6 +70,7 @@ impl ModelPlan {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn provider(&self) -> &str {
         &self.provider
     }

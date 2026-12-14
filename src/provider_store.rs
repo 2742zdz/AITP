@@ -7,13 +7,19 @@
 //! deleted, unless `provider_profiles::enabled()`.
 
 use super::*;
+use crate::model_map::{MappingProfile, Tier as MapTier, TierTarget};
 use crate::provider_profiles::{MAX_CREDENTIAL_BYTES, bin};
 use crate::upstream_proxy::{EgressChoice, Endpoint};
 use std::cell::Cell;
 use std::collections::HashSet;
 use zeroize::Zeroizing;
 
-pub(crate) const SCHEMA: u64 = 1;
+/// The store schema without model mapping (one provider per profile).
+pub(crate) const SCHEMA_V1: u64 = 1;
+/// The store schema with model mapping (five tiers and `passthrough`).
+pub(crate) const SCHEMA_V2: u64 = 2;
+/// The newest store schema this version reads and writes.
+pub(crate) const SCHEMA: u64 = SCHEMA_V2;
 pub(crate) const MAX_STORE_BYTES: usize = 1024 * 1024;
 const MAX_JOURNAL_BYTES: usize = 2 * MAX_STORE_BYTES;
 pub(crate) const OFFICIAL_BASE_URL: &str = "https://api.anthropic.com";
@@ -279,26 +285,219 @@ pub(crate) struct Provider {
     pub(crate) updated_at: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Where one tier of a profile sends: a provider and, optionally, the model
+/// name to send instead of the requested one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tier {
     pub(crate) provider: String,
     pub(crate) model: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A profile's tiers. Schema 1 holds only `default`; schema 2 adds the
+/// optional family overrides (absent: no override). Read through
+/// [`TiersV2In`] (an explicit `null` tier or a tier without `model` is
+/// refused, so each state has one spelling).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Tiers {
     pub(crate) default: Tier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) opus: Option<Tier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sonnet: Option<Tier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) haiku: Option<Tier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fable: Option<Tier>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl Tiers {
+    /// Only a default tier, sending to `provider` without renaming.
+    pub(crate) fn single(provider: &str) -> Self {
+        Self {
+            default: Tier {
+                provider: provider.to_string(),
+                model: None,
+            },
+            opus: None,
+            sonnet: None,
+            haiku: None,
+            fable: None,
+        }
+    }
+
+    /// Every tier that is set, with its key, in the page's order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (MapTier, &Tier)> {
+        MapTier::ALL.into_iter().filter_map(|tier| {
+            match tier {
+                MapTier::Opus => self.opus.as_ref(),
+                MapTier::Sonnet => self.sonnet.as_ref(),
+                MapTier::Haiku => self.haiku.as_ref(),
+                MapTier::Fable => self.fable.as_ref(),
+                MapTier::Default => Some(&self.default),
+            }
+            .map(|target| (tier, target))
+        })
+    }
+}
+
+/// One Claude profile: a name, its tiers and `passthrough`. A schema 1
+/// file reads as `passthrough: true` with only a default tier.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Profile {
     pub(crate) id: String,
     pub(crate) name: String,
+    /// Send a name no tier maps as it is (off: such requests fail locally).
+    pub(crate) passthrough: bool,
     pub(crate) tiers: Tiers,
     pub(crate) source: Source,
+}
+
+impl Profile {
+    /// The mapping part, as the proxy and the preview use it.
+    pub(crate) fn mapping(&self) -> MappingProfile {
+        let target = |tier: &Tier| TierTarget::new(tier.provider.clone(), tier.model.as_deref());
+        MappingProfile {
+            passthrough: self.passthrough,
+            default: target(&self.tiers.default),
+            opus: self.tiers.opus.as_ref().map(target),
+            sonnet: self.tiers.sonnet.as_ref().map(target),
+            haiku: self.tiers.haiku.as_ref().map(target),
+            fable: self.tiers.fable.as_ref().map(target),
+        }
+    }
+
+    /// Replaces the mapping part (`mapping` comes from [`Self::mapping`]).
+    pub(crate) fn set_mapping(&mut self, mapping: &MappingProfile) {
+        let tier = |target: &TierTarget| Tier {
+            provider: target.provider.clone(),
+            model: target.model.clone(),
+        };
+        self.passthrough = mapping.passthrough;
+        self.tiers = Tiers {
+            default: tier(&mapping.default),
+            opus: mapping.opus.as_ref().map(tier),
+            sonnet: mapping.sonnet.as_ref().map(tier),
+            haiku: mapping.haiku.as_ref().map(tier),
+            fable: mapping.fable.as_ref().map(tier),
+        };
+    }
+
+    /// With every override that changes nothing removed (§2.3).
+    pub(crate) fn folded(&self) -> Self {
+        let mut folded = self.clone();
+        folded.set_mapping(&self.mapping().folded());
+        folded
+    }
+
+    /// One provider, nothing renamed, passthrough on: what schema 1 holds.
+    pub(crate) fn is_trivial(&self) -> bool {
+        self.mapping().is_trivial()
+    }
+
+    /// Whether any tier sends to `provider_id`.
+    pub(crate) fn uses(&self, provider_id: &str) -> bool {
+        self.tiers
+            .iter()
+            .any(|(_, tier)| tier.provider == provider_id)
+    }
+
+    /// Whether the tiers send to more than one provider.
+    pub(crate) fn is_cross_provider(&self) -> bool {
+        let mapping = self.mapping();
+        MapTier::ALL
+            .into_iter()
+            .any(|tier| mapping.effective(tier).provider != mapping.default.provider)
+    }
+}
+
+// The schema 1 profile, byte for byte as before model mapping.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TiersV1 {
+    default: Tier,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileV1 {
+    id: String,
+    name: String,
+    tiers: TiersV1,
+    source: Source,
+}
+
+// The schema 2 profile: `passthrough` is required (no default).
+#[derive(Serialize)]
+struct ProfileV2 {
+    id: String,
+    name: String,
+    passthrough: bool,
+    tiers: Tiers,
+    source: Source,
+}
+
+// The schema 2 profile as read: every tier names its `model` (a string or
+// `null`); nothing is filled in.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileV2In {
+    id: String,
+    name: String,
+    passthrough: bool,
+    tiers: TiersV2In,
+    source: Source,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TierV2In {
+    provider: String,
+    #[serde(deserialize_with = "explicit_model")]
+    model: Option<String>,
+}
+
+/// A `model` that must be present (`null` allowed, absence refused).
+fn explicit_model<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TiersV2In {
+    default: TierV2In,
+    #[serde(default, deserialize_with = "present_tier_v2")]
+    opus: Option<TierV2In>,
+    #[serde(default, deserialize_with = "present_tier_v2")]
+    sonnet: Option<TierV2In>,
+    #[serde(default, deserialize_with = "present_tier_v2")]
+    haiku: Option<TierV2In>,
+    #[serde(default, deserialize_with = "present_tier_v2")]
+    fable: Option<TierV2In>,
+}
+
+fn present_tier_v2<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TierV2In>, D::Error> {
+    TierV2In::deserialize(deserializer).map(Some)
+}
+
+impl TiersV2In {
+    fn into_tiers(self) -> Tiers {
+        let tier = |tier: TierV2In| Tier {
+            provider: tier.provider,
+            model: tier.model,
+        };
+        Tiers {
+            default: tier(self.default),
+            opus: self.opus.map(tier),
+            sonnet: self.sonnet.map(tier),
+            haiku: self.haiku.map(tier),
+            fable: self.fable.map(tier),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -339,9 +538,12 @@ pub(crate) struct AdoptedFrom {
     pub(crate) digest: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The provider store in memory. On disk it is schema 1 when every profile
+/// fits it (§2.3), else schema 2; see [`Store::to_bytes`] and [`classify`].
+#[derive(Clone, Debug)]
 pub(crate) struct Store {
+    /// The schema these bytes were read with ([`SCHEMA_V1`] for a new
+    /// store). Writing chooses the schema again from the content.
     pub(crate) schema: u64,
     pub(crate) store_id: String,
     pub(crate) revision: u64,
@@ -351,8 +553,249 @@ pub(crate) struct Store {
     pub(crate) active: ActiveProfiles,
     pub(crate) legacy_grants: Vec<LegacyGrant>,
     pub(crate) last_projection: LastProjection,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adopted_from: Option<AdoptedFrom>,
+}
+
+/// The file layout of a store, for one profile layout.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreWire<P> {
+    schema: u64,
+    store_id: String,
+    revision: u64,
+    local_secret: Option<Secret>,
+    providers: Vec<Provider>,
+    profiles: Vec<P>,
+    active: ActiveProfiles,
+    legacy_grants: Vec<LegacyGrant>,
+    last_projection: LastProjection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adopted_from: Option<AdoptedFrom>,
+}
+
+impl<P> StoreWire<P> {
+    fn into_store(self, profiles: Vec<Profile>) -> Store {
+        Store {
+            schema: self.schema,
+            store_id: self.store_id,
+            revision: self.revision,
+            local_secret: self.local_secret,
+            providers: self.providers,
+            profiles,
+            active: self.active,
+            legacy_grants: self.legacy_grants,
+            last_projection: self.last_projection,
+            adopted_from: self.adopted_from,
+        }
+    }
+
+    fn of(store: &Store, schema: u64, profiles: Vec<P>) -> Self {
+        Self {
+            schema,
+            store_id: store.store_id.clone(),
+            revision: store.revision,
+            local_secret: store.local_secret.clone(),
+            providers: store.providers.clone(),
+            profiles,
+            active: store.active.clone(),
+            legacy_grants: store.legacy_grants.clone(),
+            last_projection: store.last_projection.clone(),
+            adopted_from: store.adopted_from.clone(),
+        }
+    }
+}
+
+impl Serialize for Store {
+    /// Schema 1 when every (folded) profile fits it, else schema 2.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let profiles: Vec<Profile> = self.profiles.iter().map(Profile::folded).collect();
+        if profiles.iter().all(Profile::is_trivial) {
+            let profiles = profiles
+                .into_iter()
+                .map(|profile| ProfileV1 {
+                    id: profile.id,
+                    name: profile.name,
+                    tiers: TiersV1 {
+                        default: profile.tiers.default,
+                    },
+                    source: profile.source,
+                })
+                .collect();
+            StoreWire::of(self, SCHEMA_V1, profiles).serialize(serializer)
+        } else {
+            let profiles = profiles
+                .into_iter()
+                .map(|profile| ProfileV2 {
+                    id: profile.id,
+                    name: profile.name,
+                    passthrough: profile.passthrough,
+                    tiers: profile.tiers,
+                    source: profile.source,
+                })
+                .collect();
+            StoreWire::of(self, SCHEMA_V2, profiles).serialize(serializer)
+        }
+    }
+}
+
+/// Tests build stores from JSON values (the program reads stores only
+/// through [`classify`], which also refuses duplicate fields).
+#[cfg(test)]
+impl<'de> Deserialize<'de> for Store {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let bytes = serde_json::to_vec(&value).map_err(serde::de::Error::custom)?;
+        decode(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Decodes store bytes by their declared schema, strictly (unknown and
+/// duplicate fields are errors; nothing is filled in). The reason never
+/// quotes a value from the file.
+fn decode(bytes: &[u8]) -> Result<Store, String> {
+    let shape = |error: serde_json::Error| {
+        format!(
+            "shape: {:?} error at line {} column {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        )
+    };
+    let schema = serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|value| value.get("schema").and_then(Value::as_u64));
+    match schema {
+        Some(SCHEMA_V1) => {
+            let wire: StoreWire<ProfileV1> = serde_json::from_slice(bytes).map_err(shape)?;
+            let mut profiles = Vec::with_capacity(wire.profiles.len());
+            for (index, profile) in wire.profiles.iter().enumerate() {
+                if profile.tiers.default.model.is_some() {
+                    return Err(format!(
+                        "invalid: profiles[{index}]: model mapping is not supported in schema 1"
+                    ));
+                }
+                profiles.push(Profile {
+                    id: profile.id.clone(),
+                    name: profile.name.clone(),
+                    passthrough: true,
+                    tiers: Tiers::single(&profile.tiers.default.provider),
+                    source: profile.source.clone(),
+                });
+            }
+            Ok(wire.into_store(profiles))
+        }
+        Some(SCHEMA_V2) => {
+            let mut wire: StoreWire<ProfileV2In> = serde_json::from_slice(bytes).map_err(shape)?;
+            let profiles = std::mem::take(&mut wire.profiles)
+                .into_iter()
+                .map(|profile| Profile {
+                    id: profile.id,
+                    name: profile.name,
+                    passthrough: profile.passthrough,
+                    tiers: profile.tiers.into_tiers(),
+                    source: profile.source,
+                })
+                .collect();
+            Ok(wire.into_store(profiles))
+        }
+        _ => Err("schema".to_string()),
+    }
+}
+
+/// Where the active route sends one tier or target name: the provider, its
+/// full normalized base URL (path prefix included) and its egress (§5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Destination {
+    provider: String,
+    base_url: String,
+    egress: Option<EgressSetting>,
+}
+
+/// The active route's destinations per tier ([`Store::active_destinations`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Destinations {
+    /// The tiers send to more than one provider.
+    cross: bool,
+    /// Where `/v1/models` goes (the default tier's provider), independent
+    /// of whether any tier forwards.
+    models: Destination,
+    /// In [`MapTier::ALL`] order; `None`: the tier is refused locally.
+    tiers: Vec<Option<Destination>>,
+}
+
+/// Whether committing `next` over `current` needs the cross-provider
+/// confirmation (§5):
+/// - a cross-provider profile becomes the active one (another profile id,
+///   or nothing active before), even when its destinations equal the old
+///   route's; or
+/// - the active route's destinations change (per tier, whether it forwards
+///   at all and where; and where each non-family name either side's tiers
+///   send goes, by the same decision requests get), and either the route
+///   after is cross-provider, or the same profile stays active and was
+///   cross-provider before (`--reset` moves a tier back).
+///
+/// Every other change (single-provider routes, switching to a
+/// single-provider profile) keeps the behavior of stage 2.
+pub(crate) fn needs_route_confirmation(current: Option<&Store>, next: &Store) -> bool {
+    let before = current.and_then(Store::active_destinations);
+    let after = next.active_destinations();
+    let same_profile =
+        current.and_then(|store| store.active.claude.as_deref()) == next.active.claude.as_deref();
+    let cross_after = after.as_ref().is_some_and(|d| d.cross);
+    if cross_after && !same_profile {
+        return true;
+    }
+    let cross = cross_after || (same_profile && before.as_ref().is_some_and(|d| d.cross));
+    if !cross {
+        return false;
+    }
+    if before != after {
+        return true;
+    }
+    let Some(current) = current else {
+        return false;
+    };
+    let mut names = current.active_target_names();
+    names.extend(next.active_target_names());
+    names
+        .iter()
+        .any(|name| current.name_destination(name) != next.name_destination(name))
+}
+
+/// One line per tier of the active profile: `Opus: provider (url) · model`.
+pub(crate) fn describe_active_tiers(store: &Store) -> Vec<String> {
+    let Some(profile) = store.active_profile() else {
+        return vec!["(no active profile)".to_string()];
+    };
+    describe_tiers(store, profile)
+}
+
+/// One line per tier of `profile`: where it sends and under which name.
+pub(crate) fn describe_tiers(store: &Store, profile: &Profile) -> Vec<String> {
+    let mapping = profile.mapping();
+    MapTier::ALL
+        .into_iter()
+        .map(|tier| {
+            let effective = mapping.effective(tier);
+            let provider = store
+                .provider(effective.provider)
+                .map(|p| {
+                    let egress = if p.egress.is_inherit() {
+                        String::new()
+                    } else {
+                        format!(", egress {}", crate::redact::egress(&p.egress))
+                    };
+                    format!("{} ({}{egress})", p.name, display_url(&p.base_url))
+                })
+                .unwrap_or_else(|| effective.provider.to_string());
+            let model = match effective.model {
+                Some(model) => model.to_string(),
+                None if mapping.passthrough => "as requested".to_string(),
+                None => "refused (no model, passthrough off)".to_string(),
+            };
+            format!("{}: {provider} · {model}", tier.label())
+        })
+        .collect()
 }
 
 fn random_hex_id(prefix: &str) -> String {
@@ -405,7 +848,7 @@ pub(crate) fn host_name(base_url: &str) -> String {
 impl Store {
     pub(crate) fn new_empty() -> Self {
         Self {
-            schema: SCHEMA,
+            schema: SCHEMA_V1,
             store_id: Uuid::new_v4().to_string(),
             revision: 0,
             local_secret: None,
@@ -450,6 +893,89 @@ impl Store {
         })
     }
 
+    /// The schema [`Self::to_bytes`] writes: 1 when every profile, folded,
+    /// fits it (§2.3), else 2.
+    pub(crate) fn written_schema(&self) -> u64 {
+        if self.profiles.iter().all(Profile::is_trivial) {
+            SCHEMA_V1
+        } else {
+            SCHEMA_V2
+        }
+    }
+
+    /// The profiles that keep the store at schema 2: passthrough off, a
+    /// mapped name, or a tier on another provider (§2.3).
+    pub(crate) fn schema2_profiles(&self) -> Vec<&Profile> {
+        self.profiles
+            .iter()
+            .filter(|profile| !profile.is_trivial())
+            .collect()
+    }
+
+    /// The profiles that send any tier to `provider_id`.
+    pub(crate) fn profiles_using(&self, provider_id: &str) -> Vec<&Profile> {
+        self.profiles
+            .iter()
+            .filter(|profile| profile.uses(provider_id))
+            .collect()
+    }
+
+    /// Where the active profile sends each tier (§5); `None` without an
+    /// active profile.
+    pub(crate) fn active_destinations(&self) -> Option<Destinations> {
+        let profile = self.active_profile()?;
+        let mapping = profile.mapping();
+        // A tier that is refused locally (no model, passthrough off) sends
+        // nowhere: turning it into a forwarding tier is a change of
+        // destination even when the provider stays.
+        let tiers = MapTier::ALL
+            .into_iter()
+            .map(|tier| {
+                let effective = mapping.effective(tier);
+                (effective.model.is_some() || mapping.passthrough)
+                    .then(|| self.destination(effective.provider))
+            })
+            .collect();
+        Some(Destinations {
+            cross: profile.is_cross_provider(),
+            // `/v1/models` goes to the default tier's provider whatever the
+            // tiers forward: always compared.
+            models: self.destination(&mapping.default.provider),
+            tiers,
+        })
+    }
+
+    /// Where the active profile sends a request named `name` (the decision
+    /// requests get); `None` when it is refused locally or nothing is
+    /// active.
+    fn name_destination(&self, name: &str) -> Option<Destination> {
+        let mapping = self.active_profile()?.mapping();
+        let decision = crate::model_map::decide::decide(&mapping, name).ok()?;
+        Some(self.destination(decision.provider))
+    }
+
+    /// The non-family names the active profile's tiers send.
+    fn active_target_names(&self) -> Vec<String> {
+        let Some(profile) = self.active_profile() else {
+            return Vec::new();
+        };
+        profile
+            .tiers
+            .iter()
+            .filter_map(|(_, tier)| tier.model.clone())
+            .filter(|model| !crate::model_map::classify::is_family_name(model))
+            .collect()
+    }
+
+    fn destination(&self, provider_id: &str) -> Destination {
+        let provider = self.provider(provider_id);
+        Destination {
+            provider: provider_id.to_string(),
+            base_url: provider.map(|p| p.base_url.clone()).unwrap_or_default(),
+            egress: provider.map(|p| p.egress.clone()),
+        }
+    }
+
     pub(crate) fn ensure_local_secret(&mut self) {
         if self.local_secret.is_none() {
             self.local_secret = Some(new_local_secret());
@@ -491,12 +1017,8 @@ impl Store {
         let profile = Profile {
             id: random_hex_id("c_"),
             name,
-            tiers: Tiers {
-                default: Tier {
-                    provider: provider.id.clone(),
-                    model: None,
-                },
-            },
+            passthrough: true,
+            tiers: Tiers::single(&provider.id),
             source: provider.source.clone(),
         };
         let id = profile.id.clone();
@@ -551,12 +1073,8 @@ impl Store {
         let profile = Profile {
             id: random_hex_id("c_"),
             name,
-            tiers: Tiers {
-                default: Tier {
-                    provider: provider.id.clone(),
-                    model: None,
-                },
-            },
+            passthrough: true,
+            tiers: Tiers::single(&provider.id),
             source: provider.source.clone(),
         };
         let id = profile.id.clone();
@@ -648,7 +1166,7 @@ impl Store {
     }
 
     pub(crate) fn validate(&self, listen: Option<SocketAddr>) -> Result<()> {
-        if self.schema != SCHEMA {
+        if !matches!(self.schema, SCHEMA_V1 | SCHEMA_V2) {
             bail!("unsupported schema");
         }
         match Uuid::parse_str(&self.store_id) {
@@ -742,8 +1260,15 @@ impl Store {
             let Some(provider) = self.provider(&profile.tiers.default.provider) else {
                 bail!("{label}: names a missing provider");
             };
-            if profile.tiers.default.model.is_some() {
-                bail!("{label}: model mapping is not supported in schema 1");
+            if profile
+                .tiers
+                .iter()
+                .any(|(_, tier)| self.provider(&tier.provider).is_none())
+            {
+                bail!("{label}: a tier names a missing provider");
+            }
+            if let Err(error) = crate::model_map::decide::check_profile(&profile.mapping()) {
+                bail!("{label}: {error}");
             }
             profile.source.validate()?;
             if let Some(slot) = profile.source.slot()
@@ -918,22 +1443,16 @@ pub(crate) fn classify(bytes: &[u8], listen: Option<SocketAddr>) -> Loaded {
         return Loaded::Corrupt("not_an_object".to_string());
     };
     match object.get("schema").and_then(Value::as_u64) {
-        Some(SCHEMA) => {}
+        Some(SCHEMA_V1 | SCHEMA_V2) => {}
         Some(schema) if schema > SCHEMA => return Loaded::FutureSchema(schema),
         _ => return Loaded::Corrupt("schema".to_string()),
     }
-    // Strictly from the same bytes (duplicate fields are an error); the
-    // reason never quotes a value from the file.
-    let store: Store = match serde_json::from_slice(bytes) {
+    // Strictly from the same bytes, by the declared schema (duplicate and
+    // unknown fields are errors; nothing is filled in); the reason never
+    // quotes a value from the file. The digest is of exactly these bytes.
+    let store = match decode(bytes) {
         Ok(store) => store,
-        Err(error) => {
-            return Loaded::Corrupt(format!(
-                "shape: {:?} error at line {} column {}",
-                error.classify(),
-                error.line(),
-                error.column()
-            ));
-        }
+        Err(reason) => return Loaded::Corrupt(reason),
     };
     if let Err(error) = store.validate(listen) {
         return Loaded::Corrupt(format!("invalid: {error:#}"));
@@ -1263,6 +1782,36 @@ impl StateResponse {
             return None;
         }
         serde_json::from_value(value).ok()
+    }
+}
+
+/// The version of [`Capabilities`].
+pub(crate) const CAPABILITIES_VERSION: u64 = 1;
+
+/// What the authenticated local-only capabilities path serves (§2.4): a
+/// document with its own version, so the receipt and the state response
+/// keep schema 1. A writer about to save the first schema 2 store asks it
+/// first; a proxy that does not answer it (204) has not declared that it
+/// reads schema 2.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Capabilities {
+    pub(crate) capabilities: u64,
+    pub(crate) store_schemas: Vec<u64>,
+    pub(crate) user: String,
+    pub(crate) run_id: String,
+}
+
+impl Capabilities {
+    /// `Err` with a reason for another version or a malformed document.
+    pub(crate) fn parse(bytes: &[u8]) -> std::result::Result<Self, &'static str> {
+        let value: Value = serde_json::from_slice(bytes).map_err(|_| "malformed")?;
+        match value.get("capabilities").and_then(Value::as_u64) {
+            Some(CAPABILITIES_VERSION) => {}
+            Some(_) => return Err("unknown_version"),
+            None => return Err("malformed"),
+        }
+        serde_json::from_slice(bytes).map_err(|_| "malformed")
     }
 }
 
