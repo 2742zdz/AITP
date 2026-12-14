@@ -11,6 +11,8 @@
 #
 # usage: downstream-contract.sh locate <distribution checkout>
 #          prints the distribution's workspace directory (relative path)
+#        downstream-contract.sh place <kernel checkout> <distribution checkout>
+#          only replaces the submodule's content (`run` does it too)
 #        downstream-contract.sh run <kernel checkout> <distribution checkout>
 #        downstream-contract.sh report
 #          prints the source-contract pin report of a run; exits 1 if any
@@ -234,6 +236,15 @@ has now) and its text golden when it moves its kernel submodule."
   return 1
 }
 
+# The committed tree of the kernel checkout's HEAD replaces the submodule.
+place_kernel() {
+  local kernel_checkout="$1" downstream="$2" kernel
+  kernel="$(kernel_path "$downstream")"
+  rm -rf "${downstream:?}/$kernel"
+  mkdir -p "$downstream/$kernel"
+  git -C "$kernel_checkout" archive --format=tar HEAD | tar -x -C "$downstream/$kernel"
+}
+
 cmd_run() {
   local kernel_checkout downstream kernel workspace pinned candidate
   kernel_checkout="$(cd "$1" && pwd)"
@@ -251,9 +262,7 @@ cmd_run() {
     "- kernel pinned there: \`${pinned:-none}\`" \
     "- kernel candidate: \`$candidate\`"
 
-  rm -rf "${downstream:?}/$kernel"
-  mkdir -p "$downstream/$kernel"
-  git -C "$kernel_checkout" archive --format=tar HEAD | tar -x -C "$downstream/$kernel"
+  place_kernel "$kernel_checkout" "$downstream"
 
   # 1. Only the workspace's own lock entries move.
   local manifest="$downstream/$workspace/Cargo.toml"
@@ -338,6 +347,10 @@ case "${1:-}" in
   locate)
     [ "$#" -eq 2 ] || die "usage: $0 locate <distribution checkout>"
     workspace_of "$2"
+    ;;
+  place)
+    [ "$#" -eq 3 ] || die "usage: $0 place <kernel checkout> <distribution checkout>"
+    place_kernel "$2" "$3"
     ;;
   run)
     [ "$#" -eq 3 ] || die "usage: $0 run <kernel checkout> <distribution checkout>"

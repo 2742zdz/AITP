@@ -64,6 +64,8 @@ jobs:
           git clone --depth 1 --no-tags "https://github.com/${DOWNSTREAM_REPOSITORY}.git" downstream
           git -C downstream log -1 --format='distribution commit %H (%cI) %s'
           echo "workspace=$(bash kernel/scripts/downstream-contract.sh locate downstream)" >> "$GITHUB_OUTPUT"
+          # The kernel in place before the cache step reads the workspace.
+          bash kernel/scripts/downstream-contract.sh place kernel downstream
 
       # The distribution's scripts (lock and name checks) run on it.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
