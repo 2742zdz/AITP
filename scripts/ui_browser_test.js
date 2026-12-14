@@ -26,7 +26,8 @@
 //     resubmitting the validated request; a pulled list dropped when the
 //     data changes; a dialog closed mid-request never confirming; an
 //     unchanged save keeping its wording as history; a refused write with
-//     an unchanged snapshot clearing a cached green test result;
+//     an unchanged snapshot clearing a cached green test result; a late
+//     answer of a dialog closed and reopened at once reaching nothing;
 //   - repair mode starting while a dialog is open: dialog closed, inputs
 //     cleared;
 //   - disconnect: the page goes dead, every input empty and disabled;
@@ -954,6 +955,48 @@ async function chromeSession(page, ws, results, gateway) {
         await waitFor('no green in the table', () => page.evaluate(`!${row}.includes('可用') && ${row}.includes('未测试')`));
         await sleep(5500);
         assert.ok(await page.evaluate(`!${row}.includes('可用')`), 'a later poll of the same snapshot does not bring it back');
+    });
+    // M10. A dialog closed and reopened at once (before its close event is
+    //      dispatched): a late answer of the old one never reaches the new
+    //      one (no result, no toast, no confirmation).
+    await check(results, 'chrome', 'a late answer of a dialog closed and reopened at once reaches nothing', async () => {
+        // The provider dialog with a test in flight.
+        let hold = await page.intercept([{urlPattern: '*/test', requestStage: 'Response'}], () => 'hold');
+        await page.evaluate(click(byText('.tab', '服务商')));
+        await page.evaluate(click(byText('.rail-item', 'gateway')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
+        await page.evaluate(click('document.getElementById("btn-test")'));
+        await waitFor('the test held', () => hold.held.size === 1);
+        await page.evaluate(`(() => { ${byText('#dlg-provider button', '取消')}.click(); ${byText('.rail-item', 'gateway')}.click(); return true; })()`);
+        assert.equal(await page.evaluate('document.getElementById("dlg-provider").open'), true, 'reopened');
+        let [requestId] = hold.held.keys();
+        hold.held.clear();
+        await hold.release(requestId);
+        await hold.stop();
+        await sleep(1000);
+        let text = await page.evaluate('document.getElementById("dlg-provider").innerText');
+        assert.ok(!text.includes('连接正常') && !text.includes('正在测试'), text);
+        assert.equal(await page.evaluate('document.getElementById("btn-test").disabled'), false);
+        await page.evaluate(click(byText('#dlg-provider button', '取消')));
+        // The mapping dialog with a model list in flight.
+        hold = await page.intercept([{urlPattern: '*/models', requestStage: 'Response'}], () => 'hold');
+        await openMappingDialog();
+        await page.evaluate(click('document.querySelector("#dlg-mapping [data-pull]")'));
+        await waitFor('the models held', () => hold.held.size === 1);
+        await page.evaluate(`(() => { ${byText('#dlg-mapping button', '取消')}.click(); document.getElementById('mapping-btn').click(); return true; })()`);
+        assert.equal(await page.evaluate('document.getElementById("dlg-mapping").open'), true, 'reopened');
+        // An earlier toast's text stays in the (hidden) toast: start empty.
+        await page.evaluate(`(() => { document.getElementById('toast').textContent = ''; return true; })()`);
+        [requestId] = hold.held.keys();
+        hold.held.clear();
+        await hold.release(requestId);
+        await hold.stop();
+        await sleep(1000);
+        text = await page.evaluate(`document.getElementById('toast').innerText`);
+        assert.ok(!text.includes('拉到'), text);
+        assert.equal(await page.evaluate(`document.querySelectorAll('#dlg-mapping datalist option').length`), 0);
+        assert.equal(await page.evaluate('document.getElementById("dlg-route").open'), false);
+        await page.evaluate(click(byText('#dlg-mapping button', '取消')));
     });
     // 9. Repair mode while the dialog is open: closed, inputs cleared.
     await check(results, 'chrome', 'repair mode closes an open dialog and clears its inputs', async () => {

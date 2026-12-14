@@ -163,7 +163,12 @@
    * 对话框抢先，从未派发到自己的处理函数）一并移除，不再收到快照或写令牌通知。
    */
   function ownDialog(node, dialog) {
-    for (const other of [...S.dialogs]) if (other.node === node) S.dialogs.delete(other);
+    for (const other of [...S.dialogs]) {
+      if (other.node !== node) continue;
+      S.dialogs.delete(other);
+      // 被取代的对话框做一次与正常关闭相同的清理（作废它的回调、清空它的凭证）。
+      other.retire();
+    }
     dialog.node = node;
     S.dialogs.add(dialog);
   }
@@ -1357,16 +1362,23 @@
         close() {
           if (node.open) node.close();
         },
+        // 只结束一次：正常关闭按用户的选择，被取代时当作未确认。
+        retire(yes) {
+          if (settled) return;
+          settled = true;
+          resolve(Boolean(yes));
+        },
       };
+      let settled = false;
       ownDialog(node, dialog);
       node.onclose = () => {
         // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
         if (node.open) return;
         S.dialogs.delete(dialog);
-        const yes = node.returnValue === "ok" && !stale && !S.dead;
+        const yes = node.returnValue === "ok" && !stale && !S.dead && !settled;
         node.returnValue = "";
         clear(node);
-        resolve(yes);
+        dialog.retire(yes);
       };
       node.returnValue = "";
       dialog.sync();
@@ -1474,13 +1486,19 @@
       close() {
         if (node.open) node.close();
       },
+      // 被取代：这次切换不再执行。
+      retire() {
+        retired = true;
+      },
     };
+    let retired = false;
     ownDialog(node, dialog);
     node.onclose = () => {
       // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
       if (node.open) return;
       S.dialogs.delete(dialog);
-      const confirmed = node.returnValue === "ok" && !stale;
+      const confirmed = node.returnValue === "ok" && !stale && !retired;
+      dialog.retire();
       node.returnValue = "";
       clear(node);
       restoreFocus(trigger);
@@ -1630,14 +1648,18 @@
       close() {
         if (node.open) node.close();
       },
+      // 关闭或被取代：清空凭证，作废这个对话框的所有回调（它们都检查 instance）。
+      retire() {
+        clearSecrets(secrets);
+        secrets = [];
+        instance += 1;
+      },
     };
     ownDialog(node, dialog);
     node.onclose = () => {
       // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
       if (node.open) return;
-      clearSecrets(secrets);
-      secrets = [];
-      instance += 1;
+      dialog.retire();
       S.dialogs.delete(dialog);
       clear(node);
       restoreFocus(trigger);
@@ -2134,12 +2156,22 @@
     let saving = 0;
     let stale = false;
     const lists = new Map(); // provider id -> {baseline, models}
-    const dialog = { sync: () => {}, onSnapshot: () => {}, close() { if (node.open) node.close(); } };
+    const dialog = {
+      sync: () => {},
+      onSnapshot: () => {},
+      close() {
+        if (node.open) node.close();
+      },
+      // 关闭或被取代：作废这个对话框的所有回调（它们都检查 instance）。
+      retire() {
+        instance += 1;
+      },
+    };
     ownDialog(node, dialog);
     node.onclose = () => {
       // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
       if (node.open) return;
-      instance += 1;
+      dialog.retire();
       S.dialogs.delete(dialog);
       clear(node);
       restoreFocus(trigger);
@@ -2418,7 +2450,7 @@
         el("div", { class: "dlg-foot" }, el("span"), el("button", { class: "btn", value: "close", text: "关闭" })),
       ),
     );
-    const dialog = { sync() {}, onSnapshot() {}, close() { if (node.open) node.close(); } };
+    const dialog = { sync() {}, onSnapshot() {}, close() { if (node.open) node.close(); }, retire() {} };
     ownDialog(node, dialog);
     node.onclose = () => {
       // 关闭事件是异步派发的：对话框已被重新打开时，这是上一次关闭的事件，什么都不做。
