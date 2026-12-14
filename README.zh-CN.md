@@ -151,7 +151,14 @@ aitp provider add --template official --api-key-stdin --egress <出口> [--use]
 aitp provider rm <id|名称>
 aitp profile list [--json]
 aitp profile use <id|名称> [--adopt-restored]
+aitp ui [--no-open]                            # 本机管理页（127.0.0.1）
 ```
+
+`aitp ui` 打开一个本机网页，用来添加、编辑、测试、删除服务商和切换配置。它是一个
+单独的短时进程（按 Ctrl-C 结束，30 分钟没有操作也会退出），会打印地址和一次性登录码，
+并通过只有你能读的文件打开浏览器。它从不修改 Claude Code 的设置：添加服务商不会自动
+选中；切换配置要求 Claude Code 已经接入（一键命令或 `aitp init`）。模型按 Claude Code
+选择的原样发送。它能防什么见 `SECURITY.md`。
 
 - Claude Code 的设置里不再保存服务商 Key：`init` 写入一个随机的本机密钥
   （`aitp-local-…`）作为 `CLAUDE_CODE_OAUTH_TOKEN`。代理只接受以
