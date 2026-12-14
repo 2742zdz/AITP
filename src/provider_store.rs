@@ -2850,10 +2850,17 @@ fn legacy_settings_present() -> bool {
 
 /// The refusal of a route base URL with user information, as migration and
 /// the proxy start word it (the URL itself is never repeated).
+/// The command that rewrites the route: `init-codex` for the Codex route,
+/// `init` for the Claude and default routes.
 pub(crate) fn userinfo_message(route: &str) -> String {
+    let route = route.to_ascii_lowercase();
+    let command = if route == "codex" {
+        "init-codex"
+    } else {
+        "init"
+    };
     format!(
-        "the {} route's base URL contains user information (user:password); remove the user:password from the URL and pass the key with --api-key (`{} init --base-url <url> --api-key <key>`)",
-        route.to_ascii_lowercase(),
+        "the {route} route's base URL contains user information (user:password); remove the user:password from the URL and pass the key with --api-key (`{} {command} --base-url <url> --api-key <key>`)",
         bin()
     )
 }

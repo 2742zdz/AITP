@@ -8631,10 +8631,11 @@ mod tests {
             base_url: base_url.into(),
             api_key: "MOCK_ONLY_KEY".into(),
         };
-        for (name, label) in [
-            ("default", "the default route"),
-            ("Claude", "the claude route"),
-            ("Codex", "the codex route"),
+        let init = |command: &str| format!("`{} {command} --base-url", BRAND.binary_name);
+        for (name, label, command) in [
+            ("default", "the default route", "init"),
+            ("Claude", "the claude route", "init"),
+            ("Codex", "the codex route", "init-codex"),
         ] {
             for base_url in [
                 "https://user:TEST_ONLY_PASSWORD@gateway.example",
@@ -8648,6 +8649,7 @@ mod tests {
                 assert!(text.contains(label), "{text}");
                 assert!(text.contains("remove the user:password"), "{text}");
                 assert!(text.contains("--api-key"), "{text}");
+                assert!(text.contains(&init(command)), "{text}");
                 assert!(!text.contains("TEST_ONLY"), "{text}");
                 assert!(!text.contains("gateway.example"), "{text}");
                 // Feature off: exactly as before.
