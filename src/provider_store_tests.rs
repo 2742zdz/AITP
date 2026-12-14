@@ -1301,3 +1301,27 @@ fn the_proxy_start_finishes_a_first_init_without_config() {
     assert!(prepared.config.unwrap() == config);
     assert!(env.paths.config.exists());
 }
+
+#[test]
+fn the_reconcile_marker_is_written_before_the_journal_moves() {
+    // Review round 2, item 6: an interruption between the two leaves the
+    // journal (and the marker), never neither.
+    let env = Env::new();
+    env.migrated();
+    let mut edited = env.config();
+    edited.providers.claude.as_mut().unwrap().api_key = KEY_A2.into();
+    env.write_config(&edited);
+    fs::write(&env.paths.journal, b"garbage").unwrap();
+    crash_after(Some(Step::Reconcile));
+    assert!(recover(&env.paths, Caller::Proxy, env.listen()).is_err());
+    crash_after(None);
+    assert!(env.paths.dir.join(RECONCILE_FILE).exists());
+    assert!(env.journal_exists());
+    let prepared = prepare(&env.paths, Preparer::Proxy).unwrap();
+    assert!(prepared.recovery.refuse_writes);
+    assert_eq!(
+        env.loaded().0.providers[0].credential.expose(),
+        KEY_A,
+        "never imported"
+    );
+}

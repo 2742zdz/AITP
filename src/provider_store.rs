@@ -1133,6 +1133,8 @@ pub(crate) enum Step {
     Config,
     SettingsFile,
     Settings,
+    /// The reconcile marker is written, the journal not yet moved aside.
+    Reconcile,
 }
 
 thread_local! {
@@ -1516,16 +1518,19 @@ pub(crate) fn recover(
         private_file::PrivateRead::Bytes { bytes, .. } => bytes,
     };
     let unreadable = |recovery: &mut Recovery| -> Result<()> {
-        quarantine_journal(paths)?;
-        recovery.pending_journal = true;
-        recovery.message = Some(format!(
-            "an interrupted operation left an unreadable journal; run `{bin} init …` to reconcile"
-        ));
+        // The refusal is on disk before the journal is moved aside: an
+        // interruption in between leaves the journal or the marker.
         if !consistent(paths, listen) {
             // Kept across processes until a successful init.
             private_file::write(&paths.dir.join(RECONCILE_FILE), b"")?;
             recovery.refuse_writes = true;
         }
+        crash_point(Step::Reconcile)?;
+        quarantine_journal(paths)?;
+        recovery.pending_journal = true;
+        recovery.message = Some(format!(
+            "an interrupted operation left an unreadable journal; run `{bin} init …` to reconcile"
+        ));
         Ok(())
     };
     let journal: Journal = match serde_json::from_slice::<Value>(&raw)
@@ -1868,7 +1873,12 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
     let recovery = recover(paths, caller, listen)?;
     let mut notices: Vec<String> = recovery.message.iter().cloned().collect();
     let mut settings_error = None;
-    let mut config = read_config(paths)?;
+    // init repairs from its own arguments: an unreadable config.json is
+    // rebuilt by it, so it must not stop init here.
+    let mut config = match preparer {
+        Preparer::Init => read_config(paths).ok().flatten(),
+        _ => read_config(paths)?,
+    };
     let listen = config
         .as_ref()
         .and_then(|config| config.listen.parse().ok());

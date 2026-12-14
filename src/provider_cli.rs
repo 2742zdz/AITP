@@ -160,9 +160,7 @@ impl Writer {
             println!("{notice}");
         }
         report_settings_error(prepared.settings_error.as_deref());
-        if prepared.recovery.refuse_writes {
-            bail!("the provider store and config.json disagree; run `{bin} init …` first");
-        }
+        refuse_while_pending(&paths, &prepared);
         let Some(config) = prepared.config else {
             bail!("run `{bin} init` first");
         };
@@ -235,6 +233,26 @@ impl Writer {
     }
 }
 
+/// A writer never takes over the journal of an operation recovery could not
+/// finish, and never writes while a reconcile is pending (exit 3).
+fn refuse_while_pending(paths: &StorePaths, prepared: &store::Prepared) {
+    let bin = bin();
+    if paths.journal.exists() {
+        exit_with(
+            3,
+            &format!(
+                "an interrupted operation is still pending (providers.journal.json); finish it first (`{bin} init …` in the environment it belongs to)"
+            ),
+        );
+    }
+    if prepared.recovery.refuse_writes {
+        exit_with(
+            3,
+            &format!("the provider store and config.json disagree; run `{bin} init …` first"),
+        );
+    }
+}
+
 fn report_settings_error(error: Option<&str>) {
     if let Some(error) = error {
         println!(
@@ -265,6 +283,7 @@ impl ConfigWriter {
             println!("{notice}");
         }
         report_settings_error(prepared.settings_error.as_deref());
+        refuse_while_pending(&paths, &prepared);
         Ok(Some(Self {
             paths,
             _providers_lock: providers_lock,
@@ -334,6 +353,16 @@ impl InitSession {
         let prepared = store::prepare(&paths, store::Preparer::Init)?;
         for notice in &prepared.notices {
             println!("{notice}");
+        }
+        // init repairs a pending reconcile, never an unfinished journal.
+        if paths.journal.exists() {
+            exit_with(
+                3,
+                &format!(
+                    "an interrupted operation is still pending (providers.journal.json); its Claude Code settings are not reachable here — retry when they are, in the environment it belongs to (`{} init …`)",
+                    bin
+                ),
+            );
         }
         let mut loaded = prepared.loaded;
         match &loaded {

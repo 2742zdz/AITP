@@ -2700,6 +2700,96 @@ mod profiles {
         assert!(!dir.join("providers.journal.json").exists());
     }
 
+    /// Review round 2, item 6: a pending reconcile refuses the config
+    /// writers (exit 3), and an explicit init repairs it even when
+    /// config.json is truncated.
+    #[test]
+    fn init_repairs_a_pending_reconcile_with_a_truncated_config() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let dir = sandbox.aitp_dir();
+        std::fs::write(dir.join("providers.journal.json.reconcile"), b"").unwrap();
+        for args in [&["upstream-proxy", "direct"][..], &["profile", "list"][..]] {
+            let (code, text) = sandbox.exit(args);
+            if args[0] == "profile" {
+                assert_eq!(code, Some(0), "read-only: {text}");
+            } else {
+                assert_eq!(code, Some(3), "{args:?}: {text}");
+                assert!(text.contains("init"), "{text}");
+            }
+        }
+        let config = dir.join("config.json");
+        let bytes = std::fs::read(&config).unwrap();
+        std::fs::write(&config, &bytes[..bytes.len() / 2]).unwrap();
+        let text = sandbox.init(URL_A, "TEST_ONLY_KEY_A2");
+        assert!(text.contains("已在磁盘选中"), "{text}");
+        assert!(!dir.join("providers.journal.json.reconcile").exists());
+        assert_eq!(
+            sandbox.config()["providers"]["claude"]["api_key"],
+            "TEST_ONLY_KEY_A2"
+        );
+        sandbox.run(&["upstream-proxy", "direct"]);
+    }
+
+    /// Review round 2, item 7: an operation recovery cannot finish yet (its
+    /// settings are not reachable) is never overwritten by another writer.
+    #[test]
+    fn writers_refuse_while_a_journal_is_pending() {
+        use sha2::Digest;
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let dir = sandbox.aitp_dir();
+        let config_bytes = std::fs::read(dir.join("config.json")).unwrap();
+        let store_bytes = std::fs::read(dir.join("providers.json")).unwrap();
+        let store = sandbox.store();
+        let hex = |bytes: &[u8]| {
+            sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let journal = serde_json::json!({
+            "schema": 1, "op": "init", "store_id": store["store_id"],
+            "from_revision": 0, "target_revision": store["revision"],
+            "from_store_sha256": null, "target_store_sha256": hex(&store_bytes),
+            "config_prev_sha256": hex(&config_bytes),
+            "config_target": serde_json::from_slice::<serde_json::Value>(&config_bytes).unwrap(),
+            "settings_step": "write_local_secret",
+            "settings_path": sandbox.root.join("unreachable/settings.json").to_string_lossy(),
+            "started_at": "t", "pid": 1,
+        });
+        let journal_path = dir.join("providers.journal.json");
+        let journal_bytes = serde_json::to_vec(&journal).unwrap();
+        std::fs::write(&journal_path, &journal_bytes).unwrap();
+        for args in [
+            &["upstream-proxy", "direct"][..],
+            &[
+                "init-codex",
+                "--base-url",
+                URL_B,
+                "--api-key",
+                "TEST_ONLY_CODEX",
+            ][..],
+            &[
+                "provider",
+                "add",
+                "--base-url",
+                URL_B,
+                "--api-key",
+                "TEST_ONLY_KEY_B1",
+            ][..],
+            &["init", "--base-url", URL_A, "--api-key", "TEST_ONLY_KEY_A1"][..],
+        ] {
+            let (code, text) = sandbox.exit(args);
+            assert_eq!(code, Some(3), "{args:?}: {text}");
+            assert_eq!(
+                std::fs::read(&journal_path).unwrap(),
+                journal_bytes,
+                "{args:?}"
+            );
+        }
+    }
+
     #[test]
     fn init_codex_and_upstream_proxy_preserve_projection_under_lock() {
         let sandbox = Sandbox::new();
@@ -2778,7 +2868,10 @@ mod profiles {
             for (args, child) in &mut children {
                 loop {
                     if let Some(status) = child.try_wait().unwrap() {
-                        assert!(status.success(), "{args:?}: {status}");
+                        // `profile use` reports 3 when the foreground proxy
+                        // (not the managed service) already listens.
+                        let applied_elsewhere = args[0] == "profile" && status.code() == Some(3);
+                        assert!(status.success() || applied_elsewhere, "{args:?}: {status}");
                         break;
                     }
                     assert!(Instant::now() < deadline, "{args:?} deadlocked");
