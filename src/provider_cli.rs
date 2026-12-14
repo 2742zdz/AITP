@@ -9,8 +9,8 @@
 use super::*;
 use crate::provider_profiles::{ActiveRoutes, ProfileRuntime, StoreStatus, bin};
 use crate::provider_store::{
-    self as store, AuthStyle, Caller, EgressSetting, Loaded, Mismatch, OFFICIAL_BASE_URL, Op,
-    Secret, SettingsStep, Source, Store, StorePaths, Template,
+    self as store, AuthStyle, EgressSetting, Loaded, OFFICIAL_BASE_URL, Op, Secret, SettingsStep,
+    Source, Store, StorePaths, Template,
 };
 
 const PROFILE_USAGE_TAIL: &str = "\
@@ -118,12 +118,6 @@ fn listen_of(config: Option<&AppConfig>) -> Option<SocketAddr> {
     config.and_then(|config| config.listen.parse().ok())
 }
 
-fn print_recovery(recovery: &store::Recovery) {
-    if let Some(message) = &recovery.message {
-        println!("{message}");
-    }
-}
-
 fn load_failure(loaded: &Loaded) -> Option<String> {
     let bin = bin();
     match loaded {
@@ -137,13 +131,6 @@ fn load_failure(loaded: &Loaded) -> Option<String> {
             "providers.json is corrupt ({reason}); rerun `{bin} init …`"
         )),
         _ => None,
-    }
-}
-
-fn print_mismatch(mismatch: &Mismatch) {
-    match mismatch {
-        Mismatch::None => {}
-        Mismatch::Imported(message) | Mismatch::Notice(message) => println!("{message}"),
     }
 }
 
@@ -165,55 +152,33 @@ impl Writer {
         let bin = bin();
         let paths = StorePaths::current()?;
         let providers_lock = store::lock_providers(&paths)?;
-        let config = store::read_config(&paths)?;
-        let listen = listen_of(config.as_ref());
-        let recovery = store::recover(&paths, Caller::Cli, listen)?;
-        print_recovery(&recovery);
-        if recovery.refuse_writes {
+        let prepared = store::prepare(&paths, store::Preparer::Writer)?;
+        for notice in &prepared.notices {
+            println!("{notice}");
+        }
+        report_settings_error(prepared.settings_error.as_deref());
+        if prepared.recovery.refuse_writes {
             bail!("the provider store and config.json disagree; run `{bin} init …` first");
         }
-        let Some(config) = config else {
+        let Some(config) = prepared.config else {
             bail!("run `{bin} init` first");
         };
-        let mut loaded = store::load(&paths.store, listen);
-        if matches!(loaded, Loaded::Missing) {
-            let (migrated, warning) = store::migrated_store(&config);
-            if let Some(warning) = warning {
-                eprintln!("{warning}");
-            }
-            let Some(migrated) = migrated else {
-                bail!("run `{bin} init` first");
-            };
-            let mut target = config.clone();
-            target.providers.claude = migrated.projection();
-            let outcome = store::commit(
-                &paths,
-                None,
-                Op::Create,
-                migrated,
-                Some(&target),
-                SettingsStep::WriteLocalSecret,
-                listen,
-            )?;
-            report_settings_error(outcome.settings_error.as_deref());
-            loaded = store::load(&paths.store, listen);
-        }
-        if let Some(message) = load_failure(&loaded) {
+        if let Some(message) = load_failure(&prepared.loaded) {
             bail!(message);
         }
-        let Loaded::Ok(mut store, mut digest) = loaded else {
-            bail!("run `{bin} init` first");
+        let (store, digest) = match prepared.loaded {
+            Loaded::Ok(store, digest) => (store, digest),
+            // Never enabled here (a Codex-only setup): start empty; the
+            // first Claude provider issues the local secret.
+            _ if store::never_enabled(&paths) => {
+                let mut empty = Store::new_empty();
+                empty.revision = 0;
+                (Box::new(empty), String::new())
+            }
+            _ => bail!(
+                "providers.json is missing but provider profiles were enabled here; rerun `{bin} init …`"
+            ),
         };
-        let config = store::read_config(&paths)?.context("config.json disappeared")?;
-        let mismatch = store::check_projection(&paths, &store, &digest, &config, listen)?;
-        print_mismatch(&mismatch);
-        if matches!(mismatch, Mismatch::Imported(_)) {
-            let Loaded::Ok(reloaded, reloaded_digest) = store::load(&paths.store, listen) else {
-                bail!("the provider store changed unexpectedly");
-            };
-            store = reloaded;
-            digest = reloaded_digest;
-        }
         Ok(Self {
             paths,
             _providers_lock: providers_lock,
@@ -232,13 +197,21 @@ impl Writer {
         let mut target = self.config.clone();
         target.providers.claude = next.projection();
         let config_target = (target != self.config).then_some(&target);
+        // The first Claude provider of a Codex-only setup also points Claude
+        // Code at the proxy with the new secret, as init would.
+        let first = self.store.local_secret.is_none() && next.local_secret.is_some();
+        let current = (!self.digest.is_empty()).then_some((&*self.store, self.digest.as_str()));
         let outcome = store::commit(
             &self.paths,
-            Some((&self.store, &self.digest)),
+            current,
             op,
             next,
             config_target,
-            SettingsStep::None,
+            if first {
+                SettingsStep::WriteLocalSecret
+            } else {
+                SettingsStep::None
+            },
             self.listen(),
         )
         .map_err(|error| {
@@ -250,6 +223,7 @@ impl Writer {
         for warning in &outcome.warnings {
             println!("warning: {warning}");
         }
+        report_settings_error(outcome.settings_error.as_deref());
         Ok(outcome)
     }
 }
@@ -279,17 +253,11 @@ impl ConfigWriter {
         }
         let paths = StorePaths::current()?;
         let providers_lock = store::lock_providers(&paths)?;
-        let config = store::read_config(&paths).ok().flatten();
-        let listen = listen_of(config.as_ref());
-        let recovery = store::recover(&paths, Caller::Cli, listen)?;
-        print_recovery(&recovery);
-        if let Some(config) = &config
-            && let Loaded::Ok(store, digest) = store::load(&paths.store, listen)
-        {
-            print_mismatch(&store::check_projection(
-                &paths, &store, &digest, config, listen,
-            )?);
+        let prepared = store::prepare(&paths, store::Preparer::Writer)?;
+        for notice in &prepared.notices {
+            println!("{notice}");
         }
+        report_settings_error(prepared.settings_error.as_deref());
         Ok(Some(Self {
             paths,
             _providers_lock: providers_lock,
@@ -303,7 +271,16 @@ impl ConfigWriter {
         }
         let listen = config.listen.parse().ok();
         let loaded = store::load(&self.paths.store, listen);
-        store::write_config_journaled(&self.paths, loaded.store(), self.op, config)
+        // config.json's Claude route stays the store's projection (unless a
+        // reconcile is pending, which only init resolves).
+        let mut config = config.clone();
+        if let Some((store, _)) = loaded.store()
+            && store.local_secret.is_some()
+            && !self.paths.dir.join(store::RECONCILE_FILE).exists()
+        {
+            config.providers.claude = store.projection();
+        }
+        store::write_config_journaled(&self.paths, loaded.store(), self.op, &config)
     }
 
     pub(crate) fn backup(&self, path: &Path, timestamp: &str) -> Result<()> {
@@ -334,12 +311,12 @@ impl InitSession {
         let bin = bin();
         let paths = StorePaths::current()?;
         let providers_lock = store::lock_providers(&paths)?;
-        let config = store::read_config(&paths).ok().flatten();
-        let listen = listen_of(config.as_ref());
-        let recovery = store::recover(&paths, Caller::Cli, listen)?;
-        print_recovery(&recovery);
+        let prepared = store::prepare(&paths, store::Preparer::Init)?;
+        for notice in &prepared.notices {
+            println!("{notice}");
+        }
         let mut rebuilt = false;
-        let mut loaded = store::load(&paths.store, listen);
+        let mut loaded = prepared.loaded;
         match &loaded {
             Loaded::Unreadable(_) | Loaded::FutureSchema(_) => {
                 bail!(load_failure(&loaded).unwrap_or_default());
@@ -353,36 +330,7 @@ impl InitSession {
                 rebuilt = true;
                 loaded = Loaded::Missing;
             }
-            Loaded::Missing => {
-                if let Some(config) = &config {
-                    let (migrated, warning) = store::migrated_store(config);
-                    if let Some(warning) = warning {
-                        println!("{warning}");
-                    }
-                    if let Some(migrated) = migrated {
-                        let mut target = config.clone();
-                        target.providers.claude = migrated.projection();
-                        store::commit(
-                            &paths,
-                            None,
-                            Op::Create,
-                            migrated,
-                            Some(&target),
-                            SettingsStep::None,
-                            listen,
-                        )?;
-                        loaded = store::load(&paths.store, listen);
-                    }
-                }
-            }
-            Loaded::Ok(..) => {}
-        }
-        if let (Some(config), Loaded::Ok(store, digest)) = (&config, &loaded) {
-            let mismatch = store::check_projection(&paths, store, digest, config, listen)?;
-            print_mismatch(&mismatch);
-            if matches!(mismatch, Mismatch::Imported(_)) {
-                loaded = store::load(&paths.store, listen);
-            }
+            Loaded::Missing | Loaded::Ok(..) => {}
         }
         let current = match loaded {
             Loaded::Ok(store, digest) => Some((store, digest)),
@@ -469,6 +417,8 @@ impl InitSession {
             println!("warning: {warning}");
         }
         report_settings_error(outcome.settings_error.as_deref());
+        // init reconciles the store and config.json.
+        store::clear_reconcile(&self.paths)?;
         Ok(InitCommitted {
             name: self.profile_name,
             revision: outcome.revision,
@@ -751,6 +701,7 @@ fn add(args: AddArgs) -> Result<()> {
     let _initialization_lock = lock_initialization()?;
     let writer = Writer::open()?;
     let mut next = (*writer.store).clone();
+    next.ensure_local_secret();
     if next
         .local_secret
         .as_ref()
@@ -787,7 +738,10 @@ fn add(args: AddArgs) -> Result<()> {
     if args.activate {
         next.active.claude = Some(profile.clone());
     }
-    if let Err(error) = next.validate(writer.listen()) {
+    // (A first store is validated with the revision its commit gives it.)
+    let mut checked = next.clone();
+    checked.revision = checked.revision.max(1);
+    if let Err(error) = checked.validate(writer.listen()) {
         exit_with(2, &format!("{error:#}"));
     }
     let outcome = writer.commit(Op::ProviderAdd, next)?;
@@ -935,60 +889,38 @@ pub(crate) fn proxy_startup(verbose: bool) -> Result<ProfileRuntime> {
     let listen = listen_of(config.as_ref());
     match store::try_lock_bounded(&paths)? {
         Some(_locks) => {
-            let recovery = store::recover(&paths, Caller::Proxy, listen)?;
-            if let Some(message) = &recovery.message {
-                eprintln!("provider store: {message}");
+            let prepared = store::prepare(&paths, store::Preparer::Proxy)?;
+            for notice in &prepared.notices {
+                eprintln!("provider store: {notice}");
             }
-            if recovery.settings_pending {
+            if let Some(error) = &prepared.settings_error {
+                eprintln!("provider store: Claude Code settings not migrated: {error}");
+            }
+            if prepared.recovery.settings_pending {
                 eprintln!(
                     "provider store: Claude Code settings are pending; the next `{}` command finishes them",
                     bin()
                 );
             }
-            if let Some(config) = &config {
-                if matches!(store::load(&paths.store, listen), Loaded::Missing) {
-                    let (migrated, warning) = store::migrated_store(config);
-                    if let Some(warning) = warning {
-                        eprintln!("{warning}");
+            if prepared.recovery.refuse_writes {
+                eprintln!(
+                    "provider store: config.json and providers.json disagree; run `{} init …`",
+                    bin()
+                );
+            } else if let (Some(config), Loaded::Ok(store, _)) =
+                (&prepared.config, &prepared.loaded)
+            {
+                // A key imported (or migrated earlier) for the active
+                // provider: the settings follow it to the local secret.
+                match store::migrate_settings_token(store, config) {
+                    Ok(true) => {
+                        eprintln!("provider store: Claude Code settings now use the local secret")
                     }
-                    if let Some(migrated) = migrated {
-                        let mut target = config.clone();
-                        target.providers.claude = migrated.projection();
-                        store::commit(
-                            &paths,
-                            None,
-                            Op::Create,
-                            migrated,
-                            Some(&target),
-                            SettingsStep::None,
-                            listen,
-                        )?;
-                        eprintln!(
-                            "provider store: migrated the Claude route into {}",
-                            paths.store.display()
-                        );
+                    Ok(false) => {}
+                    Err(error) if verbose => {
+                        eprintln!("provider store: settings not migrated: {error:#}")
                     }
-                }
-                let config = store::read_config(&paths)?.unwrap_or_else(|| config.clone());
-                if let Loaded::Ok(store, digest) = store::load(&paths.store, listen) {
-                    match store::check_projection(&paths, &store, &digest, &config, listen)? {
-                        Mismatch::None => {}
-                        Mismatch::Imported(message) | Mismatch::Notice(message) => {
-                            eprintln!("provider store: {message}")
-                        }
-                    }
-                }
-                if let Loaded::Ok(store, _) = store::load(&paths.store, listen) {
-                    match store::migrate_settings_token(&store, &config) {
-                        Ok(true) => eprintln!(
-                            "provider store: Claude Code settings now use the local secret"
-                        ),
-                        Ok(false) => {}
-                        Err(error) if verbose => {
-                            eprintln!("provider store: settings not migrated: {error:#}")
-                        }
-                        Err(_) => {}
-                    }
+                    Err(_) => {}
                 }
             }
         }

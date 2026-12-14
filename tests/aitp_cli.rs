@@ -2575,6 +2575,36 @@ mod profiles {
         assert_projection(&sandbox);
     }
 
+    /// A Codex-only setup gets its first Claude provider from `provider
+    /// add`, which also points Claude Code at the proxy with a new secret.
+    #[test]
+    fn codex_only_setup_adds_its_first_claude_provider() {
+        let sandbox = Sandbox::new();
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        let codex = sandbox.config()["providers"]["codex"].clone();
+        let text = sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+            "--name",
+            "A",
+            "--use",
+        ]);
+        assert!(text.contains("已在磁盘选中 A"), "{text}");
+        assert!(sandbox.token().starts_with("aitp-local-"));
+        assert_eq!(sandbox.config()["providers"]["codex"], codex);
+        assert_projection(&sandbox);
+    }
+
     #[test]
     fn init_codex_and_upstream_proxy_preserve_projection_under_lock() {
         let sandbox = Sandbox::new();

@@ -21,6 +21,10 @@ pub(crate) const STORE_FILE: &str = "providers.json";
 pub(crate) const LOCK_FILE: &str = "providers.lock";
 pub(crate) const JOURNAL_FILE: &str = "providers.journal.json";
 pub(crate) const APPLIED_FILE: &str = "providers.applied.json";
+/// Present while an unreadable or superseded journal left the store and
+/// config.json disagreeing: writers refuse (and nothing is imported) until a
+/// successful `init` removes it.
+pub(crate) const RECONCILE_FILE: &str = "providers.journal.json.reconcile";
 
 /// Files of this feature in an environment directory (uninstall owns them).
 pub(crate) fn is_store_file(name: &str) -> bool {
@@ -685,7 +689,7 @@ impl Store {
             provider
                 .egress
                 .validate(listen)
-                .with_context(|| format!("{label}"))?;
+                .with_context(|| label.clone())?;
             provider.source.validate()?;
             if let Some(slot) = provider.source.slot()
                 && (official || slot != provider.base_url || !slots.insert(slot.to_string()))
@@ -1274,7 +1278,8 @@ pub(crate) fn read_config(paths: &StorePaths) -> Result<Option<AppConfig>> {
 /// migrated key with the local secret under the startup-migration guards.
 fn run_settings_step(op: Op, store: &Store, config: &AppConfig) -> Result<()> {
     match op {
-        Op::Init => write_init_settings(store, config),
+        // init, and the first Claude provider added to a Codex-only setup.
+        Op::Init | Op::ProviderAdd => write_init_settings(store, config),
         _ => migrate_settings_token(store, config).map(|_| ()),
     }
 }
@@ -1419,7 +1424,10 @@ pub(crate) fn recover(
     listen: Option<SocketAddr>,
 ) -> Result<Recovery> {
     let bin = bin();
-    let mut recovery = Recovery::default();
+    let mut recovery = Recovery {
+        refuse_writes: paths.dir.join(RECONCILE_FILE).exists(),
+        ..Recovery::default()
+    };
     let raw = match private_file::read(&paths.journal, MAX_JOURNAL_BYTES) {
         private_file::PrivateRead::Missing => return Ok(recovery),
         private_file::PrivateRead::Unreadable(reason) => {
@@ -1433,7 +1441,11 @@ pub(crate) fn recover(
         recovery.message = Some(format!(
             "an interrupted operation left an unreadable journal; run `{bin} init …` to reconcile"
         ));
-        recovery.refuse_writes = !consistent(paths, listen);
+        if !consistent(paths, listen) {
+            // Kept across processes until a successful init.
+            private_file::write(&paths.dir.join(RECONCILE_FILE), b"")?;
+            recovery.refuse_writes = true;
+        }
         Ok(())
     };
     let journal: Journal = match serde_json::from_slice::<Value>(&raw)
@@ -1454,6 +1466,14 @@ pub(crate) fn recover(
         Loaded::Missing if journal.op == Op::Create => {
             remove_journal(paths)?;
             recovery.message = Some("migration was interrupted; restarted".to_string());
+            return Ok(recovery);
+        }
+        // The first store of an operation was never written: nothing changed.
+        Loaded::Missing if journal.from_store_sha256.is_none() => {
+            remove_journal(paths)?;
+            recovery.message = Some(format!(
+                "previous {op} was interrupted before saving; nothing changed"
+            ));
             return Ok(recovery);
         }
         _ => {
@@ -1512,7 +1532,9 @@ pub(crate) fn recover(
         }
     }
     if journal.settings_step == SettingsStep::WriteLocalSecret {
-        if caller == Caller::Proxy {
+        // The proxy finishes only its own guarded settings migration
+        // (`create`); init's settings write is left to the next CLI writer.
+        if caller == Caller::Proxy && journal.op != Op::Create {
             recovery.pending_journal = true;
             recovery.settings_pending = true;
             return Ok(recovery);
@@ -1712,6 +1734,115 @@ pub(crate) fn check_projection(
     Ok(Mismatch::Imported(format!(
         "检测到本版本之外的修改: imported the new key for {name}"
     )))
+}
+
+/// Who prepares the store under both locks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Preparer {
+    /// `init` (writes the settings itself; may reconcile).
+    Init,
+    /// provider/profile commands, init-codex, upstream-proxy.
+    Writer,
+    Proxy,
+}
+
+/// The state after [`prepare`].
+pub(crate) struct Prepared {
+    pub(crate) recovery: Recovery,
+    /// Re-read after recovery and migration.
+    pub(crate) config: Option<AppConfig>,
+    pub(crate) loaded: Loaded,
+    /// Lines for the user (CLI) or the log (proxy).
+    pub(crate) notices: Vec<String>,
+    /// A settings step that did not run (R4).
+    pub(crate) settings_error: Option<String>,
+}
+
+/// Everything a locked writer or the proxy startup does before its own
+/// change, in one order (§1.4–1.10): recovery first, then config.json is
+/// read again, then a legacy route is migrated (only with proof that
+/// profiles were never enabled here) and a key-only change imported —
+/// neither while a reconcile is pending. The caller holds both locks.
+pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared> {
+    let caller = match preparer {
+        Preparer::Proxy => Caller::Proxy,
+        _ => Caller::Cli,
+    };
+    let listen = read_config(paths)
+        .ok()
+        .flatten()
+        .and_then(|config| config.listen.parse().ok());
+    let recovery = recover(paths, caller, listen)?;
+    let mut notices: Vec<String> = recovery.message.iter().cloned().collect();
+    let mut settings_error = None;
+    let mut config = read_config(paths)?;
+    let listen = config
+        .as_ref()
+        .and_then(|config| config.listen.parse().ok());
+    let mut loaded = load(&paths.store, listen);
+    if !recovery.refuse_writes
+        && matches!(loaded, Loaded::Missing)
+        && let Some(current) = &config
+        && never_enabled(paths)
+    {
+        let (migrated, warning) = migrated_store(current);
+        notices.extend(warning);
+        if let Some(migrated) = migrated {
+            let mut target = current.clone();
+            target.providers.claude = migrated.projection();
+            // The settings token moves to the secret in the same journaled
+            // operation (init writes the settings itself).
+            let step = if preparer == Preparer::Init {
+                SettingsStep::None
+            } else {
+                SettingsStep::WriteLocalSecret
+            };
+            let outcome = commit(
+                paths,
+                None,
+                Op::Create,
+                migrated,
+                Some(&target),
+                step,
+                listen,
+            )?;
+            notices.extend(outcome.warnings);
+            settings_error = outcome.settings_error;
+            notices.push(format!(
+                "migrated the Claude route into {}",
+                paths.store.display()
+            ));
+            config = read_config(paths)?;
+            loaded = load(&paths.store, listen);
+        }
+    }
+    if !recovery.refuse_writes
+        && let (Some(current), Loaded::Ok(store, digest)) = (&config, &loaded)
+    {
+        match check_projection(paths, store, digest, current, listen)? {
+            Mismatch::None => {}
+            Mismatch::Notice(text) => notices.push(text),
+            Mismatch::Imported(text) => {
+                notices.push(text);
+                loaded = load(&paths.store, listen);
+            }
+        }
+    }
+    Ok(Prepared {
+        recovery,
+        config,
+        loaded,
+        notices,
+        settings_error,
+    })
+}
+
+/// Clears a pending reconcile (after a successful `init`).
+pub(crate) fn clear_reconcile(paths: &StorePaths) -> Result<()> {
+    match fs::remove_file(paths.dir.join(RECONCILE_FILE)) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Quarantines a corrupt store as `providers.json.corrupt-<ts>` (private).

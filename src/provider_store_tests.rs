@@ -1073,3 +1073,111 @@ fn strict_parse_rejects_duplicates_and_never_quotes_values() {
     };
     assert!(!reason.contains("PASTED"), "{reason}");
 }
+
+#[test]
+fn recovery_runs_before_config_is_read() {
+    // Review B6: a key rotation interrupted after the store write must not
+    // be "imported back" from the config.json read before recovery.
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let mut next = store.clone();
+    next.providers[0].credential = Secret::new(KEY_A2);
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    crash_after(Some(Step::Store));
+    assert!(
+        commit(
+            &env.paths,
+            Some((&store, &digest)),
+            Op::Init,
+            next,
+            Some(&target),
+            SettingsStep::None,
+            env.listen()
+        )
+        .is_err()
+    );
+    crash_after(None);
+    let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+    assert!(
+        prepared
+            .notices
+            .iter()
+            .any(|n| n.starts_with("finished interrupted init")),
+        "{:?}",
+        prepared.notices
+    );
+    let (store, _) = env.loaded();
+    assert_eq!(store.providers[0].credential.expose(), KEY_A2);
+    assert!(store.legacy_grants.is_empty(), "no grant for the old key");
+    assert!(prepared.config.unwrap() == target);
+}
+
+#[test]
+fn a_pending_reconcile_holds_until_init() {
+    // Review B7: an unreadable journal with config.json disagreeing keeps
+    // every writer refusing, and nothing is imported, until init clears it.
+    let env = Env::new();
+    env.migrated();
+    let mut edited = env.config();
+    edited.providers.claude.as_mut().unwrap().api_key = KEY_A2.into();
+    env.write_config(&edited);
+    fs::write(&env.paths.journal, b"garbage").unwrap();
+    for round in 0..2 {
+        let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+        assert!(prepared.recovery.refuse_writes, "round {round}");
+        assert_eq!(
+            env.loaded().0.providers[0].credential.expose(),
+            KEY_A,
+            "never imported"
+        );
+        let proxy = prepare(&env.paths, Preparer::Proxy).unwrap();
+        assert!(proxy.recovery.refuse_writes);
+    }
+    clear_reconcile(&env.paths).unwrap();
+    assert!(
+        !prepare(&env.paths, Preparer::Writer)
+            .unwrap()
+            .recovery
+            .refuse_writes
+    );
+}
+
+#[test]
+fn migration_only_with_proof_of_a_legacy_install() {
+    // Review B4: a lost store with evidence that profiles were enabled is
+    // never rebuilt from the config.json projection.
+    for evidence in ["settings", "backup"] {
+        let env = Env::new();
+        env.write_config(&app_config(Some((URL_A, KEY_A)), None));
+        match evidence {
+            "settings" => env.write_settings("ktest-local-abc"),
+            _ => fs::write(env.paths.dir.join(format!("{STORE_FILE}.bak-1")), b"{}").unwrap(),
+        }
+        let prepared = prepare(&env.paths, Preparer::Proxy).unwrap();
+        assert!(matches!(prepared.loaded, Loaded::Missing), "{evidence}");
+        assert!(!env.paths.store.exists());
+    }
+}
+
+#[test]
+fn proxy_migration_moves_the_settings_in_the_same_journal() {
+    // Review deviation 5: the startup migration and the settings token move
+    // are one journaled operation; an interruption is finished by the next
+    // start, not left for a later switch to strand.
+    let env = Env::new();
+    let config = app_config(Some((URL_A, KEY_A)), None);
+    env.write_config(&config);
+    env.write_settings(KEY_A);
+    crash_after(Some(Step::Config));
+    assert!(prepare(&env.paths, Preparer::Proxy).is_err());
+    crash_after(None);
+    assert!(env.journal_exists());
+    assert_eq!(env.settings_token(), KEY_A);
+    prepare(&env.paths, Preparer::Proxy).unwrap();
+    assert!(!env.journal_exists());
+    assert_eq!(
+        env.settings_token(),
+        env.loaded().0.local_secret.unwrap().expose()
+    );
+}
