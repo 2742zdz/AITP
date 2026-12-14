@@ -412,7 +412,7 @@ async fn run_without_desktop_identity_keeps_only_main_entry_and_creates_no_deskt
 }
 
 #[tokio::test]
-async fn main_openai_replace_preserves_x_api_key() {
+async fn main_openai_replace_drops_a_stray_x_api_key() {
     let (url, server) = capture_gateway_requests(1, 0).await;
     let (mut state, _root) = proof_test_state(&url);
     state.gateway_session = std::sync::OnceLock::new();
@@ -430,10 +430,7 @@ async fn main_openai_replace_preserves_x_api_key() {
         Some("Bearer MOCK_ONLY_GATEWAY")
     );
     assert_eq!(header_value(&requests[0].headers, "cookie"), None);
-    assert_eq!(
-        header_value(&requests[0].headers, "x-api-key"),
-        Some("original-key")
-    );
+    assert_eq!(header_value(&requests[0].headers, "x-api-key"), None);
 }
 
 #[tokio::test]
@@ -1502,4 +1499,482 @@ async fn claude_desktop_local_answers_are_byte_identical() {
         String::from_utf8(response).unwrap(),
         "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 124\r\nContent-Type: application/json\r\n\r\n{\"error\":\"desktop_identity_invalid\",\"message\":\"Repair the isolated Desktop identity file and relaunch ktest desktop claude\"}"
     );
+}
+
+/// Distinct sentinels, one per credential header type, so each type's
+/// stripping and trace redaction is proven on its own. None contains another.
+const SENTINEL_BEARER: &str = "MOCK_ONLY_SENTINEL_BEARER";
+const SENTINEL_KEY_LOWER: &str = "MOCK_ONLY_SENTINEL_XKEY_LOWER";
+const SENTINEL_KEY_UPPER: &str = "MOCK_ONLY_SENTINEL_XKEY_UPPER";
+const SENTINEL_PROXY: &str = "MOCK_ONLY_SENTINEL_PROXY_BASIC";
+const SENTINEL_COOKIE: &str = "MOCK_ONLY_SENTINEL_COOKIE";
+const SENTINELS: [&str; 5] = [
+    SENTINEL_BEARER,
+    SENTINEL_KEY_LOWER,
+    SENTINEL_KEY_UPPER,
+    SENTINEL_PROXY,
+    SENTINEL_COOKIE,
+];
+
+fn stray_credential_headers() -> String {
+    format!(
+        "Authorization: Bearer {SENTINEL_BEARER}\r\nx-api-key: {SENTINEL_KEY_LOWER}\r\nX-API-Key: {SENTINEL_KEY_UPPER}\r\nProxy-Authorization: Basic {SENTINEL_PROXY}\r\nCookie: session=\"{SENTINEL_COOKIE}\"\r\n"
+    )
+}
+
+/// A body that repeats every sentinel bare, apart from its header.
+fn sentinel_echo_body() -> String {
+    serde_json::to_string(&SENTINELS).unwrap()
+}
+
+fn assert_no_sentinel(text: &str, label: &str) {
+    for sentinel in SENTINELS {
+        assert!(!text.contains(sentinel), "{label}: {sentinel} in {text}");
+    }
+}
+
+fn assert_no_stray_credential(request: &IncomingRequest, authorization: &[&str], label: &str) {
+    let seen: Vec<&str> = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(seen, authorization, "{label}");
+    for name in ["x-api-key", "proxy-authorization", "cookie"] {
+        assert_eq!(
+            header_value(&request.headers, name),
+            None,
+            "{label}: {name}"
+        );
+    }
+    for (_, value) in &request.headers {
+        assert_no_sentinel(value, label);
+    }
+}
+
+/// Codex HTTP and WebSocket substitute the route key: every incoming
+/// credential header is dropped first, so the Gateway sees exactly one
+/// Authorization, and the OpenAI trace never holds a credential value.
+#[tokio::test]
+async fn codex_replace_paths_drop_stray_credentials_and_trace_redacts_them() {
+    let (url, mut forwarded, task) = recording_gateway().await;
+    let (mut state, root) = proof_test_state(&url);
+    state.gateway_session = std::sync::OnceLock::new();
+    let trace_path = root.path().join("trace.jsonl");
+    state.openai_trace = Some(Arc::new(OpenAITrace {
+        file: Mutex::new(fs::File::create(&trace_path).unwrap()),
+    }));
+    let state = Arc::new(state);
+    let credentials = stray_credential_headers();
+    // The body repeats each sentinel: the trace redacts them by value too.
+    let body = sentinel_echo_body();
+    // A credential value under 8 characters: that request's text is
+    // recorded as metadata only.
+    let short_body = "{\"echo\":\"SHORT_7\"}";
+    let cases = [
+        (
+            OPENAI_HOST,
+            format!(
+                "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\n{credentials}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            "HTTP/1.1 200",
+        ),
+        (
+            CHATGPT_HOST,
+            format!(
+                "POST /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\n{credentials}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            "HTTP/1.1 200",
+        ),
+        (
+            OPENAI_HOST,
+            format!(
+                "GET /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\n{credentials}{WS_HEADERS}\r\n"
+            ),
+            "HTTP/1.1 101",
+        ),
+        (
+            OPENAI_HOST,
+            format!(
+                "POST /v1/responses?echo=SHORT_7 HTTP/1.1\r\nHost: api.openai.com\r\nx-api-key: SHORT_7\r\nX-Echo: SHORT_7\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{short_body}",
+                short_body.len()
+            ),
+            "HTTP/1.1 200",
+        ),
+    ];
+    for (host, request, status) in &cases {
+        let label = format!("{host} {}", request.lines().next().unwrap());
+        let response = tls_exchange(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            host,
+            request.as_bytes(),
+        )
+        .await;
+        assert!(
+            response.starts_with(status.as_bytes()),
+            "{label}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        let seen = timeout(Duration::from_secs(5), forwarded.recv())
+            .await
+            .unwrap_or_else(|_| panic!("not forwarded: {label}"))
+            .unwrap();
+        assert_no_stray_credential(&seen, &["Bearer MOCK_ONLY_GATEWAY"], &label);
+    }
+    task.abort();
+    let trace = fs::read_to_string(&trace_path).unwrap();
+    assert_no_sentinel(&trace, "trace");
+    assert!(!trace.contains("SHORT_7"), "{trace}");
+    // One request record per case (WebSocket frames are recorded apart).
+    let records: Vec<Value> = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record.get("headers").is_some())
+        .collect();
+    assert_eq!(records.len(), cases.len(), "{trace}");
+    for record in &records[..3] {
+        for name in [
+            "authorization",
+            "x-api-key",
+            "proxy-authorization",
+            "cookie",
+        ] {
+            assert_eq!(record["headers"][name], "<redacted>", "{name}: {record}");
+        }
+    }
+    // The body's sentinels were replaced in place, not dropped (the quoted
+    // cookie value is replaced with its quotes).
+    let echoed = records[0]["body"].as_str().unwrap();
+    assert_eq!(echoed.matches("<redacted>").count(), 5, "{echoed}");
+    let short = &records[3];
+    assert_eq!(short["headers"]["x-api-key"], "<redacted>");
+    for field in [&short["path"], &short["body"], &short["headers"]["x-echo"]] {
+        assert!(
+            field["bytes"].is_u64() && field["sha256"].is_string(),
+            "{short}"
+        );
+    }
+}
+
+/// Opens a TLS session to `host` through the proxy's CONNECT tunnel.
+async fn tls_open(
+    state: Arc<State>,
+    entry: EntryPoint,
+    host: &str,
+) -> (
+    tokio_rustls::client::TlsStream<TcpStream>,
+    tokio::task::JoinHandle<Result<()>>,
+) {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(&state.ca_cert_pem)) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let (mut stream, task) = connection(state, entry).await;
+    stream
+        .write_all(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        head(&mut stream).await,
+        b"HTTP/1.1 200 Connection Established\r\n\r\n"
+    );
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+    (connector.connect(name, stream).await.unwrap(), task)
+}
+
+/// Relayed WebSocket text frames and close reasons are recorded without the
+/// handshake's credential values, in both directions.
+#[tokio::test]
+async fn websocket_frame_trace_redacts_the_handshake_credentials() {
+    use tungstenite::protocol::CloseFrame;
+    use tungstenite::protocol::frame::coding::CloseCode;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let gateway = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let request = read_http_request(&mut reader).await.unwrap();
+            let Some(key) = header_value(&request.headers, "sec-websocket-key") else {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+                continue;
+            };
+            let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+            reader
+                .get_mut()
+                .write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                reader.into_inner(),
+                tungstenite::protocol::Role::Server,
+                None,
+            )
+            .await;
+            let mut received = Vec::new();
+            while let Some(Ok(message)) = socket.next().await {
+                if let Message::Text(text) = &message {
+                    let echo = format!("echo {}", text.as_str());
+                    socket.send(Message::Text(echo.into())).await.unwrap();
+                }
+                let close = message.is_close();
+                received.push(message);
+                if close {
+                    break;
+                }
+            }
+            return (request, received);
+        }
+    });
+    let (mut state, root) = proof_test_state(&url);
+    state.gateway_session = std::sync::OnceLock::new();
+    let trace_path = root.path().join("trace.jsonl");
+    state.openai_trace = Some(Arc::new(OpenAITrace {
+        file: Mutex::new(fs::File::create(&trace_path).unwrap()),
+    }));
+    let state = Arc::new(state);
+    let (mut tls, task) = tls_open(Arc::clone(&state), EntryPoint::Main, OPENAI_HOST).await;
+    let credentials = stray_credential_headers();
+    tls.write_all(
+        format!(
+            "GET /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\n{credentials}{WS_HEADERS}\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"\r\n\r\n") {
+        let byte = timeout(Duration::from_secs(5), tls.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+        response.push(byte);
+    }
+    assert!(
+        response.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    let mut client = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        tls,
+        tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await;
+    let text = format!("hello {}", SENTINELS.join(" "));
+    client
+        .send(Message::Text(text.clone().into()))
+        .await
+        .unwrap();
+    // The relay itself is transparent: only the trace is redacted.
+    let echo = timeout(Duration::from_secs(5), client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo, Message::Text(format!("echo {text}").into()));
+    let reason = format!("bye {SENTINEL_BEARER} {SENTINEL_COOKIE}");
+    client
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: reason.clone().into(),
+        })))
+        .await
+        .unwrap();
+    let (handshake, received) = timeout(Duration::from_secs(5), gateway)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert_no_stray_credential(&handshake, &["Bearer MOCK_ONLY_GATEWAY"], "handshake");
+    assert_eq!(received.len(), 2, "{received:?}");
+    assert!(matches!(&received[1], Message::Close(Some(frame)) if frame.reason.as_str() == reason));
+    let trace = fs::read_to_string(&trace_path).unwrap();
+    assert_no_sentinel(&trace, "trace");
+    let frames: Vec<(String, String, Value)> = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["event"] == "frame")
+        .map(|record| {
+            (
+                record["direction"].as_str().unwrap().to_string(),
+                record["kind"].as_str().unwrap().to_string(),
+                record["body"].clone(),
+            )
+        })
+        .collect();
+    let redacted = ["<redacted>"; 5].join(" ");
+    assert_eq!(
+        frames,
+        [
+            (
+                "to_gateway".to_string(),
+                "text".to_string(),
+                Value::String(format!("hello {redacted}"))
+            ),
+            (
+                "from_gateway".to_string(),
+                "text".to_string(),
+                Value::String(format!("echo hello {redacted}"))
+            ),
+            (
+                "to_gateway".to_string(),
+                "close".to_string(),
+                Value::String("bye <redacted> <redacted>".to_string())
+            ),
+        ]
+    );
+}
+
+/// The plain-HTTP proxy never sends a credential header to a managed host
+/// over cleartext, a stray `x-api-key` included.
+#[tokio::test]
+async fn plain_http_to_managed_hosts_drops_every_credential_header() {
+    let (proxy, mut forwarded, task) = recording_gateway().await;
+    // Every forwarded request reaches the recorder as the upstream proxy.
+    let state = state(None, Some(proxy));
+    let credentials = stray_credential_headers();
+    for url in [
+        "http://api.openai.com/v1/responses",
+        "http://api.anthropic.com/v1/messages",
+        "http://chatgpt.com/backend-api/codex/responses",
+    ] {
+        let (mut stream, client) = connection(Arc::clone(&state), EntryPoint::Main).await;
+        stream
+            .write_all(
+                format!(
+                    "POST {url} HTTP/1.1\r\nHost: x\r\n{credentials}Content-Length: 2\r\n\r\n{{}}"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = client.await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200"), "{url}: {text}");
+        let seen = timeout(Duration::from_secs(5), forwarded.recv())
+            .await
+            .unwrap_or_else(|_| panic!("not forwarded: {url}"))
+            .unwrap();
+        assert_no_stray_credential(&seen, &[], url);
+    }
+    task.abort();
+}
+
+/// Preserve paths are unchanged: the plain-HTTP proxy still relays an
+/// unmanaged origin's own credentials, `x-api-key` included.
+#[tokio::test]
+async fn plain_http_to_unmanaged_hosts_still_relays_caller_credentials() {
+    let request = super::tests::relay_plain_http_proxy_request_with(
+        vec![
+            ("Authorization".into(), "Bearer caller-own-token".into()),
+            ("x-api-key".into(), "caller-own-key".into()),
+            ("Cookie".into(), "session=caller-own".into()),
+        ],
+        crate::runtime::gateway(),
+    )
+    .await
+    .to_ascii_lowercase();
+    assert!(request.contains("\r\nauthorization: bearer caller-own-token\r\n"));
+    assert!(request.contains("\r\nx-api-key: caller-own-key\r\n"));
+    assert!(request.contains("\r\ncookie: session=caller-own\r\n"));
+}
+
+fn redactor(headers: &[(&str, &str)]) -> TraceRedactor {
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    TraceRedactor::from_headers(&headers)
+}
+
+#[test]
+fn trace_redactor_replaces_every_credential_value() {
+    let all = redactor(&[
+        ("X-Api-Key", "MOCK_ONLY_KEY_VALUE"),
+        ("Authorization", "Bearer MOCK_ONLY_BEARER"),
+        ("Cookie", "a=MOCK_ONLY_COOKIE; c=\"MOCK_ONLY_QUOTED\""),
+        ("Proxy-Authorization", "Basic TU9DS19PTkxZOnBhc3M="),
+        ("X-Other", "MOCK_ONLY_NOT_A_SECRET"),
+    ]);
+    assert!(!all.opaque);
+    assert_eq!(
+        all.text(
+            "MOCK_ONLY_KEY_VALUE MOCK_ONLY_BEARER MOCK_ONLY_COOKIE MOCK_ONLY_QUOTED TU9DS19PTkxZOnBhc3M= MOCK_ONLY_NOT_A_SECRET"
+        ),
+        "<redacted> <redacted> <redacted> <redacted> <redacted> MOCK_ONLY_NOT_A_SECRET"
+    );
+    // A method or header name holding a value is replaced whole.
+    assert_eq!(all.token("x-MOCK_ONLY_BEARER"), "<redacted>");
+    assert_eq!(all.token("content-type"), "content-type");
+    // Partly overlapping values are both removed, never half of one.
+    let overlapping = redactor(&[
+        ("x-api-key", "AAAA_BBBB_CCCC"),
+        ("Cookie", "s=CCCC_DDDD_EEEE"),
+    ]);
+    assert_eq!(
+        overlapping.text("x AAAA_BBBB_CCCC_DDDD_EEEE y"),
+        "x <redacted> y"
+    );
+    // Overlapping occurrences of one value: nothing is left over.
+    let repeated = redactor(&[("x-api-key", "AAAAAAAA")]);
+    assert_eq!(repeated.text("x AAAAAAAAA y"), "x <redacted> y");
+    assert_eq!(
+        repeated.text("AAAAAAAAAAAAAAAA-AAAAAAAA"),
+        "<redacted>-<redacted>"
+    );
+    // Exactly eight characters is still searched for.
+    let eight = redactor(&[("x-api-key", "EIGHT_88")]);
+    assert!(!eight.opaque);
+    assert_eq!(eight.text("a EIGHT_88 b"), "a <redacted> b");
+    // Over the budget: length and digest only, never scanned.
+    let large = "x".repeat(TRACE_SCAN_BUDGET + 1);
+    for value in [all.text(&large), all.bytes(large.as_bytes())] {
+        assert_eq!(value["bytes"], TRACE_SCAN_BUDGET + 1);
+        assert!(value["sha256"].is_string());
+    }
+}
+
+#[test]
+fn trace_redactor_records_metadata_only_for_a_short_credential_value() {
+    for headers in [
+        [("x-api-key", "SEVEN_7")],
+        [("Authorization", "Bearer abc")],
+        [("Cookie", "a=MOCK_ONLY_LONG_ENOUGH; b=x")],
+    ] {
+        let short = redactor(&headers);
+        assert!(short.opaque, "{headers:?}");
+        for value in [
+            short.text("a SEVEN_7 abc x b"),
+            short.bytes(b"a SEVEN_7 abc x b"),
+        ] {
+            assert_eq!(value["bytes"], 17, "{headers:?}");
+            assert_eq!(
+                value["sha256"],
+                format!("{:x}", Sha256::digest(b"a SEVEN_7 abc x b")),
+                "{headers:?}"
+            );
+        }
+    }
+    let short = redactor(&[("x-api-key", "SEVEN_7")]);
+    assert_eq!(short.token("POST"), "POST");
+    assert_eq!(short.token("x-SEVEN_7"), "<redacted>");
 }

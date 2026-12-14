@@ -81,6 +81,23 @@ pub(super) fn should_forward_request_header(name: &str, extension: &dyn GatewayE
         && !name.eq_ignore_ascii_case("proxy-connection")
 }
 
+/// Request headers that carry a caller credential. Paths that substitute the
+/// caller's credential (any policy but Preserve, the Codex WebSocket
+/// handshake, provider routes) and cleartext requests to managed hosts drop
+/// all of them, so a stray one (for example a Claude `x-api-key` on a Codex
+/// request) never travels next to the substituted credential. Trace output
+/// redacts them by value.
+pub(super) fn is_credential_header(name: &str) -> bool {
+    [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+    ]
+    .iter()
+    .any(|credential| name.eq_ignore_ascii_case(credential))
+}
+
 pub(super) fn connection_nominated_headers(
     headers: &[(String, String)],
 ) -> std::collections::HashSet<String> {
@@ -98,15 +115,15 @@ pub(super) fn should_forward_request_header_to_gateway(
     extension: &dyn GatewayExtension,
 ) -> bool {
     should_forward_request_header(name, extension)
-        && !(replace_authorization
-            && (name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")))
+        && !(replace_authorization && is_credential_header(name))
 }
 
 // Plain HTTP proxy requests to unmanaged origins are relayed unmodified apart
 // from hop-by-hop/proxy framing headers and the internal client proof: the
 // proxy must not change requests that are not ours (including the caller's
-// own Authorization and Cookie).  Managed hosts must never receive OAuth
-// headers or cookies over cleartext, so those stay stripped there.
+// own Authorization and Cookie).  Managed hosts must never receive any
+// credential header (OAuth, API key, cookie) over cleartext, so those stay
+// stripped there.
 pub(super) fn should_forward_http_proxy_header(
     name: &str,
     managed_host: bool,
@@ -116,8 +133,7 @@ pub(super) fn should_forward_http_proxy_header(
         && !name
             .get(..6)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("proxy-"))
-        && !(managed_host
-            && (name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")))
+        && !(managed_host && is_credential_header(name))
 }
 
 pub(super) fn should_forward_response_header(name: &str) -> bool {
