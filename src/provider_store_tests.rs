@@ -1092,6 +1092,44 @@ fn windows_private_files() {
     assert_private_dacl(&env.paths.store);
 }
 
+/// Uninstall's key discovery is a pure check: a store readable by others
+/// (and, on Unix, a directory writable by others) are read but not
+/// repaired.
+#[test]
+fn inspect_never_changes_permissions() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    // A store as another program would write it (Unix 0644; Windows an
+    // inherited DACL).
+    fs::remove_file(&env.paths.store).unwrap();
+    fs::write(&env.paths.store, store.to_bytes().unwrap()).unwrap();
+    #[cfg(unix)]
+    let before = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&env.paths.store, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&env.paths.dir, fs::Permissions::from_mode(0o775)).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        move |paths: &StorePaths| (mode(&paths.store), mode(&paths.dir))
+    };
+    #[cfg(windows)]
+    let before =
+        |paths: &StorePaths| crate::private_file::windows_tests::security_snapshot(&paths.store);
+    let snapshot = before(&env.paths);
+    assert!(matches!(
+        inspect(&env.paths.store, env.listen()),
+        Loaded::Ok(..)
+    ));
+    let keys = crate::provider_cli::instance_claude_keys(&env.paths.dir);
+    assert!(keys.iter().any(|key| key == KEY_A), "{}", keys.len());
+    assert_eq!(before(&env.paths), snapshot);
+    // The ordinary load repairs.
+    assert!(matches!(
+        load(&env.paths.store, env.listen()),
+        Loaded::Ok(..)
+    ));
+    assert_ne!(before(&env.paths), snapshot);
+}
+
 /// The store directory must be this user's (Unix): another owner makes the
 /// store unreadable and every writer refuses the lock; a link at
 /// `providers.lock` is never followed.

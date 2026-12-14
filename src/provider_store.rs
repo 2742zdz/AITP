@@ -875,12 +875,22 @@ impl Loaded {
 }
 
 pub(crate) fn load(path: &Path, listen: Option<SocketAddr>) -> Loaded {
+    load_with(path, listen, private_file::Repair::Fix)
+}
+
+/// [`load`] that never changes a permission (uninstall's discovery and
+/// plan, which must leave everything as it was before the confirmation).
+pub(crate) fn inspect(path: &Path, listen: Option<SocketAddr>) -> Loaded {
+    load_with(path, listen, private_file::Repair::Inspect)
+}
+
+fn load_with(path: &Path, listen: Option<SocketAddr>, repair: private_file::Repair) -> Loaded {
     if let Some(directory) = path.parent()
-        && let Err(error) = private_file::check_directory(directory)
+        && let Err(error) = private_file::check_directory_with(directory, repair)
     {
         return Loaded::Unreadable(format!("untrusted_directory: {error:#}"));
     }
-    match private_file::read(path, MAX_STORE_BYTES) {
+    match private_file::read_with(path, MAX_STORE_BYTES, repair) {
         private_file::PrivateRead::Missing => Loaded::Missing,
         private_file::PrivateRead::Unreadable(reason) => Loaded::Unreadable(reason),
         private_file::PrivateRead::Bytes { bytes, .. } => classify(&bytes, listen),

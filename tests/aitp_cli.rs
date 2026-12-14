@@ -3039,6 +3039,32 @@ mod profiles {
         );
     }
 
+    /// Uninstall's discovery and plan never repair permissions: a dry run
+    /// and an unconfirmed run leave a wide store directory and store as
+    /// they were.
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_plan_never_repairs_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = sandbox.aitp_dir();
+        let store = dir.join("providers.json");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (_, text) = sandbox.exit(&["uninstall", "--dry-run"]);
+        assert!(text.contains("nothing was changed"), "{text}");
+        assert_eq!(mode(&dir), 0o775);
+        assert_eq!(mode(&store), 0o644);
+        // Without a terminal and without --yes nothing is confirmed.
+        let (code, text) = sandbox.exit(&["uninstall"]);
+        assert_ne!(code, Some(0), "{text}");
+        assert_eq!(mode(&dir), 0o775);
+        assert_eq!(mode(&store), 0o644);
+        assert!(store.exists());
+    }
+
     // ---------------------------------------------------------------- wire
 
     #[cfg(target_os = "linux")]

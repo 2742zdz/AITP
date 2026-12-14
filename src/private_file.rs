@@ -32,6 +32,16 @@ pub(crate) enum PrivateRead {
     },
 }
 
+/// Whether a check may repair what it finds (permissions widened for
+/// others). `Inspect` never changes a mode or a DACL: for discovery and
+/// planning steps that must leave everything as it was (uninstall before
+/// its confirmation, `--dry-run`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Repair {
+    Fix,
+    Inspect,
+}
+
 /// Windows 10 version 1709: same-handle rename with POSIX semantics.
 #[cfg(any(windows, test))]
 const MIN_WINDOWS_BUILD: u32 = 16299;
@@ -293,6 +303,13 @@ thread_local! {
 /// here (the files themselves carry a private DACL and are checked on read).
 #[cfg(unix)]
 pub(crate) fn check_directory(directory: &Path) -> Result<()> {
+    check_directory_with(directory, Repair::Fix)
+}
+
+/// [`check_directory`]; with `Repair::Inspect` a directory writable by
+/// others is accepted as it is (nothing is changed).
+#[cfg(unix)]
+pub(crate) fn check_directory_with(directory: &Path, repair: Repair) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let handle = match fs::OpenOptions::new()
         .read(true)
@@ -332,7 +349,7 @@ pub(crate) fn check_directory(directory: &Path) -> Result<()> {
             directory.display()
         );
     }
-    if metadata.mode() & 0o022 != 0 {
+    if metadata.mode() & 0o022 != 0 && repair == Repair::Fix {
         let mode = metadata.mode() & 0o7777 & !0o022;
         // fchmod on the descriptor checked above.
         handle
@@ -351,8 +368,20 @@ pub(crate) fn check_directory(_directory: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(not(unix))]
+pub(crate) fn check_directory_with(_directory: &Path, _repair: Repair) -> Result<()> {
+    Ok(())
+}
+
+/// The checked read (type, owner, no link) with permissions repaired.
 pub(crate) fn read(path: &Path, cap: usize) -> PrivateRead {
+    read_with(path, cap, Repair::Fix)
+}
+
+/// The checked read; `Repair::Inspect` reads a file readable by others
+/// without changing its permissions (`fixed_mode` stays false).
+#[cfg(unix)]
+pub(crate) fn read_with(path: &Path, cap: usize, repair: Repair) -> PrivateRead {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let file = match open_no_follow(path) {
         Ok(file) => file,
@@ -376,7 +405,7 @@ pub(crate) fn read(path: &Path, cap: usize) -> PrivateRead {
         return PrivateRead::Unreadable("foreign_owner".to_string());
     }
     let mut fixed_mode = false;
-    if metadata.mode() & 0o077 != 0 {
+    if metadata.mode() & 0o077 != 0 && repair == Repair::Fix {
         if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
             return PrivateRead::Unreadable(format!("chmod: {error}"));
         }
@@ -393,7 +422,7 @@ pub(crate) fn read(path: &Path, cap: usize) -> PrivateRead {
 /// checked for type, owner and DACL, repaired if others have access, and
 /// read.
 #[cfg(windows)]
-pub(crate) fn read(path: &Path, cap: usize) -> PrivateRead {
+pub(crate) fn read_with(path: &Path, cap: usize, repair: Repair) -> PrivateRead {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let file = match fs::OpenOptions::new()
         .access_mode(windows::GENERIC_READ | windows::READ_CONTROL | windows::WRITE_DAC)
@@ -435,7 +464,7 @@ pub(crate) fn read(path: &Path, cap: usize) -> PrivateRead {
         Err(error) => return PrivateRead::Unreadable(format!("owner: {error}")),
     }
     let mut fixed_mode = false;
-    if !security.is_private(&user) {
+    if repair == Repair::Fix && !security.is_private(&user) {
         if let Err(error) = windows::make_private(&file) {
             return PrivateRead::Unreadable(format!("acl: {error}"));
         }
@@ -1212,6 +1241,23 @@ pub(crate) mod windows_tests {
     /// A protected DACL with one full-access ACE for this user (any owner).
     pub(crate) fn assert_private_dacl(path: &Path) {
         assert_security(path, false);
+    }
+
+    /// (owner, protected, ACEs) of `path`, for before/after comparisons.
+    pub(crate) fn security_snapshot(path: &Path) -> (String, bool, Vec<(u8, u32, String)>) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .access_mode(windows::READ_CONTROL)
+            .share_mode(windows::SHARE_ALL)
+            .custom_flags(windows::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .unwrap();
+        let security = Security::of(&file).unwrap();
+        (
+            security.owner_sid().unwrap(),
+            security.protected(),
+            security.aces().unwrap(),
+        )
     }
 
     fn assert_security(path: &Path, owner: bool) {
