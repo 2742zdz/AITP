@@ -10,15 +10,17 @@ foreground-proxy drills of macOS and Windows, see gate 4).
 
 | Gate | What | Linux | macOS | Windows | Script |
 | --- | --- | --- | --- | --- | --- |
-| 1 | another local user cannot read the credentials, use the proxy, or use `aitp ui` | automated, `aitp ui` included (container with two accounts) | owner side automated (`aitp ui` included); second account manual | owner side automated (`aitp ui` manual); second account manual | `second_user.sh`, `second_user_docker.sh`, `second_user.ps1` |
-| 2 | `aitp ui` works in Safari and Edge | – | manual (Safari) | manual (Edge) | – |
+| 1 | another local user cannot read the credentials, use the proxy, or use `aitp ui` | automated, `aitp ui` included (container with two accounts) | owner side automated (`aitp ui` included); second account with passwordless sudo to it | owner side automated; second account over ssh with `run_as_other.ps1` + `other_user_probes.ps1` (`aitp ui` half-manual) | `second_user.sh`, `second_user_docker.sh`, `second_user.ps1`, `run_as_other.ps1`, `other_user_probes.ps1` |
+| 2 | `aitp ui` works in Safari and Edge | – | WebDriver (Safari; needs "Allow remote automation" turned on once) | WebDriver (Edge headless) | `ui_webdriver.py` |
 | 3 | mid-session switch with real Claude Code, by command line or page | automated (both) | automated (both; Claude Code as the native program) | automated (command line) | `real_switch.py`, `relay.py` |
 | 4 | round trip old → new → old (new key) → new | automated | automated | automated | `rollback_drill.sh`, `rollback_drill.ps1` |
-| 5 | official (setup-token) ⇄ custom | manual, needs the user's setup-token | | | – |
+| 5 | official (setup-token) ⇄ custom | simulated (mock of the official API, real Claude Code); real: manual, needs the user's setup-token | | | `official_switch.py` |
 | 6 | kernel off-state in the downstream product | downstream CI (other repository) | | | – |
 
 Every script prints `[PASS]` / `[FAIL]` / `[INFO]` / `[SKIP]` lines and a
-`summary:` line. Keep the whole output with the machine, OS version, program
+`summary:` line (the two Windows helpers for a second account,
+`run_as_other.ps1` and `other_user_probes.ps1`, print one result line per
+probe instead and exit 0 only when every probe got the expected refusal). Keep the whole output with the machine, OS version, program
 versions (`aitp --version`, its SHA-256, `claude --version`) and the date.
 
 **A run passes only with exit status 0 (or 4 where noted) and a `summary:`
@@ -29,11 +31,13 @@ pass, whatever `[PASS]` lines came before.
 | Script | 0 | 1 | 2 | 3 | 4 | 130 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `scripts/e2e/run_acceptance.py` | passed, cleanup verified | a check failed | setup error / unsafe environment | cleanup failed | passed, cleanup not verifiable (macOS, Windows) | interrupted |
-| `real_switch.py` | as `run_acceptance.py` | | | | | |
+| `real_switch.py`, `official_switch.py`, `ui_webdriver.py` | as `run_acceptance.py` | | | | | |
 | `rollback_drill.sh` / `.ps1` | passed, cleanup done | a check failed | STOP (setup error, old release not verified) | checks passed, cleanup failed | – | interrupted (sh) |
 | `second_user.sh` / `.ps1` | passed, cleanup done | a check failed | STOP (setup error, no usable second account) | checks passed, cleanup failed | – | interrupted (sh) |
 | `second_user_docker.sh` | exit status of `second_user.sh` in the container | | | | | |
 | `probe.py` (called by the `.ps1` scripts) | all its checks passed | a check failed or the probe could not run | | | | |
+| `run_as_other.ps1` | exit status of the script run as the other account (124: timed out) | | STOP: the account is an administrator | the script's process or the saved ACLs could not be cleaned up | | |
+| `other_user_probes.ps1` | every probe got the expected refusal | a probe showed access, failed otherwise, or the input was unusable | | | | |
 
 ## Ground rules (every gate)
 
@@ -62,8 +66,8 @@ pass, whatever `[PASS]` lines came before.
   Windows: each credential file's ACL allows only the user, SYSTEM and
   Administrators; `providers.json` and `config.json` additionally carry a
   protected (not inherited) ACL that allows only the user.
-- **Accounts:** `second_user.sh` / `.ps1` never create or delete an OS
-  account. `second_user_docker.sh` creates two accounts inside a disposable
+- **Accounts:** `second_user.sh` / `.ps1`, `run_as_other.ps1` and
+  `other_user_probes.ps1` never create or delete an OS account. `second_user_docker.sh` creates two accounts inside a disposable
   container (no network, removed with it); nothing on the host. A second
   account on a real Mac or Windows PC needs the owner's approval first.
 - **Real Gateway key:** read only from a file (`--key-file`), copied into the
@@ -186,6 +190,12 @@ Clean up: exit Claude Code, `kill "$PROXY_PID" "$RELAY_PID"`, check that
    Expected: every `[PASS]` of 1a, exit 0.
 4. Delete the account: `sudo sysadminctl -deleteUser fieldother`.
 
+Over ssh this needs sudo without a typed password (`sudo -n true` must
+succeed): `sysadminctl -addUser` / `-deleteUser` and `sudo -n -u` both
+need it. Where sudo asks for a password, a person runs steps 2–4 in one
+terminal session on the Mac (the cached credential of `sudo -v` belongs to
+that terminal).
+
 ### 1c. Windows (owner side automated; second account needs approval)
 
 1. `powershell -NoProfile -ExecutionPolicy Bypass -File <abs>\scripts\field\second_user.ps1 -Aitp <abs>\aitp.exe -Python <abs>\python.exe`
@@ -209,6 +219,37 @@ Clean up: exit Claude Code, `kill "$PROXY_PID" "$RELAY_PID"`, check that
    Gateway while the other account probed`, exit 0.
 6. Delete the account: `net user fieldother /delete` (and its profile
    folder, if one was created).
+
+**Over ssh, without a second session.** `runas` and `Start-Process
+-Credential` alone fail from an ssh session (the new logon cannot open the
+session's window station: exit 0xC0000142). `run_as_other.ps1` grants the
+account access to the window station and desktop its own process runs in
+(over OpenSSH: those of the ssh logon session), runs one script with
+`Start-Process -Credential -LoadUserProfile`, prints its output and writes
+the saved ACLs back (exit 3 if that fails); it
+refuses an administrator account and changes no user right (a scheduled
+task with a stored password would add "Log on as a batch job"). As an
+administrator, with a standard account created first (`net user <name>
+<password> /add`; `net user` asks for confirmation, i.e. fails without a
+terminal, for a password longer than 14 characters) and its password in a
+file only you can read:
+
+1. Copy `other_user_probes.ps1` into a new folder the account can read (for
+   example `C:\Users\Public\<new folder>`).
+2. Start step 3 with its standard input from a pipe you control (Read-Host
+   reads the Enter from there), e.g. from Linux:
+   `ssh <pc> "powershell … second_user.ps1 … -Hold" < <fifo>`.
+3. Put the printed lines into a targets file in that folder, one per line:
+   `read|<path>` per `Get-Content`, `newitem|<path>`, `list|<home>\.aitp`,
+   `list|<home>\.claude`, `curl|<host:port>`, then in a second ssh session:
+   `powershell -NoProfile -ExecutionPolicy Bypass -File <abs>\scripts\field\run_as_other.ps1 -User <name> -PasswordFile <file> -Script <folder>\other_user_probes.ps1 -ScriptArgs probes,<folder>\targets.txt`
+   Expected: `OTHER-DENIED` (an `UnauthorizedAccessException`; any other
+   error is `OTHER-ERROR`) for every `read`, `newitem` and `list`; `CURL …
+   401` twice; exit 0.
+4. Send Enter to step 2's pipe; expected as step 5 above.
+5. Delete the account and its profile (`Get-CimInstance Win32_UserProfile |
+   Where-Object LocalPath -like '*\<name>' | Remove-CimInstance`), the
+   folder of step 1 and the password file.
 
 ### 1d. `aitp ui`
 
@@ -263,7 +304,54 @@ fails or shows a repair-mode page without the owner's data. The owner then
 types the code: it still works. (The launch file's owner-only ACL is not
 checked by hand: Edge consumes and removes it at once.)
 
-## Gate 2. Browsers (manual)
+Over ssh: the owner's `aitp ui --no-open` runs in an ssh session with a
+terminal (`ssh -tt`), in the manual isolated environment, and prints its
+address and code; then, as the other account (`run_as_other.ps1`, the
+program copied into the account's folder):
+`-Script <folder>\other_user_probes.ps1 -ScriptArgs ui,<owner home>,<port>,<profile id>,<folder>\aitp.exe`.
+It probes the owner's page without a session and starts its own `aitp ui
+--no-open` with the owner's profile variables in its own console (it
+reads the code back from the console buffer, logs in, and expects a
+repair-mode snapshot without profiles and a 409 `repair` refusal of a
+write; exit 1 otherwise). The owner then logs in with the code (a Python client
+of the page's API, as `second_user.sh`'s) and uses it a second time
+(`code_gone`).
+
+## Gate 2. Browsers
+
+### 2a. WebDriver (automated)
+
+`scripts/field/ui_webdriver.py` drives the browser through its WebDriver
+program (a small standard-library client) against an isolated `aitp ui`
+with a mock Gateway, with the scenarios of `scripts/ui_browser_test.js`
+that need no request interception: login from the launch file (address bar
+without the code, the code refused a second time), add a provider through
+the form (key shown only as `****` + 4), test connection, switch with the
+confirmation dialog (`aitp profile list` agrees), model mapping through the
+dialog, reload → dead page, then a new `aitp ui`: code entry, and the page
+dead with inputs emptied and disabled once the process stops.
+
+- Windows, Edge (headless, throwaway profile; ssh is fine): download the
+  `msedgedriver` of the installed Edge version
+  (`https://msedgedriver.microsoft.com/<version>/edgedriver_win64.zip`, check
+  its Authenticode signature) into a throwaway folder, then
+  `python -X utf8 -I <abs>\scripts\field\ui_webdriver.py --aitp <abs>\aitp.exe --browser edge --driver <abs>\msedgedriver.exe`.
+  The opener (ShellExecuteW) cannot be intercepted, so `aitp ui --no-open`
+  runs in a pseudo console (ConPTY) and the launch file of the first
+  scenario is written by the script with the same HTML `aitp ui` writes.
+  The workspace is made in the user profile with an inherited ACL: under
+  `%TEMP%` (wider ACL on some PCs) or in a directory made by Python's
+  `mkdir(mode=0o700)` (3.12.4+: an `OWNER RIGHTS` entry) `aitp ui` shows
+  only its repair page.
+- macOS, Safari: `--browser safari` (default driver `/usr/bin/safaridriver`;
+  `aitp ui`'s own launch file through the opener shim). Needs a logged-in
+  GUI session and remote automation turned on once, by a person: Safari →
+  Settings → Advanced → "Show features for web developers", then Settings →
+  Developer → "Allow remote automation" (or `sudo safaridriver --enable`).
+  Without it the session is refused ("You must enable 'Allow remote
+  automation'").
+
+### 2b. By hand
 
 On macOS with Safari and on Windows with Edge, each in the manual isolated
 environment above with a second provider added (`printf '%s\n' <key> |
@@ -392,10 +480,42 @@ accepts synthetic keys.
    the new program's `doctor` ("the address answers HTTP; Gateway function
    not verified") but still fails 0.1.x's: see the observations below.
 
-## Gate 5. Official (setup-token) ⇄ custom (manual, needs the user's token)
+## Gate 5. Official (setup-token) ⇄ custom
+
+### 5a. Simulated (mock of the official API)
+
+`python3 -I scripts/field/official_switch.py --aitp <new> --claude <claude>`
+(Linux; needs `openssl`). No setup-token and no Anthropic endpoint: the
+official provider gets a synthetic `sk-ant-oat01-…` token and `--egress
+http://127.0.0.1:<port>`, an HTTP proxy of the script that terminates TLS
+for `CONNECT api.anthropic.com:443` with a certificate of a throwaway test
+CA and hands the requests to the mock Gateway of `scripts/e2e` (any other
+CONNECT target is refused and logged). Only the foreground proxy process
+gets `SSL_CERT_FILE` = that CA (aitp adds those roots to the platform's, as
+for a company CA; Claude Code never sees it); a control step without it
+must show the certificate refused and nothing at the mock. No test-only
+switch in aitp is used. Checked, in one Claude Code session: official →
+custom while an answer streams from the official mock (it finishes there;
+the next turn goes to the custom provider with its key), custom → official
+while an answer streams from the custom provider (it finishes there; the
+next turn goes to the official mock with `Authorization: Bearer <token>`
+and `anthropic-beta` carrying `oauth-2025-04-20`), raw `count_tokens` and
+`/v1/models` on official, a wrong token (the mock's 401 reaches the client;
+Claude Code shows the error at once), and where every credential went (the
+official mock saw only the tokens, the custom provider only its key, the
+egress proxy only `api.anthropic.com:443` without a credential header,
+nobody the local secret or an `x-api-key`). The two switches share one
+Claude Code session; the wrong-token step uses a new one. Each switch must
+be confirmed while the old answer still streams, and that answer must end
+as one complete stream (status 200, every chunk) from the old provider.
+
+What it cannot show: the real API's acceptance of a setup-token, its
+headers and errors, and egress through a real network.
+
+### 5b. Real token (manual, needs the user's token)
 
 Not runnable without a Claude subscription setup-token (`claude
-setup-token`); mock Gateways cannot stand in for it. With the token in a
+setup-token`). With the token in a
 file readable only by you, on one machine, with a pinned Claude Code
 version, in the manual isolated environment above (custom provider = relay
 C in front of the real Gateway; its log shows what reaches it). Claude Code
@@ -440,6 +560,73 @@ it.
 
 Append one section per run: date, commit, machine, OS, program SHA-256,
 Claude Code version, and the `summary:` lines.
+
+### 2026-12-14 (later), main ebb7754 (second accounts, browsers by WebDriver, official simulated)
+
+Programs (answer `aitp 0.1.7`): Linux x86_64 built here from ebb7754
+(`cargo build --locked --release`, sha256 `a35d681c…`); Windows x86_64
+cross-built here from ebb7754 (`x86_64-pc-windows-gnu`, `1936e888…`).
+Claude Code 2.1.347 (native program of the npm package). Kit: ebb7754 plus
+the kit changes of the pull request that adds this section. Only gates 1,
+2 and 5 were run; the earlier results below stand for the others. Exit
+codes in brackets.
+
+| Gate | Linux x86_64 | macOS 15.8.3 arm64 | Windows 11 26200 x64 |
+| --- | --- | --- | --- |
+| 1c second account | – | not run: `sudo -n true` asks for a password (no account can be created or used over ssh) | PASS: `second_user.ps1 -Hold` 17 [0]; the other account (a standard account made for this run, member of Users only) through `run_as_other.ps1`: reading `config.json`, `providers.json`, `settings.json`, `aitp-ca.key` denied, creating a file in `.aitp` denied, listing `.aitp`, `.claude` and the owner's profile folder denied, both proxy requests 401; nothing reached the Gateway meanwhile (2 → 2 log lines) |
+| 1d `aitp ui`, second account | – | not run (as 1c) | PASS: the owner's `aitp ui --no-open` (ssh terminal); from the other account its snapshot and writes without or with a guessed session 401, a guessed code 401 `code_refused`; the other account's own `aitp ui --no-open` with the owner's profile variables exits 1 without a code ("cannot resolve directory `\\?\C:\Users\<owner>`": access denied); the owner's `.aitp` entries unchanged; the owner's code then logs in (mode `ok`, 2 profiles) and is refused a second time (`code_gone`) |
+| 2 browsers | – | Safari 18.6 not run: Safari's "Allow remote automation" is off and `sudo safaridriver --enable` needs the password (a person must turn it on once, see gate 2a) | Edge 142.0.3595.53 headless + msedgedriver 142.0.3595.53: PASS 8 [4] (`ui_webdriver.py`: launch file (code then `code_gone`), add provider, test connection (the Gateway got the new key), switch, mapping, reload → dead, code entry, a typed key then stopped → dead and emptied) |
+| 5 official ⇄ custom, **simulated** | PASS 17 [0] (`official_switch.py`, Claude Code 2.1.347) | not run | not run |
+
+Gate 5 (simulated) details: the official mock received the token as
+`Authorization: Bearer` (no `x-api-key`) with `oauth-2025-04-20` among the
+`anthropic-beta` values it received; the custom provider received its own
+key (and the same `anthropic-beta` list). Official → custom and custom →
+official were each confirmed (`已切换到 …`) while a 12-chunk answer still
+streamed; both answers ended as one complete stream from the provider they
+started on, nothing of them reached the other one, and the next turn went
+to the new provider. The wrong token: a raw request got the mock's 401
+`authentication_error` (one request at the mock, answered 401); Claude
+Code answered "Not logged in · Please run /login" (is_error) after about
+2 s, with 2 `api_retry` events (2 requests at the mock, all with the wrong
+token and answered 401, none at the custom provider). Without the test CA
+the mock's certificate was refused (`invalid peer certificate:
+UnknownIssuer`; the egress proxy saw the TLS alert "unknown ca") and
+nothing reached the mock. Credential hashes: the official mock saw only
+the token and the wrong token, the custom provider only its key, neither
+the local secret; the egress proxy saw 7 tunnels, all to
+`api.anthropic.com:443` with only a `Host` header, none refused.
+
+The second Windows account: created with `net user … /add` (standard,
+Users only) before the run and deleted after it (`net user … /delete`,
+profile removed with `Remove-CimInstance`; afterwards `net user` does not
+know it, no `Win32_UserProfile`, no ProfileList key, no folder under
+`C:\Users`). The second-account steps ran with earlier versions of
+`run_as_other.ps1` / `other_user_probes.ps1` that printed the same probe
+lines (the run's lines show `UnauthorizedAccessException` for every
+denial) but did not judge them; the committed versions add the judging
+and exit status, write the saved window-station ACLs back instead of
+removing entries, and give the other account's `aitp ui` a readable
+console handle. They were checked afterwards as the owner only (the
+administrator refusal, the ACL round trip, both modes with expected and
+unexpected results), since only one temporary account was approved.
+
+Observations (not failures of a gate):
+
+- `aitp ui` on Windows treats an `OWNER RIGHTS` (S-1-3-4) entry in the
+  inherited ACL of `.aitp` as "modifiable by other users" and shows only
+  the repair page (with the right `icacls` commands). Python 3.12.4+
+  creates exactly that ACL for `mkdir(mode=0o700)`, so a workspace made by
+  `scripts/e2e` gets it; a normal profile does not. The entry grants only
+  the object's owner (the user or, for an elevated creator,
+  Administrators), so the refusal may be stricter than needed.
+- On Windows, another account's `aitp ui` with the owner's profile fails
+  at start (directory resolution) with exit 1 instead of serving the
+  repair page that Linux shows; no code is printed and no owner data was
+  shown.
+- A failed upstream connection (here: the untrusted mock certificate)
+  closes the client's connection without an HTTP answer (the client sees
+  "remote end closed connection"); the proxy log names the cause.
 
 ### 2026-12-14, main 625b01e (0.2.0 RC readiness: `aitp ui`, model mapping, rotate-secret)
 
