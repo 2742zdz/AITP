@@ -513,6 +513,8 @@
     // POST 返回之前发出的轮询从不确认它。
     const confirms = S.writeReturnedSeq !== null && result.seq > S.writeReturnedSeq;
     const changed = sig !== S.snapSig || (confirms && S.unconfirmed);
+    // 进入修复模式：之前操作的结论作废；只保留随后由导致它的那次写入放上的结论（见 postWrite）。
+    if (snap.mode === "repair" && !(S.snap && S.snap.mode === "repair")) S.notice = null;
     S.snap = snap;
     S.snapSig = sig;
     let waiting = [];
@@ -1239,8 +1241,10 @@
   /**
    * 写操作：调用者已持有写令牌。POST 之后（成功、失败或结果未知）都重新读取快照；
    * 读取失败就进入“写入已有结果，当前状态未确认”。返回 {result, confirmed}。
+   * outcome(result) 给出这次写入的结论：页面在此期间进入修复模式时，发起它的对话框
+   * 已被快照关闭（不是用户关的），结论改放在页面横幅上（“未写入”与“结果未知”分开说）。
    */
-  async function postWrite(path, body) {
+  async function postWrite(path, body, outcome) {
     let result;
     try {
       result = await call("POST", path, body, { write: true });
@@ -1252,10 +1256,8 @@
     S.writeReturnedSeq = S.seq;
     await refresh();
     if (S.dead) return null;
-    // 明确拒绝（repair）且页面已进入修复模式：发起写的对话框已被关闭，结论放到页面横幅上
-    // （切换等仍持有页面的调用方随后会换成自己的结论）。
-    if (result.status === 409 && result.data && result.data.error === "repair" && S.snap.mode === "repair") {
-      S.notice = { kind: "bad", label: "本次修改", revision: null, text: `本次修改${errorText(result)}` };
+    if (outcome && S.snap.mode === "repair") {
+      S.notice = outcome(result);
       render();
     }
     // 期间已经采用了一份更新的快照也算确认（writeReturnedSeq 已清空）。
@@ -1423,7 +1425,7 @@
    * 每次提交前取写令牌、提交后释放；返回最后一次 postWrite 的结果，或 null（失效、
    * 拿不到写令牌）或 {cancelled: true}（未确认）。onToken(token) 让调用者标记“保存中”。
    */
-  async function writeConfirmed(path, payload, title, onToken, alive) {
+  async function writeConfirmed(path, payload, title, onToken, alive, outcome) {
     const live = () => !S.dead && (!alive || alive());
     let body = payload;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1431,7 +1433,7 @@
       const token = takeWrite();
       if (!token) return null;
       if (onToken) onToken(token);
-      const done = await postWrite(path, body);
+      const done = await postWrite(path, body, outcome);
       if (onToken) onToken(0);
       releaseWrite(token);
       if (!done) return null;
@@ -1544,10 +1546,17 @@
     if (S.snap.mode === "repair" || writeHeld()) return;
     const label = `切换到「${profile.name}」`;
     S.notice = null;
-    const done = await writeConfirmed(`/api/profiles/${profile.id}/use`, { baseline }, label, (token) => {
-      S.switching = token ? profile.id : null;
-      render();
-    });
+    const done = await writeConfirmed(
+      `/api/profiles/${profile.id}/use`,
+      { baseline },
+      label,
+      (token) => {
+        S.switching = token ? profile.id : null;
+        render();
+      },
+      null,
+      (result) => noticeFor(label, result),
+    );
     S.switching = null;
     if (!done) {
       render();
@@ -1986,11 +1995,12 @@
           if (!token) return;
           saving = token;
           dialog.sync();
-          const done = await postWrite(`/api/providers/${current.id}/delete`, { baseline });
+          const label = `删除「${current.name}」`;
+          const done = await postWrite(`/api/providers/${current.id}/delete`, { baseline }, (result) => noticeFor(label, result));
           saving = 0;
           releaseWrite(token);
           if (!done || my !== instance) return;
-          finish(done, `删除「${current.name}」`);
+          finish(done, label);
         });
 
       /** 写完成：成功且快照有效就关闭对话框；快照未确认就保持打开、锁住，等有效快照。 */
@@ -2091,7 +2101,9 @@
           draft.credential = "";
           draft.proxy = "";
         }
-        let done = await postWrite(path, payload);
+        const saveLabel = editing ? `保存「${draft.name || current.name}」` : `新增服务商「${draft.name || "（自动命名）"}」`;
+        const outcome = (result) => noticeFor(saveLabel, result);
+        let done = await postWrite(path, payload, outcome);
         saving = 0;
         releaseWrite(token);
         if (!done || my !== instance) return;
@@ -2112,7 +2124,7 @@
           if (!again) return;
           saving = again;
           dialog.sync();
-          done = await postWrite(path, Object.assign({}, payload, { confirm: confirmation.token }));
+          done = await postWrite(path, Object.assign({}, payload, { confirm: confirmation.token }), outcome);
           saving = 0;
           releaseWrite(again);
           if (!done || my !== instance) return;
@@ -2121,7 +2133,7 @@
         if (result.status === 200 && validWrite(result.data)) {
           clearSecrets(secrets);
         }
-        finish(done, editing ? `保存「${draft.name || current.name}」` : `新增服务商「${draft.name || "（自动命名）"}」`);
+        finish(done, saveLabel);
       }
 
       dialog.sync();
@@ -2386,6 +2398,7 @@
             dialog.sync();
           },
           () => my === instance && node.open,
+          (result) => mappingNotice(label, result),
         );
         if (!done || my !== instance) return;
         if (done.cancelled) {

@@ -29,7 +29,8 @@
 //     an unchanged snapshot clearing a cached green test result; a late
 //     answer of a dialog closed and reopened at once reaching nothing;
 //   - repair mode starting while a dialog is open: dialog closed, inputs
-//     cleared; a save sent at that moment shown as not written;
+//     cleared; a save sent at that moment shown as not written, one whose
+//     commit started (pending journal, answer lost) as unknown;
 //   - disconnect: the page goes dead, every input empty and disabled;
 //   - reload: dead, no login form;
 //   - another user's data (debug build, AITP_TEST_EUID): the page names the
@@ -1014,11 +1015,37 @@ async function chromeSession(page, ws, results, gateway) {
             // and the page still says it was not written.
             await page.evaluate(`(() => { document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
             await waitFor('repair mode', () => page.evaluate(`document.body.innerText.includes('需要先在终端修复')`), 12000);
-            await waitFor('the refusal kept on the page', () => page.evaluate(`document.body.innerText.includes('本次修改未写入：')`), 12000);
+            await waitFor('the refusal kept on the page', () => page.evaluate(`document.body.innerText.includes('保存「browser-b2」：未写入：')`), 12000);
+            assert.ok(!(await page.evaluate('document.body.innerText')).includes('结果未知'));
             assert.equal(await page.evaluate('document.getElementById("dlg-provider").open'), false);
             assert.equal(await page.evaluate('Boolean(document.getElementById("f-cred"))'), false);
             assert.ok(await page.evaluate(INPUTS_EMPTY));
         } finally {
+            fs.rmSync(journal, {force: true});
+        }
+        await waitFor('back to normal', () => page.evaluate(`!document.body.innerText.includes('需要先在终端修复')`), 12000);
+    });
+    // 9b. A save whose commit started (a pending journal, the answer lost
+    //     as a 500): repair mode closes the dialog and the page says the
+    //     result is unknown, not "not written".
+    await check(results, 'chrome', 'a save with an unknown result keeps "结果未知" on the repair page', async () => {
+        await page.evaluate(click(byText('.tab', '服务商')));
+        await page.evaluate(click(byText('.rail-item', 'browser-b2')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
+        const journal = path.join(ws.home, '.aitp', 'providers.journal.json');
+        const gate = await page.intercept([{urlPattern: '*/api/providers/*', requestStage: 'Request'}], (params) => {
+            if (params.request.method !== 'POST') return 'continue';
+            fs.writeFileSync(journal, '{"schema":1}\n', {mode: 0o600});
+            return 'fail500';
+        });
+        try {
+            await page.evaluate(`(() => { document.getElementById('f-cred').value = 'sk-typed-unknown-result-01'; document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
+            await waitFor('repair mode', () => page.evaluate(`document.body.innerText.includes('需要先在终端修复')`), 12000);
+            await waitFor('the unknown result kept on the page', () => page.evaluate(`document.body.innerText.includes('保存「browser-b2」：') && document.body.innerText.includes('结果未知')`), 12000);
+            assert.ok(!(await page.evaluate('document.body.innerText')).includes('未写入'));
+            assert.equal(await page.evaluate('document.getElementById("dlg-provider").open'), false);
+        } finally {
+            await gate.stop();
             fs.rmSync(journal, {force: true});
         }
         await waitFor('back to normal', () => page.evaluate(`!document.body.innerText.includes('需要先在终端修复')`), 12000);
