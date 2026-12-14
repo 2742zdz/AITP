@@ -926,6 +926,14 @@ impl ProfileRuntime {
                     "no_active_profile",
                 );
             }
+            StoreStatus::Broken(reason) if reason == "store_restored" => {
+                return unavailable(
+                    format!(
+                        "providers.json looks restored from a backup; run `{bin} profile use <name> --adopt-restored` to use it, or `{bin} doctor`"
+                    ),
+                    "broken",
+                );
+            }
             StoreStatus::Broken(reason) => {
                 return unavailable(
                     format!("provider store is unreadable ({reason}); run `{bin} doctor`"),

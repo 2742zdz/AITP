@@ -3620,8 +3620,22 @@ mod profiles {
         let seen = (a.seen.lock().unwrap().len(), b.seen.lock().unwrap().len());
         let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");
-        assert!(response.contains("store_restored"), "{response}");
+        assert!(
+            response.contains("looks restored from a backup"),
+            "{response}"
+        );
+        assert!(response.contains("--adopt-restored"), "{response}");
         assert!(response.contains("x-should-retry: false"), "{response}");
+        // §1.9: the list commands refuse it too (exit 1), also with --json.
+        for args in [
+            vec!["profile", "list"],
+            vec!["provider", "list", "--json"],
+            vec!["profile", "list", "--json"],
+        ] {
+            let (code, text) = sandbox.exit(&args);
+            assert_eq!(code, Some(1), "{args:?}: {text}");
+            assert!(text.contains("--adopt-restored"), "{args:?}: {text}");
+        }
         let grant = through_proxy(
             &sandbox,
             "api.anthropic.com",
@@ -3704,7 +3718,7 @@ mod profiles {
         sandbox.run_managed(&["start"]);
         let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");
-        assert!(response.contains("store_restored"), "{response}");
+        assert!(response.contains("--adopt-restored"), "{response}");
         let other_secret = other.token();
         let response = through_proxy(
             &sandbox,

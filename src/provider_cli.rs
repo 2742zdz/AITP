@@ -673,7 +673,12 @@ fn read_only_store() -> Result<(StorePaths, Option<AppConfig>, Box<Store>, Strin
 
 fn list(providers: bool, json: bool) -> Result<()> {
     let (paths, config, store, digest) = read_only_store()?;
-    let restored = store::restored_kind(&paths, &store, &digest);
+    // §1.9: provider/profile commands refuse a store that looks restored
+    // (exit 1, also with --json); only `profile use --adopt-restored`
+    // accepts it.
+    if let Some(kind) = store::restored_kind(&paths, &store, &digest) {
+        exit_with(1, &store::restored_message(kind));
+    }
     if providers {
         let rows: Vec<Value> = store
             .providers
@@ -727,9 +732,6 @@ fn list(providers: bool, json: bool) -> Result<()> {
             );
         }
         println!("{}", saved_line(&store, &digest, config.as_ref()));
-        if let Some(kind) = restored {
-            println!("{}", store::restored_message(kind));
-        }
         if let Some(notice) = config
             .as_ref()
             .and_then(|config| mismatch_notice(&store, config))
@@ -774,9 +776,6 @@ fn list(providers: bool, json: bool) -> Result<()> {
         );
     }
     println!("{}", saved_line(&store, &digest, config.as_ref()));
-    if let Some(kind) = restored {
-        println!("{}", store::restored_message(kind));
-    }
     if let Some(notice) = config
         .as_ref()
         .and_then(|config| mismatch_notice(&store, config))
