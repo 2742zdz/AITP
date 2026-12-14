@@ -3411,3 +3411,91 @@ fn the_poller_applies_a_schema2_store() {
         Some("glm-5")
     );
 }
+
+/// Review of 3b-1 (B1): a tier that is refused locally (no model,
+/// passthrough off) and starts forwarding is a change of destination, even
+/// with the same provider, URL and egress: by `--passthrough on`, or by
+/// giving that tier a model (also a family name).
+#[test]
+fn refused_to_forwarded_needs_the_confirmation() {
+    let base: Store = serde_json::from_value(valid_store_json()).unwrap();
+    let store = with_b(&base, false);
+    let pa = store.profiles[0].id.clone();
+    let (a, b) = (store.providers[0].id.clone(), store.providers[1].id.clone());
+    let strict = mapped(&store, |profile| {
+        profile.passthrough = false;
+        profile.tiers.opus = Some(tier(&a, Some("glm-5")));
+        profile.tiers.haiku = Some(tier(&b, None));
+    });
+    strict.validate(None).unwrap();
+    let on = edit(
+        &strict,
+        &pa,
+        ProfileEditInput {
+            passthrough: Some(true),
+            ..ProfileEditInput::default()
+        },
+    );
+    assert!(needs_route_confirmation(Some(&strict), &on));
+    let family = edit(&strict, &pa, set(MapTier::Haiku, Some("claude-sonnet-5-5")));
+    assert!(needs_route_confirmation(Some(&strict), &family));
+    // Forwarding → refused is a change too (requests stop going to B).
+    assert!(needs_route_confirmation(Some(&on), &strict));
+}
+
+/// Review of 3b-1 (S1): enabling another cross-provider profile is always
+/// confirmed, even when its destinations equal the current route's.
+#[test]
+fn another_cross_profile_is_confirmed_even_with_the_same_destinations() {
+    let base: Store = serde_json::from_value(valid_store_json()).unwrap();
+    let store = with_b(&base, false);
+    let (pa, pb) = (store.profiles[0].id.clone(), store.profiles[1].id.clone());
+    let (a, b) = (store.providers[0].id.clone(), store.providers[1].id.clone());
+    // Both profiles send default → A and haiku → B, nothing renamed.
+    let mut twins = store.clone();
+    for profile in &mut twins.profiles {
+        profile.tiers = Tiers::single(&a);
+        profile.tiers.haiku = Some(tier(&b, None));
+    }
+    // (Profile B's one-click source names A's slot no longer: manual.)
+    twins.profiles[1].source = Source::manual();
+    twins.active.claude = Some(pa.clone());
+    let mut other = twins.clone();
+    other.active.claude = Some(pb);
+    assert_eq!(twins.active_destinations(), other.active_destinations());
+    assert!(needs_route_confirmation(Some(&twins), &other));
+    // The same profile again with nothing changed: no confirmation.
+    assert!(!needs_route_confirmation(Some(&twins), &twins.clone()));
+}
+
+/// Review of 3b-1 (N1): a schema 2 tier must name its `model` (a string or
+/// `null`); schema 1 keeps reading a default tier without one as before.
+#[test]
+fn schema2_tiers_name_their_model() {
+    let v2 = serde_json::to_value(schema2_store()).unwrap();
+    let bytes = |value: &Value| serde_json::to_vec(value).unwrap();
+    let mut no_model = v2.clone();
+    no_model["profiles"][0]["tiers"]["opus"]
+        .as_object_mut()
+        .unwrap()
+        .remove("model");
+    assert!(shape(&classify(&bytes(&no_model), None)));
+    let mut default_no_model = v2.clone();
+    default_no_model["profiles"][0]["tiers"]["default"]
+        .as_object_mut()
+        .unwrap()
+        .remove("model");
+    assert!(shape(&classify(&bytes(&default_no_model), None)));
+    let mut explicit_null = v2.clone();
+    explicit_null["profiles"][0]["tiers"]["opus"]["model"] = Value::Null;
+    assert!(matches!(
+        classify(&bytes(&explicit_null), None),
+        Loaded::Ok(..)
+    ));
+    let mut v1 = valid_store_json();
+    v1["profiles"][0]["tiers"]["default"]
+        .as_object_mut()
+        .unwrap()
+        .remove("model");
+    assert!(matches!(classify(&bytes(&v1), None), Loaded::Ok(..)));
+}

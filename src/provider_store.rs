@@ -295,43 +295,20 @@ pub(crate) struct Tier {
 }
 
 /// A profile's tiers. Schema 1 holds only `default`; schema 2 adds the
-/// optional family overrides (absent: no override; an explicit `null` is
+/// optional family overrides (absent: no override). Read through
+/// [`TiersV2In`] (an explicit `null` tier or a tier without `model` is
 /// refused, so each state has one spelling).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Tiers {
     pub(crate) default: Tier,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_tier"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) opus: Option<Tier>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_tier"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sonnet: Option<Tier>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_tier"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) haiku: Option<Tier>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_tier"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) fable: Option<Tier>,
-}
-
-/// An optional tier that is present must be an object (`null` is refused).
-fn present_tier<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Tier>, D::Error> {
-    Tier::deserialize(deserializer).map(Some)
 }
 
 impl Tiers {
@@ -451,14 +428,76 @@ struct ProfileV1 {
 }
 
 // The schema 2 profile: `passthrough` is required (no default).
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 struct ProfileV2 {
     id: String,
     name: String,
     passthrough: bool,
     tiers: Tiers,
     source: Source,
+}
+
+// The schema 2 profile as read: every tier names its `model` (a string or
+// `null`); nothing is filled in.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileV2In {
+    id: String,
+    name: String,
+    passthrough: bool,
+    tiers: TiersV2In,
+    source: Source,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TierV2In {
+    provider: String,
+    #[serde(deserialize_with = "explicit_model")]
+    model: Option<String>,
+}
+
+/// A `model` that must be present (`null` allowed, absence refused).
+fn explicit_model<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TiersV2In {
+    default: TierV2In,
+    #[serde(default, deserialize_with = "present_tier_v2")]
+    opus: Option<TierV2In>,
+    #[serde(default, deserialize_with = "present_tier_v2")]
+    sonnet: Option<TierV2In>,
+    #[serde(default, deserialize_with = "present_tier_v2")]
+    haiku: Option<TierV2In>,
+    #[serde(default, deserialize_with = "present_tier_v2")]
+    fable: Option<TierV2In>,
+}
+
+fn present_tier_v2<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TierV2In>, D::Error> {
+    TierV2In::deserialize(deserializer).map(Some)
+}
+
+impl TiersV2In {
+    fn into_tiers(self) -> Tiers {
+        let tier = |tier: TierV2In| Tier {
+            provider: tier.provider,
+            model: tier.model,
+        };
+        Tiers {
+            default: tier(self.default),
+            opus: self.opus.map(tier),
+            sonnet: self.sonnet.map(tier),
+            haiku: self.haiku.map(tier),
+            fable: self.fable.map(tier),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -646,16 +685,15 @@ fn decode(bytes: &[u8]) -> Result<Store, String> {
             Ok(wire.into_store(profiles))
         }
         Some(SCHEMA_V2) => {
-            let wire: StoreWire<ProfileV2> = serde_json::from_slice(bytes).map_err(shape)?;
-            let profiles = wire
-                .profiles
-                .iter()
+            let mut wire: StoreWire<ProfileV2In> = serde_json::from_slice(bytes).map_err(shape)?;
+            let profiles = std::mem::take(&mut wire.profiles)
+                .into_iter()
                 .map(|profile| Profile {
-                    id: profile.id.clone(),
-                    name: profile.name.clone(),
+                    id: profile.id,
+                    name: profile.name,
                     passthrough: profile.passthrough,
-                    tiers: profile.tiers.clone(),
-                    source: profile.source.clone(),
+                    tiers: profile.tiers.into_tiers(),
+                    source: profile.source,
                 })
                 .collect();
             Ok(wire.into_store(profiles))
@@ -678,26 +716,33 @@ pub(crate) struct Destination {
 pub(crate) struct Destinations {
     /// The tiers send to more than one provider.
     cross: bool,
-    /// In [`MapTier::ALL`] order.
-    tiers: Vec<Destination>,
+    /// In [`MapTier::ALL`] order; `None`: the tier is refused locally.
+    tiers: Vec<Option<Destination>>,
 }
 
 /// Whether committing `next` over `current` needs the cross-provider
-/// confirmation (§5): the active route's destinations change (a tier's, or
-/// that of a non-family name either side's tiers send, judged by the same
-/// decision requests get), and either the route after sends tiers to more
-/// than one provider (a cross-provider profile is enabled or changed), or
-/// the same profile stays active and sent to more than one provider before
-/// (`--reset` moves a tier back). Every other change (single-provider
-/// routes, switching to a single-provider profile) keeps the behavior of
-/// stage 2.
+/// confirmation (§5):
+/// - a cross-provider profile becomes the active one (another profile id,
+///   or nothing active before), even when its destinations equal the old
+///   route's; or
+/// - the active route's destinations change (per tier, whether it forwards
+///   at all and where; and where each non-family name either side's tiers
+///   send goes, by the same decision requests get), and either the route
+///   after is cross-provider, or the same profile stays active and was
+///   cross-provider before (`--reset` moves a tier back).
+///
+/// Every other change (single-provider routes, switching to a
+/// single-provider profile) keeps the behavior of stage 2.
 pub(crate) fn needs_route_confirmation(current: Option<&Store>, next: &Store) -> bool {
     let before = current.and_then(Store::active_destinations);
     let after = next.active_destinations();
     let same_profile =
         current.and_then(|store| store.active.claude.as_deref()) == next.active.claude.as_deref();
-    let cross = after.as_ref().is_some_and(|d| d.cross)
-        || (same_profile && before.as_ref().is_some_and(|d| d.cross));
+    let cross_after = after.as_ref().is_some_and(|d| d.cross);
+    if cross_after && !same_profile {
+        return true;
+    }
+    let cross = cross_after || (same_profile && before.as_ref().is_some_and(|d| d.cross));
     if !cross {
         return false;
     }
@@ -877,9 +922,16 @@ impl Store {
     pub(crate) fn active_destinations(&self) -> Option<Destinations> {
         let profile = self.active_profile()?;
         let mapping = profile.mapping();
+        // A tier that is refused locally (no model, passthrough off) sends
+        // nowhere: turning it into a forwarding tier is a change of
+        // destination even when the provider stays.
         let tiers = MapTier::ALL
             .into_iter()
-            .map(|tier| self.destination(mapping.effective(tier).provider))
+            .map(|tier| {
+                let effective = mapping.effective(tier);
+                (effective.model.is_some() || mapping.passthrough)
+                    .then(|| self.destination(effective.provider))
+            })
             .collect();
         Some(Destinations {
             cross: profile.is_cross_provider(),
