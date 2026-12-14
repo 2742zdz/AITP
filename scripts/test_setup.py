@@ -20,8 +20,10 @@ Add-Type; elsewhere it is a shell script.
 
 from __future__ import annotations
 
+import base64
 import functools
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -32,6 +34,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -51,6 +54,14 @@ PROGRAMS = (
 KEY = "sk-te st'k\"ey\\\" $(touch pwned) `id` ;&|<>*?%PATH%!é"
 PADDING = 1024 * 1024 + 64
 BASE_URL = "https://gateway.example.com"
+# --proxy / -Proxy: credentials with characters that must be percent-encoded
+# in the URL; neither form may be printed or reach a command line.
+PROXY_USER = "us@r"
+PROXY_PASSWORD = "pa:ss!w0rd$x"
+PROXY_USERINFO = urllib.parse.quote(PROXY_USER, safe="") + ":" + urllib.parse.quote(PROXY_PASSWORD, safe="")
+# A host only the test proxy knows: downloads that do not go through the
+# proxy fail.
+PROXIED_HOST = "releases.aitp.invalid"
 
 # The stub keeps which proxies run as files active-<environment> in
 # AITP_STUB_STATE: `status` reports them, `stop`/`start` change them, `init`
@@ -69,6 +80,7 @@ if [ "$command" = status ]; then
   if [ -n "$state" ] && [ -e "$state/active-$environment" ]; then echo "service active: yes"; else echo "service active: no"; fi
   exit 0
 fi
+[ -z "${{AITP_STUB_ENV_LOG:-}}" ] || printf 'proxy=%s download_proxy=%s\n' "${{proxy-unset}}" "${{download_proxy-unset}}" >> "$AITP_STUB_ENV_LOG"
 {{
   echo "--- call"
   echo "AITP_BINARY_UPDATED=${{AITP_BINARY_UPDATED-unset}}"
@@ -207,6 +219,66 @@ class Mirror:
             shutil.copyfile(HERE / name, directory / name)
 
 
+class ForwardProxy:
+    """A plain HTTP forward proxy (absolute-form requests) that sends every
+    request to the mirror, whatever host it names, and answers 407 until the
+    client sends the expected Basic credentials. Records host + path of
+    each request it forwarded and how many it refused."""
+
+    def __init__(self, mirror_port: int, user: str, password: str):
+        self.forwarded: list[str] = []
+        self.refused = 0
+        expected = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+        proxy = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.headers.get("Proxy-Authorization") != expected:
+                    proxy.refused += 1
+                    self.send_response(407)
+                    self.send_header("Proxy-Authenticate", 'Basic realm="test"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                target = urllib.parse.urlsplit(self.path)
+                if target.scheme != "http":
+                    self.send_error(400)
+                    return
+                path = target.path + (f"?{target.query}" if target.query else "")
+                proxy.forwarded.append(target.netloc + target.path)
+                connection = http.client.HTTPConnection("127.0.0.1", mirror_port, timeout=30)
+                try:
+                    connection.request("GET", path, headers={"Host": target.netloc})
+                    response = connection.getresponse()
+                    body = response.read()
+                finally:
+                    connection.close()
+                self.send_response(response.status)
+                for name, value in response.getheaders():
+                    if name.lower() not in ("connection", "content-length", "transfer-encoding", "keep-alive"):
+                        self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class Server(http.server.ThreadingHTTPServer):
+            def handle_error(self, request, client_address):
+                pass
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.url = f"http://{PROXY_USERINFO}@127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 class SetupTests:
     """Shared cases; subclasses run one installer."""
 
@@ -263,6 +335,20 @@ class SetupTests:
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn(KEY, result.stdout + result.stderr)
+
+    def assert_no_proxy_secret(self, text: str):
+        for secret in (PROXY_PASSWORD, PROXY_USERINFO, urllib.parse.quote(PROXY_PASSWORD, safe="")):
+            self.assertNotIn(secret, text)
+
+    def proxied(self, password: str = PROXY_PASSWORD):
+        """A proxy for the test and the environment for a release on a host
+        only that proxy reaches."""
+        proxy = ForwardProxy(self.mirror.port, PROXY_USER, password)
+        self.addCleanup(proxy.close)
+        environment = self.environment()
+        environment.update(AITP_SETUP_RELEASES_URL=f"http://{PROXIED_HOST}:{self.mirror.port}/releases",
+                           AITP_SETUP_ALLOW_HTTP="1")
+        return proxy, environment
 
     def assert_failed(self, result, message: str):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -491,6 +577,49 @@ class SetupTests:
                             canonical({name: entry(other) for name in PROGRAMS}))
         self.assert_failed(self.run_setup(), "does not report version")
 
+    def test_the_proxy_is_used_for_the_download_only(self):
+        proxy, environment = self.proxied()
+        result = self.run_setup(environment=environment, proxy=proxy.url)
+        self.assert_ok(result)
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+        self.assertEqual(self.installed().read_bytes(), self.current)
+        host = f"{PROXIED_HOST}:{self.mirror.port}"
+        self.assertEqual(proxy.forwarded, [
+            f"{host}/releases/latest/download/aitp-manifest.json",
+            f"{host}/releases/download/v{VERSION}/aitp-manifest.json",
+            f"{host}/releases/download/v{VERSION}/{self.asset}",
+        ])
+        # `aitp init` gets exactly what it got without a proxy.
+        self.assertEqual(self.calls(), [self.init_call("1", "")])
+        lines = [line for line in result.stderr.splitlines() if line]
+        self.assertRegex(lines[-1], r"^Proxy: -?-[Pp]roxy was used for the download only; .*"
+                                    r"upstream-proxy http://host:port")
+
+    def test_without_the_proxy_the_proxied_host_is_not_reached(self):
+        # Control for the case above: the release host exists only behind
+        # the proxy.
+        proxy, environment = self.proxied()
+        result = self.run_setup(environment=environment)
+        self.assert_failed(result, "ownload failed")
+        self.assertEqual(proxy.forwarded, [])
+
+    def test_a_wrong_proxy_password_fails_without_showing_it(self):
+        proxy, environment = self.proxied(password="something else")
+        result = self.run_setup(environment=environment, proxy=proxy.url)
+        self.assert_failed(result, "ownload failed")
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+        self.assertGreater(proxy.refused, 0)
+        self.assertEqual(proxy.forwarded, [])
+
+    def test_an_invalid_proxy_is_refused_without_showing_it(self):
+        for value in (f"socks5://{PROXY_USERINFO}@127.0.0.1:1080", f"http://{PROXY_USERINFO}@127.0.0.1",
+                      f"https://{PROXY_USERINFO}@127.0.0.1:8443", f"http://{PROXY_USERINFO}@127.0.0.1:70000",
+                      f"http://{PROXY_USER}:{PROXY_PASSWORD}@127.0.0.1:8080", ""):
+            result = self.run_setup(proxy=value)
+            self.assert_failed(result, "roxy")
+            self.assert_no_proxy_secret(result.stdout + result.stderr)
+            self.assertEqual(self.mirror.requests, [])
+
 
 class BashSetupTests(SetupTests, unittest.TestCase):
     program = "aitp"
@@ -510,7 +639,7 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         cls.asset = f"aitp-{system}-{architecture}"
 
     def run_setup(self, base=BASE_URL, key=KEY, download_base=None, no_start=False,
-                  codex=False, install_only=False, environment=None, verbose=False):
+                  codex=False, install_only=False, environment=None, verbose=False, proxy=None):
         arguments = [self.bash, str(HERE / "setup.sh"), "--install-dir", str(self.install)]
         if base is not None:
             arguments += ["--base-url", base]
@@ -518,6 +647,8 @@ class BashSetupTests(SetupTests, unittest.TestCase):
             arguments += ["--api-key", key]
         if download_base:
             arguments += ["--download-base", download_base]
+        if proxy is not None:
+            arguments += ["--proxy", proxy]
         arguments += ["--no-start"] * no_start + ["--codex"] * codex + ["--install-only"] * install_only
         arguments += ["--verbose"] * verbose
         return subprocess.run(arguments, env=environment or self.environment(), capture_output=True, text=True,
@@ -545,6 +676,89 @@ class BashSetupTests(SetupTests, unittest.TestCase):
     def test_the_key_is_asked_for_without_a_terminal_fails(self):
         result = self.run_setup(key=None)
         self.assert_failed(result, "--api-key is required")
+
+    def test_a_proxy_curl_cannot_parse_is_not_shown(self):
+        # Passes the installer's check, but curl rejects the address (and
+        # its own message would quote the whole URL).
+        result = self.run_setup(proxy=f"http://{PROXY_USERINFO}@[::1::]:8080")
+        self.assert_failed(result, "curl exit status")
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+
+    def setup_with_options(self, options: list[str], arguments: list[str], environment: dict):
+        return subprocess.run([self.bash, *options, str(HERE / "setup.sh"), "--install-dir", str(self.install),
+                               *arguments], env=environment, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=120)
+
+    def test_the_proxy_never_reaches_the_init_environment(self):
+        # Neither under allexport (`bash -a`) nor through a caller's exported
+        # `proxy`, which reaches `aitp init` unchanged.
+        environment_log = self.top / "environment.log"
+        proxy, proxied = self.proxied()
+        for options, environment, extra in (([], proxied, ["--proxy", proxy.url]),
+                                            (["-a"], proxied, ["--proxy", proxy.url]),
+                                            ([], self.environment(), [])):
+            environment = dict(environment, proxy="caller-value", AITP_STUB_ENV_LOG=str(environment_log))
+            result = self.setup_with_options(options, ["--base-url", BASE_URL, "--api-key", KEY, *extra], environment)
+            self.assert_ok(result)
+            self.assert_no_proxy_secret(result.stdout + result.stderr)
+            self.assertEqual(environment_log.read_text(encoding="utf-8"),
+                             "proxy=caller-value download_proxy=unset\n", options)
+            environment_log.unlink()
+            self.installed().unlink()
+
+    def test_tracing_shows_no_argument(self):
+        # `bash -x` (or xtrace in an inherited SHELLOPTS) must not print the
+        # key or the proxy.
+        proxy, environment = self.proxied()
+        for options, extra in ((["-x"], {}), ([], {"SHELLOPTS": "xtrace"})):
+            result = self.setup_with_options(options, ["--base-url", BASE_URL, "--api-key", KEY,
+                                                       "--proxy", proxy.url], dict(environment, **extra))
+            self.assert_ok(result)
+            self.assert_no_proxy_secret(result.stdout + result.stderr)
+            self.installed().unlink()
+
+    def test_an_argument_error_shows_no_value(self):
+        # --install-dir without its value takes `--proxy`, so the proxy URL
+        # (and then the key) become stray arguments.
+        proxy, environment = self.proxied()
+        for arguments in (["--base-url", BASE_URL, "--install-dir", "--proxy", proxy.url, "--api-key", KEY],
+                          ["--base-url", BASE_URL, KEY], ["--base-url", BASE_URL, f"--bogus={PROXY_PASSWORD}"],
+                          ["--base-url", f"http://{PROXY_USERINFO}@gateway.example.com", "--api-key", KEY]):
+            result = self.setup_with_options([], arguments, environment)
+            self.assertNotEqual(result.returncode, 0)
+            self.assert_no_proxy_secret(result.stdout + result.stderr)
+            self.assertNotIn(KEY, result.stdout + result.stderr)
+            self.assertNotIn(PROXY_USERINFO, result.stdout + result.stderr)
+        self.assertIn("unknown option: --bogus\n", self.setup_with_options([], ["--bogus=x"], environment).stderr)
+
+    def test_the_proxy_never_reaches_a_curl_command_line(self):
+        # A curl on PATH that records its arguments, then runs the real one.
+        shim = self.top / "curl-shim"
+        shim.mkdir()
+        arguments = self.top / "curl-arguments"
+        (shim / "curl").write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$@\" >> '{arguments}'\n"
+            f"exec '{shutil.which('curl')}' \"$@\"\n", encoding="utf-8")
+        (shim / "curl").chmod(0o755)
+        proxy, environment = self.proxied()
+        environment["PATH"] = f"{shim}{os.pathsep}{environment['PATH']}"
+        self.assert_ok(self.run_setup(environment=environment, proxy=proxy.url))
+        recorded = arguments.read_text(encoding="utf-8")
+        self.assertEqual(recorded.count("-K\n-\n"), 2, recorded)  # manifest, program
+        self.assert_no_proxy_secret(recorded)
+        self.assertNotIn(str(proxy.server.server_address[1]), recorded)
+
+    def test_proxy_with_equals_sign(self):
+        proxy, environment = self.proxied()
+        arguments = [self.bash, str(HERE / "setup.sh"), "--install-dir", str(self.install), "--install-only",
+                     f"--proxy={proxy.url}"]
+        result = subprocess.run(arguments, env=environment, capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=120)
+        self.assert_ok(result)
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+        self.assertEqual(len(proxy.forwarded), 3)
+        self.assertIn("Proxy: --proxy was used for the download only", result.stderr)
 
     def test_a_current_program_without_execute_permission_is_fixed(self):
         self.install.mkdir()
@@ -582,7 +796,7 @@ class PowerShellSetupTests(SetupTests):
         return "'" + value.replace("'", "''") + "'"
 
     def run_setup(self, base=BASE_URL, key=KEY, download_base=None, no_start=False,
-                  codex=False, install_only=False, environment=None, verbose=False):
+                  codex=False, install_only=False, environment=None, verbose=False, proxy=None):
         # Through -Command with every value quoted, so the key arrives intact
         # in both PowerShells (-File re-parses quotes in Windows PowerShell).
         parts = [f"& {self.quote(str(HERE / 'setup.ps1'))}", "-InstallDir", self.quote(str(self.install))]
@@ -592,9 +806,16 @@ class PowerShellSetupTests(SetupTests):
             parts += ["-ApiKey", "$env:TEST_KEY"]
         if download_base:
             parts += ["-DownloadBase", self.quote(download_base)]
+        prefix = ""
+        if proxy is not None:
+            # Read into a variable and removed, so the installed program (and
+            # anything it starts) never sees it in its environment.
+            prefix = "$testProxy = $env:TEST_PROXY; Remove-Item Env:TEST_PROXY; "
+            parts += ["-Proxy", "$testProxy"]
+            environment = dict(environment or self.environment(), TEST_PROXY=proxy)
         parts += ["-NoStart"] * no_start + ["-Codex"] * codex + ["-InstallOnly"] * install_only
         parts += ["-Verbose"] * verbose
-        return self.powershell(" ".join(parts), environment)
+        return self.powershell(prefix + " ".join(parts), environment)
 
     def run_contract(self):
         # Exactly the documented one-liner (plus the test install directory).

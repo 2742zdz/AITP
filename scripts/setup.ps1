@@ -30,6 +30,11 @@
 # HTTPS from GitHub. This script does not check the manifest's minisign
 # signature; `aitp update` does (see README).
 #
+# -Proxy http://[user:password@]host:port is used only for these downloads
+# (WebClient.Proxy); it is never printed or stored, and `aitp init` does not
+# get it. AITP's own traffic follows `aitp upstream-proxy` (default: the
+# system proxy).
+#
 # For tests only: -DownloadBase URL (or AITP_SETUP_DOWNLOAD_BASE) reads the
 # manifest and the program from one flat directory instead, and
 # AITP_SETUP_RELEASES_URL replaces https://github.com/2742zdz/AITP/releases.
@@ -46,6 +51,7 @@ function Install-Aitp {
         [switch]$NoStart,
         [switch]$Codex,
         [switch]$InstallOnly,
+        [string]$Proxy = "",
         [switch]$Verbose,
         [switch]$Help
     )
@@ -90,6 +96,10 @@ Usage: Install-Aitp -BaseUrl URL -ApiKey KEY [options]
   -Codex                Also configure Codex (`aitp init-codex`).
   -InstallOnly          Only install or update the program; configure nothing
                         (-BaseUrl and -ApiKey are then optional).
+  -Proxy URL            Download through this HTTP proxy
+                        (http://host:port or http://user:password@host:port).
+                        Only for the download: AITP itself then follows
+                        `aitp upstream-proxy` (default: the system proxy).
   -Verbose              Show every step (default: a short summary; warnings
                         and errors are always shown).
 
@@ -102,7 +112,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     function Assert-Url {
         param([string]$What, [string]$Url)
         if ($Url -cnotmatch '\Ahttps?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[^\s?#]*)?\z') {
-            throw "$What is not an http(s) URL without credentials, query or fragment: $Url"
+            throw "$What is not an http(s) URL without credentials, query or fragment (the value is not shown)."
         }
     }
 
@@ -153,14 +163,50 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         }
     }
 
+    # -Proxy: http://[user:password@]host:port as a WebProxy (credentials
+    # percent-decoded). The value is never shown: it may hold a password.
+    function New-DownloadProxy {
+        param([string]$Url)
+        $match = [regex]::Match($Url, '\Ahttp://(?:([A-Za-z0-9._~%!$&''()*+,;=:-]+)@)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})/?\z')
+        if (-not $match.Success) {
+            throw "-Proxy must be http://host:port or http://user:password@host:port (the value is not shown)."
+        }
+        $port = [int]$match.Groups[3].Value
+        if ($port -lt 1 -or $port -gt 65535) { throw "-Proxy has no valid port (the value is not shown)." }
+        # Windows PowerShell 5.1 (.NET Framework) still connects directly to a
+        # loopback address (only the test download sources use one).
+        $webProxy = New-Object Net.WebProxy -ArgumentList @(("http://" + $match.Groups[2].Value + ":" + $port), $false)
+        if ($match.Groups[1].Success) {
+            $userInfo = $match.Groups[1].Value
+            $colon = $userInfo.IndexOf(':')
+            $user = if ($colon -ge 0) { $userInfo.Substring(0, $colon) } else { $userInfo }
+            $password = if ($colon -ge 0) { $userInfo.Substring($colon + 1) } else { "" }
+            $webProxy.Credentials = New-Object Net.NetworkCredential -ArgumentList @([Uri]::UnescapeDataString($user), [Uri]::UnescapeDataString($password))
+        }
+        return $webProxy
+    }
+
+    # Through $DownloadProxy (Invoke-AitpSetup's, from -Proxy) when set.
     function Save-Url {
         param([string]$Url, [string]$Destination, [long]$Limit)
         $client = New-Object Net.WebClient
+        if ($DownloadProxy) { $client.Proxy = $DownloadProxy }
         try {
             $client.DownloadFile($Url, $Destination)
         }
         catch {
-            throw "Download failed: $Url ($($_.Exception.Message))"
+            if (-not $DownloadProxy) { throw "Download failed: $Url ($($_.Exception.Message))" }
+            # Through -Proxy: no message text that a server or proxy could
+            # have supplied (a status description), only the status code or
+            # the kind of failure.
+            $failure = $_.Exception
+            while ($failure -is [Management.Automation.MethodInvocationException] -and $failure.InnerException) { $failure = $failure.InnerException }
+            $reason = if ($failure -is [Net.WebException] -and $failure.Response -is [Net.HttpWebResponse]) {
+                "HTTP " + [int]$failure.Response.StatusCode
+            }
+            elseif ($failure -is [Net.WebException]) { [string]$failure.Status }
+            else { $failure.GetType().Name }
+            throw "Download failed: $Url ($reason, through the proxy given with -Proxy)"
         }
         finally {
             $client.Dispose()
@@ -426,6 +472,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             throw "-BaseUrl is required."
         }
         if ($BaseUrl) { Assert-Url "-BaseUrl" $BaseUrl }
+        $DownloadProxy = if ($ProxyGiven) { New-DownloadProxy $Proxy } else { $null }
         # The manifest of the latest release; the program comes from the release
         # the manifest names (or, for tests, both from one flat directory).
         if ($base) {
@@ -566,11 +613,15 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
 
         # The current console does not see a user PATH added just now.
         $newTerminal = if ($defaultDirectory -and -not $onPath) { "  (in a new terminal)" } else { "" }
+        $upstream = if ($Codex) { "aitp upstream-proxy http://host:port" } else { "aitp --environment claude upstream-proxy http://host:port" }
+        $after = if ($InstallOnly) { " after aitp init" } else { "" }
+        $proxyHint = "Proxy: -Proxy was used for the download only; to send AITP's own traffic through a proxy${after}: $upstream$newTerminal"
         if ($InstallOnly) {
             Write-Note "Done: AITP $finalVersion is installed (nothing configured)."
             if (-not $defaultDirectory -and -not $onPath) {
                 Write-Setup "$directory is not on your PATH; add it to run aitp by name"
             }
+            if ($ProxyGiven) { Write-Note $proxyHint }
             return
         }
         $skipStart = if ($NoStart) { "1" } else { [string]$env:AITP_SKIP_START }
@@ -607,12 +658,15 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         else { Write-Note "Next: run claude" }
         if ($Codex) { Write-Note "Codex: run aitp codex$newTerminal" }
         Write-Note "Check: aitp doctor    Remove: aitp uninstall$newTerminal"
+        if ($ProxyGiven) { Write-Note $proxyHint }
     }
 
     # The proxies this run stopped to replace the program, started again however
     # the run ends (a hashtable: the functions change its contents, never the
     # variable).
     $State = @{ Stopped = New-Object Collections.ArrayList; Program = $null }
+    # -Proxy given, even empty (an empty value is refused, never ignored).
+    $ProxyGiven = $PSBoundParameters.ContainsKey("Proxy")
     try {
         Invoke-AitpSetup
     }
