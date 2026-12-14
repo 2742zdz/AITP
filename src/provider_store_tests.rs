@@ -2088,3 +2088,62 @@ fn a_starting_run_never_lowers_a_later_floor() {
         "revision_regressed"
     );
 }
+
+/// Review B2 blocker 3: an old store restored together with its old,
+/// unfinished init journal is classified before any replay: neither
+/// config.json nor the settings (whose token tells the restore apart) are
+/// rewritten, and the journal stays.
+#[test]
+fn a_restored_store_is_classified_before_its_journal_is_replayed() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let next = with_b(&store, true);
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    target.base_url = URL_B.to_string();
+    crash_after(Some(Step::Store));
+    assert!(
+        commit(
+            &env.paths,
+            Some((&store, &digest)),
+            Op::Init,
+            next,
+            Some(&target),
+            SettingsStep::WriteLocalSecret,
+            env.listen(),
+        )
+        .is_err()
+    );
+    crash_after(None);
+    assert!(env.journal_exists());
+    // Meanwhile this environment moved on: its floor is a later revision
+    // and the settings hold another secret.
+    let (disk, disk_digest) = env.loaded();
+    let mut floor = Trusted::of(&disk, &disk_digest);
+    floor.revision = 9;
+    floor.store_sha256 = "a".repeat(64);
+    let receipt = Receipt {
+        schema: 1,
+        run_id: "r".to_string(),
+        pid: 1,
+        listen: LISTEN.to_string(),
+        user: current_user(),
+        applied: AppliedBlock::default(),
+        trusted: Some(floor),
+        last_refused: None,
+        pending_journal: false,
+        written_at: String::new(),
+    };
+    private_file::write(&receipt_path(&env.paths), &receipt.to_bytes().unwrap()).unwrap();
+    let newer = new_local_secret();
+    env.write_settings(newer.expose());
+    let settings_before = fs::read(env.settings_path()).unwrap();
+    let config_before = env.config_digest();
+    for preparer in [Preparer::Writer, Preparer::Init, Preparer::Proxy] {
+        let prepared = prepare(&env.paths, preparer).unwrap();
+        assert_eq!(prepared.restored, Some("revision_regressed"));
+        assert_eq!(fs::read(env.settings_path()).unwrap(), settings_before);
+        assert_eq!(env.config_digest(), config_before);
+        assert!(env.journal_exists());
+    }
+}

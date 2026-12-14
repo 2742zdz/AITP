@@ -1827,7 +1827,7 @@ pub(crate) struct Recovery {
     pub(crate) refuse_writes: bool,
 }
 
-fn quarantine_journal(paths: &StorePaths) -> Result<()> {
+pub(crate) fn quarantine_journal(paths: &StorePaths) -> Result<()> {
     let target = paths
         .dir
         .join(format!("{JOURNAL_FILE}.corrupt-{}", timestamp()));
@@ -2209,6 +2209,9 @@ pub(crate) struct Prepared {
     pub(crate) settings_error: Option<String>,
     /// init only: the store migrated from a legacy route, not yet saved.
     pub(crate) migrated: Option<Store>,
+    /// The store on disk looked restored (§2.5) before anything ran:
+    /// nothing was recovered, migrated or imported.
+    pub(crate) restored: Option<&'static str>,
 }
 
 /// Everything a locked writer or the proxy startup does before its own
@@ -2225,6 +2228,33 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
         .ok()
         .flatten()
         .and_then(|config| config.listen.parse().ok());
+    // §2.5 before any replay: the trusted floor and the settings token are
+    // read and the store on disk is classified first. A store that looks
+    // restored is never the target of a recovery: an old journal restored
+    // with it must not rewrite config.json or the settings (the token there
+    // is the evidence that tells the restore apart).
+    let before = load(&paths.store, listen);
+    if let Loaded::Ok(store, digest) = &before
+        && let Some(kind) = restored_kind(paths, store, digest)
+    {
+        let config = match preparer {
+            Preparer::Init => read_config(paths).ok().flatten(),
+            _ => read_config(paths)?,
+        };
+        return Ok(Prepared {
+            recovery: Recovery {
+                pending_journal: paths.journal.exists(),
+                refuse_writes: paths.dir.join(RECONCILE_FILE).exists(),
+                ..Recovery::default()
+            },
+            config,
+            loaded: before,
+            notices: Vec::new(),
+            settings_error: None,
+            migrated: None,
+            restored: Some(kind),
+        });
+    }
     let recovery = recover(paths, caller, listen)?;
     let mut notices: Vec<String> = recovery.message.iter().cloned().collect();
     let mut settings_error = None;
@@ -2296,6 +2326,7 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
         notices,
         settings_error,
         migrated: pending_migration,
+        restored: None,
     })
 }
 

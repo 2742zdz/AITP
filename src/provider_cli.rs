@@ -185,6 +185,20 @@ impl Writer {
             println!("{notice}");
         }
         report_settings_error(prepared.settings_error.as_deref());
+        if let Some(kind) = prepared.restored {
+            if !adopt_restored {
+                refuse_restored(&paths, kind);
+            }
+            // Adopting: an interrupted operation of the restored state is set
+            // aside, never replayed.
+            if paths.journal.exists() {
+                store::quarantine_journal(&paths)?;
+                println!(
+                    "set aside the journal of an interrupted operation (not replayed) as {}.corrupt-<time>",
+                    paths.journal.display()
+                );
+            }
+        }
         refuse_while_pending(&paths, &prepared);
         let Some(config) = prepared.config else {
             bail!("run `{bin} init` first");
@@ -279,6 +293,21 @@ impl Writer {
         report_settings_error(outcome.settings_error.as_deref());
         Ok(outcome)
     }
+}
+
+/// A store that looks restored (§1.9): exit 1, or exit 3 when an
+/// interrupted operation is pending on it (it was not replayed).
+fn refuse_restored(paths: &StorePaths, kind: &str) -> ! {
+    if paths.journal.exists() {
+        exit_with(
+            3,
+            &format!(
+                "an interrupted operation is pending on a providers.json that looks restored from a backup ({kind}); it was not replayed. Run `{} profile use <name> --adopt-restored` to use this store",
+                bin()
+            ),
+        );
+    }
+    exit_with(1, &store::restored_message(kind))
 }
 
 /// A writer never takes over the journal of an operation recovery could not
@@ -410,6 +439,10 @@ impl InitSession {
         let prepared = store::prepare(&paths, store::Preparer::Init)?;
         for notice in &prepared.notices {
             println!("{notice}");
+        }
+        // init never adopts a restored store (O2), and replays nothing for it.
+        if let Some(kind) = prepared.restored {
+            refuse_restored(&paths, kind);
         }
         // init repairs a pending reconcile, never an unfinished journal.
         if paths.journal.exists() {
