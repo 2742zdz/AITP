@@ -900,17 +900,41 @@ fn write_ca_key(key_path: &Path, key_pem: &str, private: bool) -> Result<()> {
 /// Provider profiles: an existing valid CA key that others may read (one
 /// written before keys were private, or with its directory's inherited
 /// ACL on Windows) is made private, keeping its bytes (the CA stays the
-/// same). A key this user owns is repaired in place; one that is not a
-/// private file of this user (another owner, a link) is replaced by a
-/// private copy of the bytes just validated. A key that changed or
-/// disappeared since it was validated is an error (nothing is written).
+/// same). A key this user owns is repaired in place. One that is not a
+/// private file of this user by its nature (another owner, a link or
+/// reparse point) is replaced by a private copy of the bytes just
+/// validated. Every other outcome is an error that keeps its cause: the
+/// key could not be read, the permission change (chmod / DACL) failed, or
+/// the key changed or disappeared since it was validated (nothing is
+/// written in these cases).
 fn protect_existing_ca_key(key_path: &Path, key_pem: &str, private: bool) -> Result<()> {
     if !private {
         return Ok(());
     }
     match private_file::read(key_path, key_pem.len()) {
         private_file::PrivateRead::Bytes { bytes, .. } if bytes == key_pem.as_bytes() => Ok(()),
-        private_file::PrivateRead::Unreadable(_) => write_ca_key(key_path, key_pem, true),
+        private_file::PrivateRead::Unreadable(reason)
+            if matches!(reason.as_str(), "symlink" | "reparse" | "foreign_owner") =>
+        {
+            write_ca_key(key_path, key_pem, true).with_context(|| {
+                format!(
+                    "{} was not this user's private file ({reason})",
+                    key_path.display()
+                )
+            })
+        }
+        private_file::PrivateRead::Unreadable(reason)
+            if reason.starts_with("chmod:") || reason.starts_with("acl:") =>
+        {
+            bail!(
+                "failed to make the CA key {} private ({reason})",
+                key_path.display()
+            )
+        }
+        private_file::PrivateRead::Unreadable(reason) => bail!(
+            "failed to read the CA key {} as a private file ({reason})",
+            key_path.display()
+        ),
         _ => bail!(
             "{} changed while it was being checked; rerun the command",
             key_path.display()
@@ -7505,9 +7529,11 @@ fn process_name(pid: u32) -> Option<String> {
 
 /// `GET <base URL>/health`. A third-party Gateway (any provider, with
 /// provider profiles) may have no such endpoint: 401, 403 or 404 there
-/// still proves it is reachable over TLS and is not an error. Without
-/// profiles only a success passes, as before. Connection, DNS, TLS and
-/// timeout failures fail either way.
+/// shows only that the address answers HTTP (over TLS for https), not that
+/// it is a working Gateway; it is reported as such and is not an error.
+/// Without profiles only a success passes, as before. Connection, DNS,
+/// TLS and timeout failures, redirects (never followed) and other
+/// statuses fail either way.
 async fn check_gateway_health(
     base_url: &str,
     egress: &Egress,
@@ -7527,7 +7553,7 @@ async fn check_gateway_health(
     let status = response.status();
     if third_party && matches!(status.as_u16(), 401 | 403 | 404) {
         return Ok(format!(
-            "GET {health_url} returned {status}: the Gateway is reachable; it has no public health endpoint"
+            "GET {health_url} returned {status}: the address answers HTTP; Gateway function not verified (send a request from Claude Code to check)"
         ));
     }
     if !status.is_success() {
@@ -12403,17 +12429,68 @@ HTTPS_PROXY="http://127.0.0.1:1111"
         for status in [401, 403, 404] {
             let text = check(status, true).unwrap();
             assert!(text.contains("/api/base/health returned"), "{text}");
-            assert!(text.contains("no public health endpoint"), "{text}");
+            assert!(text.contains("the address answers HTTP"), "{text}");
+            assert!(text.contains("Gateway function not verified"), "{text}");
             let error = check(status, false).unwrap_err();
             assert!(error.contains(&format!("returned {status}")), "{error}");
         }
-        for status in [301, 500, 502] {
+        for status in [500, 502] {
             let error = check(status, true).unwrap_err();
             assert!(error.contains(&format!("returned {status}")), "{error}");
         }
         for third_party in [false, true] {
             let text = check(200, third_party).unwrap();
             assert!(text.ends_with("/api/base/health returned 200 OK"), "{text}");
+        }
+    }
+
+    /// A redirect from `/health` fails (with or without profiles) and is
+    /// never followed: the `Location` target is never reached.
+    #[test]
+    fn gateway_health_never_follows_a_redirect() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for status in [301, 302, 307, 308] {
+            for third_party in [false, true] {
+                let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                target.set_nonblocking(true).unwrap();
+                let location = format!("http://{}/health", target.local_addr().unwrap());
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = [0u8; 1024];
+                    let _ = std::io::Read::read(&mut stream, &mut request);
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    std::io::Write::write_all(&mut stream, response.as_bytes()).unwrap();
+                });
+                let error = runtime
+                    .block_on(check_gateway_health(
+                        &format!("http://127.0.0.1:{port}"),
+                        &Egress {
+                            installation_ca_pem: Some(String::new()),
+                            upstream: upstream_proxy::Snapshot::direct_for_tests(),
+                            resolve: Vec::new(),
+                            test_ca_pem: None,
+                        },
+                        third_party,
+                    ))
+                    .unwrap_err();
+                server.join().unwrap();
+                assert!(
+                    format!("{error:#}").contains(&format!("returned {status}")),
+                    "{error:#}"
+                );
+                assert_eq!(
+                    target.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock,
+                    "{status} was followed"
+                );
+            }
         }
     }
 
@@ -12465,7 +12542,37 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             );
             assert_eq!(fs::read_to_string(&link).unwrap(), key_pem);
             assert_eq!(fs::read_to_string(&target).unwrap(), "other");
+            // Another owner: replaced by a private copy.
+            let foreign = dir.path().join("foreign-ca.key");
+            fs::write(&foreign, &key_pem).unwrap();
+            private_file::TEST_OWNER.with(|owner| owner.set(Some(4242)));
+            let replaced = protect_existing_ca_key(&foreign, &key_pem, true);
+            private_file::TEST_OWNER.with(|owner| owner.set(None));
+            replaced.unwrap();
+            assert_eq!(fs::read_to_string(&foreign).unwrap(), key_pem);
         }
+        // Not readable as a file (here a directory): an error naming the
+        // read, nothing written.
+        let not_a_file = dir.path().join("dir-ca.key");
+        fs::create_dir(&not_a_file).unwrap();
+        let error = format!(
+            "{:#}",
+            protect_existing_ca_key(&not_a_file, &key_pem, true).unwrap_err()
+        );
+        assert!(error.contains("failed to read the CA key"), "{error}");
+        assert!(not_a_file.is_dir());
+        // Changed since it was validated: an error, the new bytes kept.
+        let changed = dir.path().join("changed-ca.key");
+        private_file::write(&changed, b"newer").unwrap();
+        let error = format!(
+            "{:#}",
+            protect_existing_ca_key(&changed, &key_pem, true).unwrap_err()
+        );
+        assert!(
+            error.contains("changed while it was being checked"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&changed).unwrap(), b"newer");
     }
 
     #[test]

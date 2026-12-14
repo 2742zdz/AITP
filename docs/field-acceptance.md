@@ -347,8 +347,8 @@ accepts synthetic keys.
 3. Expected: `summary: PASS=… FAIL=0`, exit 0. The mock Gateway runs with
    `--health` (answers `GET /health`, which `doctor` probes), so `doctor`
    must exit 0. A Gateway without `/health` (401, 403 or 404 there) passes
-   the new program's `doctor` ("reachable; it has no public health
-   endpoint") but still fails 0.1.x's: see the observations below.
+   the new program's `doctor` ("the address answers HTTP; Gateway function
+   not verified") but still fails 0.1.x's: see the observations below.
 
 ## Gate 5. Official (setup-token) ⇄ custom (manual, needs the user's token)
 
