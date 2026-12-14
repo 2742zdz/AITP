@@ -1832,49 +1832,71 @@ async fn mapping_refusals_are_local_and_reach_no_provider() {
         "[".repeat(128),
         "]".repeat(128)
     );
-    type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, Vec<u8>);
+    use crate::model_map::Tier as MapTier;
+    use crate::model_map::reject::{InvalidModel, Rejection};
+    type Case<'a> = (Rejection, Vec<(&'a str, &'a str)>, Vec<u8>);
+    let not_mapped = |tier, model: &str| Rejection::NotMapped {
+        tier,
+        model: model.to_string(),
+    };
+    let opus = br#"{"model":"claude-opus-5-5"}"#.to_vec();
     let cases: Vec<Case> = vec![
         (
-            "mapping_not_mapped",
+            not_mapped(MapTier::Sonnet, "claude-sonnet-5-5"),
             vec![],
             br#"{"model":"claude-sonnet-5-5"}"#.to_vec(),
         ),
-        ("mapping_not_mapped", vec![], br#"{"model":"foo"}"#.to_vec()),
-        ("mapping_not_json", vec![], b"{not json".to_vec()),
-        ("mapping_not_object", vec![], b"[1]".to_vec()),
         (
-            "mapping_invalid_utf8",
+            not_mapped(MapTier::Default, "foo"),
+            vec![],
+            br#"{"model":"foo"}"#.to_vec(),
+        ),
+        (Rejection::NotJson, vec![], b"{not json".to_vec()),
+        (Rejection::NotObject, vec![], b"[1]".to_vec()),
+        (
+            Rejection::InvalidUtf8,
             vec![],
             b"{\"model\":\"\xff\"}".to_vec(),
         ),
         (
-            "mapping_missing_model",
+            Rejection::MissingModel,
             vec![],
             br#"{"max_tokens":1}"#.to_vec(),
         ),
         (
-            "mapping_duplicate_model",
+            Rejection::DuplicateModel,
             vec![],
             br#"{"model":"claude-opus-5-5","model":"claude-opus-5-5"}"#.to_vec(),
         ),
-        ("mapping_invalid_model", vec![], br#"{"model":""}"#.to_vec()),
-        ("mapping_invalid_model", vec![], br#"{"model":7}"#.to_vec()),
-        ("mapping_too_deep", vec![], deep.into_bytes()),
         (
-            "mapping_content_encoding",
-            vec![("Content-Encoding", "gzip")],
-            br#"{"model":"claude-opus-5-5"}"#.to_vec(),
+            Rejection::InvalidModel(InvalidModel::Empty),
+            vec![],
+            br#"{"model":""}"#.to_vec(),
         ),
         (
-            "mapping_content_encoding",
+            Rejection::InvalidModel(InvalidModel::NotString),
+            vec![],
+            br#"{"model":7}"#.to_vec(),
+        ),
+        (Rejection::TooDeep, vec![], deep.into_bytes()),
+        (
+            Rejection::ContentEncoding,
+            vec![("Content-Encoding", "gzip")],
+            opus.clone(),
+        ),
+        (
+            Rejection::ContentEncoding,
             vec![
                 ("Content-Encoding", "identity"),
                 ("Content-Encoding", "identity, br"),
             ],
-            br#"{"model":"claude-opus-5-5"}"#.to_vec(),
+            opus,
         ),
     ];
-    for (kind, headers, body) in cases {
+    for (rejection, headers, body) in cases {
+        let kind = rejection.kind();
+        let expected =
+            String::from_utf8(rejection.body(crate::provider_profiles::bin(), "A")).unwrap();
         for path in ["/v1/messages", "/v1/messages/count_tokens"] {
             let response = send_bytes(
                 Arc::clone(&state),
@@ -1888,9 +1910,9 @@ async fn mapping_refusals_are_local_and_reach_no_provider() {
                     .contains("x-should-retry: false"),
                 "{kind}: {response}"
             );
-            assert!(response.contains("invalid_request_error"), "{response}");
-            assert!(response.contains("profile \\\"A\\\""), "{kind}: {response}");
-            let _ = kind;
+            // Exactly this refusal's body (its kind and message).
+            let got = &response[response.find("\r\n\r\n").unwrap() + 4..];
+            assert_eq!(got, expected, "{kind}");
         }
     }
     assert!(a.requests().is_empty() && b.requests().is_empty());
