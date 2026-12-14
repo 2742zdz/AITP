@@ -4525,6 +4525,9 @@ fn unmanaged_owner_summary(owners: &[ListenPortOwner]) -> String {
 /// background worker), so this environment's proxy already serving the
 /// configured address is the requested state rather than a failure.
 fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
+    // Provider profiles: recovery comes first; an interrupted first init may
+    // still have to write config.json itself.
+    let startup = provider_profiles::enabled().then(provider_cli::proxy_startup);
     let cfg = read_app_config()?;
     let (ca_cert_pem, ca_key_pem) = read_runtime_ca(&cfg)?;
     if let Some((in_use, listener)) = listen_conflict(&cfg.listen)? {
@@ -4548,8 +4551,7 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
     }
     // Provider profiles: the store is recovered, migrated and loaded once
     // per start (a switch restarts the proxy); config.json may change.
-    let (cfg, profiles) = if provider_profiles::enabled() {
-        let startup = provider_cli::proxy_startup();
+    let (cfg, profiles) = if let Some(startup) = startup {
         // The Desktop guard and the proxy state come from this one read.
         let cfg = read_app_config()?;
         let profiles = match startup {

@@ -1273,3 +1273,31 @@ fn owned_file_names_and_displayed_urls() {
         "https://gw.example/v1"
     );
 }
+
+#[test]
+fn the_proxy_start_finishes_a_first_init_without_config() {
+    // Review round 2, item 5: the store is written, config.json is not yet
+    // there; the proxy start (which recovers before reading the config)
+    // writes it from the journal.
+    let env = Env::new();
+    let config = app_config(Some((URL_A, KEY_A)), None);
+    let (store, _) = migrated_store(&config);
+    crash_after(Some(Step::Store));
+    assert!(
+        commit(
+            &env.paths,
+            None,
+            Op::Init,
+            store.unwrap(),
+            Some(&config),
+            SettingsStep::WriteLocalSecret,
+            None
+        )
+        .is_err()
+    );
+    crash_after(None);
+    assert!(!env.paths.config.exists());
+    let prepared = prepare(&env.paths, Preparer::Proxy).unwrap();
+    assert!(prepared.config.unwrap() == config);
+    assert!(env.paths.config.exists());
+}

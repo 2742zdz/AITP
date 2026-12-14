@@ -2654,6 +2654,52 @@ mod profiles {
         assert!(store["active"]["claude"].is_null());
     }
 
+    /// Review round 2, item 5: a first init interrupted after the store
+    /// write (config.json not written yet) is finished by the proxy start,
+    /// which recovers before it reads the configuration.
+    #[test]
+    fn the_proxy_start_recovers_before_reading_the_config() {
+        use sha2::Digest;
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let dir = sandbox.aitp_dir();
+        let config_path = dir.join("config.json");
+        let config_bytes = std::fs::read(&config_path).unwrap();
+        let store_bytes = std::fs::read(dir.join("providers.json")).unwrap();
+        let store = sandbox.store();
+        let hex = |bytes: &[u8]| {
+            sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let journal = serde_json::json!({
+            "schema": 1, "op": "init", "store_id": store["store_id"],
+            "from_revision": 0, "target_revision": store["revision"],
+            "from_store_sha256": null, "target_store_sha256": hex(&store_bytes),
+            "config_prev_sha256": null,
+            "config_target": serde_json::from_slice::<serde_json::Value>(&config_bytes).unwrap(),
+            "settings_step": "none", "started_at": "t", "pid": 1,
+        });
+        std::fs::write(
+            dir.join("providers.journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(&config_path).unwrap();
+        let mut proxy = sandbox.command(&[]);
+        proxy.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut proxy = proxy.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !config_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = proxy.kill();
+        let _ = proxy.wait();
+        assert_eq!(std::fs::read(&config_path).unwrap(), config_bytes);
+        assert!(!dir.join("providers.journal.json").exists());
+    }
+
     #[test]
     fn init_codex_and_upstream_proxy_preserve_projection_under_lock() {
         let sandbox = Sandbox::new();
