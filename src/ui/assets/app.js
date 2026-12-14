@@ -41,9 +41,9 @@
   });
 
   // 页面内嵌的服务端证明密钥：读出后立即从文档里移除。
-  const proofMeta = document.querySelector('meta[name="aitp-proof"]');
-  const proofText = proofMeta ? proofMeta.getAttribute("content") || "" : "";
-  if (proofMeta) proofMeta.remove();
+  // 本进程的 ECDSA P-256 公钥（每次返回的页面都带着同一把）。
+  const keyMeta = document.querySelector('meta[name="aitp-key"]');
+  const keyText = keyMeta ? keyMeta.getAttribute("content") || "" : "";
 
   // ---------------------------------------------------------------- DOM
   const SVG = "http://www.w3.org/2000/svg";
@@ -102,7 +102,7 @@
   const S = {
     session: null,
     key: null,
-    proofKey: null,
+    serverKey: null,
     dead: false,
     seq: 0,
     lastWriteSeq: 0,
@@ -120,6 +120,8 @@
     netSeq: 0,
     notice: null,
     unconfirmed: false,
+    // POST 返回时的请求序号；之后发出的快照才能确认这次写入（null = 无待确认）。
+    writeReturnedSeq: null,
     poll: null,
     dialogs: new Set(),
     afterValidSnapshot: [],
@@ -170,7 +172,7 @@
     S.dead = true;
     S.session = null;
     S.key = null;
-    S.proofKey = null;
+    S.serverKey = null;
     if (S.poll) clearInterval(S.poll);
     for (const input of document.querySelectorAll("input, textarea")) input.value = "";
     for (const control of document.querySelectorAll("button, input, select, textarea")) control.disabled = true;
@@ -278,16 +280,21 @@
     }
   }
 
-  /** 登录响应的服务端证明：HMAC-SHA256(页面密钥, code \n session \n seal)。 */
-  async function verifyProof(code, session, sealText, proof) {
-    if (!S.proofKey || !isStr(proof)) return false;
-    let tag;
+  /** 本进程对 message 的签名（ECDSA P-256 / SHA-256，IEEE P1363 r||s）。 */
+  async function signedByServer(message, signature) {
+    if (!S.serverKey || !isStr(signature)) return false;
+    let bytes;
     try {
-      tag = b64urlDecode(proof);
+      bytes = b64urlDecode(signature);
     } catch (_) {
       return false;
     }
-    return crypto.subtle.verify("HMAC", S.proofKey, tag, new TextEncoder().encode(`${code}\n${session}\n${sealText}`));
+    if (bytes.length !== 64) return false;
+    try {
+      return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, S.serverKey, bytes, new TextEncoder().encode(message));
+    } catch (_) {
+      return false;
+    }
   }
 
   // ---------------------------------------------------------------- 登录
@@ -347,17 +354,35 @@
   }
 
   async function login(code) {
+    // 先确认服务端就是本进程（端口可能已被后来的程序占用）：校验它对随机数的签名，
+    // 通过之前不发送登录码。
+    const nonce = b64urlEncode(crypto.getRandomValues(new Uint8Array(32)));
+    let hello;
+    try {
+      hello = await call("POST", "/api/hello", { nonce });
+    } catch (error) {
+      if (error instanceof Dead) return;
+      throw error;
+    }
+    if (hello.status === 429) {
+      showLogin("尝试过于频繁，请稍后再试。");
+      return;
+    }
+    if (hello.status !== 200 || !hello.data || !(await signedByServer(`aitp-ui-hello\n${nonce}`, hello.data.signature))) {
+      goDead("服务端校验失败，请重新运行 aitp ui");
+      return;
+    }
     let result;
     try {
-      result = await call("POST", "/api/session", { code });
+      result = await call("POST", "/api/session", { nonce, code });
     } catch (error) {
       if (error instanceof Dead) return;
       throw error;
     }
     const data = result.data;
     if (result.status === 200 && data && isStr(data.session) && isStr(data.seal)) {
-      // 只接受能证明自己是本进程的服务端（防止端口被后来的程序占用）。
-      if (!(await verifyProof(code, data.session, data.seal, data.proof))) {
+      const signed = await signedByServer(`aitp-ui-exchange\n${nonce}\n${code}\n${data.session}\n${data.seal}`, data.signature);
+      if (!signed) {
         data.seal = null;
         goDead("服务端校验失败，请重新运行 aitp ui");
         return;
@@ -410,14 +435,21 @@
     const snap = result.data;
     // 没有变化（除了观测时间）就不重建界面，保持焦点和滚动位置。
     const sig = JSON.stringify(Object.assign({}, snap, { proxy: Object.assign({}, snap.proxy, { observed_at: null }) }));
-    const changed = sig !== S.snapSig || S.unconfirmed;
+    // 写操作只有在采用了一份“POST 返回之后才发出”的快照时才算确认；
+    // POST 返回之前发出的轮询从不确认它。
+    const confirms = S.writeReturnedSeq !== null && result.seq > S.writeReturnedSeq;
+    const changed = sig !== S.snapSig || (confirms && S.unconfirmed);
     S.snap = snap;
     S.snapSig = sig;
-    S.unconfirmed = false;
+    let waiting = [];
+    if (confirms) {
+      S.writeReturnedSeq = null;
+      S.unconfirmed = false;
+      waiting = S.afterValidSnapshot.splice(0);
+    }
     // 修复模式：先清空凭证再关掉所有对话框。
     if (snap.mode === "repair") closeAllDialogs();
     for (const [key, slot] of S.net) if (slot.baseline !== snap.baseline) S.net.delete(key);
-    const waiting = S.afterValidSnapshot.splice(0);
     if (changed || waiting.length) render();
     for (const dialog of S.dialogs) dialog.onSnapshot(snap);
     for (const run of waiting) run();
@@ -728,15 +760,11 @@
     if (notice.kind === "bad" || !isNum(notice.revision)) return el("div", { class: `banner ${notice.kind}` }, icon("alert"), el("span", { class: "grow", text: notice.text }), dismiss);
     const snap = S.snap;
     if (snap.revision === notice.revision) {
-      let text = notice.text;
-      // 写的时候没确认，后来代理应用了：如实更新。
-      if (notice.proxy !== "applied" && snap.proxy.state === "applied" && snap.proxy.applied_revision === notice.revision) text = `${notice.label}：已保存（r${notice.revision}），代理现已生效。`;
-      const kind = notice.proxy === "applied" || notice.proxy === "not_running" || snap.proxy.state === "applied" ? "ok" : notice.kind;
-      return el("div", { class: `banner ${kind}` }, icon(kind === "ok" ? "check" : "alert"), el("span", { class: "grow", text }), dismiss);
+      return el("div", { class: `banner ${notice.kind}` }, icon(notice.kind === "ok" ? "check" : "alert"), el("span", { class: "grow", text: notice.text }), dismiss);
     }
     const active = snap.saved_active ? profileById(snap.saved_active) : null;
     const now = `当前已是 ${revText(snap.revision)}${active ? ` / ${active.name}` : ""}`;
-    const history = `${notice.label}的请求：${PROXY_SHORT[notice.proxy] || "结果未知"}（r${notice.revision}）；${now}。`;
+    const history = `${notice.label}的请求：操作时${PROXY_SHORT[notice.proxy] || "结果未知"}（r${notice.revision}）；${now}。`;
     return el("div", { class: "banner info" }, icon("doc"), el("span", { class: "grow", text: history }), dismiss);
   }
 
@@ -1005,9 +1033,13 @@
       if (error instanceof Dead) return null;
       throw error;
     }
-    const confirmed = await refresh();
+    // 从现在起发出的快照才能确认这次写入。
+    S.writeReturnedSeq = S.seq;
+    await refresh();
     if (S.dead) return null;
-    if (!confirmed) {
+    // 期间已经采用了一份更新的快照也算确认（writeReturnedSeq 已清空）。
+    const confirmed = S.writeReturnedSeq === null;
+    if (!confirmed && !S.unconfirmed) {
       S.unconfirmed = true;
       render();
     }
@@ -1024,10 +1056,11 @@
         label,
         revision: data.target.revision,
         proxy: data.proxy,
-        text: `${label}：${data.disk === "already_selected" ? "已是当前选择" : "已保存"}（r${data.target.revision}）；${proxyLine(data.proxy, data.observed_revision, data.target.revision)}。`,
+        // 写操作结束那一刻的观察，明确标为“操作时”；现在的状态看顶部状态栏。
+        text: `${label}：${data.disk === "already_selected" ? "已是当前选择" : "已保存"}（r${data.target.revision}）；操作时：${proxyLine(data.proxy, data.observed_revision, data.target.revision)}。现在的状态见顶部状态栏。`,
       };
     }
-    if (result.status === 200) return { kind: "bad", label, revision: null, text: `${label}：结果未知（响应不完整）；以页面上的当前状态为准。` };
+    if (result.status === 200) return { kind: "bad", label, revision: null, unknown: true, text: `${label}：结果未知（响应不完整）；写入可能已有结果，当前状态未确认，以页面上的当前状态为准。` };
     return { kind: "bad", label, revision: null, text: `${label}：${errorText(result)}` };
   }
 
@@ -1119,12 +1152,16 @@
     const data = result.data;
     if (result.status !== 200 || !data || !isBool(data.ok)) return { ok: null, error: errorText(result) };
     if (data.ok === false) return isStr(data.stage) ? { ok: false, failure: { stage: data.stage, status: isNum(data.status) ? data.status : null } } : { ok: null, error: "结果未知（响应不完整）" };
+    // 成功的形状按动作逐项校验；不完整就是“结果未知”，从不算“可用”。
+    const unknownResult = { ok: null, error: "结果未知（响应不完整）" };
+    if (data.action !== action || !isNum(data.millis) && action === "test") return unknownResult;
     if (action === "models") {
-      if (!Array.isArray(data.models) || !data.models.every(isStr)) return { ok: null, error: "模型列表未知（响应不完整）" };
-      return { ok: true, models: data.models, truncated: isBool(data.truncated) ? data.truncated : null };
+      if (!Array.isArray(data.models) || !data.models.every(isStr) || !isBool(data.truncated)) return unknownResult;
+      return { ok: true, models: data.models, truncated: data.truncated };
     }
-    const via = data.via === "models" || data.via === "count_tokens" ? data.via : null;
-    return { ok: true, via, count: isNum(data.count) ? data.count : null, millis: isNum(data.millis) ? data.millis : null };
+    if (data.via === "models") return isNum(data.count) ? { ok: true, via: "models", count: data.count, millis: data.millis } : unknownResult;
+    if (data.via === "count_tokens") return { ok: true, via: "count_tokens", count: null, millis: data.millis };
+    return unknownResult;
   }
 
   /**
@@ -1182,6 +1219,15 @@
     return el("label", { class: "radio" }, el("input", { type: "radio", name, value, checked, disabled }), label, extra ? el("span", { class: "soon", text: extra }) : null);
   }
 
+  /** 对话框里与服务商数据对应的字段（用来判断用户改过哪些）。 */
+  const dtoFields = (provider) => ({
+    name: provider.name,
+    url: provider.base_url,
+    auth: provider.auth,
+    mode: provider.egress.mode,
+    keepProxy: provider.egress.mode === "proxy" && Boolean(provider.egress.proxy),
+  });
+
   const originOf = (url) => {
     try {
       return new URL(url).origin;
@@ -1238,7 +1284,7 @@
         errorBox.hidden = false;
       };
       const name = el("input", { class: "input", id: "f-name", value: draft ? draft.name : editing ? current.name : "", placeholder: official ? "例如：官方 · 工作 Max" : "例如：我的中转站", maxlength: "64", autocomplete: "off" });
-      const url = el("input", { class: "input mono", id: "f-url", value: draft ? draft.url : editing ? current.base_url : official ? "https://api.anthropic.com" : "", placeholder: "https://example.com/api", disabled: official || oneClick, autocomplete: "off", spellcheck: "false" });
+      const url = el("input", { class: "input mono", id: "f-url", value: official ? "https://api.anthropic.com" : draft ? draft.url : editing ? current.base_url : "", placeholder: "https://example.com/api", disabled: official || oneClick, autocomplete: "off", spellcheck: "false" });
       const credential = el("input", { class: "input mono", id: "f-cred", type: "password", autocomplete: "off", spellcheck: "false", placeholder: editing ? `已保存 ${current.credential}；留空表示不修改` : official ? "sk-ant-oat01-…" : "sk-…" });
       const proxyInput = el("input", { class: "input mono", id: "f-proxy", type: "password", "aria-label": "代理地址（可能含账号和密码）", placeholder: "http://127.0.0.1:7890", autocomplete: "off", spellcheck: "false" });
       if (draft) {
@@ -1294,8 +1340,21 @@
       const busy = { test: false, models: false };
 
       // 按钮状态只在这里算：写令牌、过期、保存中、各自的进行中状态。
+      // 换模板：目的地和凭证都重置（不把为一个目的地输入的 Key 带到另一个）。
+      // 写入进行中或等待确认时不能换（对话框实例不能在写入途中改变）。
+      const switchTemplate = (next) => {
+        if (editing || my !== instance || next === template || writeHeld() || saving !== 0 || S.dead) return;
+        const kept = readDraft();
+        kept.url = "";
+        kept.credential = "";
+        kept.proxy = "";
+        template = next;
+        draw(kept);
+      };
+
       dialog.sync = () => {
         if (my !== instance) return;
+        for (const seg of node.querySelectorAll(".seg")) if (!editing) seg.disabled = writeHeld() || S.dead || saving !== 0;
         const blocked = writeHeld() || S.dead || stale || saving !== 0;
         saveButton.disabled = writeHeld() || S.dead || saving !== 0;
         if (testButton) testButton.disabled = blocked || busy.test;
@@ -1319,6 +1378,10 @@
               const kept = readDraft();
               if (editing) {
                 const before = current;
+                // 用户没改过的字段跟随最新数据；改过的才保留。
+                const shown = dtoFields(before);
+                const fresh = dtoFields(latest);
+                for (const field of ["name", "url", "auth", "mode", "keepProxy"]) if (kept[field] === shown[field]) kept[field] = fresh[field];
                 changes = [];
                 if (before.base_url !== latest.base_url) changes.push(`地址：${before.base_url} → ${latest.base_url}`);
                 if (before.auth !== latest.auth) changes.push(`认证方式：${before.auth} → ${latest.auth}`);
@@ -1326,12 +1389,11 @@
                   changes.push(`出口：${egressText(before)} → ${egressText(latest)}`);
                 if (before.name !== latest.name) changes.push(`名称：${before.name} → ${latest.name}`);
                 // 与服务端规则一致：目的地（origin）或认证方式变了，Key 必须重新填写。
-                requireKey = requireKey || originOf(before.base_url) !== originOf(latest.base_url) || before.auth !== latest.auth;
+                const destinationChanged = originOf(before.base_url) !== originOf(latest.base_url) || before.auth !== latest.auth;
+                requireKey = requireKey || destinationChanged;
+                // 为旧目的地输入的 Key 不带到新目的地：清空，必须重新输入。
+                if (destinationChanged) kept.credential = "";
                 current = latest;
-                // 草稿里没改动过的地址/认证跟随最新数据。
-                if (kept.url === before.base_url) kept.url = latest.base_url;
-                if (kept.auth === before.auth) kept.auth = latest.auth;
-                if (kept.name === before.name) kept.name = latest.name;
               }
               baseline = S.snap.baseline;
               stale = false;
@@ -1380,8 +1442,8 @@
           el(
             "div",
             { class: "segmented", role: "radiogroup" },
-            el("button", { type: "button", class: "seg", role: "radio", "aria-checked": String(official), disabled: editing && !official, on: { click: () => { if (!editing && my === instance) { const kept = readDraft(); template = "official"; draw(kept); } } } }, el("strong", { text: "Claude 官方" }), el("span", { text: "用 setup-token 使用订阅" })),
-            el("button", { type: "button", class: "seg", role: "radio", "aria-checked": String(!official), disabled: editing && official, on: { click: () => { if (!editing && my === instance) { const kept = readDraft(); template = "custom"; draw(kept); } } } }, el("strong", { text: "自定义" }), el("span", { text: "中转站或兼容接口" })),
+            el("button", { type: "button", class: "seg", id: "f-seg-official", role: "radio", "aria-checked": String(official), disabled: editing && !official, on: { click: () => switchTemplate("official") } }, el("strong", { text: "Claude 官方" }), el("span", { text: "用 setup-token 使用订阅" })),
+            el("button", { type: "button", class: "seg", id: "f-seg-custom", role: "radio", "aria-checked": String(!official), disabled: editing && official, on: { click: () => switchTemplate("custom") } }, el("strong", { text: "自定义" }), el("span", { text: "中转站或兼容接口" })),
           ),
         ),
         official
@@ -1499,6 +1561,13 @@
           return;
         }
         dialog.sync();
+        if (result.status === 200) {
+          // 200 但响应不完整：写入可能已有结果，当前状态未确认（与切换相同）。
+          S.notice = noticeFor(label, result);
+          render();
+          showError("结果未知（响应不完整）：写入可能已有结果，当前状态未确认。请先核对页面上的当前状态，再决定是否重试。");
+          return;
+        }
         // 未提交：输入保留在这个对话框里，从不自动重试；基线冲突由用户确认后按最新数据再提交。
         const conflict = result.data && result.data.error === "baseline";
         showError(errorText(result), conflict ? adoptButton() : null);
@@ -1655,15 +1724,14 @@
       goDead("页面已刷新，会话已结束；重新运行 aitp ui。");
       return;
     }
-    // 页面内嵌的服务端证明密钥；没有它（页面已被别处打开过）就无法确认服务端。
+    // 页面内嵌的本进程公钥；没有它就无法确认服务端。
     try {
-      if (!proofText) throw new Error("missing");
-      const raw = b64urlDecode(proofText);
-      S.proofKey = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-      raw.fill(0);
+      if (!keyText) throw new Error("missing");
+      const raw = b64urlDecode(keyText);
+      S.serverKey = await crypto.subtle.importKey("raw", raw, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
     } catch (_) {
       setLoggedIn(false);
-      goDead("无法校验服务端（这个页面已在别处打开过）；重新运行 aitp ui。");
+      goDead("页面里没有可用的服务端公钥；重新运行 aitp ui。");
       return;
     }
     if (hash.startsWith("#k=")) {
