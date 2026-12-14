@@ -545,8 +545,12 @@ impl ProfileRuntime {
                 ledger.stamp != stamp && !FAST_PATH_BLIND.load(std::sync::atomic::Ordering::SeqCst);
             #[cfg(not(test))]
             let changed = ledger.stamp != stamp;
+            // While profiles count as never enabled (Preserve), the proof is
+            // re-derived on every tick: evidence may appear without any
+            // change to providers.json.
             ledger.recheck
                 || changed
+                || self.snapshot().status == StoreStatus::Inactive
                 || ledger
                     .last_full
                     .is_none_or(|last| last.elapsed() >= FORCED_RECHECK)
@@ -570,9 +574,40 @@ impl ProfileRuntime {
         ledger.pending_journal = pending_journal;
         Self::merge_disk_floor(source, &mut ledger);
         let bytes = match read {
-            // Removed after a good apply: the routes stay (startup decides
-            // what a missing store means).
-            crate::private_file::PrivateRead::Missing => return,
+            crate::private_file::PrivateRead::Missing => {
+                match current.status {
+                    // "Never enabled" is a proof about now, not about the
+                    // start: evidence that appeared since (a journal, a
+                    // backup, a local-prefix settings token) ends Preserve.
+                    StoreStatus::Inactive => {
+                        if !store::never_enabled(&source.paths) {
+                            eprintln!(
+                                "provider store: missing, but provider profiles were enabled here meanwhile; requests get 503 until a store is saved"
+                            );
+                            self.swap(ActiveRoutes::with_status(StoreStatus::Unknown));
+                        }
+                    }
+                    StoreStatus::Unknown => {}
+                    // Removed after a good apply: the last good routes stay
+                    // (removing the file revokes nothing); recorded.
+                    _ => {
+                        let missing = RefusedBlock {
+                            store_id: None,
+                            revision: None,
+                            store_sha256: None,
+                            reason: "missing".to_string(),
+                        };
+                        if ledger.last_refused.as_ref() != Some(&missing) {
+                            eprintln!(
+                                "provider store: providers.json is missing; keeping {}",
+                                current.describe()
+                            );
+                            ledger.last_refused = Some(missing);
+                        }
+                    }
+                }
+                return;
+            }
             crate::private_file::PrivateRead::Unreadable(reason) => {
                 self.refuse(&mut ledger, &current, None, "unreadable", &reason);
                 return;
@@ -604,7 +639,10 @@ impl ProfileRuntime {
                 return;
             }
         };
+        // (An Inactive store, one without a local secret, is judged again:
+        // its status depends on the settings evidence, which may change.)
         if current.same_store(&store, &digest)
+            && current.status != StoreStatus::Inactive
             && ledger.trusted.as_ref() == Some(&Trusted::of(&store, &digest))
         {
             return;

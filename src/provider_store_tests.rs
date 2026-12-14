@@ -2147,3 +2147,61 @@ fn a_restored_store_is_classified_before_its_journal_is_replayed() {
         assert!(env.journal_exists());
     }
 }
+
+/// Review B2 blocker 8: a proxy that started with profiles provably never
+/// enabled (Inactive, Preserve) re-derives that proof while no store is
+/// applied: evidence that appeared since (a journal, a local-prefix
+/// settings token) moves it to Unknown (503), never Preserve.
+#[test]
+fn never_enabled_is_rechecked_while_nothing_is_applied() {
+    let env = Env::new();
+    for evidence in ["journal", "settings"] {
+        // (each case from a clean directory: the Unknown proxy of the
+        // previous case wrote a receipt, itself evidence)
+        let _ = fs::remove_file(&env.paths.journal);
+        let _ = fs::remove_file(receipt_path(&env.paths));
+        let runtime = ProfileRuntime::started(
+            StartupState {
+                routes: ActiveRoutes::with_status(StoreStatus::Inactive),
+                trusted: None,
+                last_refused: None,
+                pending_journal: false,
+            },
+            None,
+            Some(StoreSource {
+                paths: StorePaths::for_dir(&env.paths.dir),
+                listen: env.listen(),
+                settings_path: Some(env.settings_path()),
+            }),
+        );
+        runtime.bound(LISTEN);
+        runtime.poll_once();
+        assert_eq!(runtime.snapshot().status, StoreStatus::Inactive);
+        match evidence {
+            "journal" => fs::write(&env.paths.journal, b"{}").unwrap(),
+            _ => env.write_settings(new_local_secret().expose()),
+        }
+        // (providers.json itself did not change)
+        runtime.poll_once();
+        assert_eq!(
+            runtime.snapshot().status,
+            StoreStatus::Unknown,
+            "{evidence}"
+        );
+    }
+}
+
+/// Review B2 blocker 8 / deviation 7: a store removed after a good apply
+/// keeps the last good routes and is recorded as missing.
+#[test]
+fn a_removed_store_keeps_the_routes_and_is_recorded_missing() {
+    let env = Env::new();
+    env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    fs::remove_file(&env.paths.store).unwrap();
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+    assert_eq!(runtime.snapshot().revision, 1);
+    assert_eq!(receipt(&env).last_refused.unwrap().reason, "missing");
+}
