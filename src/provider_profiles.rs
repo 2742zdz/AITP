@@ -440,17 +440,78 @@ impl ProfileRuntime {
     }
 
     fn receipt_with(&self, ledger: &Ledger) -> Receipt {
+        self.compose(
+            ledger,
+            self.snapshot().applied(),
+            ledger.trusted.clone(),
+            ledger.last_refused.clone(),
+        )
+    }
+
+    fn compose(
+        &self,
+        ledger: &Ledger,
+        applied: AppliedBlock,
+        trusted: Option<Trusted>,
+        last_refused: Option<RefusedBlock>,
+    ) -> Receipt {
         Receipt {
             schema: 1,
             run_id: self.run_id.clone(),
             pid: std::process::id(),
             listen: ledger.listen.clone(),
             user: self.user.clone(),
-            applied: self.snapshot().applied(),
-            trusted: ledger.trusted.clone(),
-            last_refused: ledger.last_refused.clone(),
+            applied,
+            trusted,
+            last_refused,
             pending_journal: ledger.pending_journal,
             written_at: String::new(),
+        }
+    }
+
+    /// Writes `content` as the receipt (atomically); the ledger remembers
+    /// what was written only when the write succeeded.
+    fn persist(&self, source: &StoreSource, ledger: &mut Ledger, content: Receipt) -> Result<()> {
+        let mut receipt = content.clone();
+        receipt.written_at = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let written = receipt.to_bytes().and_then(|bytes| {
+            crate::private_file::write(&store::receipt_path(&source.paths), &bytes)
+        });
+        match written {
+            Ok(()) => {
+                ledger.published = Some(content);
+                ledger.publish_error = false;
+                Ok(())
+            }
+            Err(error) => {
+                if !ledger.publish_error {
+                    eprintln!("provider store: could not write the receipt: {error:#}");
+                }
+                ledger.publish_error = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// The floor only moves forward: a floor on disk that is a later
+    /// revision of the same store than the one in memory (written by an
+    /// earlier run after this one read it) is taken over, never
+    /// overwritten.
+    fn merge_disk_floor(source: &StoreSource, ledger: &mut Ledger) {
+        let Ok(Some(receipt)) = store::read_receipt(&source.paths) else {
+            return;
+        };
+        let Some(disk) = receipt.trusted else {
+            return;
+        };
+        let ahead = match &ledger.trusted {
+            None => true,
+            Some(memory) => disk.store_id == memory.store_id && disk.revision > memory.revision,
+        };
+        if ahead {
+            ledger.trusted = Some(disk);
         }
     }
 
@@ -464,7 +525,8 @@ impl ProfileRuntime {
     }
 
     /// After a successful bind: records the listener, writes the first
-    /// receipt (blocking file I/O).
+    /// receipt (blocking file I/O). A later floor written by an earlier
+    /// run after this one's startup read is taken over, never lowered.
     pub(crate) fn bound(&self, listen: &str) {
         self.ledger().listen = listen.to_string();
         self.publish();
@@ -506,6 +568,7 @@ impl ProfileRuntime {
         ledger.last_full = Some(Instant::now());
         ledger.recheck = false;
         ledger.pending_journal = pending_journal;
+        Self::merge_disk_floor(source, &mut ledger);
         let bytes = match read {
             // Removed after a good apply: the routes stay (startup decides
             // what a missing store means).
@@ -541,7 +604,9 @@ impl ProfileRuntime {
                 return;
             }
         };
-        if current.same_store(&store, &digest) {
+        if current.same_store(&store, &digest)
+            && ledger.trusted.as_ref() == Some(&Trusted::of(&store, &digest))
+        {
             return;
         }
         // Without a floor (none recorded yet), the settings token is the
@@ -571,9 +636,26 @@ impl ProfileRuntime {
                     .is_none_or(|path| store::settings_has_local_token(path).unwrap_or(true));
                 match ActiveRoutes::from_loaded(&store, &digest, local) {
                     Ok(routes) => {
+                        // The new floor is on disk before anything (the
+                        // routes, the state path) reports it: a revision
+                        // the proxy confirmed is never above the floor a
+                        // writer or the next start reads. A failed write
+                        // applies nothing; the next tick tries again.
+                        let trusted = Trusted::of(&store, &digest);
+                        let content =
+                            self.compose(&ledger, routes.applied(), Some(trusted.clone()), None);
+                        if self.persist(source, &mut ledger, content).is_err() {
+                            eprintln!(
+                                "provider store: not applied (revision {}): the receipt could not be written; keeping {}",
+                                store.revision,
+                                current.describe()
+                            );
+                            ledger.recheck = true;
+                            return;
+                        }
                         eprintln!("provider store: applied {}", routes.describe());
                         self.swap(routes);
-                        ledger.trusted = Some(Trusted::of(&store, &digest));
+                        ledger.trusted = Some(trusted);
                         ledger.last_refused = None;
                     }
                     Err(error) => {
@@ -651,36 +733,24 @@ impl ProfileRuntime {
             return;
         };
         let mut ledger = self.ledger();
+        Self::merge_disk_floor(source, &mut ledger);
         let content = self.receipt_with(&ledger);
         if content.applied.status == "inactive" && content.trusted.is_none() {
             return;
         }
+        // The file on disk, compared in full (a stale copy with this run's
+        // id is repaired too).
         let on_disk = store::read_receipt(&source.paths)
             .ok()
             .flatten()
-            .map(|receipt| receipt.run_id);
-        if ledger.published.as_ref() == Some(&content) && on_disk.as_deref() == Some(&self.run_id) {
+            .map(|mut receipt| {
+                receipt.written_at = String::new();
+                receipt
+            });
+        if ledger.published.as_ref() == Some(&content) && on_disk.as_ref() == Some(&content) {
             return;
         }
-        let mut receipt = content.clone();
-        receipt.written_at = chrono::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string();
-        let written = receipt.to_bytes().and_then(|bytes| {
-            crate::private_file::write(&store::receipt_path(&source.paths), &bytes)
-        });
-        match written {
-            Ok(()) => {
-                ledger.published = Some(content);
-                ledger.publish_error = false;
-            }
-            Err(error) => {
-                if !ledger.publish_error {
-                    eprintln!("provider store: could not write the receipt: {error:#}");
-                }
-                ledger.publish_error = true;
-            }
-        }
+        let _ = self.persist(source, &mut ledger, content);
     }
 
     /// Runs the poller until the returned handle is aborted (dropped by

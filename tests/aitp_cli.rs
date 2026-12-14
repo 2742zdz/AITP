@@ -3781,6 +3781,63 @@ mod profiles {
         assert_eq!(sandbox.receipt()["applied"]["revision"], 1);
     }
 
+    /// Review B2 blocker 7: while the running proxy cannot write its
+    /// receipt (the floor), a switch is neither applied nor confirmed; it
+    /// is applied once the floor can be written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_switch_is_not_confirmed_before_its_floor_is_on_disk() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        let receipt = sandbox.aitp_dir().join("providers.applied.json");
+        std::fs::remove_file(&receipt).unwrap();
+        std::fs::create_dir(&receipt).unwrap();
+        let (code, text) = sandbox.exit(&["profile", "use", "B"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("但代理未确认生效"), "{text}");
+        let secret = sandbox.token();
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        let state = proxy_state(&sandbox);
+        assert!(
+            state["applied"]["revision"].as_u64().unwrap() < 3,
+            "{state}"
+        );
+        assert!(
+            state["trusted"]["revision"].as_u64().unwrap() < 3,
+            "{state}"
+        );
+        std::fs::remove_dir(&receipt).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+            if response.contains(r#"{"gw":"B"}"#) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{response}");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert_eq!(sandbox.receipt()["trusted"]["revision"], 3);
+    }
+
     /// B2: init with a skipped start is still applied by the running
     /// proxy (its poller), and reported as such.
     #[cfg(target_os = "linux")]

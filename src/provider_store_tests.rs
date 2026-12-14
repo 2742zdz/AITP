@@ -1954,3 +1954,68 @@ fn init_settings_keep_the_users_model_choices() {
         store.local_secret.as_ref().unwrap().expose()
     );
 }
+
+/// Review B2 blocker 7: a new floor is on disk before the routes and the
+/// state path report it. A receipt that cannot be written applies
+/// nothing; the next tick applies once it can.
+#[test]
+fn a_floor_that_cannot_be_written_is_not_applied() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    let receipt_path = receipt_path(&env.paths);
+    fs::remove_file(&receipt_path).unwrap();
+    fs::create_dir(&receipt_path).unwrap();
+    let outcome = commit_next(&env, with_b(&store, true));
+    runtime.poll_once();
+    assert_eq!(
+        runtime.snapshot().revision,
+        1,
+        "applied without a floor on disk"
+    );
+    let state = Receipt::parse(&runtime.state_body()).unwrap();
+    assert_eq!(state.applied.revision, 1);
+    assert_eq!(state.trusted.unwrap().revision, 1);
+    fs::remove_dir(&receipt_path).unwrap();
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().revision, 2);
+    let disk = receipt(&env);
+    assert_eq!(disk.trusted.unwrap().store_sha256, outcome.digest);
+    assert_eq!(disk.applied.revision, 2);
+}
+
+/// Review B2 blocker 7: a run whose startup snapshot is older than the
+/// floor on disk (written after it read the receipt) never lowers it.
+#[test]
+fn a_starting_run_never_lowers_a_later_floor() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    // The floor on disk is a later revision of the same store.
+    let mut later = Trusted::of(&store, &digest);
+    later.revision = 5;
+    later.store_sha256 = "f".repeat(64);
+    let mut disk = Receipt {
+        schema: 1,
+        run_id: "earlier".to_string(),
+        pid: 1,
+        listen: LISTEN.to_string(),
+        user: current_user(),
+        applied: AppliedBlock::default(),
+        trusted: Some(later.clone()),
+        last_refused: None,
+        pending_journal: false,
+        written_at: String::new(),
+    };
+    disk.applied.status = "active".to_string();
+    private_file::write(&receipt_path(&env.paths), &disk.to_bytes().unwrap()).unwrap();
+    let runtime = runtime(&env);
+    assert_eq!(receipt(&env).trusted, Some(later.clone()));
+    // The store on disk (revision 1) is below that floor: refused.
+    runtime.poll_once();
+    assert_eq!(receipt(&env).trusted, Some(later));
+    assert_eq!(
+        receipt(&env).last_refused.unwrap().reason,
+        "revision_regressed"
+    );
+}
