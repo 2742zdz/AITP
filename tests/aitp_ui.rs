@@ -1,0 +1,1283 @@
+//! `aitp ui` as a real process in a throwaway home: the request contract,
+//! the one-time launch code, inspect-only reads, repair mode, the edit
+//! baseline, the credential rules, the network actions and the redaction
+//! sentinels. The platform opener is a script first on `PATH` that only
+//! records the launch file's path (no browser is ever opened).
+#![cfg(unix)]
+
+use base64::Engine;
+use ring::{aead, hkdf};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const BINARY: &str = env!("CARGO_BIN_EXE_aitp");
+
+// Distinct sentinels: none may appear in any response (except the session
+// exchange, which returns the session), in the diagnostics, or in the
+// program's output.
+const STORED_KEY: &str = "SENTINEL-STORED-KEY-7f3a91";
+const OTHER_KEY: &str = "SENTINEL-OTHER-KEY-55c2e0";
+const PROXY_PASSWORD: &str = "SENTINELPROXYPW4411";
+
+struct Sandbox {
+    _temporary: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    bin: PathBuf,
+}
+
+/// Variables of a developer shell that must not reach the program.
+fn foreign_variable(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("AITP_")
+        || [
+            "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CODEX_HOME",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+        ]
+        .contains(&upper.as_str())
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temporary.path()).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = root.join("home");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::copy(BINARY, bin.join("aitp")).unwrap();
+        // The opener records the path it was given, nothing else.
+        for opener in ["xdg-open", "open"] {
+            let path = bin.join(opener);
+            std::fs::write(
+                &path,
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$UI_OPENED_LOG\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self {
+            _temporary: temporary,
+            root,
+            home,
+            bin,
+        }
+    }
+
+    fn aitp_dir(&self) -> PathBuf {
+        self.home.join(".aitp")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(self.bin.join("aitp"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(foreign_variable) {
+                command.env_remove(&name);
+            }
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![self.bin.clone()];
+        paths.extend(std::env::split_paths(&path));
+        command
+            .args(args)
+            .current_dir(&self.root)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("AITP_SKIP_START", "1")
+            .env("AITP_UPSTREAM_PROXY", "direct")
+            .env("UI_OPENED_LOG", self.root.join("opened.log"))
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Exit code and all output.
+    fn exit(&self, args: &[&str]) -> (Option<i32>, String) {
+        let output = retry_busy(|| self.command(args).output());
+        (
+            output.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let (code, text) = self.exit(args);
+        assert_eq!(code, Some(0), "aitp {args:?}:\n{text}");
+        text
+    }
+
+    fn init(&self, url: &str, key: &str) {
+        self.run(&["init", "--base-url", url, "--api-key", key]);
+    }
+
+    fn store(&self) -> Value {
+        serde_json::from_slice(&std::fs::read(self.aitp_dir().join("providers.json")).unwrap())
+            .unwrap()
+    }
+
+    fn settings_token(&self) -> String {
+        let settings: Value = serde_json::from_slice(
+            &std::fs::read(self.home.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// `aitp ui` (non-TTY, the launch file opened by the recording opener).
+    fn ui(&self) -> Ui {
+        let opened = self.root.join("opened.log");
+        let _ = std::fs::remove_file(&opened);
+        let mut child = retry_busy(|| {
+            self.command(&["ui"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        });
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let out = Arc::new(Mutex::new(String::new()));
+        let err = Arc::new(Mutex::new(String::new()));
+        for (stream, sink) in [
+            (Box::new(stdout) as Box<dyn Read + Send>, Arc::clone(&out)),
+            (Box::new(stderr) as Box<dyn Read + Send>, Arc::clone(&err)),
+        ] {
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { return };
+                    let mut sink = sink.lock().unwrap();
+                    sink.push_str(&line);
+                    sink.push('\n');
+                }
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (port, file) = loop {
+            let text = out.lock().unwrap().clone();
+            let port = text
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("http://127.0.0.1:"))
+                .and_then(|rest| rest.trim_end_matches('/').parse::<u16>().ok());
+            let file = std::fs::read_to_string(&opened)
+                .ok()
+                .and_then(|text| text.lines().last().map(PathBuf::from));
+            if let (Some(port), Some(file)) = (port, file) {
+                break (port, file);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "aitp ui did not start:\n{text}\n{}",
+                err.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let html = std::fs::read_to_string(&file).unwrap();
+        let code = html
+            .split("#k=")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        Ui {
+            child,
+            port,
+            code,
+            file,
+            out,
+            err,
+            session: None,
+        }
+    }
+}
+
+/// Another test thread may hold a just-written program open across a
+/// fork for a moment (`ETXTBSY`): try again.
+fn retry_busy<T>(mut run: impl FnMut() -> std::io::Result<T>) -> T {
+    for _ in 0..100 {
+        match run() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    run().unwrap()
+}
+
+struct Ui {
+    child: Child,
+    port: u16,
+    code: String,
+    file: PathBuf,
+    out: Arc<Mutex<String>>,
+    err: Arc<Mutex<String>>,
+    session: Option<String>,
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+fn raw(port: u16, request: &[u8]) -> Reply {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    stream.write_all(request).unwrap();
+    let mut bytes = Vec::new();
+    let _ = stream.read_to_end(&mut bytes);
+    let end = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("no response head: {:?}", String::from_utf8_lossy(&bytes)));
+    let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    Reply {
+        status,
+        head,
+        body: bytes[end + 4..].to_vec(),
+    }
+}
+
+impl Ui {
+    fn host(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn get(&self, path: &str) -> Reply {
+        let session = self
+            .session
+            .as_ref()
+            .map(|session| format!("X-AITP-Session: {session}\r\n"))
+            .unwrap_or_default();
+        raw(
+            self.port,
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\n{session}Connection: close\r\n\r\n",
+                self.host()
+            )
+            .as_bytes(),
+        )
+    }
+
+    fn post(&self, path: &str, body: &Value) -> Reply {
+        let body = body.to_string();
+        let session = self
+            .session
+            .as_ref()
+            .map(|session| format!("X-AITP-Session: {session}\r\n"))
+            .unwrap_or_default();
+        raw(
+            self.port,
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nContent-Type: application/json\r\n{session}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                self.host(),
+                self.origin(),
+                body.len()
+            )
+            .as_bytes(),
+        )
+    }
+
+    fn login(&mut self) -> Reply {
+        let reply = self.post("/api/session", &json!({"code": self.code.clone()}));
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        self.session = Some(reply.json()["session"].as_str().unwrap().to_string());
+        reply
+    }
+
+    fn snapshot(&self) -> Value {
+        let reply = self.get("/api/snapshot");
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()
+    }
+
+    fn baseline(&self) -> String {
+        self.snapshot()["baseline"].as_str().unwrap().to_string()
+    }
+
+    /// What the page does: AES-256-GCM under HKDF(session), bound to the
+    /// method, path and baseline.
+    fn seal(&self, path: &str, baseline: &str, plain: &str) -> Value {
+        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(self.session.as_ref().unwrap())
+            .unwrap();
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(&secret);
+        let okm = prk
+            .expand(&[b"aitp-ui-cred-v1"], &aead::AES_256_GCM)
+            .unwrap();
+        let key = aead::LessSafeKey::new(aead::UnboundKey::from(okm));
+        let nonce: [u8; 12] = rand::random();
+        let mut buffer = plain.as_bytes().to_vec();
+        key.seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(format!("POST\n{path}\n{baseline}").as_bytes()),
+            &mut buffer,
+        )
+        .unwrap();
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        json!({"nonce": encode(&nonce), "ct": encode(&buffer)})
+    }
+
+    fn add_custom(&self, url: &str, key: &str, name: &str) -> Reply {
+        self.add_custom_at(&self.baseline(), url, key, name)
+    }
+
+    fn add_custom_at(&self, baseline: &str, url: &str, key: &str, name: &str) -> Reply {
+        let path = "/api/providers";
+        self.post(
+            path,
+            &json!({
+                "baseline": baseline,
+                "template": "custom",
+                "name": name,
+                "base_url": url,
+                "auth": "bearer",
+                "credential": self.seal(path, baseline, key),
+                "egress": {"mode": "inherit"},
+            }),
+        )
+    }
+
+    fn provider(&self, name: &str) -> Value {
+        self.snapshot()["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["name"] == name)
+            .unwrap_or_else(|| panic!("no provider {name}"))
+            .clone()
+    }
+
+    fn output(&self) -> String {
+        format!("{}{}", self.out.lock().unwrap(), self.err.lock().unwrap())
+    }
+}
+
+/// A gateway that answers `/v1/models` and counts requests.
+struct Gateway {
+    url: String,
+    count: Arc<Mutex<usize>>,
+}
+
+fn gateway() -> Gateway {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let count = Arc::new(Mutex::new(0));
+    let seen = Arc::clone(&count);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            *seen.lock().unwrap() += 1;
+            let body = r#"{"data":[{"id":"model-a"},{"id":"model-b"}],"has_more":false}"#;
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    Gateway { url, count }
+}
+
+/// Modes and modification times of every file under `dirs`.
+fn file_states(dirs: &[PathBuf]) -> Vec<(PathBuf, u32, i64, i64)> {
+    let mut states = Vec::new();
+    let mut pending: Vec<PathBuf> = dirs.to_vec();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let meta = std::fs::symlink_metadata(&dir).unwrap();
+        states.push((dir.clone(), meta.mode(), meta.mtime(), meta.mtime_nsec()));
+        for entry in entries {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                pending.push(path);
+            } else {
+                states.push((path, meta.mode(), meta.mtime(), meta.mtime_nsec()));
+            }
+        }
+    }
+    states.sort();
+    states
+}
+
+// ------------------------------------------------------------------ Tests
+
+/// §2 request contract, row by row.
+#[test]
+fn request_contract_rows() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let mut ui = sandbox.ui();
+    let port = ui.port;
+    // Host: anything but `127.0.0.1:<port>` byte-exact is 421.
+    for host in [
+        format!("localhost:{port}"),
+        format!("127.0.0.1.:{port}"),
+        format!("[::1]:{port}"),
+        "127.0.0.1".to_string(),
+        format!("127.0.0.1:{}", port.wrapping_add(1)),
+        format!("rebind.example:{port}"),
+    ] {
+        let reply = raw(
+            port,
+            format!("GET / HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-Host: 127.0.0.1:{port}\r\n\r\n")
+                .as_bytes(),
+        );
+        assert_eq!(reply.status, 421, "{host}");
+    }
+    let reply = raw(
+        port,
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+            .as_bytes(),
+    );
+    assert_eq!(reply.status, 421);
+    let reply = raw(port, b"GET / HTTP/1.1\r\n\r\n");
+    assert_eq!(reply.status, 421);
+    let reply = raw(
+        port,
+        format!("GET http://evil.example/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(reply.status, 421);
+    // Static assets need no session; every response has the headers.
+    for path in ["/", "/app.js", "/style.css", "/fonts/geist.woff2"] {
+        let reply = ui.get(path);
+        assert_eq!(reply.status, 200, "{path}");
+        for header in [
+            "Content-Security-Policy: default-src 'none'; script-src 'self'",
+            "X-Content-Type-Options: nosniff",
+            "Referrer-Policy: same-origin",
+            "Cache-Control: no-store",
+            "Cross-Origin-Resource-Policy: same-origin",
+            "X-Frame-Options: DENY",
+        ] {
+            assert!(reply.head.contains(header), "{path}: {}", reply.head);
+        }
+        assert!(!reply.head.to_ascii_lowercase().contains("access-control"));
+    }
+    // Private GETs need the session.
+    assert_eq!(ui.get("/api/snapshot").status, 401);
+    assert_eq!(ui.get("/api/diagnostics").status, 401);
+    // POST: Origin, content type, length.
+    let post = |origin: Option<&str>, content_type: Option<&str>, body: &str| {
+        let mut request = format!("POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        if let Some(origin) = origin {
+            request.push_str(&format!("Origin: {origin}\r\n"));
+        }
+        if let Some(content_type) = content_type {
+            request.push_str(&format!("Content-Type: {content_type}\r\n"));
+        }
+        request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        raw(port, request.as_bytes())
+    };
+    let origin = ui.origin();
+    let code = json!({"code": "AAAA-AAAA-AAAA-AAAA"}).to_string();
+    for bad in [
+        None,
+        Some("null"),
+        Some("http://evil.example"),
+        Some(&*format!("http://127.0.0.1:{}", port.wrapping_add(1))),
+        Some(&*format!("http://localhost:{port}")),
+    ] {
+        assert_eq!(
+            post(bad, Some("application/json"), &code).status,
+            403,
+            "{bad:?}"
+        );
+    }
+    for bad in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+    ] {
+        assert_eq!(post(Some(&origin), bad, &code).status, 415, "{bad:?}");
+    }
+    assert_eq!(
+        post(Some(&origin), Some("application/json; charset=utf-8"), "{").status,
+        400
+    );
+    let reply = raw(
+        port,
+        format!("POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: 70000\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(reply.status, 413);
+    // Cross-origin preflight: no CORS headers, ever.
+    let reply = raw(
+        port,
+        format!("OPTIONS /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nAccess-Control-Request-Method: POST\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(reply.status, 405);
+    assert!(!reply.head.to_ascii_lowercase().contains("access-control"));
+    // A POST without a session (other than the exchange) is 401; a
+    // duplicated session header too, even with the right value.
+    ui.login();
+    let session = ui.session.clone().unwrap();
+    let body = json!({"baseline": "x"}).to_string();
+    let reply = raw(
+        port,
+        format!("POST /api/providers/p_000000000001/delete HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
+    );
+    assert_eq!(reply.status, 401);
+    let reply = raw(
+        port,
+        format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-AITP-Session: {session}\r\nx-aitp-session: {session}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(reply.status, 401);
+    // Failures never end the session or the process.
+    assert_eq!(ui.get("/api/snapshot").status, 200);
+}
+
+/// §2 launch code: the file is private and removed on exchange; the code
+/// works once; wrong codes are throttled without ending the process.
+#[test]
+fn launch_code_is_one_time_and_throttled() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let mut ui = sandbox.ui();
+    let dir = ui.file.parent().unwrap().to_path_buf();
+    assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(&ui.file).unwrap().mode() & 0o777, 0o600);
+    // The launch file holds no script.
+    let html = std::fs::read_to_string(&ui.file).unwrap();
+    assert!(!html.contains("<script"));
+    // Wrong codes: refused, then throttled (429), never an exit.
+    let mut throttled = false;
+    for _ in 0..40 {
+        let reply = ui.post("/api/session", &json!({"code": "AAAA-AAAA-AAAA-AAAB"}));
+        assert!(matches!(reply.status, 401 | 429), "{}", reply.status);
+        throttled |= reply.status == 429;
+    }
+    assert!(throttled, "wrong codes are throttled");
+    assert!(
+        ui.child.try_wait().unwrap().is_none(),
+        "the process keeps running"
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    // Two exchanges at once: exactly one wins.
+    let port = ui.port;
+    let code = ui.code.clone();
+    let origin = ui.origin();
+    let attempts: Vec<_> = (0..4)
+        .map(|_| {
+            let code = code.clone();
+            let origin = origin.clone();
+            std::thread::spawn(move || {
+                let body = json!({"code": code}).to_string();
+                raw(port, format!("POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).status
+            })
+        })
+        .collect();
+    let statuses: Vec<u16> = attempts.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert!(!dir.exists(), "the launch file is removed on exchange");
+    let reply = ui.post("/api/session", &json!({"code": ui.code.clone()}));
+    assert_eq!(reply.status, 401);
+    assert_eq!(reply.json()["error"], "code_gone");
+    ui.session = None;
+}
+
+/// `--no-open` without a terminal cannot show the code: exit 2.
+#[test]
+fn no_open_without_a_terminal_exits_2() {
+    let sandbox = Sandbox::new();
+    let (code, text) = sandbox.exit(&["ui", "--no-open"]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("在交互终端运行 aitp ui"), "{text}");
+    let (code, text) = sandbox.exit(&["ui", "--port", "1"]);
+    assert_eq!(code, Some(1), "{text}");
+}
+
+/// With a terminal, the two lines (and the code exactly once).
+#[test]
+fn a_terminal_gets_the_address_and_the_code() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty with valid out pointers and no name/termios/winsize.
+    let status = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave as *mut i32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, 0);
+    use std::os::fd::FromRawFd;
+    // SAFETY: descriptors just returned by openpty, owned here.
+    let (master, slave) = unsafe {
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    };
+    let mut child = sandbox
+        .command(&["ui", "--no-open"])
+        .stdout(Stdio::from(slave))
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn under a terminal");
+    let text = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&text);
+    std::thread::spawn(move || {
+        let mut master = master;
+        let mut buffer = [0_u8; 1024];
+        while let Ok(read) = master.read(&mut buffer) {
+            if read == 0 {
+                return;
+            }
+            sink.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&buffer[..read]));
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !text.lock().unwrap().contains("Ctrl-C") {
+        assert!(Instant::now() < deadline, "{}", text.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = text.lock().unwrap().clone();
+    let first = text.lines().next().unwrap();
+    assert!(first.starts_with("访问 http://127.0.0.1:"), "{text}");
+    let code = first.rsplit(' ').next().unwrap().trim();
+    assert_eq!(code.len(), 19, "{text}");
+    assert_eq!(text.matches(code).count(), 1, "{text}");
+    assert!(text.contains("按 Ctrl-C 退出"), "{text}");
+    // --no-open: no launch file.
+    assert!(!sandbox.root.join("opened.log").exists());
+}
+
+/// §9: a GET never changes a file (mode, content, time), also when the
+/// store's mode is wrong (no repair).
+#[test]
+fn reads_never_mutate() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let store = sandbox.aitp_dir().join("providers.json");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(sandbox.aitp_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut ui = sandbox.ui();
+    ui.login();
+    let dirs = [sandbox.aitp_dir(), sandbox.home.join(".claude")];
+    let before = file_states(&dirs);
+    for path in [
+        "/api/snapshot",
+        "/api/diagnostics",
+        "/",
+        "/app.js",
+        "/api/snapshot",
+    ] {
+        assert_eq!(ui.get(path).status, 200, "{path}");
+    }
+    assert_eq!(file_states(&dirs), before);
+    assert_eq!(std::fs::metadata(&store).unwrap().mode() & 0o777, 0o644);
+}
+
+/// §11.4: a journal that appears after login puts the page in repair mode:
+/// every write and network action is refused; nothing changes and nothing
+/// is sent upstream.
+#[test]
+fn repair_mode_refuses_writes_and_network_actions() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    sandbox.run(&[
+        "provider",
+        "add",
+        "--base-url",
+        &gw.url,
+        "--api-key",
+        OTHER_KEY,
+        "--name",
+        "other",
+    ]);
+    let mut ui = sandbox.ui();
+    ui.login();
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["mode"], "ok");
+    let baseline = snapshot["baseline"].as_str().unwrap().to_string();
+    let other = ui.provider("other");
+    let other_id = other["id"].as_str().unwrap().to_string();
+    let profile = snapshot["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|profile| profile["provider_id"] == other["id"])
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let journal = sandbox.aitp_dir().join("providers.journal.json");
+    std::fs::write(&journal, b"{\"schema\":1}\n").unwrap();
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let settings_before = std::fs::read(sandbox.home.join(".claude/settings.json")).unwrap();
+    let requests_before = *gw.count.lock().unwrap();
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["mode"], "repair");
+    assert_eq!(snapshot["repair"]["code"], "journal_pending");
+    assert!(
+        snapshot["repair"]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("aitp profile use ")
+    );
+    assert!(snapshot["providers"].as_array().unwrap().is_empty());
+    let replies = [
+        ui.add_custom_at(&baseline, &gw.url, "SENTINEL-NEW-KEY-123456", "new"),
+        ui.post(
+            &format!("/api/providers/{other_id}/edit"),
+            &json!({"baseline": baseline, "name": "renamed", "credential": null}),
+        ),
+        ui.post(
+            &format!("/api/providers/{other_id}/delete"),
+            &json!({"baseline": baseline}),
+        ),
+        ui.post(
+            &format!("/api/profiles/{profile}/use"),
+            &json!({"baseline": baseline}),
+        ),
+        ui.post(
+            &format!("/api/providers/{other_id}/test"),
+            &json!({"baseline": baseline}),
+        ),
+        ui.post(
+            &format!("/api/providers/{other_id}/models"),
+            &json!({"baseline": baseline}),
+        ),
+    ];
+    for reply in &replies {
+        assert_eq!(reply.status, 409, "{}", reply.text());
+        assert_eq!(reply.json()["error"], "repair", "{}", reply.text());
+    }
+    assert_eq!(std::fs::read(&journal).unwrap(), b"{\"schema\":1}\n");
+    assert_eq!(
+        std::fs::read(sandbox.home.join(".claude/settings.json")).unwrap(),
+        settings_before
+    );
+    assert_eq!(*gw.count.lock().unwrap(), requests_before);
+    assert_eq!(sandbox.store()["providers"].as_array().unwrap().len(), 2);
+}
+
+/// §4 writes: add (never activates), the baseline 409, the credential
+/// keep rule, the one-click lock, delete as the CLI, use outcomes.
+#[test]
+fn writes_follow_the_baseline_and_the_credential_rules() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let mut ui = sandbox.ui();
+    ui.login();
+    let store_before = sandbox.store();
+    // Add: saved, 1:1 profile, not selected, settings untouched.
+    let settings_before = std::fs::read(sandbox.home.join(".claude/settings.json")).unwrap();
+    let url_b = format!("{}/b", gw.url);
+    let reply = ui.add_custom(&url_b, OTHER_KEY, "B");
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["disk"], "committed");
+    assert_eq!(reply.json()["proxy"], "not_running");
+    let store = sandbox.store();
+    assert_eq!(store["active"], store_before["active"]);
+    assert_eq!(store["profiles"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        std::fs::read(sandbox.home.join(".claude/settings.json")).unwrap(),
+        settings_before
+    );
+    // A plaintext credential is refused.
+    let baseline = ui.baseline();
+    let reply = ui.post("/api/providers", &json!({"baseline": baseline, "template": "custom", "base_url": url_b, "credential": "SENTINEL-PLAIN-KEY-0001", "egress": {"mode": "inherit"}}));
+    assert_eq!(reply.status, 400);
+    // A credential sealed for another path or baseline does not open.
+    let sealed = ui.seal("/api/providers", "absent", "SENTINEL-PLAIN-KEY-0002");
+    let reply = ui.post("/api/providers", &json!({"baseline": baseline, "template": "custom", "base_url": url_b, "credential": sealed, "egress": {"mode": "inherit"}}));
+    assert_eq!(reply.status, 400);
+    assert_eq!(reply.json()["error"], "credential_sealed");
+    // Stale baseline: 409, nothing changes.
+    let b = ui.provider("B");
+    let b_id = b["id"].as_str().unwrap().to_string();
+    let stale = baseline.clone();
+    sandbox.run(&[
+        "provider",
+        "add",
+        "--base-url",
+        &gw.url,
+        "--api-key",
+        "SENTINEL-CLI-KEY-000001",
+        "--name",
+        "C",
+    ]);
+    let revision = sandbox.store()["revision"].clone();
+    let reply = ui.post(
+        &format!("/api/providers/{b_id}/edit"),
+        &json!({"baseline": stale, "name": "B2", "credential": null}),
+    );
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.json()["error"], "baseline");
+    assert_eq!(sandbox.store()["revision"], revision);
+    // Keep the credential: same origin and auth (a path change) is fine.
+    let baseline = ui.baseline();
+    let edit = format!("/api/providers/{b_id}/edit");
+    let reply = ui.post(
+        &edit,
+        &json!({"baseline": baseline, "base_url": format!("{}/b2", gw.url), "credential": null}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let stored = |name: &str| -> Value {
+        sandbox.store()["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(stored("B")["credential"], OTHER_KEY);
+    // Another origin or another auth style needs a new credential.
+    let baseline = ui.baseline();
+    let reply = ui.post(
+        &edit,
+        &json!({"baseline": baseline, "base_url": "http://127.0.0.1:9/x", "credential": null}),
+    );
+    assert_eq!(
+        reply.json()["error"],
+        "credential_required",
+        "{}",
+        reply.text()
+    );
+    let reply = ui.post(
+        &edit,
+        &json!({"baseline": baseline, "auth": "x-api-key", "credential": null}),
+    );
+    assert_eq!(reply.json()["error"], "credential_required");
+    let reply = ui.post(&edit, &json!({"baseline": baseline, "auth": "x-api-key", "credential": ui.seal(&edit, &baseline, "SENTINEL-NEW-XKEY-000001")}));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(stored("B")["auth_style"], "x_api_key");
+    // Egress: keep needs a saved proxy; replace sets it (redacted back).
+    let baseline = ui.baseline();
+    let reply = ui.post(&edit, &json!({"baseline": baseline, "credential": null, "egress": {"mode": "proxy", "keep": true}}));
+    assert_eq!(reply.json()["error"], "egress_keep_invalid");
+    let proxy = format!("http://user:{PROXY_PASSWORD}@127.0.0.1:7890");
+    let reply = ui.post(&edit, &json!({"baseline": baseline, "credential": null, "egress": {"mode": "proxy", "proxy": ui.seal(&edit, &baseline, &proxy)}}));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let shown = ui.provider("B");
+    assert_eq!(shown["egress"]["mode"], "proxy");
+    assert!(!shown.to_string().contains(PROXY_PASSWORD));
+    // The one-click record (from init) keeps its address.
+    let one_click = ui.snapshot()["providers"][0].clone();
+    assert_eq!(one_click["source"], "one_click");
+    let one_id = one_click["id"].as_str().unwrap();
+    let baseline = ui.baseline();
+    let reply = ui.post(
+        &format!("/api/providers/{one_id}/edit"),
+        &json!({"baseline": baseline, "base_url": format!("{}/other", gw.url), "credential": null}),
+    );
+    assert_eq!(reply.json()["error"], "one_click_locked");
+    let reply = ui.post(
+        &format!("/api/providers/{one_id}/edit"),
+        &json!({"baseline": baseline, "name": "renamed one-click", "credential": null}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    // Delete: the active provider is refused; another goes with its profile.
+    let baseline = ui.baseline();
+    let reply = ui.post(
+        &format!("/api/providers/{one_id}/delete"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.json()["error"], "provider_active");
+    let reply = ui.post(
+        &format!("/api/providers/{b_id}/delete"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let store = sandbox.store();
+    assert!(
+        store["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != b_id.as_str())
+    );
+    assert!(
+        store["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["tiers"]["default"]["provider"] != b_id.as_str())
+    );
+    // Use: already selected, then a switch (proxy not running).
+    let snapshot = ui.snapshot();
+    let active = snapshot["saved_active"].as_str().unwrap().to_string();
+    let baseline = snapshot["baseline"].as_str().unwrap().to_string();
+    let reply = ui.post(
+        &format!("/api/profiles/{active}/use"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(reply.json()["disk"], "already_selected", "{}", reply.text());
+    assert_eq!(reply.json()["proxy"], "not_running");
+    let c = snapshot["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "C")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reply = ui.post(
+        &format!("/api/profiles/{c}/use"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(reply.json()["disk"], "committed", "{}", reply.text());
+    assert_eq!(sandbox.store()["active"]["claude"], c.as_str());
+    // The Claude settings still hold the local secret (never a key).
+    assert!(sandbox.settings_token().starts_with("aitp-local-"));
+}
+
+/// §11.5: a never-enabled environment (Codex only) has the baseline
+/// `absent`; two first adds at once: exactly one succeeds.
+#[test]
+fn absent_baseline_first_add_succeeds_once() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.run(&[
+        "init-codex",
+        "--base-url",
+        &gw.url,
+        "--api-key",
+        "SENTINEL-CODEX-KEY-00001",
+    ]);
+    let mut ui = sandbox.ui();
+    ui.login();
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["mode"], "ok", "{snapshot}");
+    assert_eq!(snapshot["baseline"], "absent");
+    assert_ne!(snapshot["settings"], "this_instance");
+    let bodies: Vec<Value> = (0..2)
+        .map(|n| {
+            json!({
+                "baseline": "absent",
+                "template": "custom",
+                "name": format!("first-{n}"),
+                "base_url": gw.url,
+                "auth": "bearer",
+                "credential": ui.seal("/api/providers", "absent", &format!("SENTINEL-FIRST-KEY-{n}0000")),
+                "egress": {"mode": "inherit"},
+            })
+        })
+        .collect();
+    let port = ui.port;
+    let origin = ui.origin();
+    let session = ui.session.clone().unwrap();
+    let threads: Vec<_> = bodies
+        .into_iter()
+        .map(|body| {
+            let origin = origin.clone();
+            let session = session.clone();
+            std::thread::spawn(move || {
+                let body = body.to_string();
+                raw(port, format!("POST /api/providers HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nX-AITP-Session: {session}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).status
+            })
+        })
+        .collect();
+    let mut statuses: Vec<u16> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    assert_eq!(sandbox.store()["providers"].as_array().unwrap().len(), 1);
+    // Use is refused while Claude Code does not go through this instance.
+    let snapshot = ui.snapshot();
+    let profile = snapshot["profiles"][0]["id"].as_str().unwrap().to_string();
+    let reply = ui.post(
+        &format!("/api/profiles/{profile}/use"),
+        &json!({"baseline": snapshot["baseline"]}),
+    );
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.json()["error"], "not_connected");
+}
+
+/// §5: test and models against a gateway (the stored credential, never one
+/// from the request); §6: no sentinel in any response, the diagnostics or
+/// the program's output.
+#[test]
+fn network_actions_and_redaction_sentinels() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let mut ui = sandbox.ui();
+    let code = ui.code.clone();
+    let exchange = ui.login();
+    let session = ui.session.clone().unwrap();
+    let local_secret = sandbox.settings_token();
+    let mut replies: Vec<Reply> = Vec::new();
+    // A provider with a proxy password (an unreachable proxy).
+    let baseline = ui.baseline();
+    let path = "/api/providers";
+    let reply = ui.post(path, &json!({
+        "baseline": baseline, "template": "custom", "name": "proxied", "base_url": "http://gateway.invalid", "auth": "bearer",
+        "credential": ui.seal(path, &baseline, OTHER_KEY),
+        "egress": {"mode": "proxy", "proxy": ui.seal(path, &baseline, &format!("http://user:{PROXY_PASSWORD}@127.0.0.1:9"))},
+    }));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    replies.push(reply);
+    let first = ui.snapshot()["providers"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let proxied = ui.provider("proxied")["id"].as_str().unwrap().to_string();
+    let baseline = ui.baseline();
+    let before = *gw.count.lock().unwrap();
+    let reply = ui.post(
+        &format!("/api/providers/{first}/test"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(reply.json()["ok"], true, "{}", reply.text());
+    assert_eq!(reply.json()["via"], "models");
+    replies.push(reply);
+    let reply = ui.post(
+        &format!("/api/providers/{first}/models"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(
+        reply.json()["models"],
+        json!(["model-a", "model-b"]),
+        "{}",
+        reply.text()
+    );
+    replies.push(reply);
+    assert_eq!(*gw.count.lock().unwrap(), before + 2);
+    // A credential in the request is not accepted.
+    let reply = ui.post(
+        &format!("/api/providers/{first}/test"),
+        &json!({"baseline": baseline, "credential": "x"}),
+    );
+    assert_eq!(reply.status, 400);
+    replies.push(reply);
+    let reply = ui.post(
+        &format!("/api/providers/{proxied}/test"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(reply.json()["ok"], false, "{}", reply.text());
+    assert_eq!(reply.json()["stage"], "proxy", "{}", reply.text());
+    replies.push(reply);
+    // Errors of every kind.
+    replies.push(ui.post(
+        &format!("/api/providers/{first}/test"),
+        &json!({"baseline": "stale"}),
+    ));
+    replies.push(ui.post(
+        &format!("/api/providers/{first}/delete"),
+        &json!({"baseline": baseline}),
+    ));
+    replies.push(ui.post(
+        "/api/providers/p_0123456789ab/edit",
+        &json!({"baseline": baseline, "credential": null}),
+    ));
+    replies.push(ui.get("/api/snapshot"));
+    let diagnostics = ui.get("/api/diagnostics");
+    assert_eq!(diagnostics.status, 200);
+    assert!(
+        diagnostics.text().contains("阶段=proxy"),
+        "{}",
+        diagnostics.text()
+    );
+    replies.push(diagnostics);
+    ui.session = None;
+    replies.push(ui.get("/api/snapshot"));
+    replies.push(ui.post("/api/session", &json!({"code": code})));
+    let sentinels = [
+        STORED_KEY,
+        OTHER_KEY,
+        PROXY_PASSWORD,
+        local_secret.as_str(),
+        code.as_str(),
+        &code.replace('-', ""),
+        session.as_str(),
+    ];
+    for reply in &replies {
+        let text = format!("{}\n{}", reply.head, reply.text());
+        for sentinel in sentinels {
+            assert!(!text.contains(sentinel), "{sentinel} in {text}");
+        }
+    }
+    // The exchange response returns the session, and nothing else secret.
+    let text = exchange.text();
+    for sentinel in [
+        STORED_KEY,
+        OTHER_KEY,
+        PROXY_PASSWORD,
+        local_secret.as_str(),
+        code.as_str(),
+    ] {
+        assert!(!text.contains(sentinel));
+    }
+    let output = ui.output();
+    for sentinel in sentinels {
+        assert!(
+            !output.contains(sentinel),
+            "{sentinel} in output:\n{output}"
+        );
+    }
+}
+
+/// The managed background proxy (no systemd user bus: a `systemctl` that
+/// always fails comes first on `PATH`), stopped when dropped.
+#[cfg(target_os = "linux")]
+struct Background<'a>(&'a Sandbox);
+
+#[cfg(target_os = "linux")]
+impl Sandbox {
+    fn managed(&self, args: &[&str]) -> (Option<i32>, String) {
+        let shim = self.root.join("shim");
+        let systemctl = shim.join("systemctl");
+        if !systemctl.exists() {
+            std::fs::create_dir_all(&shim).unwrap();
+            std::fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![shim];
+        paths.extend(std::env::split_paths(&path));
+        let output = retry_busy(|| {
+            self.command(args)
+                .env("PATH", std::env::join_paths(&paths).unwrap())
+                .env_remove("AITP_SKIP_START")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env_remove("XDG_RUNTIME_DIR")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+        });
+        (
+            output.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Background<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.managed(&["stop"]);
+    }
+}
+
+/// §4 use with a running proxy: the switch is applied (hot), and the
+/// snapshot shows it applied.
+#[cfg(target_os = "linux")]
+#[test]
+fn use_is_applied_by_the_running_proxy() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    let _background = Background(&sandbox);
+    let (code, text) = sandbox.managed(&["init", "--base-url", &gw.url, "--api-key", STORED_KEY]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("代理已生效"), "{text}");
+    sandbox.run(&[
+        "provider",
+        "add",
+        "--base-url",
+        &format!("{}/b", gw.url),
+        "--api-key",
+        OTHER_KEY,
+        "--name",
+        "B",
+    ]);
+    let mut ui = sandbox.ui();
+    ui.login();
+    let snapshot = ui.snapshot();
+    let profile = snapshot["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|profile| profile["name"] == "B")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reply = ui.post(
+        &format!("/api/profiles/{profile}/use"),
+        &json!({"baseline": snapshot["baseline"]}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["disk"], "committed");
+    assert_eq!(reply.json()["proxy"], "applied", "{}", reply.text());
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["proxy"]["state"], "applied", "{snapshot}");
+    assert_eq!(snapshot["saved_active"], profile.as_str());
+    assert_eq!(snapshot["receipt"]["status"], "present");
+}
