@@ -241,12 +241,7 @@ impl Writer {
 fn refuse_while_pending(paths: &StorePaths, prepared: &store::Prepared) {
     let bin = bin();
     if paths.journal.exists() {
-        exit_with(
-            3,
-            &format!(
-                "an interrupted operation is still pending (providers.journal.json); finish it first (`{bin} init …` in the environment it belongs to)"
-            ),
-        );
+        exit_with(3, &pending_journal_message(paths));
     }
     if prepared.recovery.refuse_writes {
         exit_with(
@@ -254,6 +249,19 @@ fn refuse_while_pending(paths: &StorePaths, prepared: &store::Prepared) {
             &format!("the provider store and config.json disagree; run `{bin} init …` first"),
         );
     }
+}
+
+/// What to do about a journal that recovery cannot finish here: the
+/// settings file it writes, and the way out when that file is gone for good.
+fn pending_journal_message(paths: &StorePaths) -> String {
+    let bin = bin();
+    let journal = paths.journal.display();
+    let target = store::pending_settings_path(paths)
+        .map(|path| format!("; it writes the Claude Code settings at {path}"))
+        .unwrap_or_default();
+    format!(
+        "an interrupted operation is still pending ({journal}){target}. Make that path available again and rerun this command; if it is no longer needed, delete {journal} and run `{bin} init …` again"
+    )
 }
 
 fn report_settings_error(error: Option<&str>) {
@@ -359,13 +367,7 @@ impl InitSession {
         }
         // init repairs a pending reconcile, never an unfinished journal.
         if paths.journal.exists() {
-            exit_with(
-                3,
-                &format!(
-                    "an interrupted operation is still pending (providers.journal.json); its Claude Code settings are not reachable here — retry when they are, in the environment it belongs to (`{} init …`)",
-                    bin
-                ),
-            );
+            exit_with(3, &pending_journal_message(&paths));
         }
         let migrated = prepared.migrated;
         let mut loaded = prepared.loaded;

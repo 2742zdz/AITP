@@ -2782,6 +2782,12 @@ mod profiles {
         ] {
             let (code, text) = sandbox.exit(args);
             assert_eq!(code, Some(3), "{args:?}: {text}");
+            // The message names the target and the way out.
+            assert!(text.contains("unreachable"), "{text}");
+            assert!(
+                text.contains("delete") && text.contains("providers.journal.json"),
+                "{text}"
+            );
             assert_eq!(
                 std::fs::read(&journal_path).unwrap(),
                 journal_bytes,

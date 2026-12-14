@@ -1959,6 +1959,13 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
     })
 }
 
+/// The settings file a pending journal targets, if it names one.
+pub(crate) fn pending_settings_path(paths: &StorePaths) -> Option<String> {
+    let bytes = fs::read(&paths.journal).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("settings_path")?.as_str().map(str::to_string)
+}
+
 /// Clears a pending reconcile (after a successful `init`).
 pub(crate) fn clear_reconcile(paths: &StorePaths) -> Result<()> {
     match fs::remove_file(paths.dir.join(RECONCILE_FILE)) {
