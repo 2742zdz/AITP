@@ -308,6 +308,8 @@ pub(crate) struct InitSession {
     pub(crate) rebuilt: bool,
     /// The running proxy's routes change (even when config.json does not).
     pub(crate) route_changed: bool,
+    /// No local secret existed before this init (judged before migration).
+    first_secret: bool,
 }
 
 impl InitSession {
@@ -315,9 +317,7 @@ impl InitSession {
     /// started before it (or an older program) may still forward the
     /// settings token unchanged.
     pub(crate) fn first_secret(&self) -> bool {
-        self.current
-            .as_ref()
-            .is_none_or(|(store, _)| store.local_secret.is_none())
+        self.first_secret
     }
 }
 
@@ -331,6 +331,10 @@ impl InitSession {
         let bin = bin();
         let paths = StorePaths::current()?;
         let providers_lock = store::lock_providers(&paths)?;
+        let first_secret = !matches!(
+            store::load(&paths.store, None),
+            Loaded::Ok(store, _) if store.local_secret.is_some()
+        );
         let prepared = store::prepare(&paths, store::Preparer::Init)?;
         for notice in &prepared.notices {
             println!("{notice}");
@@ -411,7 +415,18 @@ impl InitSession {
         let route_changed = current
             .as_ref()
             .is_none_or(|(store, _)| store.route_signature() != next.route_signature());
+        // Validated now, before anything (the running proxy included) is
+        // touched: the commit would refuse it after the proxy was stopped.
+        let mut candidate = next.clone();
+        candidate.revision = current
+            .as_ref()
+            .map_or(0, |(store, _)| store.revision)
+            .saturating_add(1);
+        if let Err(error) = candidate.validate(None) {
+            exit_with(2, &format!("{error:#}"));
+        }
         Ok(Self {
+            first_secret,
             route_changed,
             paths,
             _providers_lock: providers_lock,

@@ -3159,6 +3159,35 @@ mod profiles {
         assert!(response.contains(r#"{"gw":"G"}"#), "{response}");
     }
 
+    /// Review round 2, item 2: a key the store would refuse is refused
+    /// before the running proxy is stopped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_invalid_init_leaves_the_running_proxy_alone() {
+        let codex = gateway("C");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init-codex",
+            "--base-url",
+            &codex.url,
+            "--api-key",
+            "TEST_ONLY_CODEX",
+        ]);
+        let long = "k".repeat(4097);
+        let (success, text) = sandbox.output(&mut sandbox.managed(&[
+            "init",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            &long,
+        ]));
+        assert!(!success, "{text}");
+        assert!(!text.contains("stopped"), "{text}");
+        let response = through_proxy(&sandbox, "api.openai.com", &codex_request());
+        assert!(response.contains(r#"{"gw":"C"}"#), "{response}");
+    }
+
     /// B1: every Claude init change restarts the proxy, so Codex's next
     /// request on the default route goes where 0.1.7 sends it.
     #[cfg(target_os = "linux")]
