@@ -51,6 +51,8 @@ mod gateway;
 #[cfg(test)]
 mod gateway_test;
 mod local_proxy;
+// Model mapping: classification, decision, body rewrite, per-request plan.
+mod model_map;
 // Provider profiles (opt-in through `run_with`).
 mod private_file;
 mod provider_cli;
