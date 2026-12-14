@@ -26,20 +26,26 @@ Auth method / 认证方式:
 | Claude Code | AITP | OS | Auth method | Last verified (UTC) | What was checked |
 | --- | --- | --- | --- | --- | --- |
 | 2.1.326 | 0.1.7 | Linux x86_64 | API key in settings | 2026-12-13 | `aitp init --base-url <relay> --api-key <key>` in a throwaway `HOME`/`CLAUDE_CONFIG_DIR`, then real requests through a local relay: a simple prompt, a multi-turn conversation with tools, MCP tools; the request bodies arrived unchanged |
-| 2.1.326 | main `df41bb5` (unreleased) | Linux x86_64 | Local secret | 2026-12-14 | `aitp init` against the mock Gateway of `scripts/e2e` in a throwaway `HOME`/`CLAUDE_CONFIG_DIR` (background proxy, no system service): one `claude -p` turn answered through the proxy with the provider key; the same after rolling back to v0.1.7 (README, "Going back to 0.1.x") and upgrading again |
-| any | any | Linux x86_64 | x-api-key provider, official template | 未验证 / not verified | |
-| any | any | Linux aarch64 | any | 未验证 / not verified | |
-| any | any | macOS x86_64, arm64 | any | 未验证 / not verified | CI only (see below) |
-| any | any | Windows x64 | any | 未验证 / not verified | CI only (see below) |
-| any | any | Windows arm64 | any | 未验证 / not verified | release build only |
+| 2.1.326 | main `df41bb5` (unreleased) | Linux x86_64 | Local secret | 2026-12-14 | real `claude -p` (one turn) through the background proxy (no system service) to the mock Gateway of `scripts/e2e`, in a throwaway `HOME`/`CLAUDE_CONFIG_DIR`; once after `aitp init`, once after rolling back to v0.1.7 (with 0.1.7 serving) and once after upgrading again. Nothing else (tools, `count_tokens`, cancel, a real Gateway) was checked with this version |
 
-macOS and Windows: the installers and the program are tested by CI on
-every pull request (macOS x86_64 and arm64; Windows PowerShell 5.1 and
-PowerShell 7), but no run with a real Claude Code is recorded here yet.
+Everything else is **未验证 / not verified** with a real Claude Code:
+Linux aarch64; macOS (x86_64, arm64); Windows (x64, arm64); the
+`x-api-key` provider and the official template on every system.
 
-macOS 与 Windows：每个 PR 的 CI 都会测试安装程序和程序本身（macOS x86_64 / arm64；
-Windows PowerShell 5.1 和 PowerShell 7），但这里还没有记录用真实 Claude Code 跑过的
-结果。
+What CI covers instead, on every pull request: the installers and the
+program's tests on Linux x86_64, on macOS x86_64 and arm64, and on Windows
+x64 (Windows PowerShell 5.1 and PowerShell 7). Windows arm64 and Linux
+aarch64 programs are built and checked by the release workflow, not by
+pull-request CI. None of this uses a real Claude Code.
+
+除上表外，其他组合都**未验证**（没有用真实 Claude Code 跑过）：Linux aarch64；
+macOS（x86_64、arm64）；Windows（x64、arm64）；以及所有系统上的 `x-api-key`
+服务商和官方模板。
+
+CI 在每个 PR 上做的是：在 Linux x86_64、macOS x86_64 和 arm64、Windows x64
+（Windows PowerShell 5.1 和 PowerShell 7）上运行安装程序和程序本身的测试。Windows
+arm64 和 Linux aarch64 的程序由发布工作流构建和检查，不在 PR 的 CI 里。这些都不使用
+真实的 Claude Code。
 
 ## Adding a row / 添加一行
 

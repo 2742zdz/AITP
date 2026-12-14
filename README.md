@@ -67,11 +67,20 @@ Gateway again.
 `--proxy` / `-Proxy` is used only for the installer's own downloads. It is
 not passed to `aitp init` (which has no proxy option) and not stored; the
 installer never prints it, and setup.sh hands it to curl on standard input,
-not on curl's command line (a password you type into the one-line command
-is still in that command and in your shell history). AITP's own traffic follows `aitp upstream-proxy`
+not on curl's command line. AITP's own traffic follows `aitp upstream-proxy`
 (default `system`: the proxy of its environment or operating system); when
-`--proxy` was given, the installer ends with a line showing how to set it,
-`aitp upstream-proxy http://host:port`.
+`--proxy` was given, the installer ends with a line showing how to set it
+(`aitp --environment claude upstream-proxy http://host:port`, after `aitp
+init`).
+
+A proxy URL with a password is still visible outside the installer: in the
+one-line command itself (the arguments of `bash -s -- …` or `powershell -c
+"…"`, readable by other processes while it runs), in your shell history,
+and in a PowerShell transcript; percent-encoding is only an encoding, not
+protection. Inside the Windows line's double quotes CMD expands `%…%` and
+PowerShell expands `$`, which changes such a password. Prefer a proxy that
+needs no credentials here (for example one on this machine), or
+credentials you can revoke afterwards.
 
 On Windows a running `aitp.exe` cannot be replaced: the installer stops the
 local proxies that run, replaces the program and starts them again (also
@@ -233,31 +242,40 @@ Use the program of the specific older version instead, and keep the same
 `--environment` selector (if any) in every step:
 
 1. Close every Claude Code session.
-2. Stop the proxy with the **new** program: `aitp stop` (on Windows also
-   `aitp --environment codex stop` if a Codex proxy runs the same
-   `aitp.exe`). Skipped, the new proxy keeps running, the old `init`
-   leaves it as it is ("local proxy left running"), and in our run every
-   Claude Code request then failed with 401: the settings hold the key,
-   which the new proxy does not take as its local secret.
+2. Stop the proxy with the **new** program: `aitp --environment claude
+   stop` (a bare `stop` can select the Codex environment, for example when
+   `CODEX_HOME` is set). On Windows, if a Codex proxy runs the same
+   `aitp.exe`, also `aitp --environment codex stop`, or the program cannot
+   be replaced. Skipped, the new proxy keeps running, the old `init` leaves
+   it as it is ("local proxy left running"), and in our run every Claude
+   Code request then failed with 401: the settings hold the key, which the
+   new proxy does not take as its local secret.
 3. Put a 0.1.x release program in place of the current one: the release
-   asset for your platform (or `~/.local/bin/aitp-previous`,
-   `aitp-previous.exe` on Windows), checked against the SHA-256 in that
+   asset for your platform (or `aitp-previous`, `aitp-previous.exe` on
+   Windows, next to the program), checked against the SHA-256 in that
    release's `aitp-manifest.json` and the manifest's signature (see "To
    check the keys yourself"). `--version` alone does not tell a release
-   from a later build. Copy it over `~/.local/bin/aitp`
-   (`%LOCALAPPDATA%\AITP\bin\aitp.exe`), so that the service and `aitp` on
-   your PATH run the old program.
-4. Run that program's `aitp init --base-url <url> --api-key <key>` for a
-   custom Bearer provider (0.1.x has no official, `x-api-key` or
-   per-provider egress; set `aitp upstream-proxy` first if needed). It
-   writes the key into Claude Code's settings and starts the old proxy.
-5. Check with `aitp doctor claude`, then start Claude Code again.
+   from a later build. Copy it over the installed program, so that the
+   service and `aitp` on your PATH run the old program: `~/.local/bin/aitp`
+   or `%LOCALAPPDATA%\AITP\bin\aitp.exe` by default, or `aitp` / `aitp.exe`
+   in the directory you gave the installer with `--install-dir` /
+   `-InstallDir`.
+4. Run that installed old program: `<install dir>/aitp --environment claude
+   init --base-url <url> --api-key <key>`, for a custom Bearer provider
+   (0.1.x has no official, `x-api-key` or per-provider egress; set `aitp
+   upstream-proxy` first if needed). It writes the key into Claude Code's
+   settings and starts the old proxy.
+5. Check with `<install dir>/aitp --environment claude doctor claude`, then
+   start Claude Code again.
 
-`providers.json` stays. When you upgrade again, a key changed under 0.1.x
-for the URL of the provider `aitp init` created is imported automatically;
-anything else is reported with the `aitp init` command to run. These steps were run on Linux (main → v0.1.7 →
-main, background proxy, a mock Gateway, Claude Code 2.1.326): requests
-worked after step 5 and again after upgrading.
+`providers.json` stays. When you upgrade again, a key changed under 0.1.x is
+imported automatically only if the active provider is the custom provider
+`aitp init` created, its URL is the one last written to `config.json`, and
+its key still equals the key last written there; anything else is reported
+with the `aitp init` command to run. These steps were run once on Linux
+x86_64 (main → v0.1.7 → main, background proxy, a mock Gateway, real
+`claude -p` of Claude Code 2.1.326): requests worked after step 5 and again
+after upgrading.
 
 ## Updates and their signatures
 

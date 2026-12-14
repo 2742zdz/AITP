@@ -29,6 +29,10 @@
 # a completely received script, and no command reads the rest of the script
 # from standard input.
 
+# Arguments (an API key, a proxy with a password) must never be traced or
+# exported to child processes: tracing and allexport, from `bash -x`/`-a` or
+# an inherited SHELLOPTS, are turned off before any of them is expanded.
+set +o xtrace +o allexport
 set -euo pipefail
 
 usage() {
@@ -111,7 +115,7 @@ strip_slashes() {
 check_url() {
   local what="$1" url="$2"
   if ! printf '%s\n' "${url}" | grep -Eq '^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[^[:space:]?#]*)?$'; then
-    die "${what} is not an http(s) URL without credentials, query or fragment: ${url}"
+    die "${what} is not an http(s) URL without credentials, query or fragment (the value is not shown)"
   fi
   [ "$(printf '%s\n' "${url}" | wc -l | tr -d '[:space:]')" = 1 ] || die "${what} is not a single line"
 }
@@ -282,7 +286,14 @@ main() {
       --install-only) install_only=1; shift ;;
       --verbose) verbose=1; shift ;;
       -h|--help) usage; exit 0 ;;
-      *) usage >&2; die "unknown argument: $1" ;;
+      *)
+        usage >&2
+        # Only an option name, never a value (it may be a key or a password).
+        if printf '%s\n' "$1" | grep -Eqx -- '--?[A-Za-z][A-Za-z0-9-]*(=.*)?'; then
+          die "unknown option: ${1%%=*}"
+        fi
+        die "unexpected argument (the value is not shown); did an option before it miss its value?"
+        ;;
     esac
   done
 
@@ -474,7 +485,10 @@ main() {
     note "Check: ${aitp_command} doctor    Remove: ${aitp_command} uninstall"
   fi
   if [ "${proxy_given}" = 1 ]; then
-    note "Proxy: --proxy was used for the download only; to send AITP's own traffic through a proxy: ${aitp_command} upstream-proxy http://host:port"
+    local upstream="${aitp_command} upstream-proxy http://host:port" after=""
+    [ "${codex}" = 1 ] || upstream="${aitp_command} --environment claude upstream-proxy http://host:port"
+    [ "${install_only}" = 0 ] || after=" after aitp init"
+    note "Proxy: --proxy was used for the download only; to send AITP's own traffic through a proxy${after}: ${upstream}"
   fi
 }
 

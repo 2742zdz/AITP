@@ -80,7 +80,7 @@ if [ "$command" = status ]; then
   if [ -n "$state" ] && [ -e "$state/active-$environment" ]; then echo "service active: yes"; else echo "service active: no"; fi
   exit 0
 fi
-[ -z "${{AITP_STUB_ENV_LOG:-}}" ] || printf 'proxy=%s\n' "${{proxy-unset}}" >> "$AITP_STUB_ENV_LOG"
+[ -z "${{AITP_STUB_ENV_LOG:-}}" ] || printf 'proxy=%s download_proxy=%s\n' "${{proxy-unset}}" "${{download_proxy-unset}}" >> "$AITP_STUB_ENV_LOG"
 {{
   echo "--- call"
   echo "AITP_BINARY_UPDATED=${{AITP_BINARY_UPDATED-unset}}"
@@ -684,17 +684,52 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         self.assert_failed(result, "curl exit status")
         self.assert_no_proxy_secret(result.stdout + result.stderr)
 
-    def test_an_exported_proxy_variable_neither_leaks_nor_changes(self):
-        # A caller's exported `proxy` reaches `aitp init` unchanged, and the
-        # --proxy value never does.
+    def setup_with_options(self, options: list[str], arguments: list[str], environment: dict):
+        return subprocess.run([self.bash, *options, str(HERE / "setup.sh"), "--install-dir", str(self.install),
+                               *arguments], env=environment, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=120)
+
+    def test_the_proxy_never_reaches_the_init_environment(self):
+        # Neither under allexport (`bash -a`) nor through a caller's exported
+        # `proxy`, which reaches `aitp init` unchanged.
         environment_log = self.top / "environment.log"
         proxy, proxied = self.proxied()
-        for environment, value in ((proxied, proxy.url), (self.environment(), None)):
-            environment.update(proxy="caller-value", AITP_STUB_ENV_LOG=str(environment_log))
-            self.assert_ok(self.run_setup(environment=environment, proxy=value))
-            self.assertEqual(environment_log.read_text(encoding="utf-8"), "proxy=caller-value\n")
+        for options, environment, extra in (([], proxied, ["--proxy", proxy.url]),
+                                            (["-a"], proxied, ["--proxy", proxy.url]),
+                                            ([], self.environment(), [])):
+            environment = dict(environment, proxy="caller-value", AITP_STUB_ENV_LOG=str(environment_log))
+            result = self.setup_with_options(options, ["--base-url", BASE_URL, "--api-key", KEY, *extra], environment)
+            self.assert_ok(result)
+            self.assert_no_proxy_secret(result.stdout + result.stderr)
+            self.assertEqual(environment_log.read_text(encoding="utf-8"),
+                             "proxy=caller-value download_proxy=unset\n", options)
             environment_log.unlink()
             self.installed().unlink()
+
+    def test_tracing_shows_no_argument(self):
+        # `bash -x` (or xtrace in an inherited SHELLOPTS) must not print the
+        # key or the proxy.
+        proxy, environment = self.proxied()
+        for options, extra in ((["-x"], {}), ([], {"SHELLOPTS": "xtrace"})):
+            result = self.setup_with_options(options, ["--base-url", BASE_URL, "--api-key", KEY,
+                                                       "--proxy", proxy.url], dict(environment, **extra))
+            self.assert_ok(result)
+            self.assert_no_proxy_secret(result.stdout + result.stderr)
+            self.installed().unlink()
+
+    def test_an_argument_error_shows_no_value(self):
+        # --install-dir without its value takes `--proxy`, so the proxy URL
+        # (and then the key) become stray arguments.
+        proxy, environment = self.proxied()
+        for arguments in (["--base-url", BASE_URL, "--install-dir", "--proxy", proxy.url, "--api-key", KEY],
+                          ["--base-url", BASE_URL, KEY], ["--base-url", BASE_URL, f"--bogus={PROXY_PASSWORD}"],
+                          ["--base-url", f"http://{PROXY_USERINFO}@gateway.example.com", "--api-key", KEY]):
+            result = self.setup_with_options([], arguments, environment)
+            self.assertNotEqual(result.returncode, 0)
+            self.assert_no_proxy_secret(result.stdout + result.stderr)
+            self.assertNotIn(KEY, result.stdout + result.stderr)
+            self.assertNotIn(PROXY_USERINFO, result.stdout + result.stderr)
+        self.assertIn("unknown option: --bogus\n", self.setup_with_options([], ["--bogus=x"], environment).stderr)
 
     def test_the_proxy_never_reaches_a_curl_command_line(self):
         # A curl on PATH that records its arguments, then runs the real one.
@@ -771,12 +806,16 @@ class PowerShellSetupTests(SetupTests):
             parts += ["-ApiKey", "$env:TEST_KEY"]
         if download_base:
             parts += ["-DownloadBase", self.quote(download_base)]
+        prefix = ""
         if proxy is not None:
-            parts += ["-Proxy", "$env:TEST_PROXY"]
+            # Read into a variable and removed, so the installed program (and
+            # anything it starts) never sees it in its environment.
+            prefix = "$testProxy = $env:TEST_PROXY; Remove-Item Env:TEST_PROXY; "
+            parts += ["-Proxy", "$testProxy"]
             environment = dict(environment or self.environment(), TEST_PROXY=proxy)
         parts += ["-NoStart"] * no_start + ["-Codex"] * codex + ["-InstallOnly"] * install_only
         parts += ["-Verbose"] * verbose
-        return self.powershell(" ".join(parts), environment)
+        return self.powershell(prefix + " ".join(parts), environment)
 
     def run_contract(self):
         # Exactly the documented one-liner (plus the test install directory).

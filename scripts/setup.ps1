@@ -112,7 +112,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     function Assert-Url {
         param([string]$What, [string]$Url)
         if ($Url -cnotmatch '\Ahttps?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[^\s?#]*)?\z') {
-            throw "$What is not an http(s) URL without credentials, query or fragment: $Url"
+            throw "$What is not an http(s) URL without credentials, query or fragment (the value is not shown)."
         }
     }
 
@@ -613,7 +613,9 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
 
         # The current console does not see a user PATH added just now.
         $newTerminal = if ($defaultDirectory -and -not $onPath) { "  (in a new terminal)" } else { "" }
-        $proxyHint = "Proxy: -Proxy was used for the download only; to send AITP's own traffic through a proxy: aitp upstream-proxy http://host:port$newTerminal"
+        $upstream = if ($Codex) { "aitp upstream-proxy http://host:port" } else { "aitp --environment claude upstream-proxy http://host:port" }
+        $after = if ($InstallOnly) { " after aitp init" } else { "" }
+        $proxyHint = "Proxy: -Proxy was used for the download only; to send AITP's own traffic through a proxy${after}: $upstream$newTerminal"
         if ($InstallOnly) {
             Write-Note "Done: AITP $finalVersion is installed (nothing configured)."
             if (-not $defaultDirectory -and -not $onPath) {
