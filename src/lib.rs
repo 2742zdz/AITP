@@ -56,8 +56,12 @@ mod private_file;
 mod provider_cli;
 mod provider_profiles;
 mod provider_store;
+mod provider_tx;
+mod redact;
 mod runtime;
 mod script_brand;
+// The local management page (`ui`, provider profiles only).
+mod ui;
 mod uninstall;
 // The fixed-source update candidate: bounded probe, removal, directory lock.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -629,6 +633,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
         "vscode" => return parse_no_arg_command("vscode", &args[1..], Command::VSCode),
         group @ ("provider" | "profile") if provider_profiles::enabled() => {
             return provider_cli::parse(group, &args[1..]).map(Command::Profiles);
+        }
+        "ui" if provider_profiles::enabled() => {
+            return provider_cli::parse_ui(&args[1..]).map(Command::Profiles);
         }
         "uninstall" => return Ok(Command::Uninstall(uninstall::parse_args(&args[1..])?)),
         "upstream-proxy" => {

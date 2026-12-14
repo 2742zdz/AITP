@@ -1,0 +1,958 @@
+//! Routes: static assets (no session), the session exchange, and the
+//! private API (session required): `GET /api/snapshot`,
+//! `GET /api/diagnostics`, and POST writes and network actions. Every
+//! request passes the contract in `http` before any store read, probe,
+//! network action or session check.
+
+use super::auth::Exchange;
+use super::crypto::{self, Sealed};
+use super::http::{self, Head, Response};
+use super::net;
+use super::state::{self, Classified, Settings, StoreView};
+use super::{Ui, dto};
+use crate::provider_cli::{self, Probe, Target, Waited};
+use crate::provider_store::{self as store, Op, Secret, SettingsStep};
+use crate::provider_tx::{self as tx, TxError};
+use crate::upstream_proxy::{HttpClients, UpstreamProxy};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+
+/// Runs `work` on its own thread (store reads, locks, probes and waits
+/// block; some build their own runtime).
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver.await.ok()
+}
+
+fn error(status: u16, code: &str, message: &str) -> Response {
+    Response::json(
+        status,
+        &json!({"ok": false, "error": code, "message": message}),
+    )
+}
+
+fn repair_response(repair: &state::Repair) -> Response {
+    Response::json(
+        409,
+        &json!({"ok": false, "error": "repair", "repair": dto::RepairDto::from(repair)}),
+    )
+}
+
+fn unknown_result() -> Response {
+    error(500, "unknown", "本次修改的结果未知；页面会重新读取状态")
+}
+
+/// One connection: one request, answered, then closed.
+pub(super) async fn connection(ui: Arc<Ui>, mut stream: TcpStream) {
+    let (head, started) = match http::read_head(&mut stream).await {
+        http::ReadHead::Head(head, started) => (head, started),
+        http::ReadHead::Reject(status) => {
+            http::write(&mut stream, &Response::status(status)).await;
+            return;
+        }
+        http::ReadHead::Gone => return,
+    };
+    let response = route(&ui, &head, &mut stream, started).await;
+    http::write(&mut stream, &response).await;
+}
+
+fn throttled(ui: &Ui) -> bool {
+    !ui.bucket
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allows(Instant::now())
+}
+
+fn failed_check(ui: &Ui) {
+    ui.bucket
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .fail(Instant::now());
+}
+
+/// The session check: `Ok(secret)` or the status to answer.
+fn session(ui: &Ui, head: &Head) -> Result<[u8; 32], Response> {
+    if throttled(ui) {
+        return Err(Response::status(429));
+    }
+    let auth = ui.auth.lock().unwrap_or_else(|e| e.into_inner());
+    let accepted = match (http::session_header(head), auth.session()) {
+        (Ok(Some(value)), Some(session)) if session.matches(value) => Some(*session.secret()),
+        _ => None,
+    };
+    drop(auth);
+    match accepted {
+        Some(secret) => Ok(secret),
+        None => {
+            failed_check(ui);
+            Err(Response::status(401))
+        }
+    }
+}
+
+fn valid_id(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|rest| {
+        rest.len() == 12
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+enum Action {
+    Session,
+    AddProvider,
+    Edit(String),
+    Delete(String),
+    Test(String),
+    Models(String),
+    Use(String),
+}
+
+fn post_action(path: &str) -> Option<Action> {
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.as_slice() {
+        ["", "api", "session"] => Some(Action::Session),
+        ["", "api", "providers"] => Some(Action::AddProvider),
+        ["", "api", "providers", id, action] if valid_id(id, "p_") => match *action {
+            "edit" => Some(Action::Edit(id.to_string())),
+            "delete" => Some(Action::Delete(id.to_string())),
+            "test" => Some(Action::Test(id.to_string())),
+            "models" => Some(Action::Models(id.to_string())),
+            _ => None,
+        },
+        ["", "api", "profiles", id, "use"] if valid_id(id, "c_") => {
+            Some(Action::Use(id.to_string()))
+        }
+        _ => None,
+    }
+}
+
+async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u8>) -> Response {
+    let path = match http::check_host(head, ui.port) {
+        Ok(path) => path,
+        Err(status) => return Response::status(status),
+    };
+    match head.method.as_str() {
+        "GET" => {
+            if let Some(asset) = super::assets::find(&path) {
+                return Response {
+                    status: 200,
+                    content_type: asset.content_type,
+                    body: asset.body.to_vec(),
+                };
+            }
+            match path.as_str() {
+                "/api/snapshot" | "/api/diagnostics" => {}
+                _ if path.starts_with("/api/") => return Response::status(404),
+                _ => return Response::status(404),
+            }
+            if let Err(response) = session(ui, head) {
+                return response;
+            }
+            if path == "/api/snapshot" {
+                snapshot(ui).await
+            } else {
+                diagnostics(ui).await
+            }
+        }
+        "POST" => {
+            let Some(action) = post_action(&path) else {
+                return Response::status(404);
+            };
+            let length = match http::check_post(head, ui.port) {
+                Ok(length) => length,
+                Err(status) => return Response::status(status),
+            };
+            let secret = match action {
+                Action::Session => None,
+                _ => match session(ui, head) {
+                    Ok(secret) => Some(secret),
+                    Err(response) => return response,
+                },
+            };
+            let Some(body) = http::read_body(stream, started, length).await else {
+                return Response::status(400);
+            };
+            let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+                return Response::status(400);
+            };
+            let Some(secret) = secret else {
+                return exchange(ui, &body);
+            };
+            ui.touch();
+            match action {
+                Action::Session => unreachable!("handled above"),
+                Action::AddProvider => add(ui, &path, &secret, body).await,
+                Action::Edit(id) => edit(ui, &path, &secret, &id, body).await,
+                Action::Delete(id) => delete(ui, &id, body).await,
+                Action::Use(id) => use_profile(ui, &id, body).await,
+                Action::Test(id) => network(ui, &id, body, false).await,
+                Action::Models(id) => network(ui, &id, body, true).await,
+            }
+        }
+        _ => Response::status(405),
+    }
+}
+
+// ------------------------------------------------------------------ Session
+
+fn exchange(ui: &Arc<Ui>, body: &Value) -> Response {
+    if throttled(ui) {
+        return Response::status(429);
+    }
+    let Some(code) = body
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.get("code"))
+        .and_then(Value::as_str)
+    else {
+        failed_check(ui);
+        return Response::status(400);
+    };
+    let result = ui
+        .auth
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .exchange(code, Instant::now());
+    match result {
+        Exchange::Ok(session) => {
+            ui.remove_launch_file();
+            ui.touch();
+            Response::json(200, &json!({"ok": true, "session": session}))
+        }
+        Exchange::Refused => {
+            failed_check(ui);
+            error(401, "code_refused", "登录码不对")
+        }
+        Exchange::Gone => {
+            failed_check(ui);
+            error(401, "code_gone", "登录码已使用或已过期；重新运行 aitp ui")
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Reads
+
+fn now_text() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// One inspect-only read, the settings status and the proxy observation.
+fn observe(paths: &store::StorePaths) -> (Classified, Settings, dto::ProxyDto, Option<Probe>) {
+    let classified = state::classify(paths);
+    let settings = state::settings_status(&classified);
+    let probe = classified.config.as_ref().map(|config| {
+        provider_cli::probe_state_until(config, Instant::now() + Duration::from_secs(3))
+    });
+    let proxy = dto::proxy(probe.as_ref(), &classified, now_text());
+    (classified, settings, proxy, probe)
+}
+
+async fn snapshot(ui: &Arc<Ui>) -> Response {
+    let paths = ui.paths();
+    let Some(value) = blocking(move || {
+        let (classified, settings, proxy, _) = observe(&paths);
+        serde_json::to_value(dto::snapshot(&classified, settings, proxy))
+    })
+    .await
+    else {
+        return error(500, "unknown", "读取状态失败");
+    };
+    match value {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            Response::json(200, &value)
+        }
+        Err(_) => error(500, "unknown", "读取状态失败"),
+    }
+}
+
+async fn diagnostics(ui: &Arc<Ui>) -> Response {
+    let paths = ui.paths();
+    let failure = ui
+        .last_failure
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(action, failure)| (*action, failure.stage.code(), failure.status));
+    let code = ui.code.to_string();
+    let session = ui
+        .auth
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .session()
+        .map(|session| session.header_value().to_string());
+    let Some(text) = blocking(move || {
+        let (classified, settings, proxy, _) = observe(&paths);
+        let mut scrubber = crate::redact::Scrubber::default();
+        scrubber.add(&code);
+        scrubber.add(&code.replace('-', ""));
+        if let Some(session) = &session {
+            scrubber.add(session);
+        }
+        if let Some((store, _)) = classified.current() {
+            if let Some(secret) = &store.local_secret {
+                scrubber.add(secret.expose());
+            }
+            for provider in &store.providers {
+                scrubber.add(provider.credential.expose());
+                if let Some(url) = &provider.egress.url {
+                    scrubber.add(url.expose());
+                }
+            }
+        }
+        let snapshot = dto::snapshot(&classified, settings, proxy);
+        scrubber.scrub(&diagnostics_text(&snapshot, failure))
+    })
+    .await
+    else {
+        return error(500, "unknown", "读取状态失败");
+    };
+    Response {
+        status: 200,
+        content_type: "text/plain; charset=utf-8",
+        body: text.into_bytes(),
+    }
+}
+
+fn diagnostics_text(
+    snapshot: &dto::SnapshotDto,
+    failure: Option<(&str, &str, Option<u16>)>,
+) -> String {
+    let unknown = || "未知".to_string();
+    let mut lines = vec![
+        format!("{} 诊断信息（已脱敏）", crate::brand::BRAND.product_name),
+        format!("时间: {}", now_text()),
+        format!("版本: {}", snapshot.version),
+        format!("模式: {}", snapshot.mode),
+    ];
+    if let Some(repair) = &snapshot.repair {
+        lines.push(format!(
+            "需修复: {} ({}); 修复命令: {}",
+            repair.message, repair.code, repair.command
+        ));
+    }
+    lines.push(format!(
+        "已保存 revision: {}; 当前配置: {}",
+        snapshot.revision.map_or_else(unknown, |r| r.to_string()),
+        snapshot
+            .saved_active
+            .clone()
+            .unwrap_or_else(|| "无".to_string())
+    ));
+    lines.push(format!("Claude Code 设置: {}", snapshot.settings));
+    lines.push(format!(
+        "生效记录: {} (revision {}, 配置 {})",
+        snapshot.receipt.status,
+        snapshot
+            .receipt
+            .applied_revision
+            .map_or_else(unknown, |r| r.to_string()),
+        snapshot
+            .receipt
+            .applied_active
+            .clone()
+            .unwrap_or_else(unknown)
+    ));
+    lines.push(format!(
+        "代理观测（{}）: {} (revision {}, 配置 {}); 地址 {}",
+        snapshot.proxy.observed_at,
+        snapshot.proxy.state,
+        snapshot
+            .proxy
+            .applied_revision
+            .map_or_else(unknown, |r| r.to_string()),
+        snapshot
+            .proxy
+            .applied_profile
+            .clone()
+            .unwrap_or_else(unknown),
+        snapshot.listen.clone().unwrap_or_else(unknown)
+    ));
+    if let Some(notice) = &snapshot.notice {
+        lines.push(format!("提示: {notice}"));
+    }
+    lines.push(format!("服务商（{} 个）:", snapshot.providers.len()));
+    for provider in &snapshot.providers {
+        lines.push(format!(
+            "  - {} {} [{}] {} auth={} 凭证={} 出口={}{} 来源={}{}",
+            provider.id,
+            provider.name,
+            provider.template,
+            provider.base_url,
+            provider.auth,
+            provider.credential,
+            provider.egress.mode,
+            provider
+                .egress
+                .proxy
+                .as_ref()
+                .map(|proxy| format!(" {proxy}"))
+                .unwrap_or_default(),
+            provider.source,
+            if provider.active { " (当前)" } else { "" }
+        ));
+    }
+    match failure {
+        Some((action, stage, status)) => lines.push(format!(
+            "本会话最近一次网络操作失败（仅本次 aitp ui 会话）: {action} 阶段={stage} 状态={}",
+            status.map_or_else(|| "-".to_string(), |s| s.to_string())
+        )),
+        None => lines.push("本会话最近一次网络操作失败: 无".to_string()),
+    }
+    lines.join("\n") + "\n"
+}
+
+// ------------------------------------------------------------------ Writes
+
+fn baseline_of(body: &Value) -> Option<String> {
+    body.get("baseline")
+        .and_then(Value::as_str)
+        .filter(|baseline| baseline.len() <= 64)
+        .map(str::to_string)
+}
+
+fn tx_error(failure: &TxError) -> Response {
+    let (status, code, message) = match failure {
+        TxError::UnknownTemplate => (400, "template_invalid", "模板无效"),
+        TxError::OfficialBaseUrl | TxError::OfficialAuth => {
+            (400, "official_fixed", "Claude 官方的地址和认证方式是固定的")
+        }
+        TxError::OfficialEgressMissing => (400, "egress_required", "请选择出口"),
+        TxError::CustomBaseUrlMissing => (400, "base_url_required", "请填写地址"),
+        TxError::BaseUrl(_) => (
+            400,
+            "base_url_invalid",
+            "地址无效：需以 http:// 或 https:// 开头，不能带账号、查询参数或 #",
+        ),
+        TxError::SetupTokenCustom | TxError::UnknownAuth => (400, "auth_invalid", "认证方式无效"),
+        TxError::Egress(_) => (
+            400,
+            "egress_invalid",
+            "出口代理地址无效：只支持 http:// 代理",
+        ),
+        TxError::KeyShape => (
+            400,
+            "credential_invalid",
+            "凭证必须是一行，不能为空，首尾不能有空格",
+        ),
+        TxError::LocalSecret => (
+            400,
+            "credential_is_local_secret",
+            "这是 AITP 的本机密钥，不是服务商的 Key",
+        ),
+        TxError::NameTaken(_) => (400, "name_taken", "已有同名的服务商"),
+        TxError::NameInvalid => (
+            400,
+            "name_invalid",
+            "名称需为 1–64 个字符，不含控制字符，首尾不能有空格",
+        ),
+        TxError::Invalid(_) => (
+            400,
+            "invalid",
+            "保存被拒绝：配置无效（例如出口代理指向 AITP 自己，或凭证过长）",
+        ),
+        TxError::ProviderMissing => (404, "provider_missing", "服务商不存在（可能已被删除）"),
+        TxError::OneClickLocked => (
+            400,
+            "one_click_locked",
+            "一键配置的服务商只能修改名称和凭证；其他地址请新增服务商",
+        ),
+        TxError::CredentialRequired => (
+            400,
+            "credential_required",
+            "地址或认证方式已改变，需要重新填写凭证",
+        ),
+        TxError::EgressKeepWithoutProxy => (
+            400,
+            "egress_keep_invalid",
+            "没有已保存的代理地址，请填写新地址",
+        ),
+        TxError::ActiveProvider(_) => (
+            409,
+            "provider_active",
+            "正在使用的服务商不能删除；先切换到其他配置",
+        ),
+    };
+    error(status, code, message)
+}
+
+fn baseline_conflict() -> Response {
+    error(
+        409,
+        "baseline",
+        "本次修改未提交：数据已被其他操作改变，请核对后重新提交",
+    )
+}
+
+/// What a write does inside the locks.
+enum Plan {
+    Commit(Op, Box<store::Store>),
+    AlreadySelected(String),
+}
+
+enum Failed {
+    Response(Response),
+    /// The commit started and failed: the result is unknown.
+    Unknown,
+}
+
+/// Both locks, the inspect-only eligibility check (no `prepare`
+/// recovery), the baseline, the change, the commit; then, with the locks
+/// released, the wait for the running proxy.
+async fn write(
+    ui: &Arc<Ui>,
+    baseline: String,
+    plan: impl FnOnce(&Classified) -> Result<Plan, Response> + Send + 'static,
+) -> Response {
+    let _serial = ui.writes.lock().await;
+    let paths = ui.paths();
+    let Some(result) = blocking(move || -> Result<(Target, &'static str), Failed> {
+        let initialization = crate::lock_initialization().map_err(|_| Failed::Unknown)?;
+        let providers = store::lock_providers(&paths).map_err(|_| Failed::Unknown)?;
+        let classified = state::classify(&paths);
+        if let Some(repair) = &classified.repair {
+            return Err(Failed::Response(repair_response(repair)));
+        }
+        if classified.baseline().as_deref() != Some(baseline.as_str()) {
+            return Err(Failed::Response(baseline_conflict()));
+        }
+        let config = classified.config.clone().ok_or(Failed::Unknown)?;
+        let (target, disk) = match plan(&classified).map_err(Failed::Response)? {
+            Plan::AlreadySelected(profile) => {
+                let (store, digest) = classified.current().ok_or(Failed::Unknown)?;
+                (
+                    Target {
+                        store_id: store.store_id.clone(),
+                        revision: store.revision,
+                        digest: digest.to_string(),
+                        profile: Some(profile),
+                    },
+                    "already_selected",
+                )
+            }
+            Plan::Commit(op, next) => {
+                let outcome = tx::commit(
+                    &paths,
+                    classified.current(),
+                    &config,
+                    op,
+                    *next,
+                    SettingsStep::None,
+                )
+                .map_err(|error| {
+                    if error.to_string().contains("refusing to save an invalid") {
+                        Failed::Response(tx_error(&TxError::Invalid(error)))
+                    } else {
+                        Failed::Unknown
+                    }
+                })?;
+                (Target::of(&outcome), "committed")
+            }
+        };
+        drop(providers);
+        drop(initialization);
+        Ok((target, disk))
+    })
+    .await
+    else {
+        return unknown_result();
+    };
+    let (target, disk) = match result {
+        Ok(result) => result,
+        Err(Failed::Response(response)) => return response,
+        Err(Failed::Unknown) => return unknown_result(),
+    };
+    let waited_target = target.clone();
+    let Some(waited) = blocking(move || provider_cli::wait_applied(&waited_target)).await else {
+        return unknown_result();
+    };
+    let (proxy, observed) = proxy_outcome(&waited, target.revision);
+    Response::json(
+        200,
+        &json!({
+            "ok": true,
+            "disk": disk,
+            "target": {"store_id": target.store_id, "revision": target.revision},
+            "proxy": proxy,
+            "observed_revision": observed,
+        }),
+    )
+}
+
+/// The proxy part of a write result, as the command line reports it
+/// (`Superseded` is never success).
+pub(super) fn proxy_outcome(waited: &Waited, revision: u64) -> (&'static str, Option<u64>) {
+    match waited {
+        Waited::Applied => ("applied", Some(revision)),
+        Waited::NotRunning => ("not_running", None),
+        Waited::Superseded { revision, .. } => ("superseded", Some(*revision)),
+        Waited::Refused(_) => ("refused", None),
+        Waited::TimedOut(applied) => ("timed_out", applied.as_ref().map(|a| a.revision)),
+        Waited::Foreign(_) => ("foreign", None),
+        Waited::UserMismatch(_) => ("user_mismatch", None),
+        Waited::Unconfirmed(_) => ("unconfirmed", None),
+    }
+}
+
+/// Opens a sealed credential bound to this request.
+fn unseal(
+    secret: &[u8; 32],
+    path: &str,
+    baseline: &str,
+    value: &Value,
+) -> Result<Secret, Response> {
+    let refused = || {
+        error(
+            400,
+            "credential_sealed",
+            "凭证必须在页面内加密后提交；刷新后重新运行 aitp ui",
+        )
+    };
+    let sealed: Sealed = serde_json::from_value(value.clone()).map_err(|_| refused())?;
+    crypto::open(secret, &crypto::aad("POST", path, baseline), &sealed).ok_or_else(refused)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddBody {
+    baseline: String,
+    template: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    auth: Option<String>,
+    credential: Value,
+    egress: EgressBody,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EgressBody {
+    mode: String,
+    #[serde(default)]
+    keep: bool,
+    #[serde(default)]
+    proxy: Option<Value>,
+}
+
+async fn add(ui: &Arc<Ui>, path: &str, secret: &[u8; 32], body: Value) -> Response {
+    let Ok(body) = serde_json::from_value::<AddBody>(body) else {
+        return Response::status(400);
+    };
+    let key = match unseal(secret, path, &body.baseline, &body.credential) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let official = body.template == "official";
+    let egress = match (body.egress.mode.as_str(), &body.egress.proxy) {
+        ("proxy", Some(sealed)) if !body.egress.keep => {
+            match unseal(secret, path, &body.baseline, sealed) {
+                Ok(url) => Some(url.expose().to_string()),
+                Err(response) => return response,
+            }
+        }
+        ("inherit" | "system" | "direct", None) if !body.egress.keep => {
+            Some(body.egress.mode.clone())
+        }
+        _ => return tx_error(&TxError::Egress(anyhow::anyhow!("egress"))),
+    };
+    let input = tx::AddInput {
+        template: Some(body.template.clone()),
+        name: body.name.filter(|name| !name.is_empty()),
+        // Fixed for the official template, whatever was sent.
+        base_url: if official { None } else { body.base_url },
+        auth: if official { None } else { body.auth },
+        egress,
+    };
+    let fields = match tx::add_fields(&input) {
+        Ok(fields) => fields,
+        Err(error) => return tx_error(&error),
+    };
+    if let Err(error) = tx::check_key(&key) {
+        return tx_error(&error);
+    }
+    write(ui, body.baseline, move |classified| {
+        let empty = store::Store::new_empty();
+        let current = classified
+            .current()
+            .map(|(store, _)| store)
+            .unwrap_or(&empty);
+        // A first store (never enabled): revision 0 until its commit.
+        let mut current = current.clone();
+        if matches!(classified.store, Some(StoreView::Absent)) {
+            current.revision = 0;
+        }
+        // Never selects the new profile (no `--use`) and never writes the
+        // Claude settings.
+        tx::add(&current, &fields, &key, false, classified.listen())
+            .map(|added| Plan::Commit(Op::ProviderAdd, Box::new(added.next)))
+            .map_err(|error| tx_error(&error))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditBody {
+    baseline: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    auth: Option<String>,
+    /// `null`: keep (only for the same origin and auth).
+    #[serde(default)]
+    credential: Option<Value>,
+    #[serde(default)]
+    egress: Option<EgressBody>,
+}
+
+async fn edit(ui: &Arc<Ui>, path: &str, secret: &[u8; 32], id: &str, body: Value) -> Response {
+    let Ok(body) = serde_json::from_value::<EditBody>(body) else {
+        return Response::status(400);
+    };
+    let credential = match &body.credential {
+        None | Some(Value::Null) => None,
+        Some(value) => match unseal(secret, path, &body.baseline, value) {
+            Ok(key) => Some(key),
+            Err(response) => return response,
+        },
+    };
+    let egress = match &body.egress {
+        None => None,
+        Some(egress) => match (egress.mode.as_str(), egress.keep, &egress.proxy) {
+            ("proxy", true, None) => Some(tx::EgressEdit::ProxyKeep),
+            ("proxy", false, Some(sealed)) => match unseal(secret, path, &body.baseline, sealed) {
+                Ok(url) => Some(tx::EgressEdit::ProxyReplace(url)),
+                Err(response) => return response,
+            },
+            ("inherit" | "system" | "direct", false, None) => {
+                Some(tx::EgressEdit::Mode(egress.mode.clone()))
+            }
+            _ => return tx_error(&TxError::Egress(anyhow::anyhow!("egress"))),
+        },
+    };
+    let input = tx::EditInput {
+        name: body.name,
+        base_url: body.base_url,
+        auth: body.auth,
+        credential,
+        egress,
+    };
+    let id = id.to_string();
+    write(ui, body.baseline, move |classified| {
+        let (current, _) = classified
+            .current()
+            .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
+        tx::edit(current, &id, input, classified.listen())
+            // An existing journal operation name keeps older versions able
+            // to read an interrupted edit's journal (no settings step).
+            .map(|next| Plan::Commit(Op::ProviderAdd, Box::new(next)))
+            .map_err(|error| tx_error(&error))
+    })
+    .await
+}
+
+fn only_baseline(body: &Value) -> Option<String> {
+    let object = body.as_object()?;
+    (object.len() == 1).then(|| baseline_of(body)).flatten()
+}
+
+async fn delete(ui: &Arc<Ui>, id: &str, body: Value) -> Response {
+    let Some(baseline) = only_baseline(&body) else {
+        return Response::status(400);
+    };
+    let id = id.to_string();
+    write(ui, baseline, move |classified| {
+        let (current, _) = classified
+            .current()
+            .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
+        tx::remove(current, &id)
+            .map(|next| Plan::Commit(Op::ProviderRm, Box::new(next)))
+            .map_err(|error| tx_error(&error))
+    })
+    .await
+}
+
+async fn use_profile(ui: &Arc<Ui>, id: &str, body: Value) -> Response {
+    let Some(baseline) = only_baseline(&body) else {
+        return Response::status(400);
+    };
+    let id = id.to_string();
+    write(ui, baseline, move |classified| {
+        // Only when Claude Code already goes through this instance: the
+        // page never takes over or writes the settings.
+        if state::settings_status(classified) != Settings::ThisInstance {
+            return Err(error(
+                409,
+                "not_connected",
+                "Claude Code 未接入：运行一键命令或 aitp init",
+            ));
+        }
+        let (current, _) = classified
+            .current()
+            .ok_or_else(|| error(404, "profile_missing", "配置不存在"))?;
+        if current.profile(&id).is_none() {
+            return Err(error(404, "profile_missing", "配置不存在（可能已被删除）"));
+        }
+        Ok(match tx::use_profile(current, &id) {
+            tx::UsePlan::AlreadySelected => Plan::AlreadySelected(id),
+            tx::UsePlan::Switch(next) => Plan::Commit(Op::Switch, next),
+        })
+    })
+    .await
+}
+
+// ------------------------------------------------------------------ Network actions
+
+fn failure_response(failure: &net::Failure) -> Response {
+    Response::json(
+        200,
+        &json!({"ok": false, "stage": failure.stage.code(), "status": failure.status}),
+    )
+}
+
+/// test / models: eligibility and the baseline checked on every request,
+/// and everything the request uses from that one snapshot.
+async fn network(ui: &Arc<Ui>, id: &str, body: Value, models: bool) -> Response {
+    let Some(baseline) = only_baseline(&body) else {
+        return Response::status(400);
+    };
+    let paths = ui.paths();
+    let id = id.to_string();
+    let prepared = blocking(move || -> Result<(net::Target, Option<String>, Option<std::net::SocketAddr>, String), Response> {
+        let classified = state::classify(&paths);
+        if let Some(repair) = &classified.repair {
+            return Err(repair_response(repair));
+        }
+        if classified.baseline().as_deref() != Some(baseline.as_str()) {
+            return Err(baseline_conflict());
+        }
+        let (current, _) = classified
+            .current()
+            .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
+        let provider = current
+            .provider(&id)
+            .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
+        let egress = provider
+            .egress
+            .choice()
+            .map_err(|_| tx_error(&TxError::Egress(anyhow::anyhow!("egress"))))?;
+        let config = classified.config.as_ref().ok_or_else(unknown_result)?;
+        let ca = std::fs::read_to_string(&config.ca_cert_path).unwrap_or_default();
+        let base_url = if provider.template == store::Template::Official {
+            store::OFFICIAL_BASE_URL.to_string()
+        } else {
+            provider.base_url.clone()
+        };
+        Ok((
+            net::Target {
+                base_url,
+                auth: provider.auth_style,
+                credential: provider.credential.clone(),
+                egress,
+            },
+            config.upstream_proxy.clone(),
+            config.listen.parse().ok(),
+            ca,
+        ))
+    })
+    .await;
+    let (target, setting, listen, ca) = match prepared {
+        Some(Ok(prepared)) => prepared,
+        Some(Err(response)) => return response,
+        None => return unknown_result(),
+    };
+    // The inference client: provider egress, self-loop check against the
+    // real listen address, the inference TLS roots, no redirects.
+    let Some(clients) = blocking(move || {
+        let upstream = UpstreamProxy::new(setting.as_deref(), listen, Vec::new()).track_system();
+        HttpClients::new(Arc::new(upstream), move || {
+            crate::upstream_tls::upstream_http_client_builder(&ca)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(net::BUDGET_TIME)
+        })
+    })
+    .await
+    else {
+        return unknown_result();
+    };
+    let action = if models { "models" } else { "test" };
+    let result = if models {
+        net::models(&clients, &target).await.map(|models| {
+            json!({"ok": true, "action": action, "models": models.ids, "truncated": models.truncated})
+        })
+    } else {
+        net::test(&clients, &target).await.map(|tested| match tested {
+            net::Tested::Models { count, millis } => {
+                json!({"ok": true, "action": action, "via": "models", "count": count, "millis": millis})
+            }
+            net::Tested::CountTokens { millis } => {
+                json!({"ok": true, "action": action, "via": "count_tokens", "millis": millis})
+            }
+        })
+    };
+    match result {
+        Ok(value) => Response::json(200, &value),
+        Err(failure) => {
+            let response = failure_response(&failure);
+            *ui.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some((action, failure));
+            response
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_outcomes_mirror_the_command_line_and_superseded_is_not_success() {
+        assert_eq!(proxy_outcome(&Waited::Applied, 5), ("applied", Some(5)));
+        assert_eq!(proxy_outcome(&Waited::NotRunning, 5), ("not_running", None));
+        let superseded = Waited::Superseded {
+            revision: 7,
+            active_profile: None,
+        };
+        assert_eq!(proxy_outcome(&superseded, 5), ("superseded", Some(7)));
+        assert_eq!(
+            proxy_outcome(&Waited::TimedOut(None), 5),
+            ("timed_out", None)
+        );
+        for waited in [
+            Waited::Refused("r".into()),
+            Waited::Foreign("f".into()),
+            Waited::UserMismatch("u".into()),
+            Waited::Unconfirmed("c".into()),
+        ] {
+            assert_ne!(proxy_outcome(&waited, 5).0, "applied");
+        }
+    }
+
+    #[test]
+    fn post_routes_take_only_well_formed_ids() {
+        assert!(matches!(post_action("/api/session"), Some(Action::Session)));
+        assert!(matches!(
+            post_action("/api/providers/p_0123456789ab/edit"),
+            Some(Action::Edit(_))
+        ));
+        assert!(post_action("/api/providers/p_0123/edit").is_none());
+        assert!(post_action("/api/providers/../edit").is_none());
+        assert!(post_action("/api/profiles/p_0123456789ab/use").is_none());
+        assert!(matches!(
+            post_action("/api/profiles/c_0123456789ab/use"),
+            Some(Action::Use(_))
+        ));
+    }
+}
