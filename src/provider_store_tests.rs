@@ -2497,3 +2497,38 @@ fn a_fifo_journal_never_blocks_the_pre_check() {
         "{outcome:?}"
     );
 }
+
+/// Review B2 round 3 (6): an applied store without a local secret
+/// (Inactive) whose settings then gain a local-prefix token computes
+/// Unknown; if that state cannot be written, the proxy still leaves
+/// Preserve (Unknown, 503) instead of staying Inactive.
+#[test]
+fn leaving_preserve_follows_the_computed_state() {
+    let env = Env::new();
+    let mut empty = Store::new_empty();
+    empty.revision = 1;
+    private_file::write(&env.paths.store, &empty.to_bytes().unwrap()).unwrap();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::with_status(StoreStatus::Inactive),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    assert_eq!(runtime.snapshot().status, StoreStatus::Inactive);
+    assert!(runtime.snapshot().store_id.is_some());
+    let path = receipt_path(&env.paths);
+    let _ = fs::remove_file(&path);
+    fs::create_dir(&path).unwrap();
+    env.write_settings(new_local_secret().expose());
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Unknown);
+}

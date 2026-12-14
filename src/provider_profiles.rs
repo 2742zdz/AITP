@@ -794,11 +794,12 @@ impl ProfileRuntime {
                                 current.describe()
                             );
                             ledger.recheck = true;
-                            // A valid store with a local secret exists:
-                            // "never enabled" no longer holds, so never
-                            // Preserve while it cannot be applied.
+                            // Leaving Preserve is decided by the state just
+                            // computed (a local secret, or settings evidence
+                            // for a store without one): never Preserve while
+                            // it cannot be applied.
                             if current.status == StoreStatus::Inactive
-                                && store.local_secret.is_some()
+                                && routes.status != StoreStatus::Inactive
                             {
                                 self.swap(ActiveRoutes::with_status(StoreStatus::Unknown));
                             }
