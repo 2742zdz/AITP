@@ -1562,13 +1562,17 @@ fn the_exchange_is_proven_and_bodies_are_strict() {
         format!("aitp-ui-hello\n{NONCE}\n{challenge}"),
         hello.json()["signature"].as_str().unwrap()
     ));
-    // The challenge works once: a replay of a used one is refused.
+    // A wrong code with a real challenge: refused; a tampered challenge:
+    // unknown.
     let reply = ui.post(
         "/api/session",
         &proof_body("AAAA-AAAA-AAAA-AAAB", &challenge),
     );
     assert_eq!(reply.status, 401);
-    let reply = ui.post("/api/session", &proof_body(&ui.code.clone(), &challenge));
+    let mut tampered = decode(&challenge);
+    tampered[20] ^= 1;
+    let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tampered);
+    let reply = ui.post("/api/session", &proof_body(&ui.code.clone(), &tampered));
     assert_eq!(
         reply.json()["error"],
         "challenge_unknown",
@@ -1584,8 +1588,19 @@ fn the_exchange_is_proven_and_bodies_are_strict() {
         400,
         "an array is not an object"
     );
-    let body = ui.exchange_body(&ui.code.clone());
-    let challenge = body["challenge"].as_str().unwrap().to_string();
+    // S1: an anonymous flood of hellos is never throttled and evicts
+    // nothing: the challenge issued before it still logs the code holder in.
+    let flood_started = Instant::now();
+    let mut hellos = 0;
+    while hellos < 300 || flood_started.elapsed() < Duration::from_secs(2) {
+        assert_eq!(
+            ui.post("/api/hello", &json!({"nonce": NONCE})).status,
+            200,
+            "hello {hellos}"
+        );
+        hellos += 1;
+    }
+    let body = proof_body(&ui.code.clone(), &challenge);
     let reply = ui.post("/api/session", &body);
     assert_eq!(reply.status, 200, "{}", reply.text());
     ui.session = Some(reply.json()["session"].as_str().unwrap().to_string());
@@ -1603,6 +1618,9 @@ fn the_exchange_is_proven_and_bodies_are_strict() {
         ),
         data["signature"].as_str().unwrap()
     ));
+    // A replay of the winning body: the code is used.
+    let reply = ui.post("/api/session", &body);
+    assert_eq!(reply.json()["error"], "code_gone", "{}", reply.text());
     // A GET with a body.
     let session = ui.session.clone().unwrap();
     for extra in [
@@ -1696,8 +1714,28 @@ fn untrusted_inputs_are_refused_and_the_receipt_is_not_repaired() {
         0o666,
         "nothing repaired"
     );
-    // A link: replaced, never re-permissioned through it.
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // S2: a non-loopback listen address is a repair state and is never
+    // connected to.
+    let original = std::fs::read(&config).unwrap();
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut edited: Value = serde_json::from_slice(&original).unwrap();
+    edited["listen"] = json!(format!("0.0.0.0:{port}"));
+    std::fs::write(&config, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+    for _ in 0..2 {
+        let snapshot = ui.snapshot();
+        assert_eq!(snapshot["repair"]["code"], "listen_invalid", "{snapshot}");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    match listener.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("the invalid listen address was connected to: {other:?}"),
+    }
+    std::fs::write(&config, &original).unwrap();
+    assert_eq!(ui.snapshot()["mode"], "ok");
+    // A link: replaced, never re-permissioned through it.
     let real = sandbox.root.join("config-real.json");
     std::fs::rename(&config, &real).unwrap();
     std::os::unix::fs::symlink(&real, &config).unwrap();
@@ -1709,4 +1747,22 @@ fn untrusted_inputs_are_refused_and_the_receipt_is_not_repaired() {
             .unwrap()
             .starts_with("rm '")
     );
+    std::fs::remove_file(&config).unwrap();
+    std::fs::rename(&real, &config).unwrap();
+    assert_eq!(ui.snapshot()["mode"], "ok");
+    // S3: a directory above the state directory that others may write
+    // (no sticky bit): the checked and the read files could differ, so the
+    // page refuses; manual steps only.
+    std::fs::set_permissions(&sandbox.root, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let snapshot = ui.snapshot();
+    std::fs::set_permissions(&sandbox.root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(snapshot["repair"]["code"], "path_replaceable", "{snapshot}");
+    assert!(snapshot["repair"]["command"].is_null());
+    assert!(
+        snapshot["repair"]["manual"]
+            .as_str()
+            .unwrap()
+            .contains("粘滞位")
+    );
+    assert_eq!(ui.snapshot()["mode"], "ok");
 }

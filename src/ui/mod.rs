@@ -48,10 +48,8 @@ pub(crate) struct Ui {
     pub(crate) code: Zeroizing<String>,
     /// This process's signing key (its public half is in every page).
     pub(crate) server_key: auth::ServerKey,
-    /// Throttles the unauthenticated challenge.
-    pub(crate) hello_bucket: Mutex<auth::Bucket>,
-    /// Challenges the hello issued (each used once by an exchange).
-    pub(crate) challenges: Mutex<auth::Challenges>,
+    /// Stateless challenges for the hello (no slots, no bucket).
+    pub(crate) challenges: auth::Challenges,
     /// UI writes run one at a time (the locks also serialize them with
     /// every other writer).
     pub(crate) writes: tokio::sync::Mutex<()>,
@@ -167,8 +165,9 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         println!("按 Ctrl-C 退出");
         if let Some(repair) = &repair {
             println!(
-                "注意：{}；管理页只显示修复方法。修复命令：{}",
-                repair.message, repair.command
+                "注意：{}；管理页只显示修复方法。{}",
+                repair.message,
+                repair.how()
             );
         }
     } else {
@@ -200,8 +199,7 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         last_failure: Mutex::new(None),
         code: shown,
         server_key: auth::ServerKey::new(),
-        hello_bucket: Mutex::new(auth::Bucket::new(20.0, 10.0)),
-        challenges: Mutex::new(auth::Challenges::new()),
+        challenges: auth::Challenges::new(),
         writes: tokio::sync::Mutex::new(()),
         shutdown: tokio::sync::Notify::new(),
     });

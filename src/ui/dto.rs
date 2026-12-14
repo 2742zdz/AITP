@@ -13,7 +13,10 @@ use serde::Serialize;
 pub(crate) struct RepairDto {
     pub(crate) code: &'static str,
     pub(crate) message: &'static str,
-    pub(crate) command: String,
+    /// `null` when the path could not be put in a command safely.
+    pub(crate) command: Option<String>,
+    /// The manual steps instead (`null` when there is a command).
+    pub(crate) manual: Option<String>,
 }
 
 impl From<&Repair> for RepairDto {
@@ -22,6 +25,7 @@ impl From<&Repair> for RepairDto {
             code: repair.code,
             message: repair.message,
             command: repair.command.clone(),
+            manual: repair.manual.clone(),
         }
     }
 }

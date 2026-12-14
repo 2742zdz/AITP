@@ -32,16 +32,8 @@ fn random_name(prefix: &str) -> String {
     format!("{prefix}{hex}")
 }
 
-pub(crate) fn html(port: u16, code: &str) -> String {
-    format!(
-        "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><meta http-equiv=\"refresh\" content=\"0;url=http://127.0.0.1:{port}/#k={code}\"><title>AITP</title></head><body><p>正在打开 AITP 管理页…</p></body></html>\n"
-    )
-}
-
-/// Writes the launch file for `port`/`code` under `state_dir`; an error
-/// when the directories cannot be verified (the caller falls back to the
-/// address and the terminal code).
-pub(crate) fn create(state_dir: &Path, port: u16, code: &str) -> Result<Launch> {
+/// The resolved state directory and its parent.
+fn canonical(state_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     // Windows: without the `\\?\` prefix (the opener gets a plain path).
     #[cfg(windows)]
     let state_dir = dunce::canonicalize(state_dir);
@@ -52,6 +44,29 @@ pub(crate) fn create(state_dir: &Path, port: u16, code: &str) -> Result<Launch> 
         .parent()
         .context("the state directory has no parent")?
         .to_path_buf();
+    Ok((state_dir, parent))
+}
+
+/// The state directory's path (resolved) passes the launch file's walk:
+/// nobody else can rename or replace the directory, its parent or any
+/// directory above them. The page reads its routing inputs by path, so
+/// this is what makes the permission check and the read see the same files.
+pub(crate) fn verify_state_path(state_dir: &Path) -> Result<()> {
+    let (state_dir, parent) = canonical(state_dir)?;
+    verify_not_replaceable(&state_dir, &parent)
+}
+
+pub(crate) fn html(port: u16, code: &str) -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><meta http-equiv=\"refresh\" content=\"0;url=http://127.0.0.1:{port}/#k={code}\"><title>AITP</title></head><body><p>正在打开 AITP 管理页…</p></body></html>\n"
+    )
+}
+
+/// Writes the launch file for `port`/`code` under `state_dir`; an error
+/// when the directories cannot be verified (the caller falls back to the
+/// address and the terminal code).
+pub(crate) fn create(state_dir: &Path, port: u16, code: &str) -> Result<Launch> {
+    let (state_dir, parent) = canonical(state_dir)?;
     verify_not_replaceable(&state_dir, &parent)?;
     let dir = state_dir.join(random_name("ui-launch-"));
     create_private_dir(&dir)?;
@@ -164,8 +179,14 @@ fn verify_not_replaceable(dir: &Path, parent: &Path) -> Result<()> {
 }
 
 /// macOS extended ACLs: the mode bits do not show an ALLOW entry for
-/// another principal. Deny-only ACLs (the default `everyone deny delete`
-/// on a home directory) are fine; an ACL that cannot be read is a refusal.
+/// another principal. What is promised (S4): the launch directory and file
+/// carry no ALLOW entry for anyone else at all ([`Rule::AnyAllow`]: the
+/// private launch directory is what keeps the code secret); the state
+/// directory, its parent and the directories above carry none that grants
+/// write, delete or permission/owner changes ([`Rule::Writes`]: read or
+/// search there is accepted). Deny-only ACLs (the default `everyone deny
+/// delete` on a home directory) are fine; an ACL that cannot be read is a
+/// refusal.
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_acl {
     use anyhow::Result;
@@ -604,5 +625,47 @@ mod macos_tests {
         assert!(create(&secret, 1, "X").is_err());
         let leftovers = std::fs::read_dir(&secret).unwrap().count();
         assert_eq!(leftovers, 0, "nothing left behind");
+    }
+
+    /// S4: an ancestor may grant another user search (not inherited); only
+    /// write, delete and permission rights refuse it. The launch directory
+    /// itself still grants nobody else anything.
+    #[test]
+    fn an_ancestor_search_entry_is_accepted_and_the_launch_dir_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let outer = root.path().join("outer");
+        let state = outer.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        for path in [root.path(), outer.as_path(), state.as_path()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "nobody allow search"])
+                .arg(&outer)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            macos_acl::check(&outer, macos_acl::Rule::AnyAllow),
+            macos_acl::Verdict::OtherAllow
+        );
+        assert_eq!(
+            macos_acl::check(&outer, macos_acl::Rule::Writes),
+            macos_acl::Verdict::Clean
+        );
+        let launch = create(&state, 1, "X").unwrap();
+        assert_eq!(
+            macos_acl::check(&launch.dir, macos_acl::Rule::AnyAllow),
+            macos_acl::Verdict::Clean
+        );
+        assert_eq!(
+            macos_acl::check(&launch.file, macos_acl::Rule::AnyAllow),
+            macos_acl::Verdict::Clean
+        );
+        assert!(verify_state_path(&state).is_ok());
+        assert!(launch.remove());
     }
 }

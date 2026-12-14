@@ -92,7 +92,7 @@ impl LaunchCode {
 
     /// The page proves it knows the code without sending it: HMAC-SHA256
     /// keyed by the normalized code over a message bound to this process's
-    /// one-time challenge (verified in constant time).
+    /// short-lived challenge (verified in constant time).
     pub(crate) fn proven_by(&self, message: &str, proof: &[u8]) -> bool {
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.plain.as_bytes());
         ring::hmac::verify(&key, message.as_bytes(), proof).is_ok()
@@ -213,7 +213,7 @@ pub(crate) struct ServerKey {
 }
 
 /// The message the challenge signs: the page's nonce and this process's
-/// one-time challenge.
+/// short-lived challenge.
 pub(crate) fn hello_message(nonce: &str, challenge: &str) -> String {
     format!("aitp-ui-hello\n{nonce}\n{challenge}")
 }
@@ -228,49 +228,70 @@ pub(crate) fn exchange_message(nonce: &str, challenge: &str, session: &str, seal
     format!("aitp-ui-exchange\n{nonce}\n{challenge}\n{session}\n{seal}")
 }
 
-/// One-time challenges issued by the hello (bounded, short-lived).
+/// Challenges issued by the hello: stateless (no slots to fill, nothing to
+/// evict). A challenge is a random server nonce and an expiry, MACed under
+/// a key of this process; the exchange checks the MAC and the expiry. It
+/// is not one-time by itself: the code it proves is (consumed atomically).
 pub(crate) struct Challenges {
-    issued: std::collections::VecDeque<(String, Instant)>,
+    key: ring::hmac::Key,
+    born: Instant,
 }
 
 /// How long an issued challenge can be used.
 pub(crate) const CHALLENGE_TTL: Duration = Duration::from_secs(120);
-const MAX_CHALLENGES: usize = 32;
+/// Server nonce (16) + expiry (8, seconds since this process started) +
+/// HMAC-SHA256 (32).
+const CHALLENGE_BYTES: usize = 16 + 8 + 32;
+const CHALLENGE_LABEL: &[u8] = b"aitp-ui-challenge\n";
 
 impl Challenges {
     pub(crate) fn new() -> Self {
+        let secret = Zeroizing::new(rand::random::<[u8; 32]>());
         Self {
-            issued: std::collections::VecDeque::new(),
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_slice()),
+            born: Instant::now(),
         }
     }
 
-    /// A fresh challenge (32 random bytes, base64url).
-    pub(crate) fn issue(&mut self, now: Instant) -> String {
+    fn tagged(&self, payload: &[u8]) -> ring::hmac::Tag {
+        let mut context = ring::hmac::Context::with_key(&self.key);
+        context.update(CHALLENGE_LABEL);
+        context.update(payload);
+        context.sign()
+    }
+
+    /// A fresh challenge (base64url), valid for [`CHALLENGE_TTL`].
+    pub(crate) fn issue(&self, now: Instant) -> String {
         use base64::Engine;
-        let challenge =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        self.issued
-            .retain(|(_, at)| now.duration_since(*at) < CHALLENGE_TTL);
-        if self.issued.len() >= MAX_CHALLENGES {
-            self.issued.pop_front();
-        }
-        self.issued.push_back((challenge.clone(), now));
-        challenge
+        let expiry = (now.saturating_duration_since(self.born) + CHALLENGE_TTL).as_secs();
+        let mut bytes = Vec::with_capacity(CHALLENGE_BYTES);
+        bytes.extend_from_slice(&rand::random::<[u8; 16]>());
+        bytes.extend_from_slice(&expiry.to_be_bytes());
+        let tag = self.tagged(&bytes);
+        bytes.extend_from_slice(tag.as_ref());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     }
 
-    /// Consumes `challenge` once; `false` when unknown or expired.
-    pub(crate) fn take(&mut self, challenge: &str, now: Instant) -> bool {
-        let found = self.issued.iter().position(|(issued, at)| {
-            now.duration_since(*at) < CHALLENGE_TTL
-                && bool::from(issued.as_bytes().ct_eq(challenge.as_bytes()))
-        });
-        match found {
-            Some(index) => {
-                self.issued.remove(index);
-                true
-            }
-            None => false,
+    /// Issued by this process (MAC checked in constant time) and not
+    /// expired.
+    pub(crate) fn valid(&self, challenge: &str, now: Instant) -> bool {
+        use base64::Engine;
+        if challenge.len() > 128 {
+            return false;
         }
+        let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(challenge) else {
+            return false;
+        };
+        if bytes.len() != CHALLENGE_BYTES {
+            return false;
+        }
+        let (payload, tag) = bytes.split_at(16 + 8);
+        if !bool::from(self.tagged(payload).as_ref().ct_eq(tag)) {
+            return false;
+        }
+        let mut expiry = [0_u8; 8];
+        expiry.copy_from_slice(&payload[16..]);
+        now.saturating_duration_since(self.born).as_secs() < u64::from_be_bytes(expiry)
     }
 }
 
@@ -344,16 +365,6 @@ impl Bucket {
     pub(crate) fn allows(&mut self, now: Instant) -> bool {
         self.refill(now);
         self.tokens >= 1.0
-    }
-
-    /// Takes a token when one is left (`false`: throttled).
-    pub(crate) fn take(&mut self, now: Instant) -> bool {
-        self.refill(now);
-        if self.tokens < 1.0 {
-            return false;
-        }
-        self.tokens -= 1.0;
-        true
     }
 
     /// A failed check takes a token.
@@ -474,9 +485,9 @@ mod tests {
     }
 
     /// The page's code proof (WebCrypto HMAC keyed by the normalized code)
-    /// opens only for this code and this challenge; a challenge works once.
+    /// opens only for this code and this challenge.
     #[test]
-    fn the_code_is_proven_without_being_sent_and_challenges_are_one_time() {
+    fn the_code_is_proven_without_being_sent() {
         let code = LaunchCode::new();
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, code.plain.as_bytes());
         let message = code_message("c", "n");
@@ -484,17 +495,33 @@ mod tests {
         assert!(code.proven_by(&message, proof.as_ref()));
         assert!(!code.proven_by(&code_message("d", "n"), proof.as_ref()));
         assert!(!LaunchCode::new().proven_by(&message, proof.as_ref()));
+    }
+
+    /// Challenges are stateless: any number can be issued without
+    /// invalidating an earlier one; only this process's, unexpired and
+    /// untampered ones pass.
+    #[test]
+    fn challenges_are_stateless_macd_and_expire() {
+        use base64::Engine;
         let now = Instant::now();
-        let mut challenges = Challenges::new();
-        let challenge = challenges.issue(now);
-        assert!(challenges.take(&challenge, now));
-        assert!(!challenges.take(&challenge, now), "used once");
-        let late = challenges.issue(now);
-        assert!(!challenges.take(&late, now + CHALLENGE_TTL));
-        for _ in 0..40 {
+        let challenges = Challenges::new();
+        let first = challenges.issue(now);
+        for _ in 0..10_000 {
             challenges.issue(now);
         }
-        assert!(challenges.issued.len() <= MAX_CHALLENGES);
+        assert!(challenges.valid(&first, now), "never evicted");
+        assert!(challenges.valid(&first, now + CHALLENGE_TTL - Duration::from_secs(2)));
+        assert!(!challenges.valid(&first, now + CHALLENGE_TTL + Duration::from_secs(1)));
+        assert!(!Challenges::new().valid(&first, now), "another process's");
+        let mut bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&first)
+            .unwrap();
+        // A later expiry, the MAC unchanged.
+        bytes[23] ^= 0x7f;
+        let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
+        assert!(!challenges.valid(&tampered, now));
+        assert!(!challenges.valid("unknown", now));
+        assert!(!challenges.valid(&"A".repeat(200), now));
     }
 
     #[test]

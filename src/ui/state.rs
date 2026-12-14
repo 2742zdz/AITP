@@ -17,7 +17,21 @@ use serde_json::Value;
 pub(crate) struct Repair {
     pub(crate) code: &'static str,
     pub(crate) message: &'static str,
-    pub(crate) command: String,
+    /// The command that fixes it; `None` when a path in it could not be
+    /// passed safely (then `manual` says what to do by hand).
+    pub(crate) command: Option<String>,
+    pub(crate) manual: Option<String>,
+}
+
+impl Repair {
+    /// For the terminal and the diagnostics: the command or the steps.
+    pub(crate) fn how(&self) -> String {
+        match (&self.command, &self.manual) {
+            (Some(command), _) => format!("修复命令：{command}"),
+            (None, Some(manual)) => format!("手动处理：{manual}"),
+            (None, None) => String::new(),
+        }
+    }
 }
 
 /// The store the page edits.
@@ -70,10 +84,13 @@ impl Classified {
         }
     }
 
+    /// The proxy's listen address, only when it passes the ingress rule
+    /// (a loopback socket address): nothing else is ever probed.
     pub(crate) fn listen(&self) -> Option<std::net::SocketAddr> {
         self.config
             .as_ref()
-            .and_then(|config| config.listen.parse().ok())
+            .and_then(|config| config.listen.parse::<std::net::SocketAddr>().ok())
+            .filter(|listen| listen.ip().is_loopback())
     }
 }
 
@@ -109,7 +126,77 @@ fn repair(code: &'static str, message: &'static str, command: String) -> Repair 
     Repair {
         code,
         message,
-        command,
+        command: Some(command),
+        manual: None,
+    }
+}
+
+/// A repair whose command holds a path: the command only when every path
+/// in it could be quoted safely, otherwise the manual steps.
+fn fix(
+    code: &'static str,
+    message: &'static str,
+    command: Option<String>,
+    manual: impl FnOnce() -> String,
+) -> Repair {
+    match command {
+        Some(command) => repair(code, message, command),
+        None => Repair {
+            code,
+            message,
+            command: None,
+            manual: Some(manual()),
+        },
+    }
+}
+
+/// A path as shown in manual steps: never interpreted by a shell; control
+/// characters escaped (the text also reaches the terminal).
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() {
+                ch.escape_unicode().to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect()
+}
+
+fn printable_path(path: &std::path::Path) -> String {
+    printable(&path.to_string_lossy())
+}
+
+/// A path for a POSIX shell: single-quoted, or `None` (no command) when it
+/// is not UTF-8 or holds a control character or a `'`.
+#[cfg(any(unix, test))]
+fn sh_quoted(path: &std::path::Path) -> Option<String> {
+    let text = path.to_str()?;
+    (!text.chars().any(|ch| ch.is_control() || ch == '\'')).then(|| format!("'{text}'"))
+}
+
+/// A path for cmd.exe: double-quoted, or `None` (no command) when it is not
+/// Unicode or holds a character cmd may still interpret inside double
+/// quotes (`% " ^ ! & | < > ( )`) or a control character.
+#[cfg(any(windows, test))]
+fn cmd_quoted(path: &std::path::Path) -> Option<String> {
+    let text = path.to_str()?;
+    (!text
+        .chars()
+        .any(|ch| ch.is_control() || "%\"^!&|<>()".contains(ch)))
+    .then(|| format!("\"{text}\""))
+}
+
+/// The platform's quoting for repair commands.
+fn quoted(path: &std::path::Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        cmd_quoted(path)
+    }
+    #[cfg(not(windows))]
+    {
+        sh_quoted(path)
     }
 }
 
@@ -154,6 +241,28 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
         if let Some(repair) = untrusted_writers(path, directory) {
             return refuse(None, receipt, repair);
         }
+    }
+    // The checks above and the reads below go by path: they see the same
+    // files only when nobody else can rename or replace a directory on the
+    // way to them. The same rule as the launch file's walk (S3).
+    if present(&paths.dir)
+        && let Err(error) = super::launch::verify_state_path(&paths.dir)
+    {
+        return refuse(
+            None,
+            receipt,
+            fix(
+                "path_replaceable",
+                "AITP 数据目录所在路径上有其他用户能改名或替换的目录",
+                None,
+                || {
+                    format!(
+                        "{}。路径上每一级目录只能由你自己或 root（Windows：SYSTEM、Administrators）修改；其他用户可写的上级目录必须带粘滞位",
+                        printable(&format!("{error:#}"))
+                    )
+                },
+            ),
+        );
     }
     let config = match store::read_config(paths) {
         Ok(Some(config)) => config,
@@ -406,41 +515,46 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
     }
 }
 
-fn untrusted(command: String) -> Option<Repair> {
-    Some(repair(
-        "permissions",
-        "AITP 的数据目录或文件可被其他用户修改（或不属于你）",
-        command,
-    ))
-}
+const UNTRUSTED: &str = "AITP 的数据目录或文件可被其他用户修改（或不属于你）";
 
 /// A routing input (the state directory, config.json, providers.json)
-/// others could change: the repair with the command that fixes it.
-/// Read-only. Only a missing path is fine without a check; any other error
-/// is "cannot be checked", never "missing". A link is never followed by
-/// the advice (it is to be replaced, not re-permissioned).
+/// others could change: the repair with the command that fixes it (or the
+/// manual steps when the path cannot be quoted safely). Read-only. Only a
+/// missing path is fine without a check; any other error is "cannot be
+/// checked", never "missing". A link is never followed by the advice (it
+/// is to be replaced, not re-permissioned).
 fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> {
-    let shown = path.display().to_string();
+    let shown = printable_path(path);
+    let quoted = quoted(path);
+    let inspect = || {
+        quoted.as_ref().map(|q| {
+            if cfg!(windows) {
+                format!("icacls {q}")
+            } else if cfg!(target_os = "macos") {
+                format!("ls -led {q}")
+            } else {
+                format!("ls -ld {q}")
+            }
+        })
+    };
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => {
-            return Some(repair(
+            return Some(fix(
                 "permissions_unknown",
                 "无法检查 AITP 的数据目录或文件的权限",
-                if cfg!(windows) {
-                    format!("icacls \"{shown}\"")
-                } else {
-                    format!("ls -ld '{}'", shown.replace('\'', "'\\''"))
-                },
+                inspect(),
+                || format!("检查 {shown} 的权限"),
             ));
         }
     };
     if meta.file_type().is_symlink() {
-        return Some(repair(
+        return Some(fix(
             "symlink",
             "AITP 的数据目录或文件是符号链接：请删除这个链接，换成从可信副本恢复的普通文件或目录",
-            link_removal(&meta, &shown),
+            quoted.as_deref().map(|q| link_removal(&meta, q)),
+            || format!("删除符号链接 {shown}（只删链接，不删它指向的目标），再从可信副本恢复"),
         ));
     }
     #[cfg(unix)]
@@ -449,31 +563,49 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
         let _ = directory;
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
-        let quoted = format!("'{}'", shown.replace('\'', "'\\''"));
         if meta.uid() != uid {
-            return untrusted(format!(
-                "sudo chown \"$(id -un)\" {quoted} && chmod go-w {quoted}"
+            return Some(fix(
+                "permissions",
+                UNTRUSTED,
+                quoted
+                    .as_ref()
+                    .map(|q| format!("sudo chown \"$(id -un)\" {q} && chmod go-w {q}")),
+                || format!("把 {shown} 的所有者改为你自己，并去掉组和其他用户的写权限"),
             ));
         }
         if meta.mode() & 0o022 != 0 {
-            return untrusted(format!("chmod go-w {quoted}"));
+            return Some(fix(
+                "permissions",
+                UNTRUSTED,
+                quoted.as_ref().map(|q| format!("chmod go-w {q}")),
+                || format!("去掉 {shown} 的组和其他用户的写权限"),
+            ));
         }
-        // macOS: an ALLOW entry granting another principal write rights.
+        // macOS: an ALLOW entry granting another principal write, delete or
+        // permission/owner changes.
         #[cfg(target_os = "macos")]
         {
             use super::launch::macos_acl::{Rule, Verdict, check};
             match check(path, Rule::Writes) {
                 Verdict::Clean => {}
                 Verdict::OtherAllow => {
-                    return untrusted(format!(
-                        "ls -led {quoted}  # 然后对每个其他用户的 allow 项运行 chmod -a# <序号> {quoted}"
+                    return Some(fix(
+                        "permissions",
+                        UNTRUSTED,
+                        quoted.as_ref().map(|q| {
+                            format!(
+                                "ls -led {q}  # 然后对每个其他用户的 allow 项运行 chmod -a# <序号> {q}"
+                            )
+                        }),
+                        || format!("删除 {shown} 上授予其他用户写入、删除或修改权限的访问控制项"),
                     ));
                 }
                 Verdict::Unknown => {
-                    return Some(repair(
+                    return Some(fix(
                         "permissions_unknown",
                         "无法检查 AITP 的数据目录或文件的访问控制列表",
-                        format!("ls -led {quoted}"),
+                        inspect(),
+                        || format!("检查 {shown} 的访问控制列表"),
                     ));
                 }
             }
@@ -487,18 +619,29 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
             Ok(WriterCheck::Missing) | Ok(WriterCheck::Fine) => None,
             Ok(WriterCheck::Untrusted {
                 unchecked: true, ..
-            }) => Some(repair(
+            }) => Some(fix(
                 "permissions_unknown",
                 "AITP 的数据目录或文件有无法检查的访问项，需要手动处理",
-                format!("icacls \"{shown}\""),
+                inspect(),
+                || format!("检查 {shown} 的访问项（属性 > 安全）"),
             )),
-            Ok(WriterCheck::Untrusted { owner, writers, .. }) => {
-                untrusted(icacls_hint(&shown, directory, owner.is_some(), &writers))
-            }
-            Err(_) => Some(repair(
+            Ok(WriterCheck::Untrusted { owner, writers, .. }) => Some(fix(
+                "permissions",
+                UNTRUSTED,
+                quoted
+                    .as_deref()
+                    .map(|q| icacls_hint(q, directory, owner.is_some(), &writers)),
+                || {
+                    format!(
+                        "在 {shown} 的属性 > 安全里，把所有者改为你自己，只保留你、SYSTEM 和 Administrators 的写入权限"
+                    )
+                },
+            )),
+            Err(_) => Some(fix(
                 "permissions_unknown",
                 "无法检查 AITP 的数据目录或文件的权限",
-                format!("icacls \"{shown}\""),
+                inspect(),
+                || format!("检查 {shown} 的访问项（属性 > 安全）"),
             )),
         }
     }
@@ -509,42 +652,43 @@ fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> 
     }
 }
 
-/// The command that removes a link (never its target): `rmdir` for a
-/// Windows directory link, `del` for a file link, `rm` elsewhere.
-fn link_removal(meta: &std::fs::Metadata, shown: &str) -> String {
+/// The command that removes a link (never its target) at the quoted path:
+/// `rmdir` for a Windows directory link, `del` for a file link, `rm`
+/// elsewhere.
+fn link_removal(meta: &std::fs::Metadata, quoted: &str) -> String {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileTypeExt;
         if meta.file_type().is_symlink_dir() {
-            format!("rmdir \"{shown}\"")
+            format!("rmdir {quoted}")
         } else {
-            format!("del \"{shown}\"")
+            format!("del {quoted}")
         }
     }
     #[cfg(not(windows))]
     {
         let _ = meta;
-        format!("rm '{}'", shown.replace('\'', "'\\''"))
+        format!("rm {quoted}")
     }
 }
 
-/// Windows: take the ownership back first (granting needs it), then drop
-/// inherited entries, grant only this user, SYSTEM and Administrators, and
-/// remove every other account that may write (explicit entries survive
-/// `/inheritance:r`).
+/// Windows, at the quoted path: take the ownership back first (granting
+/// needs it), then drop inherited entries, grant only this user, SYSTEM and
+/// Administrators, and remove every other account that may write (explicit
+/// entries survive `/inheritance:r`).
 #[cfg(any(windows, test))]
-fn icacls_hint(path: &str, directory: bool, owner: bool, writers: &[String]) -> String {
+fn icacls_hint(quoted: &str, directory: bool, owner: bool, writers: &[String]) -> String {
     let grant = if directory { "(OI)(CI)F" } else { "F" };
     let mut steps = Vec::new();
     if owner {
-        steps.push(format!("takeown /f \"{path}\""));
+        steps.push(format!("takeown /f {quoted}"));
     }
     steps.push(format!(
-        "icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:{grant}\" \"*S-1-5-18:{grant}\" \"*S-1-5-32-544:{grant}\""
+        "icacls {quoted} /inheritance:r /grant:r \"%USERNAME%:{grant}\" \"*S-1-5-18:{grant}\" \"*S-1-5-32-544:{grant}\""
     ));
     if !writers.is_empty() {
         let sids: Vec<String> = writers.iter().map(|sid| format!("*{sid}")).collect();
-        steps.push(format!("icacls \"{path}\" /remove {}", sids.join(" ")));
+        steps.push(format!("icacls {quoted} /remove {}", sids.join(" ")));
     }
     steps.join(" && ")
 }
@@ -706,7 +850,7 @@ mod tests {
     #[test]
     fn the_icacls_hint_takes_ownership_first_and_removes_other_writers() {
         let hint = super::icacls_hint(
-            r"C:\Users\u\.aitp\config.json",
+            r#""C:\Users\u\.aitp\config.json""#,
             false,
             true,
             &["S-1-1-0".to_string(), "S-1-5-32-545".to_string()],
@@ -716,7 +860,7 @@ mod tests {
         assert!(hint.contains("/inheritance:r"), "{hint}");
         assert!(hint.contains("/remove *S-1-1-0 *S-1-5-32-545"), "{hint}");
         assert!(!hint.contains("(OI)(CI)"), "{hint}");
-        let directory = super::icacls_hint(r"C:\Users\u\.aitp", true, false, &[]);
+        let directory = super::icacls_hint(r#""C:\Users\u\.aitp""#, true, false, &[]);
         assert!(directory.starts_with("icacls "), "{directory}");
         assert!(directory.contains("(OI)(CI)F"), "{directory}");
         assert!(!directory.contains("/remove"), "{directory}");
@@ -730,8 +874,92 @@ mod tests {
         let link = root.path().join("config.json");
         std::os::unix::fs::symlink(root.path().join("elsewhere"), &link).unwrap();
         let meta = std::fs::symlink_metadata(&link).unwrap();
-        let shown = link.display().to_string();
-        assert_eq!(super::link_removal(&meta, &shown), format!("rm '{shown}'"));
+        let quoted = super::sh_quoted(&link).unwrap();
+        assert_eq!(
+            super::link_removal(&meta, &quoted),
+            format!("rm '{}'", link.display())
+        );
+    }
+
+    /// S5: a path goes into a command only when it can be quoted safely.
+    #[test]
+    fn unsafe_paths_get_no_command() {
+        use std::path::Path;
+        assert_eq!(
+            super::cmd_quoted(Path::new(r"C:\Users\u\.aitp")).as_deref(),
+            Some(r#""C:\Users\u\.aitp""#)
+        );
+        for bad in [
+            r"C:\Users\%USERNAME%\.aitp",
+            r#"C:\a"b"#,
+            r"C:\a^b",
+            r"C:\a!b",
+            r"C:\a&b",
+            r"C:\a|b",
+            r"C:\a<b",
+            r"C:\a>b",
+            r"C:\a(b)",
+            "C:\\a\nb",
+        ] {
+            assert_eq!(super::cmd_quoted(Path::new(bad)), None, "{bad:?}");
+        }
+        assert_eq!(
+            super::sh_quoted(Path::new("/home/u/%USERNAME% $x")).as_deref(),
+            Some("'/home/u/%USERNAME% $x'")
+        );
+        for bad in ["/home/it's", "/home/a\nb", "/home/a\u{1b}[2J"] {
+            assert_eq!(super::sh_quoted(Path::new(bad)), None, "{bad:?}");
+        }
+        assert_eq!(super::printable("a\u{1b}[2Jb\n"), "a\\u{1b}[2Jb\\u{a}");
+    }
+
+    /// S5: a directory others may write whose name cannot be quoted safely
+    /// (not UTF-8; a quote): manual steps, no command.
+    #[cfg(unix)]
+    #[test]
+    fn an_unquotable_directory_gets_manual_steps_only() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut names = vec![std::ffi::OsStr::new("it's").to_os_string()];
+        names.push(std::ffi::OsStr::from_bytes(b"bad-\xff-name").to_os_string());
+        let mut checked = 0;
+        for name in names {
+            let dir = root.path().join(&name);
+            // APFS refuses names that are not UTF-8.
+            if std::fs::create_dir(&dir).is_err() {
+                continue;
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let repair = super::untrusted_writers(&dir, true).expect("refused");
+            assert_eq!(repair.code, "permissions");
+            assert_eq!(repair.command, None, "{name:?}");
+            assert!(repair.how().starts_with("手动处理："));
+            let manual = repair.manual.unwrap();
+            assert!(manual.contains("写权限"), "{manual}");
+            checked += 1;
+        }
+        assert!(checked >= 1);
+    }
+
+    /// S5 on Windows: a `%USERNAME%` directory others may write: manual
+    /// steps, no command (cmd would expand it inside double quotes).
+    #[cfg(windows)]
+    #[test]
+    fn a_percent_directory_gets_manual_steps_only() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("%USERNAME%");
+        std::fs::create_dir(&dir).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repair = super::untrusted_writers(&dir, true).expect("refused");
+        assert_eq!(repair.command, None);
+        assert!(repair.manual.unwrap().contains("%USERNAME%"));
     }
 
     /// Windows: the hint, run, makes the check pass (two explicit writers,
@@ -768,7 +996,7 @@ mod tests {
         );
         assert!(!unchecked);
         let hint = super::icacls_hint(
-            &file.display().to_string(),
+            &super::cmd_quoted(&file).unwrap(),
             false,
             owner.is_some(),
             &writers,
@@ -800,10 +1028,10 @@ mod tests {
             return;
         }
         let meta = std::fs::symlink_metadata(&link).unwrap();
-        let shown = link.display().to_string();
+        let quoted = super::cmd_quoted(&link).unwrap();
         assert_eq!(
-            super::link_removal(&meta, &shown),
-            format!("rmdir \"{shown}\"")
+            super::link_removal(&meta, &quoted),
+            format!("rmdir {quoted}")
         );
     }
 

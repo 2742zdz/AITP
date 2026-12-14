@@ -222,27 +222,17 @@ struct HelloBody {
 }
 
 /// The challenge: before the page sends any code it checks this process's
-/// signature over its own nonce. No session and no code; its own bucket.
+/// signature over its own nonce and the challenge. No session, no code, no
+/// server state and no bucket: an anonymous flood of hellos can neither
+/// lock out nor evict anything.
 fn hello(ui: &Arc<Ui>, body: &[u8]) -> Response {
-    if !ui
-        .hello_bucket
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take(Instant::now())
-    {
-        return Response::status(429);
-    }
     let Ok(body) = parse_object::<HelloBody>(body) else {
         return Response::status(400);
     };
     if !super::auth::valid_nonce(&body.nonce) {
         return Response::status(400);
     }
-    let challenge = ui
-        .challenges
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .issue(Instant::now());
+    let challenge = ui.challenges.issue(Instant::now());
     let signature = ui
         .server_key
         .sign(&super::auth::hello_message(&body.nonce, &challenge));
@@ -265,7 +255,7 @@ struct SessionBody {
 }
 
 /// The exchange. A right proof always passes; failures (a wrong, used or
-/// expired code, an unknown challenge, a malformed body) go through the
+/// expired code, an unknown or expired challenge, a malformed body) go through the
 /// bucket, and an empty bucket answers them 429. The response is signed
 /// (over the page's nonce, the challenge, the session and the seal key) so
 /// the page accepts a session only from this process.
@@ -279,19 +269,15 @@ fn exchange(ui: &Arc<Ui>, body: &[u8]) -> Response {
         }
     };
     let body = match parse_object::<SessionBody>(body) {
-        Ok(body) if super::auth::valid_nonce(&body.nonce) && body.challenge.len() <= 64 => body,
+        Ok(body) if super::auth::valid_nonce(&body.nonce) && body.challenge.len() <= 128 => body,
         _ => return failed(400, "bad_request", "请求无效"),
     };
     let Ok(proof) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&body.proof) else {
         return failed(400, "bad_request", "请求无效");
     };
-    // One-time: a challenge this process issued and nobody used yet.
-    if !ui
-        .challenges
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take(&body.challenge, Instant::now())
-    {
+    // A challenge this process issued, untampered and unexpired (the
+    // code it proves is what is one-time).
+    if !ui.challenges.valid(&body.challenge, Instant::now()) {
         return failed(400, "challenge_unknown", "登录请求已过期；重新输入登录码");
     }
     let message = super::auth::code_message(&body.challenge, &body.nonce);
@@ -330,9 +316,15 @@ fn now_text() -> String {
 fn observe(paths: &store::StorePaths) -> (Classified, Settings, dto::ProxyDto, Option<Probe>) {
     let classified = state::classify(paths);
     let settings = state::settings_status(&classified);
-    let probe = classified.config.as_ref().map(|config| {
-        provider_cli::probe_state_until(config, Instant::now() + Duration::from_secs(3))
-    });
+    // Only an address that passes the loopback rule is ever connected to
+    // (an invalid listen address is a repair state, never probed).
+    let probe = classified
+        .config
+        .as_ref()
+        .filter(|_| classified.listen().is_some())
+        .map(|config| {
+            provider_cli::probe_state_until(config, Instant::now() + Duration::from_secs(3))
+        });
     let proxy = dto::proxy(probe.as_ref(), &classified, now_text());
     (classified, settings, proxy, probe)
 }
@@ -444,9 +436,14 @@ fn diagnostics_text(
         format!("模式: {}", snapshot.mode),
     ];
     if let Some(repair) = &snapshot.repair {
+        let how = match (&repair.command, &repair.manual) {
+            (Some(command), _) => format!("修复命令: {command}"),
+            (None, Some(manual)) => format!("手动处理: {manual}"),
+            (None, None) => String::new(),
+        };
         lines.push(format!(
-            "需修复: {} ({}); 修复命令: {}",
-            repair.message, repair.code, repair.command
+            "需修复: {} ({}); {how}",
+            repair.message, repair.code
         ));
     }
     lines.push(format!(
