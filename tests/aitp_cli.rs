@@ -4076,6 +4076,7 @@ mod profiles {
         assert!(response.contains(expected), "{name}: {response}");
     }
 
+    #[cfg(target_os = "linux")]
     fn uuid_like() -> String {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
