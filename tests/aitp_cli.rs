@@ -3238,6 +3238,29 @@ mod profiles {
         assert_eq!(mode(&claude), 0o755);
         assert_eq!(mode(&key), 0o600);
         assert_eq!(std::fs::read(&key).unwrap(), key_bytes);
+        // init-codex reusing the valid CA repairs the key too.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            "TEST_ONLY_KEY_C1",
+        ]);
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(std::fs::read(&key).unwrap(), key_bytes);
+        // A program directory placed elsewhere with AITP_HOME may be shared:
+        // created 0700 when missing, never narrowed when it exists.
+        let elsewhere = sandbox.root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = sandbox
+            .command(&["init", "--base-url", URL_A, "--api-key", "TEST_ONLY_KEY_E1"])
+            .env("AITP_HOME", &elsewhere)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(mode(&elsewhere), 0o755);
         // An unreadable store: init refuses and never quarantines it.
         let store = sandbox.aitp_dir().join("providers.json");
         let bytes = std::fs::read(&store).unwrap();

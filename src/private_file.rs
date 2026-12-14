@@ -173,9 +173,10 @@ pub(crate) fn create_dir_all(directory: &Path) -> std::io::Result<()> {
     fs::create_dir_all(directory)
 }
 
-/// Unix: narrows a directory of this program's own state to 0700 when this
-/// user owns it. Opened once without following a link; owner, mode and
-/// the change are on that descriptor. A missing directory, a link, a
+/// Unix: removes every group and other permission from a directory of this
+/// program's own state when this user owns it (0755 becomes 0700; the
+/// owner bits are kept). Opened once without following a link; owner, mode
+/// and the change are on that descriptor. A missing directory, a link, a
 /// non-directory or one owned by another user is left as it is. Nothing
 /// elsewhere (Windows files carry their own DACL).
 #[cfg(unix)]

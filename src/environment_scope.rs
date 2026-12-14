@@ -409,6 +409,9 @@ pub(crate) fn record_product_dir(create: bool) -> Result<()> {
     if !create && !scope.directory.is_dir() {
         return Ok(());
     }
+    // The environment's first directory (with profiles: 0700 from creation).
+    crate::create_state_dir(&scope.directory)
+        .with_context(|| format!("failed to create {}", scope.directory.display()))?;
     let path = scope.directory.join(PRODUCT_DIR_FILENAME);
     let text = product_dir
         .to_str()

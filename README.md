@@ -161,7 +161,8 @@ AITP keeps a list of Claude Code providers (Anthropic-compatible gateways)
 in `providers.json` next to `config.json`, readable by the current user only
 (on Windows a protected ACL that grants only your account; Windows 10
 version 1709 or later is required). The local CA's private key is kept the
-same way, and on Linux and macOS AITP's own directory is mode 700 (a
+same way, and on Linux and macOS `~/.aitp` is mode 700 (a directory chosen
+with `AITP_HOME` is created 700 but an existing one is not changed; a
 `.claude` directory is created 700 only when AITP creates it). Each `aitp init` is a one-click slot keyed by its base
 URL: running the same command again updates that slot's key and switches
 back to it; another gateway's command adds a slot and switches to it.

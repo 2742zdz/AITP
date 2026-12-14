@@ -1063,24 +1063,31 @@ fn open_lock(paths: &StorePaths) -> Result<fs::File> {
     private_file::open_lock(&paths.lock)
 }
 
-/// The store's directory and, when it is an isolated environment's
-/// (`<root>/environments/<name>`), `environments` and the program root.
-/// Never the home directory (a program root set to it by the variable).
+/// Narrows the store's directory when it is this program's default one:
+/// `<home>/<program dir>` itself, or an environment in its `environments`
+/// (then also `environments` and the program directory). A directory
+/// placed elsewhere (the home variable, `--instance-dir`) may be shared
+/// with something else and is left as it is.
 pub(crate) fn narrow_own_directories(dir: &Path) {
-    let mut dirs = vec![dir.to_path_buf()];
-    if let Some(scope) = crate::environment_scope::active()
-        && scope.directory == dir
-        && dir.parent() == Some(scope.root.join("environments").as_path())
-    {
-        dirs.push(scope.root.join("environments"));
-        dirs.push(scope.root.clone());
-    }
-    let home = crate::home_dir();
-    for dir in dirs
-        .iter()
-        .filter(|dir| home.as_deref() != Some(dir.as_path()))
-    {
-        if let Err(error) = private_file::narrow_own_directory(dir) {
+    let layout = crate::environment_scope::layout().and_then(|(home, _)| {
+        Ok((
+            crate::environment_scope::normalize(&home.join(BRAND.home_dir_name))?,
+            crate::environment_scope::normalize(dir)?,
+        ))
+    });
+    let Ok((root, dir)) = layout else {
+        return;
+    };
+    let environments = root.join("environments");
+    let dirs = if dir == root {
+        vec![root]
+    } else if dir.parent() == Some(environments.as_path()) {
+        vec![dir, environments, root]
+    } else {
+        return;
+    };
+    for dir in dirs {
+        if let Err(error) = private_file::narrow_own_directory(&dir) {
             eprintln!("warning: {error:#}");
         }
     }

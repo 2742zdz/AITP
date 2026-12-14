@@ -1214,6 +1214,11 @@ pub(crate) fn wait_applied_until(
     if let Err(reason) = ca_file_ok(Path::new(&config.ca_cert_path)) {
         return Waited::Unconfirmed(format!("{reason}; the proxy cannot be checked"));
     }
+    // The state token comes from the CA key: an unreadable key is a local
+    // error, not a proxy that is slow to apply.
+    if let Err(reason) = state_token(&config) {
+        return Waited::Unconfirmed(format!("{reason}; the proxy cannot be checked"));
+    }
     let user = store::current_user();
     let mut refused_since: Option<(std::time::Instant, String)> = None;
     let mut last_applied = None;

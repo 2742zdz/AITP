@@ -900,15 +900,21 @@ fn write_ca_key(key_path: &Path, key_pem: &str, private: bool) -> Result<()> {
 /// Provider profiles: an existing valid CA key that others may read (one
 /// written before keys were private, or with its directory's inherited
 /// ACL on Windows) is made private, keeping its bytes (the CA stays the
-/// same). A key this user owns is repaired in place; any other is
-/// replaced by a private copy.
+/// same). A key this user owns is repaired in place; one that is not a
+/// private file of this user (another owner, a link) is replaced by a
+/// private copy of the bytes just validated. A key that changed or
+/// disappeared since it was validated is an error (nothing is written).
 fn protect_existing_ca_key(key_path: &Path, key_pem: &str, private: bool) -> Result<()> {
     if !private {
         return Ok(());
     }
     match private_file::read(key_path, key_pem.len()) {
         private_file::PrivateRead::Bytes { bytes, .. } if bytes == key_pem.as_bytes() => Ok(()),
-        _ => write_ca_key(key_path, key_pem, true),
+        private_file::PrivateRead::Unreadable(_) => write_ca_key(key_path, key_pem, true),
+        _ => bail!(
+            "{} changed while it was being checked; rerun the command",
+            key_path.display()
+        ),
     }
 }
 
@@ -1440,15 +1446,20 @@ fn initialize_codex_local_proxy_at_with(
     timestamp: &str,
     io: &ConfigIo<'_>,
 ) -> Result<CodexLocalProxyInit> {
-    fs::create_dir_all(config_dir)
+    create_state_dir(config_dir)
         .with_context(|| format!("failed to create {}", config_dir.display()))?;
     let config_path = config_dir.join(CONFIG_FILENAME.get());
     let proxy_base_url = codex_proxy_gateway_root(&args.base_url)?;
 
     if let Ok(raw) = fs::read_to_string(&config_path)
         && let Ok(existing) = serde_json::from_str::<AppConfig>(&raw)
-        && read_runtime_ca(&existing).is_ok()
+        && let Ok((_, key_pem)) = read_runtime_ca(&existing)
     {
+        protect_existing_ca_key(
+            Path::new(&existing.ca_key_path),
+            &key_pem,
+            provider_profiles::enabled(),
+        )?;
         let mut migrated_legacy = false;
         if existing.providers.claude.is_none()
             && existing.providers.codex.is_none()
