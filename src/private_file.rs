@@ -43,12 +43,18 @@ pub(crate) enum Repair {
 }
 
 /// Windows 10 version 1709: same-handle rename with POSIX semantics.
-#[cfg(any(windows, test))]
 const MIN_WINDOWS_BUILD: u32 = 16299;
 
+/// The Windows build number (`None` elsewhere), for the private-file gate.
+pub(crate) fn windows_build() -> Option<u32> {
+    #[cfg(windows)]
+    return Some(windows::os_build());
+    #[cfg(not(windows))]
+    None
+}
+
 /// Refuses a Windows build older than 1709 (no private write fallback).
-#[cfg(any(windows, test))]
-fn require_windows_build(build: u32) -> Result<()> {
+pub(crate) fn require_windows_build(build: u32) -> Result<()> {
     if build < MIN_WINDOWS_BUILD {
         bail!(
             "{} needs Windows 10 version 1709 or later to store provider keys safely",
