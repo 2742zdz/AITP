@@ -3821,10 +3821,9 @@ mod profiles {
             state["applied"]["revision"].as_u64().unwrap() < 3,
             "{state}"
         );
-        assert!(
-            state["trusted"]["revision"].as_u64().unwrap() < 3,
-            "{state}"
-        );
+        // The state path carries no floor, pid or secret digest.
+        assert!(state.get("trusted").is_none(), "{state}");
+        assert!(state.get("pid").is_none(), "{state}");
         std::fs::remove_dir(&receipt).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         loop {

@@ -515,13 +515,19 @@ impl ProfileRuntime {
         }
     }
 
-    /// The receipt as served on the authenticated state path.
+    /// The authenticated state path's answer (a subset of the receipt).
     pub(crate) fn state_body(&self) -> Vec<u8> {
-        let mut receipt = self.receipt_with(&self.ledger());
-        receipt.written_at = chrono::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string();
-        receipt.to_bytes().unwrap_or_default()
+        let ledger = self.ledger();
+        let response = store::StateResponse {
+            schema: 1,
+            run_id: self.run_id.clone(),
+            user: self.user.clone(),
+            applied: self.snapshot().applied(),
+            last_refused: ledger.last_refused.clone(),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&response).unwrap_or_default();
+        bytes.push(b'\n');
+        bytes
     }
 
     /// After a successful bind: records the listener, writes the first

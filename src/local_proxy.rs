@@ -1256,6 +1256,7 @@ async fn serve_managed_tls_on(
             && let Some(profiles) = &state.profiles
             && request.method == "GET"
             && request_path(&request.target).ok().as_deref() == Some(state_path().as_str())
+            && state_request_names_this_host(&request)
         {
             // Provider profiles: the proxy's applied state, only over a TLS
             // connection verified against this environment's CA. Never
@@ -3011,6 +3012,36 @@ fn local_sidecar_response(request: &IncomingRequest) -> Option<StaticResponse> {
         }),
         _ => None,
     }
+}
+
+/// The state path is answered only when the request inside the verified
+/// tunnel names the same authority as the tunnel: exactly one `Host` of
+/// `api.anthropic.com` (`:443` allowed) and, for an absolute target, the
+/// same authority over https. Anything else falls through (204 fallback).
+fn state_request_names_this_host(request: &IncomingRequest) -> bool {
+    let this = |authority: &str| {
+        let authority = authority.trim().to_ascii_lowercase();
+        authority == ANTHROPIC_HOST || authority == format!("{ANTHROPIC_HOST}:443")
+    };
+    let hosts: Vec<&str> = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if hosts.len() != 1 || !this(hosts[0]) {
+        return false;
+    }
+    if request.target.starts_with('/') {
+        return true;
+    }
+    Url::parse(&request.target).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(this)
+            && url.port().is_none_or(|port| port == 443)
+    })
 }
 
 /// The local-only path that reports a provider-profiles proxy's state.

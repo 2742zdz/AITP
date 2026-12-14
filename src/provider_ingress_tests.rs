@@ -1492,3 +1492,96 @@ async fn run_id_only_over_verified_tls() {
     assert_eq!(with_profiles, without);
     assert!(String::from_utf8_lossy(&with_profiles).starts_with("HTTP/1.1 200"));
 }
+
+/// Review B2 (should): the state path is answered only when the request
+/// inside the verified tunnel names the tunnel's authority; anything else
+/// is the ordinary 204 fallback. The answer carries only what the CLI
+/// decides on.
+#[tokio::test]
+async fn state_path_checks_the_inner_authority_and_is_narrow() {
+    let default = mock("D").await;
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        "http://127.0.0.1:9",
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let path = crate::local_proxy::state_path();
+    for (target, host, served) in [
+        (path.clone(), Some("api.anthropic.com"), true),
+        (path.clone(), Some("API.anthropic.com:443"), true),
+        (
+            format!("https://api.anthropic.com{path}"),
+            Some("api.anthropic.com"),
+            true,
+        ),
+        (path.clone(), Some("evil.example"), false),
+        (path.clone(), None, false),
+        (
+            format!("https://evil.example{path}"),
+            Some("api.anthropic.com"),
+            false,
+        ),
+        (
+            format!("http://api.anthropic.com{path}"),
+            Some("api.anthropic.com"),
+            false,
+        ),
+        (
+            format!("https://api.anthropic.com:8443{path}"),
+            Some("api.anthropic.com"),
+            false,
+        ),
+    ] {
+        let host_line = host
+            .map(|host| format!("Host: {host}\r\n"))
+            .unwrap_or_default();
+        let request = format!("GET {target} HTTP/1.1\r\n{host_line}Connection: close\r\n\r\n");
+        let response = send(
+            profile_state(&store, &default.url),
+            EntryPoint::Main,
+            request,
+        )
+        .await;
+        if served {
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "{target} {host:?}: {response}"
+            );
+            let body = &response[response.find("\r\n\r\n").unwrap() + 4..];
+            let value: serde_json::Value = serde_json::from_str(body).unwrap();
+            let mut keys: Vec<&str> = value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                ["applied", "last_refused", "run_id", "schema", "user"]
+            );
+        } else {
+            assert!(
+                response.starts_with("HTTP/1.1 204"),
+                "{target} {host:?}: {response}"
+            );
+        }
+    }
+    // Two Host headers: not served.
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: api.anthropic.com\r\nHost: api.anthropic.com\r\nConnection: close\r\n\r\n"
+    );
+    let response = send(
+        profile_state(&store, &default.url),
+        EntryPoint::Main,
+        request,
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    assert!(default.requests().is_empty());
+}

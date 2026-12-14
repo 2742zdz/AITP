@@ -12,7 +12,7 @@ use crate::provider_profiles::{
     ActiveRoutes, ProfileRuntime, StartupState, StoreSource, StoreStatus, bin,
 };
 use crate::provider_store::{
-    self as store, AuthStyle, EgressSetting, FloorCheck, Loaded, OFFICIAL_BASE_URL, Op, Receipt,
+    self as store, AuthStyle, EgressSetting, FloorCheck, Loaded, OFFICIAL_BASE_URL, Op,
     RefusedBlock, Secret, SettingsStep, Source, Store, StorePaths, Template, Trusted,
 };
 
@@ -1186,7 +1186,7 @@ pub(crate) enum Probe {
     Unsupported,
     /// A transient failure (try again within the budget).
     Error(String),
-    State(Box<Receipt>),
+    State(Box<store::StateResponse>),
 }
 
 /// The outcome of [`wait_applied`] (§2.4).
@@ -1427,9 +1427,9 @@ pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant
             return Probe::Error("state response has no header end".to_string());
         };
         match http_status_code(&String::from_utf8_lossy(&response[..end])) {
-            Ok(200) => match Receipt::parse(&response[end + 4..]) {
-                Some(receipt) => Probe::State(Box::new(receipt)),
-                None => Probe::Error("the state response is not a receipt".to_string()),
+            Ok(200) => match store::StateResponse::parse(&response[end + 4..]) {
+                Some(state) => Probe::State(Box::new(state)),
+                None => Probe::Error("the state response is not valid".to_string()),
             },
             Ok(_) => Probe::Unsupported,
             Err(error) => Probe::Error(format!("{error:#}")),
@@ -1818,7 +1818,7 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
                                 refused.reason
                             ))
                             .unwrap_or_default(),
-                        if receipt.pending_journal {
+                        if paths.journal.exists() {
                             "; an interrupted operation is pending"
                         } else {
                             ""
@@ -1998,11 +1998,9 @@ mod tests {
     }
 
     fn state(store_id: &str, revision: u64, digest: &str, user: &str) -> Probe {
-        Probe::State(Box::new(Receipt {
+        Probe::State(Box::new(store::StateResponse {
             schema: 1,
             run_id: "r".to_string(),
-            pid: 1,
-            listen: "127.0.0.1:1".to_string(),
             user: user.to_string(),
             applied: store::AppliedBlock {
                 store_id: Some(store_id.to_string()),
@@ -2011,10 +2009,7 @@ mod tests {
                 active_profile: Some("c_000000000001".to_string()),
                 status: "active".to_string(),
             },
-            trusted: None,
             last_refused: None,
-            pending_journal: false,
-            written_at: String::new(),
         }))
     }
 

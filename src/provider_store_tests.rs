@@ -2043,9 +2043,8 @@ fn a_floor_that_cannot_be_written_is_not_applied() {
         1,
         "applied without a floor on disk"
     );
-    let state = Receipt::parse(&runtime.state_body()).unwrap();
+    let state = StateResponse::parse(&runtime.state_body()).unwrap();
     assert_eq!(state.applied.revision, 1);
-    assert_eq!(state.trusted.unwrap().revision, 1);
     fs::remove_dir(&receipt_path).unwrap();
     runtime.poll_once();
     assert_eq!(runtime.snapshot().revision, 2);

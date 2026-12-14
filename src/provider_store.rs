@@ -1161,6 +1161,29 @@ impl Receipt {
     }
 }
 
+/// What the authenticated local-only state path serves: only what the
+/// CLI decides on (the run, the user it runs as, the applied store and the
+/// last refusal). No pid, no secret digest, no journal details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StateResponse {
+    pub(crate) schema: u64,
+    pub(crate) run_id: String,
+    pub(crate) user: String,
+    pub(crate) applied: AppliedBlock,
+    pub(crate) last_refused: Option<RefusedBlock>,
+}
+
+impl StateResponse {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        let value: Value = serde_json::from_slice(bytes).ok()?;
+        if value.get("schema").and_then(Value::as_u64) != Some(1) {
+            return None;
+        }
+        serde_json::from_value(value).ok()
+    }
+}
+
 /// This process's user, as the receipt records it (`uid:<n>`; Windows
 /// reports `unknown` until its identity check lands).
 pub(crate) fn current_user() -> String {
