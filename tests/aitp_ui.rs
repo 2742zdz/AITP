@@ -863,6 +863,39 @@ fn reads_never_mutate() {
     assert_eq!(std::fs::metadata(&store).unwrap().mode() & 0o777, 0o644);
 }
 
+/// A change committed from the page removes group/other access from the
+/// default program directory (0755 → 0700), as a CLI write does; reads,
+/// a refused (stale baseline) write and a no-op leave it as it is.
+#[test]
+fn a_page_commit_narrows_the_program_directory() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let dir = sandbox.aitp_dir();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mode = || std::fs::metadata(&dir).unwrap().mode() & 0o777;
+    let mut ui = sandbox.ui();
+    ui.login();
+    assert_eq!(ui.get("/api/snapshot").status, 200);
+    // A well-formed baseline of another state (last character changed).
+    let mut other = ui.baseline();
+    let last = other.pop().unwrap();
+    other.push(if last == '0' { '1' } else { '0' });
+    let stale = ui.add_custom_at(&other, &gw.url, OTHER_KEY, "stale");
+    assert_eq!(stale.status, 409, "{}", stale.text());
+    let snapshot = ui.snapshot();
+    let active = snapshot["profiles"][0]["id"].as_str().unwrap().to_string();
+    let reply = ui.post(
+        &format!("/api/profiles/{active}/use"),
+        &json!({"baseline": snapshot["baseline"]}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(mode(), 0o755);
+    let reply = ui.add_custom(&gw.url, OTHER_KEY, "page-add");
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(mode(), 0o700);
+}
+
 /// §11.4: a journal that appears after login puts the page in repair mode:
 /// every write and network action is refused; nothing changes and nothing
 /// is sent upstream.

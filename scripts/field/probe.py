@@ -10,7 +10,8 @@ not shown.
   request    one streaming /v1/messages with the token Claude Code would send
              now; passes when the mock Gateway logged it with --expect-key
   refusals   requests without the local secret are refused (401) by the
-             proxy and reach no Gateway; the state endpoint carries no secret
+             proxy and reach no Gateway; the state endpoint answers only
+             with the token from the CA key and carries no secret
   cred-files the files under --home that hold a credential (one per line)
   store-ids  "id:name" of every provider in providers.json, sorted
   claude-turn one `claude -p` in the sanitized environment of a workspace
@@ -21,6 +22,7 @@ not shown.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -54,6 +56,17 @@ def load(path: str):
 def proxy(config: str) -> tuple[str, str]:
     data = load(config)
     return data["listen"], data["ca_cert_path"]
+
+
+STATE_PATH = "/.well-known/aitp-local-proxy/state"
+
+
+def state_token(config: str) -> str:
+    """What a process of the owner presents on the state path: SHA-256 of
+    the path, a newline and the CA private key (only the owner can read it)."""
+    with open(load(config)["ca_key_path"], "rb") as handle:
+        key = handle.read()
+    return hashlib.sha256(STATE_PATH.encode() + b"\n" + key).hexdigest()
 
 
 def token(settings: str) -> str:
@@ -136,7 +149,13 @@ def cmd_refusals(args) -> None:
         report(response.status == 401, f"a request with {name} is refused by the proxy ({response.status})")
     after = len(gateway_requests(args.gateway_log))
     report(after == before, f"none of the refused requests reached the Gateway ({before} -> {after})")
-    state = e2e.proxy_request(listen, ca, "GET", "/.well-known/aitp-local-proxy/state", None, {}, 30)
+    anonymous = e2e.proxy_request(listen, ca, "GET", STATE_PATH, None, {}, 30)
+    report(
+        anonymous.status == 204 and not anonymous.body,
+        f"the state endpoint without the token (what another local user can send) gets the 204 fallback ({anonymous.status})",
+    )
+    headers = {"x-local-proxy-state-token": state_token(args.config)}
+    state = e2e.proxy_request(listen, ca, "GET", STATE_PATH, None, headers, 30)
     text = state.body.decode(errors="replace")
     secrets = secrets_in(args.secret_source)
     leaked = [s for s in secrets if s in text]

@@ -3221,6 +3221,46 @@ mod profiles {
                 assert_eq!(mode(&path), 0o600, "{}", path.display());
             }
         }
+        // AITP created both directories: 0700. The CA key is private.
+        let key = claude.join("aitp-ca.key");
+        assert_eq!(mode(&sandbox.aitp_dir()), 0o700);
+        assert_eq!(mode(&claude), 0o700);
+        assert_eq!(mode(&key), 0o600);
+        // A widened AITP directory and CA key are narrowed by the next
+        // write (same key bytes); a `.claude` directory is never narrowed.
+        let key_bytes = std::fs::read(&key).unwrap();
+        for path in [sandbox.aitp_dir(), claude.clone()] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        assert_eq!(mode(&sandbox.aitp_dir()), 0o700);
+        assert_eq!(mode(&claude), 0o755);
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(std::fs::read(&key).unwrap(), key_bytes);
+        // init-codex reusing the valid CA repairs the key too.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        sandbox.run(&[
+            "init-codex",
+            "--base-url",
+            URL_A,
+            "--api-key",
+            "TEST_ONLY_KEY_C1",
+        ]);
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(std::fs::read(&key).unwrap(), key_bytes);
+        // A program directory placed elsewhere with AITP_HOME may be shared:
+        // created 0700 when missing, never narrowed when it exists.
+        let elsewhere = sandbox.root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = sandbox
+            .command(&["init", "--base-url", URL_A, "--api-key", "TEST_ONLY_KEY_E1"])
+            .env("AITP_HOME", &elsewhere)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(mode(&elsewhere), 0o755);
         // An unreadable store: init refuses and never quarantines it.
         let store = sandbox.aitp_dir().join("providers.json");
         let bytes = std::fs::read(&store).unwrap();
@@ -3486,12 +3526,34 @@ mod profiles {
 
     /// The local-only state path over the TLS connection verified against
     /// this environment's CA.
+    /// Only with the token derived from the CA key (which only this user
+    /// can read); without it the path is the 204 fallback.
     #[cfg(target_os = "linux")]
     fn proxy_state(sandbox: &Sandbox) -> serde_json::Value {
+        use sha2::Digest;
+        const PATH: &str = "/.well-known/aitp-local-proxy/state";
+        let without = through_proxy(
+            sandbox,
+            "api.anthropic.com",
+            &format!("GET {PATH} HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(without.starts_with("HTTP/1.1 204"), "{without}");
+        let config = sandbox.config();
+        let key = std::fs::read(config["ca_key_path"].as_str().unwrap()).unwrap();
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(format!("{PATH}\n").as_bytes());
+        hasher.update(&key);
+        let token: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         let response = through_proxy(
             sandbox,
             "api.anthropic.com",
-            "GET /.well-known/aitp-local-proxy/state HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\n\r\n",
+            &format!(
+                "GET {PATH} HTTP/1.1\r\nHost: api.anthropic.com\r\nx-local-proxy-state-token: {token}\r\nConnection: close\r\n\r\n"
+            ),
         );
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         let body = &response[response.find("\r\n\r\n").unwrap() + 4..];

@@ -160,7 +160,14 @@ alone unless you opt in (`--configure-vscode-editor`; on Windows also
 AITP keeps a list of Claude Code providers (Anthropic-compatible gateways)
 in `providers.json` next to `config.json`, readable by the current user only
 (on Windows a protected ACL that grants only your account; Windows 10
-version 1709 or later is required). Each `aitp init` is a one-click slot keyed by its base
+version 1709 or later is required). The local CA's private key is kept the
+same way. On Linux and macOS, directories AITP creates for its state are
+mode 700, and each saved change removes group and other access from
+`~/.aitp` (and its environment directories), keeping the owner's bits. An
+existing directory chosen with `AITP_HOME` or `--instance-dir` is skipped
+by that step (the store's older check still removes write access for
+others), and an existing `.claude` is never changed (one AITP creates is
+700). Each `aitp init` is a one-click slot keyed by its base
 URL: running the same command again updates that slot's key and switches
 back to it; another gateway's command adds a slot and switches to it.
 
@@ -207,6 +214,18 @@ for what the page protects against.
   the proxy is not running; exit 3 when a running proxy did not confirm it).
   Changing the listener, the CA or the egress, or the default route while
   Codex has no route of its own, still restarts the proxy.
+- The state endpoint answers only a process of your user: the request
+  carries a token derived from the local CA's private key (other local
+  users get the same empty 204 as any unknown path). `init` keeps a valid
+  CA, so the token stays the same; it makes a new CA only when the old one
+  is missing or invalid, and then restarts the proxy, which loads the new
+  key with it. A proxy started before a new CA (for example one left
+  running by hand) is not recognized until `aitp restart`. A program and a
+  proxy of different builds (right after an update, before the restart)
+  may not confirm each other: the change is saved, the command exits 3 with
+  "已保存…但代理未确认生效" and the reason, and `aitp restart` makes the
+  saved change effective. A CA key that cannot be read also leaves the
+  change unconfirmed, with that reason.
 - `aitp init` keeps the model choices in Claude Code's settings
   (`ANTHROPIC_MODEL`, the `ANTHROPIC_DEFAULT_*_MODEL` tiers and their
   labels, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`); it
@@ -276,7 +295,10 @@ Use the program of the specific older version instead, and keep the same
    upstream-proxy` first if needed). It writes the key into Claude Code's
    settings and starts the old proxy.
 5. Check with `<install dir>/aitp --environment claude doctor claude`, then
-   start Claude Code again.
+   start Claude Code again. 0.1.x's doctor also requires a successful `GET
+   <base URL>/health`: on a Gateway that answers 401, 403 or 404 there it
+   prints `FAIL AITP health` although the Gateway works; then the other
+   lines must be OK and a request from Claude Code is the check.
 
 `providers.json` stays. When you upgrade again, a key changed under 0.1.x is
 imported automatically only if the active provider is the custom provider

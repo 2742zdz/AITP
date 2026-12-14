@@ -7,7 +7,8 @@
 #   a credential has no group or other permission bits; the proxy refuses a
 #   request without the local secret (no credential, a wrong secret, the
 #   secret as x-api-key) with 401 and forwards nothing; the proxy's state
-#   endpoint carries no credential.
+#   endpoint answers only with the token derived from the CA key (204
+#   without it) and carries no credential.
 # * other user (with --other): the same files are unreadable for that user,
 #   it cannot write into AITP's directory, `aitp provider list` / `aitp
 #   profile use` with the owner's AITP_HOME fail and change nothing, and its
@@ -193,8 +194,8 @@ done
 for d in "$H/.aitp" "$H/.claude"; do
   mode=$(as_owner stat -c '%a' "$d" 2>/dev/null || as_owner stat -f '%Lp' "$d")
   case "$mode" in
-    *[2367]?|*?[2367]) fail "owner: ${d#$H/} is writable by group or others (mode $mode)" ;;
-    *) info "owner: ${d#$H/} has mode $mode (listable by others: $( [ $((0$mode & 05)) != 0 ] && echo yes || echo no))" ;;
+    700) pass "owner: ${d#$H/} has mode 700 (aitp created it)" ;;
+    *) fail "owner: ${d#$H/} has mode $mode; aitp creates its directories 700" ;;
   esac
 done
 before=$(gw_count)
@@ -211,13 +212,22 @@ after=$(gw_count)
 same_count "$before" "$after" && pass "owner: none of the refused requests reached the Gateway ($before -> $after)" \
   || fail "owner: refused requests reached the Gateway ($before -> $after)"
 STATE_PATH="/.well-known/aitp-local-proxy/state"
+# Without the token (all another local user can send): the 204 fallback.
+anon_code=$(as_owner env -i PATH=/usr/bin:/bin curl -q -sS -m 30 -k -o /dev/null -w '%{http_code}' \
+  --noproxy '' -x "http://$LISTEN" "https://api.anthropic.com$STATE_PATH" 2>/dev/null)
+[ "$anon_code" = 204 ] && pass "owner: the state endpoint without the token gets the 204 fallback" \
+  || fail "owner: the state endpoint without the token answered '$anon_code', expected 204"
+# The token: SHA-256 of the path, a newline and the CA key (owner-only).
+STATE_TOKEN=$(as_owner python3 -I -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[2].encode() + b"\n" + open(sys.argv[1], "rb").read()).hexdigest())' \
+  "$(json_get "$H/.aitp/config.json" 'd["ca_key_path"]')" "$STATE_PATH")
 state_code=$(as_owner env -i PATH=/usr/bin:/bin curl -q -sS -m 30 -k -o "$W/evidence/state.json" -w '%{http_code}' \
+  -H "x-local-proxy-state-token: $STATE_TOKEN" \
   --noproxy '' -x "http://$LISTEN" "https://api.anthropic.com$STATE_PATH" 2>/dev/null); rc=$?
 state=$(as_owner cat "$W/evidence/state.json" 2>/dev/null)
-[ "$rc" = 0 ] && [ "$state_code" = 200 ] || { fail "owner: the state endpoint answered '$state_code' (curl exit $rc), expected 200"; state=; }
+[ "$rc" = 0 ] && [ "$state_code" = 200 ] || { fail "owner: the state endpoint with the token answered '$state_code' (curl exit $rc), expected 200"; state=; }
 leak=0; for s in "$KA" "$KB" "$SECRET"; do case "$state" in *"$s"*) leak=1 ;; esac; done
 fields=$(printf %s "$state" | python3 -I -B -c 'import json,sys; d=json.load(sys.stdin); assert "applied" in d; print(sorted(d), "applied:", sorted(d["applied"] or {}))' 2>/dev/null)
-[ "$leak" = 0 ] && [ -n "$fields" ] && pass "owner: the state endpoint (no credential, no CA check) answers its JSON and carries no credential" \
+[ "$leak" = 0 ] && [ -n "$fields" ] && pass "owner: the state endpoint with the token answers its JSON and carries no credential" \
   || fail "owner: the state endpoint: credential found=$leak, valid JSON=$([ -n "$fields" ] && echo yes || echo no)"
 info "state endpoint fields: ${fields:-(none)}"
 
@@ -241,7 +251,9 @@ else
       *) fail "other: probe for ${f#$H/} failed (exit $rc)" ;;
     esac
   done
-  if as_other ls "$H/.aitp" >/dev/null 2>&1; then info "other: can list .aitp (file names only)"; else pass "other: cannot list .aitp"; fi
+  for d in .aitp .claude; do
+    if as_other ls "$H/$d" >/dev/null 2>&1; then fail "other: can list $d (aitp creates it 0700)"; else pass "other: cannot list $d"; fi
+  done
   if as_other sh -c ': > "$1/.aitp/field-probe"' _ "$H" 2>/dev/null; then
     fail "other: can create a file in .aitp"; as_owner rm -f "$H/.aitp/field-probe"
   else pass "other: cannot create files in .aitp"; fi

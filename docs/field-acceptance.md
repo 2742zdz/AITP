@@ -160,8 +160,10 @@ Clean up: exit Claude Code, `kill "$PROXY_PID" "$RELAY_PID"`, check that
      is accepted too);
    - requests without the local secret (none, a wrong one, the secret as
      `x-api-key`, a wrong `x-api-key`) get exactly 401 and reach no Gateway;
-   - the proxy's state endpoint carries no credential (`[INFO]` lists its
-     fields);
+   - the proxy's state endpoint answers 204 without the token derived
+     from the CA key (all another local user can send) and, with it, its
+     JSON without any credential (`[INFO]` lists its fields);
+   - `.aitp` and `.claude` (both created by aitp here) have mode 700;
    - control: `field-other` can run the program under test (so the
      refusals below come from permissions);
    - `field-other` cannot read those files, cannot create files in `.aitp`
@@ -169,9 +171,8 @@ Clean up: exit Claude Code, `kill "$PROXY_PID" "$RELAY_PID"`, check that
      profile use` with the owner's `HOME` and `AITP_HOME` fail (aitp refuses
      the directory owned by another user), show no key tail, and
      leave the owner's active profile and revision unchanged; its requests
-     through the proxy get 401 and reach no Gateway.
-   - `[INFO]` lines report the modes of `.aitp` and `.claude` (file names
-     may be listable; contents are not).
+     through the proxy get 401 and reach no Gateway; it cannot list
+     `.aitp` or `.claude`.
 
 ### 1b. macOS (owner side automated; second account needs approval)
 
@@ -192,8 +193,9 @@ Clean up: exit Claude Code, `kill "$PROXY_PID" "$RELAY_PID"`, check that
    `~\.claude` would. Expected, all `[PASS]`, exit 0:
    - every file holding a credential grants access only to the user,
      SYSTEM or Administrators;
-   - `.aitp\providers.json` and `.aitp\config.json` have a protected ACL
-     (inheritance off) that grants only the current user;
+   - `.aitp\providers.json`, `.aitp\config.json`, `.claude\settings.json`
+     and `.claude\aitp-ca.key` have a protected ACL (inheritance off) that
+     grants only the current user;
    - the request refusals and the state endpoint as in 1a.
 2. **Needs a second Windows account (user approval).** With approval, an
    administrator creates a standard account: `net user fieldother * /add`.
@@ -344,8 +346,9 @@ accepts synthetic keys.
       requests work, catalogue equal to s2, `doctor` passes.
 3. Expected: `summary: PASS=… FAIL=0`, exit 0. The mock Gateway runs with
    `--health` (answers `GET /health`, which `doctor` probes), so `doctor`
-   must exit 0. A Gateway without `/health` makes `doctor` fail: see the
-   observations below.
+   must exit 0. A Gateway without `/health` (401, 403 or 404 there) passes
+   the new program's `doctor` ("the address answers HTTP; Gateway function
+   not verified") but still fails 0.1.x's: see the observations below.
 
 ## Gate 5. Official (setup-token) ⇄ custom (manual, needs the user's token)
 

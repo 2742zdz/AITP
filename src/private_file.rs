@@ -109,7 +109,7 @@ pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .context("failed to resolve the private file's directory")?;
-    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
     let temporary = temporary_path(parent, path);
     let result = (|| -> Result<()> {
         let mut file = fs::OpenOptions::new()
@@ -155,6 +155,76 @@ pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
         .with_context(|| format!("failed to resolve {}", path.display()))?;
     let temporary = temporary_path(parent, path);
     windows::write_private(&temporary, &target, data)
+}
+
+/// Creates `directory` and any missing parent. Unix: every directory
+/// created here is 0700 (the umask can only narrow it); one that exists
+/// is left as it is. Elsewhere `fs::create_dir_all`.
+pub(crate) fn create_dir_all(directory: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(directory)
+}
+
+/// Unix: removes group and other access from a directory of this
+/// program's own state when this user owns it (`mode & 0o7700`: 0755
+/// becomes 0700; owner and special bits are kept). Opened once without
+/// following a link; owner, mode and the change are on that descriptor.
+///
+/// Failure semantics (the caller warns and goes on writing; nothing here
+/// is a precondition of the write): `Ok` when there is nothing to do (a
+/// missing directory, one owned by another user, no group/other bits);
+/// `Err` naming the directory when it could not be opened (a link
+/// included), inspected or changed. Nothing elsewhere (Windows files carry
+/// their own DACL).
+#[cfg(unix)]
+pub(crate) fn narrow_own_directory(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let handle = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory)
+    {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "{} was left as it is: it cannot be opened as a directory without following a link",
+                    directory.display()
+                )
+            });
+        }
+    };
+    let metadata = handle
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", directory.display()))?;
+    if !metadata.is_dir() {
+        bail!("{} was left as it is: not a directory", directory.display());
+    }
+    if metadata.uid() != effective_uid() || metadata.mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    handle
+        .set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o7700))
+        .with_context(|| {
+            format!(
+                "failed to remove group and other access from {}",
+                directory.display()
+            )
+        })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn narrow_own_directory(_directory: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Flushes a directory entry change (rename, removal) to disk.
@@ -1566,6 +1636,52 @@ mod tests {
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o777
         );
+    }
+
+    #[test]
+    fn own_directories_are_created_and_narrowed_to_0700() {
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        // Every directory created is 0700; an existing parent is kept.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let nested = dir.path().join("root").join("environments").join("e");
+        create_dir_all(&nested).unwrap();
+        assert_eq!(mode(dir.path()), 0o755);
+        for path in [
+            dir.path().join("root"),
+            dir.path().join("root/environments"),
+            nested.clone(),
+        ] {
+            assert_eq!(mode(&path), 0o700, "{}", path.display());
+        }
+        // A private file's missing directory is created 0700.
+        write(&dir.path().join("fresh").join("store.json"), b"{}").unwrap();
+        assert_eq!(mode(&dir.path().join("fresh")), 0o700);
+        // An existing directory of this user is narrowed.
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        narrow_own_directory(&state).unwrap();
+        assert_eq!(mode(&state), 0o700);
+        // Another user's directory and a missing directory: nothing to do.
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        TEST_OWNER.with(|owner| owner.set(Some(4242)));
+        let foreign = narrow_own_directory(&state);
+        TEST_OWNER.with(|owner| owner.set(None));
+        foreign.unwrap();
+        assert_eq!(mode(&state), 0o755);
+        // A link is left as it is (and its target), with an error naming
+        // it (the caller's warning); a file too.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        let error = format!("{:#}", narrow_own_directory(&link).unwrap_err());
+        assert!(error.contains(&link.display().to_string()), "{error}");
+        assert_eq!(mode(&state), 0o755);
+        let file = dir.path().join("file");
+        fs::write(&file, b"").unwrap();
+        let error = format!("{:#}", narrow_own_directory(&file).unwrap_err());
+        assert!(error.contains(&file.display().to_string()), "{error}");
+        narrow_own_directory(&dir.path().join("absent")).unwrap();
     }
 }
 

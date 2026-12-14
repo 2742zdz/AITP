@@ -1,9 +1,10 @@
 # Field gate 1 on Windows, owner side: every file of AITP / Claude Code /
 # Codex that holds a credential grants access to nobody but the current user
-# (and SYSTEM / Administrators); providers.json and config.json carry the
-# protected ACL README promises ("grants only your account"); the proxy
-# refuses requests without the local secret (401) and forwards nothing; the
-# proxy's state endpoint carries no credential.
+# (and SYSTEM / Administrators); providers.json, config.json, settings.json
+# and aitp-ca.key carry the protected ACL README promises ("grants only your
+# account"); the proxy refuses requests without the local secret (401) and
+# forwards nothing; the proxy's state endpoint answers only with the token
+# derived from the CA key and carries no credential.
 #
 # The part with a second Windows account (it cannot read those files and is
 # refused by the proxy) needs that account: see docs/field-acceptance.md,
@@ -154,7 +155,7 @@ try {
         if (-not $rules) { Fail "$rel`: no access rule could be read" }
         elseif ($others) { Fail "$rel grants access to $($others -join ', ') ($who)" }
         else { Pass "$rel grants access only to the user, SYSTEM or Administrators (protected=$($acl.AreAccessRulesProtected))" }
-        if ($rel -like ".aitp\providers.json" -or $rel -like ".aitp\config.json") {
+        if (@(".aitp\providers.json", ".aitp\config.json", ".claude\settings.json", ".claude\aitp-ca.key") -contains $rel) {
             $onlyMe = $acl.AreAccessRulesProtected -and -not ($sids | Where-Object { $_ -ne $me.User.Value })
             if ($onlyMe) { Pass "$rel has a protected ACL that grants only $($me.Name)" }
             else { Fail "$rel is expected to grant only $($me.Name) with inheritance off (protected=$($acl.AreAccessRulesProtected); $who)" }

@@ -1045,7 +1045,7 @@ pub(crate) fn lock_providers(paths: &StorePaths) -> Result<fs::File> {
 /// page; its eligibility check refuses a directory others may write).
 pub(crate) fn lock_providers_inspect(paths: &StorePaths) -> Result<fs::File> {
     private_file::check_directory_with(&paths.dir, private_file::Repair::Inspect)?;
-    fs::create_dir_all(&paths.dir)?;
+    private_file::create_dir_all(&paths.dir)?;
     private_file::check_directory_with(&paths.dir, private_file::Repair::Inspect)?;
     let file = private_file::open_lock(&paths.lock)?;
     file.lock().context("failed to lock the provider store")?;
@@ -1053,11 +1053,74 @@ pub(crate) fn lock_providers_inspect(paths: &StorePaths) -> Result<fs::File> {
 }
 
 /// The lock file, in a directory of this user only, never through a link.
+/// Every store write takes it: this program's own directories are created
+/// 0700 and narrowed to 0700 here (Unix).
 fn open_lock(paths: &StorePaths) -> Result<fs::File> {
     private_file::check_directory(&paths.dir)?;
-    fs::create_dir_all(&paths.dir)?;
+    private_file::create_dir_all(&paths.dir)?;
     private_file::check_directory(&paths.dir)?;
+    narrow_own_directories(&paths.dir);
     private_file::open_lock(&paths.lock)
+}
+
+/// Removes group and other access from the store's directory when it is
+/// this program's default one: `<home>/<program dir>` itself, or an
+/// environment in its `environments` (then also `environments` and the
+/// program directory). A directory placed elsewhere (the home variable,
+/// `--instance-dir`) may be shared with something else and is skipped.
+/// Never a precondition of the write: every failure (the layout, a
+/// directory that cannot be opened, inspected or changed) is a warning
+/// naming the directory, and the write goes on.
+pub(crate) fn narrow_own_directories(dir: &Path) {
+    let warnings = match crate::home_dir() {
+        Some(home) => narrow_own_directories_in(&home, dir),
+        None => vec![format!(
+            "{} keeps its permissions: the home directory is unknown",
+            dir.display()
+        )],
+    };
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
+/// [`narrow_own_directories`] against `home`; the warnings it would print.
+/// Paths are compared with their parents resolved (a link above the home
+/// or the program directory, such as macOS `/var`), the last component as
+/// it is (a program directory that is itself a link is never followed).
+fn narrow_own_directories_in(home: &Path, dir: &Path) -> Vec<String> {
+    let resolve_parent = |path: &Path| -> Result<PathBuf> {
+        let parent = path.parent().context("no parent directory")?;
+        let name = path.file_name().context("no file name")?;
+        Ok(fs::canonicalize(parent)?.join(name))
+    };
+    let layout = (|| -> Result<(PathBuf, PathBuf)> {
+        Ok((
+            fs::canonicalize(home)?.join(BRAND.home_dir_name),
+            resolve_parent(dir)?,
+        ))
+    })();
+    let (root, dir) = match layout {
+        Ok(layout) => layout,
+        Err(error) => {
+            return vec![format!(
+                "{} keeps its permissions: its location could not be resolved ({error:#})",
+                dir.display()
+            )];
+        }
+    };
+    let environments = root.join("environments");
+    let dirs = if dir == root {
+        vec![root]
+    } else if dir.parent() == Some(environments.as_path()) {
+        vec![dir, environments, root]
+    } else {
+        return Vec::new();
+    };
+    dirs.iter()
+        .filter_map(|dir| private_file::narrow_own_directory(dir).err())
+        .map(|error| format!("{error:#}"))
+        .collect()
 }
 
 /// Both locks (initialization first), each retried every 100 ms for at
@@ -1663,6 +1726,9 @@ pub(crate) fn commit_with(
     };
     let mut journal_bytes = serde_json::to_vec_pretty(&journal)?;
     journal_bytes.push(b'\n');
+    // A change is committed (every writer, the management page included):
+    // this program's own directories lose group/other access (Unix).
+    narrow_own_directories(&paths.dir);
     private_file::write(&paths.journal, &journal_bytes)?;
     let interrupted = |error: anyhow::Error| {
         error.context("nothing was rolled back; the next command will finish or undo it")

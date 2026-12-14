@@ -1214,6 +1214,11 @@ pub(crate) fn wait_applied_until(
     if let Err(reason) = ca_file_ok(Path::new(&config.ca_cert_path)) {
         return Waited::Unconfirmed(format!("{reason}; the proxy cannot be checked"));
     }
+    // The state token comes from the CA key: an unreadable key is a local
+    // error, not a proxy that is slow to apply.
+    if let Err(reason) = state_token(&config) {
+        return Waited::Unconfirmed(format!("{reason}; the proxy cannot be checked"));
+    }
     let user = store::current_user();
     let mut refused_since: Option<(std::time::Instant, String)> = None;
     let mut last_applied = None;
@@ -1273,9 +1278,25 @@ pub(crate) fn ca_file_ok(path: &Path) -> std::result::Result<(), String> {
     }
 }
 
+/// The state path's token from this environment's CA key (a file only this
+/// user can read; read only when it is a regular file of bounded size).
+fn state_token(config: &AppConfig) -> std::result::Result<String, String> {
+    let path = Path::new(&config.ca_key_path);
+    ca_file_ok(path)?;
+    fs::read_to_string(path)
+        .map(|key| crate::local_proxy::state_token(&key))
+        .map_err(|error| {
+            format!(
+                "the configured CA file {} cannot be read ({error})",
+                path.display()
+            )
+        })
+}
+
 /// `GET /.well-known/{bin}-local-proxy/state` through CONNECT
 /// `api.anthropic.com:443` and TLS verified against this environment's CA:
-/// only a listener holding this environment's CA key can answer.
+/// only a listener holding this environment's CA key can answer, and it
+/// answers only a request carrying the token derived from that key.
 pub(crate) fn probe_state(config: &AppConfig) -> Probe {
     probe_state_until(config, std::time::Instant::now() + Duration::from_secs(8))
 }
@@ -1367,9 +1388,14 @@ pub(crate) fn probe_state_until(config: &AppConfig, deadline: std::time::Instant
             }
             Err(_) => return Probe::Error("TLS handshake timed out".to_string()),
         };
+        let token = match state_token(config) {
+            Ok(token) => token,
+            Err(reason) => return Probe::Error(reason),
+        };
         let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {ANTHROPIC_HOST}\r\nConnection: close\r\n\r\n",
-            crate::local_proxy::state_path()
+            "GET {} HTTP/1.1\r\nHost: {ANTHROPIC_HOST}\r\n{}: {token}\r\nConnection: close\r\n\r\n",
+            crate::local_proxy::state_path(),
+            crate::local_proxy::STATE_TOKEN_HEADER
         );
         if let Err(error) = tls.write_all(request.as_bytes()).await {
             return Probe::Error(format!("state request: {error}"));

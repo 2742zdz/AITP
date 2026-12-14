@@ -139,7 +139,11 @@ Windows 上还有 `--trust-vscode-ca`，它会把本地 CA 加入当前用户的
 
 AITP 把 Claude Code 的服务商（兼容 Anthropic 接口的 Gateway）列表保存在
 `config.json` 旁边的 `providers.json` 里，只有当前用户可读（Windows 上是只授权给你
-账户的受保护 ACL，需要 Windows 10 1709 或更高版本）。每次 `aitp init` 按地址对应一个
+账户的受保护 ACL，需要 Windows 10 1709 或更高版本）。本机 CA 的私钥也一样保存；
+Linux 和 macOS 上 AITP 为自己的状态新建的目录权限是 700，每次保存改动时会去掉
+`~/.aitp`（及其环境目录）的组和其他用户权限，保留所有者权限。已存在的、用 `AITP_HOME`
+或 `--instance-dir` 指定的目录不做这一步（store 原有的检查仍会去掉其他用户的写权限）；
+已存在的 `.claude` 从不改动（由 AITP 新建的是 700）。每次 `aitp init` 按地址对应一个
 服务商：用同一地址再运行会更新它的 Key 并切换回去；换一个 Gateway 的命令会新增一个
 并切换过去。
 
@@ -202,7 +206,9 @@ aitp ui [--no-open]                            # 本机管理页（127.0.0.1）
    `x-api-key` 和按服务商的出口；需要时先设置 `aitp upstream-proxy`）。它会把 Key
    写进 Claude Code 的设置并启动旧代理。
 5. 用 `<安装目录>/aitp --environment claude doctor claude` 检查，然后重新打开
-   Claude Code。
+   Claude Code。0.1.x 的 doctor 还要求 `GET <地址>/health` 成功：Gateway 在那里
+   回 401、403 或 404 时，即使 Gateway 可用，它也会显示 `FAIL AITP health`；这时
+   其余各行都应为 OK，再以 Claude Code 发一个请求为准。
 
 `providers.json` 会保留。再次升级时，只有在当前选中的是 `aitp init` 建立的自定义
 服务商、它的地址就是上次写进 `config.json` 的地址、并且它的 Key 仍等于上次写进去的

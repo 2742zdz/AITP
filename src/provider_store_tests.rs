@@ -2532,3 +2532,57 @@ fn leaving_preserve_follows_the_computed_state() {
     runtime.poll_once();
     assert_eq!(runtime.snapshot().status, StoreStatus::Unknown);
 }
+
+/// Only the default program directory (and an environment in it, with
+/// `environments`) loses group/other access; a directory elsewhere is
+/// skipped; every failure is a warning naming the directory.
+#[cfg(unix)]
+#[test]
+fn own_directories_narrowing_and_its_warnings() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let wide = |path: &Path| fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let root = home.join(BRAND.home_dir_name);
+    let environment = root.join("environments").join("claude-x");
+    fs::create_dir_all(&environment).unwrap();
+    for path in [&home, &root, &root.join("environments"), &environment] {
+        wide(path);
+    }
+    assert!(narrow_own_directories_in(&home, &root).is_empty());
+    assert_eq!(mode(&root), 0o700);
+    assert_eq!(mode(&home), 0o755);
+    wide(&root);
+    assert!(narrow_own_directories_in(&home, &environment).is_empty());
+    for path in [&root, &root.join("environments"), &environment] {
+        assert_eq!(mode(path), 0o700, "{}", path.display());
+    }
+    // Elsewhere (the home variable or --instance-dir): skipped.
+    let elsewhere = temp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    wide(&elsewhere);
+    assert!(narrow_own_directories_in(&home, &elsewhere).is_empty());
+    assert_eq!(mode(&elsewhere), 0o755);
+    // A program directory that is a link: a warning naming it; the link's
+    // target keeps its mode.
+    let other_home = temp.path().join("other-home");
+    fs::create_dir(&other_home).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, other_home.join(BRAND.home_dir_name)).unwrap();
+    let warnings = narrow_own_directories_in(&other_home, &other_home.join(BRAND.home_dir_name));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("left as it is"), "{warnings:?}");
+    assert_eq!(mode(&elsewhere), 0o755);
+    // A location that cannot be resolved: a warning, nothing changed.
+    let missing = temp.path().join("missing").join(BRAND.home_dir_name);
+    let warnings = narrow_own_directories_in(&home, &missing);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("keeps its permissions"),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[0].contains(&missing.display().to_string()),
+        "{warnings:?}"
+    );
+}

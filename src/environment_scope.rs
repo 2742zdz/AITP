@@ -403,6 +403,13 @@ pub(crate) fn record_product_dir(create: bool) -> Result<()> {
     let Some(scope) = active().filter(|scope| scope.isolated) else {
         return Ok(());
     };
+    record_product_dir_in(scope, create, crate::provider_profiles::enabled())
+}
+
+/// [`record_product_dir`] for `scope`. With provider profiles (`profiles`)
+/// a missing environment directory is created 0700 (Unix) right before its
+/// first file; without them every step is as before.
+fn record_product_dir_in(scope: &Scope, create: bool, profiles: bool) -> Result<()> {
     let Some(product_dir) = &scope.product_dir else {
         return Ok(());
     };
@@ -415,6 +422,10 @@ pub(crate) fn record_product_dir(create: bool) -> Result<()> {
         .context("product directory must be valid UTF-8")?;
     if fs::read_to_string(&path).ok().as_deref() == Some(text) {
         return Ok(());
+    }
+    if profiles {
+        crate::private_file::create_dir_all(&scope.directory)
+            .with_context(|| format!("failed to create {}", scope.directory.display()))?;
     }
     crate::write_bytes_atomic(&path, text.as_bytes(), 0o600)
         .with_context(|| format!("failed to record {}", path.display()))
@@ -540,6 +551,57 @@ pub(crate) fn pin_start(command: &mut std::process::Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Profiles off: the record is written exactly as before (nothing is
+    /// created before the product directory is checked; an existing record
+    /// is left untouched). Profiles on: a missing environment directory is
+    /// created 0700 (Unix) before the record.
+    #[test]
+    fn product_dir_record_off_state_is_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let scope = |name: &str, product: PathBuf| {
+            let mut scope = Scope::new(root.clone(), root.join("environments").join(name));
+            scope.product_dir = Some(product);
+            scope
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/p/\xff"));
+            for profiles in [false, true] {
+                let scope = scope("bad", bad.clone());
+                let error = record_product_dir_in(&scope, true, profiles).unwrap_err();
+                assert!(error.to_string().contains("valid UTF-8"), "{error:#}");
+                assert!(!scope.directory.exists());
+            }
+        }
+        let product = temp.path().join("product");
+        let off = scope("off", product.clone());
+        record_product_dir_in(&off, true, false).unwrap();
+        let record = off.directory.join(PRODUCT_DIR_FILENAME);
+        assert_eq!(
+            fs::read_to_string(&record).unwrap(),
+            product.to_str().unwrap()
+        );
+        // An existing record: nothing is written again.
+        let modified = fs::metadata(&record).unwrap().modified().unwrap();
+        record_product_dir_in(&off, false, false).unwrap();
+        assert_eq!(fs::metadata(&record).unwrap().modified().unwrap(), modified);
+        // Not created when not asked to.
+        let absent = scope("absent", product.clone());
+        record_product_dir_in(&absent, false, false).unwrap();
+        assert!(!absent.directory.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let on = scope("on", product.clone());
+            record_product_dir_in(&on, true, true).unwrap();
+            let mode = fs::metadata(&on.directory).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            assert!(on.directory.join(PRODUCT_DIR_FILENAME).is_file());
+        }
+    }
     #[test]
     fn normalized_aliases_share_identity() {
         let temp = tempfile::tempdir().unwrap();

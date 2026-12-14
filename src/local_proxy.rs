@@ -1243,10 +1243,13 @@ async fn serve_managed_tls_on(
             && request.method == "GET"
             && request_path(&request.target).ok().as_deref() == Some(state_path().as_str())
             && state_request_names_this_host(&request)
+            && state_request_has_token(&request, &state.ca_key_pem)
         {
             // Provider profiles: the proxy's applied state, only over a TLS
-            // connection verified against this environment's CA. Never
-            // forwarded; with profiles off this path is the 204 fallback.
+            // connection verified against this environment's CA, and only
+            // to a process of this user (the token). Never forwarded; with
+            // profiles off, or without the token, this path is the 204
+            // fallback.
             write_static_response_with_headers(
                 reader.get_mut(),
                 StatusCode::OK,
@@ -3032,6 +3035,39 @@ fn state_request_names_this_host(request: &IncomingRequest) -> bool {
             && url.host_str().is_some_and(this)
             && url.port().is_none_or(|port| port == 443)
     })
+}
+
+/// The header that carries [`state_token`] on the state path.
+pub(crate) const STATE_TOKEN_HEADER: &str = "x-local-proxy-state-token";
+
+/// What a process of this user presents on the state path: SHA-256 (hex)
+/// of the path, a newline and this environment's CA private key, which
+/// only this user can read. Another local user cannot form it and gets the
+/// 204 fallback. The key changes only with a new CA (and a restart).
+pub(crate) fn state_token(ca_key_pem: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(state_path().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(ca_key_pem.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Exactly one [`STATE_TOKEN_HEADER`], equal to this proxy's token
+/// (compared in constant time).
+fn state_request_has_token(request: &IncomingRequest, ca_key_pem: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    let mut values = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(STATE_TOKEN_HEADER))
+        .map(|(_, value)| value.trim());
+    match (values.next(), values.next()) {
+        (Some(value), None) => value
+            .as_bytes()
+            .ct_eq(state_token(ca_key_pem).as_bytes())
+            .into(),
+        _ => false,
+    }
 }
 
 /// The local-only path that reports a provider-profiles proxy's state.
