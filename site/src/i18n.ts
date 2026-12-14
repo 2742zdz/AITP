@@ -228,9 +228,9 @@ export const TEXT: Record<Lang, Text> = {
       kicker: '隐私',
       title: '不发送使用统计',
       points: [
-        'AITP 不向维护者或任何分析服务发送使用统计。你的请求只发往你自己选择的 Gateway。',
+        'AITP 不向维护者或任何分析服务发送使用统计。它接管的模型请求只转发到你选择的 Gateway。',
         '程序只在你运行 aitp update 时访问 GitHub Releases 检查更新，不会在后台自动检查。',
-        '本机的请求日志和诊断追踪只在你明确打开时才会写入（例如 aitp --verbose）。',
+        '详细的请求日志和请求正文追踪只在你明确打开时才会写入（例如 aitp --verbose）。',
         'aitp init 会在 Claude Code 设置里打开 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC，本地代理也会拒绝 Claude Code 发往 Datadog、Sentry 的日志和错误上报。',
         '本页面（aitp.lol）同样不加载任何统计脚本或第三方资源。',
       ],
@@ -367,9 +367,9 @@ export const TEXT: Record<Lang, Text> = {
       kicker: 'Privacy',
       title: 'No usage statistics',
       points: [
-        'AITP sends no usage statistics to the maintainer or to any analytics service. Your requests go to the Gateway you chose.',
+        'AITP sends no usage statistics to the maintainer or to any analytics service. The model requests it manages are forwarded only to the Gateway you chose.',
         'The program contacts GitHub Releases only when you run aitp update; it does not check for updates in the background.',
-        'Local request logs and diagnostic traces are written only when you turn them on explicitly (for example aitp --verbose).',
+        'Detailed request logs and request-body traces are written only when you turn them on explicitly (for example aitp --verbose).',
         'aitp init turns on CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC in Claude Code\'s settings, and the local proxy refuses Claude Code\'s log and error reports to Datadog and Sentry.',
         'This page (aitp.lol) loads no analytics either, and nothing from other sites.',
       ],
