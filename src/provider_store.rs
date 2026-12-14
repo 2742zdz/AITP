@@ -383,7 +383,7 @@ fn is_hex_id(value: &str, prefix: &str) -> bool {
     })
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let count = name.chars().count();
     (1..=64).contains(&count) && !name.chars().any(char::is_control) && name.trim() == name
 }
@@ -1213,7 +1213,16 @@ pub(crate) fn receipt_path(paths: &StorePaths) -> PathBuf {
 /// The receipt on disk: `Ok(None)` when missing, `Err` when present but
 /// unreadable or invalid.
 pub(crate) fn read_receipt(paths: &StorePaths) -> Result<Option<Receipt>> {
-    match private_file::read(&receipt_path(paths), MAX_RECEIPT_BYTES) {
+    read_receipt_with(paths, private_file::Repair::Fix)
+}
+
+/// [`read_receipt`]; with `Repair::Inspect` nothing is changed (the local
+/// management page reads without repairing).
+pub(crate) fn read_receipt_with(
+    paths: &StorePaths,
+    repair: private_file::Repair,
+) -> Result<Option<Receipt>> {
+    match private_file::read_with(&receipt_path(paths), MAX_RECEIPT_BYTES, repair) {
         private_file::PrivateRead::Missing => Ok(None),
         private_file::PrivateRead::Unreadable(reason) => {
             bail!("{APPLIED_FILE} is unreadable ({reason})")
@@ -2187,27 +2196,30 @@ pub(crate) enum Mismatch {
     Notice(String),
 }
 
-/// §1.8: compares `config.json`'s Claude route with the last projection;
-/// imports a key-only change on the active one-click slot. The caller holds
-/// both locks.
-pub(crate) fn check_projection(
-    paths: &StorePaths,
-    store: &Store,
-    digest: &str,
-    config: &AppConfig,
-    listen: Option<SocketAddr>,
-) -> Result<Mismatch> {
+/// `config.json`'s Claude route compared with the store's last projection
+/// (§1.8), without changing anything.
+pub(crate) enum ProjectionCheck {
+    /// No route, or the route is the last projection.
+    Same,
+    /// A key-only change on the active one-click slot: the next locked
+    /// writer imports it.
+    Importable,
+    /// Another change: only reported.
+    Notice(String),
+}
+
+pub(crate) fn projection_check(store: &Store, config: &AppConfig) -> ProjectionCheck {
     let Some(current) = &config.providers.claude else {
-        return Ok(Mismatch::None);
+        return ProjectionCheck::Same;
     };
     let last = store.last_projection.claude.as_ref();
     if last.is_some_and(|last| {
         last.base_url == current.base_url && last.api_key.expose() == current.api_key
     }) {
-        return Ok(Mismatch::None);
+        return ProjectionCheck::Same;
     }
     let notice = || {
-        Mismatch::Notice(format!(
+        ProjectionCheck::Notice(format!(
             "检测到本版本之外的修改: config.json names {}; to use it run `{} init --base-url {} --api-key <key>`",
             display_url(&current.base_url),
             bin(),
@@ -2215,10 +2227,10 @@ pub(crate) fn check_projection(
         ))
     };
     let Some(last) = last else {
-        return Ok(notice());
+        return notice();
     };
     let Some(active) = store.active_provider() else {
-        return Ok(notice());
+        return notice();
     };
     let importable = current.base_url == last.base_url
         && active.template == Template::Custom
@@ -2231,9 +2243,31 @@ pub(crate) fn check_projection(
         && validate_api_key(&current.api_key).is_ok()
         && current.api_key.trim() == current.api_key
         && current.api_key.len() <= MAX_CREDENTIAL_BYTES;
-    if !importable {
-        return Ok(notice());
+    if importable {
+        ProjectionCheck::Importable
+    } else {
+        notice()
     }
+}
+
+/// §1.8: compares `config.json`'s Claude route with the last projection;
+/// imports a key-only change on the active one-click slot. The caller holds
+/// both locks.
+pub(crate) fn check_projection(
+    paths: &StorePaths,
+    store: &Store,
+    digest: &str,
+    config: &AppConfig,
+    listen: Option<SocketAddr>,
+) -> Result<Mismatch> {
+    let (current, active) = match projection_check(store, config) {
+        ProjectionCheck::Same => return Ok(Mismatch::None),
+        ProjectionCheck::Notice(text) => return Ok(Mismatch::Notice(text)),
+        ProjectionCheck::Importable => (
+            config.providers.claude.as_ref().expect("a route to import"),
+            store.active_provider().expect("an active provider"),
+        ),
+    };
     let mut next = store.clone();
     let id = active.id.clone();
     let name = active.name.clone();

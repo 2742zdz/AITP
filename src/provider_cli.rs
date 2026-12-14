@@ -12,9 +12,10 @@ use crate::provider_profiles::{
     ActiveRoutes, ProfileRuntime, StartupState, StoreSource, StoreStatus, bin,
 };
 use crate::provider_store::{
-    self as store, AuthStyle, EgressSetting, FloorCheck, Loaded, OFFICIAL_BASE_URL, Op,
-    RefusedBlock, Secret, SettingsStep, Source, Store, StorePaths, Template, Trusted,
+    self as store, AuthStyle, EgressSetting, FloorCheck, Loaded, Op, RefusedBlock, Secret,
+    SettingsStep, Source, Store, StorePaths, Template, Trusted,
 };
+use crate::provider_tx as tx;
 
 const PROFILE_USAGE_TAIL: &str = "\
 Provider profiles (Claude Code):
@@ -24,7 +25,8 @@ Provider profiles (Claude Code):
                      [--egress inherit|system|direct|http://host:port] [--use]
   {bin} provider rm <id|name>                                      # remove a provider that is not in use
   {bin} profile list [--json]                                      # list profiles; * marks the active one
-  {bin} profile use <id|name> [--adopt-restored]                   # switch Claude Code to a profile";
+  {bin} profile use <id|name> [--adopt-restored]                   # switch Claude Code to a profile
+  {bin} ui [--no-open]                                             # open the local management page";
 
 /// The usage tail printed after the unchanged usage text.
 pub(crate) fn usage_tail() -> String {
@@ -45,6 +47,25 @@ pub(crate) enum ProfileCommand {
         reference: String,
         adopt_restored: bool,
     },
+    /// `ui`: the local management page.
+    Ui {
+        no_open: bool,
+    },
+}
+
+/// Parses `ui [--no-open]`.
+pub(crate) fn parse_ui(args: &[String]) -> Result<ProfileCommand> {
+    match args {
+        [] => Ok(ProfileCommand::Ui { no_open: false }),
+        [flag] if flag == "--no-open" => Ok(ProfileCommand::Ui { no_open: true }),
+        [other, ..] => bail!(
+            "Unknown option for `{} ui`: {}\n\n{}\n\n{}",
+            bin(),
+            other.split('=').next().unwrap_or_default(),
+            "usage:",
+            usage_tail()
+        ),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -255,9 +276,6 @@ impl Writer {
 
     /// Commits `next`; config.json's Claude route follows the projection.
     fn commit(&self, op: Op, next: Store) -> Result<store::CommitOutcome> {
-        let mut target = self.config.clone();
-        target.providers.claude = next.projection();
-        let config_target = (target != self.config).then_some(&target);
         // The first Claude provider of a Codex-only setup also points Claude
         // Code at the proxy with the new secret, as init would.
         // Only when the new provider is also selected (`--use`): adding an
@@ -269,18 +287,17 @@ impl Writer {
             && self.store.active.claude.is_none()
             && next.active.claude.is_some();
         let current = (!self.digest.is_empty()).then_some((&*self.store, self.digest.as_str()));
-        let outcome = store::commit(
+        let outcome = tx::commit(
             &self.paths,
             current,
+            &self.config,
             op,
             next,
-            config_target,
             if first {
                 SettingsStep::WriteLocalSecret
             } else {
                 SettingsStep::None
             },
-            self.listen(),
         )
         .map_err(|error| {
             if error.to_string().contains("refusing to save an invalid") {
@@ -619,18 +636,14 @@ pub(crate) fn run(command: ProfileCommand) -> Result<()> {
             reference,
             adopt_restored,
         } => use_profile(&reference, adopt_restored),
+        ProfileCommand::Ui { no_open } => crate::ui::run(no_open),
     }
 }
 
 /// `****` and the last four characters; a key shorter than 12 characters
 /// is masked completely (as uninstall masks keys).
 fn last4(secret: &Secret) -> String {
-    let chars: Vec<char> = secret.expose().chars().collect();
-    if chars.len() < 12 {
-        return "****".to_string();
-    }
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("****{tail}")
+    crate::redact::last4(secret.expose())
 }
 
 /// Saved vs applied: the store on disk and what the running proxy reports
@@ -820,115 +833,23 @@ fn read_api_key(args: &AddArgs) -> Result<Secret> {
 
 fn add(args: AddArgs) -> Result<()> {
     let bin = bin();
-    let template = match args.template.as_deref() {
-        None | Some("custom") => Template::Custom,
-        Some("official") => Template::Official,
-        Some(_) => exit_with(2, "unknown template; use official or custom"),
+    let input = tx::AddInput {
+        template: args.template.clone(),
+        name: args.name.clone(),
+        base_url: args.base_url.clone(),
+        auth: args.auth.clone(),
+        egress: args.egress.clone(),
     };
-    let (base_url, auth, egress) = match template {
-        Template::Official => {
-            if args.base_url.is_some() {
-                exit_with(
-                    2,
-                    &format!(
-                        "the official template always uses {OFFICIAL_BASE_URL}; remove --base-url"
-                    ),
-                );
-            }
-            if args.auth.is_some() {
-                exit_with(
-                    2,
-                    "the official template always uses its setup-token; remove --auth",
-                );
-            }
-            let Some(egress) = &args.egress else {
-                exit_with(
-                    2,
-                    "the official template needs an explicit --egress (inherit, system, direct or http://host:port)",
-                );
-            };
-            (
-                OFFICIAL_BASE_URL.to_string(),
-                AuthStyle::SetupToken,
-                egress.clone(),
-            )
-        }
-        Template::Custom => {
-            let Some(url) = &args.base_url else {
-                exit_with(2, "--base-url is required for a custom provider");
-            };
-            let url =
-                normalize_base_url(url).unwrap_or_else(|error| exit_with(2, &format!("{error:#}")));
-            let auth = match args.auth.as_deref() {
-                None | Some("bearer") => AuthStyle::Bearer,
-                Some("x-api-key") => AuthStyle::XApiKey,
-                Some("setup-token") => {
-                    exit_with(2, "setup-token auth is only for --template official")
-                }
-                Some(_) => exit_with(2, "unknown auth; use bearer or x-api-key"),
-            };
-            (
-                url,
-                auth,
-                args.egress.clone().unwrap_or_else(|| "inherit".to_string()),
-            )
-        }
-    };
-    let egress =
-        EgressSetting::parse(&egress).unwrap_or_else(|error| exit_with(2, &format!("{error:#}")));
+    let fields = tx::add_fields(&input).unwrap_or_else(|error| exit_with(2, &error.cli_message()));
     let key = read_api_key(&args)?;
-    if validate_api_key(key.expose()).is_err() || key.expose().trim() != key.expose() {
-        exit_with(
-            2,
-            "the key must be one non-empty line without surrounding spaces",
-        );
+    if let Err(error) = tx::check_key(&key) {
+        exit_with(2, &error.cli_message());
     }
     let _initialization_lock = lock_initialization()?;
     let writer = Writer::open()?;
-    let mut next = (*writer.store).clone();
-    next.ensure_local_secret();
-    if next
-        .local_secret
-        .as_ref()
-        .is_some_and(|secret| secret.expose() == key.expose())
-    {
-        exit_with(
-            2,
-            &format!("that is {bin}'s local secret (from Claude settings), not a provider key"),
-        );
-    }
-    let wanted = args.name.clone().unwrap_or_else(|| match template {
-        Template::Official => "Claude official".to_string(),
-        Template::Custom => store::host_name(&base_url),
-    });
-    if args.name.is_some()
-        && next
-            .providers
-            .iter()
-            .any(|provider| provider.name.eq_ignore_ascii_case(&wanted))
-    {
-        exit_with(2, &format!("a provider named {wanted} already exists"));
-    }
-    let provider = next.new_provider(
-        &wanted,
-        template,
-        &base_url,
-        key.expose(),
-        auth,
-        egress,
-        Source::manual(),
-    );
-    let name = provider.name.clone();
-    let profile = next.add_provider_with_profile(provider);
-    if args.activate {
-        next.active.claude = Some(profile.clone());
-    }
-    // (A first store is validated with the revision its commit gives it.)
-    let mut checked = next.clone();
-    checked.revision = checked.revision.max(1);
-    if let Err(error) = checked.validate(writer.listen()) {
-        exit_with(2, &format!("{error:#}"));
-    }
+    let tx::Added { next, name, .. } =
+        tx::add(&writer.store, &fields, &key, args.activate, writer.listen())
+            .unwrap_or_else(|error| exit_with(2, &error.cli_message()));
     let outcome = writer.commit(Op::ProviderAdd, next)?;
     let profile_name = name.clone();
     drop(writer);
@@ -959,21 +880,8 @@ fn remove(reference: &str) -> Result<()> {
             &format!("{reference} matches several providers: {}", ids.join(", ")),
         ),
     };
-    if writer.store.active_provider_id() == Some(provider.id.as_str()) {
-        exit_with(
-            2,
-            &format!(
-                "{} is used by the active profile; switch to another profile first",
-                provider.name
-            ),
-        );
-    }
-    let mut next = (*writer.store).clone();
-    next.providers.retain(|p| p.id != provider.id);
-    next.profiles
-        .retain(|profile| profile.tiers.default.provider != provider.id);
-    next.legacy_grants
-        .retain(|grant| grant.provider != provider.id);
+    let next = tx::remove(&writer.store, &provider.id)
+        .unwrap_or_else(|error| exit_with(2, &error.cli_message()));
     let outcome = writer.commit(Op::ProviderRm, next)?;
     drop(writer);
     drop(_initialization_lock);
@@ -1040,9 +948,10 @@ fn use_profile(reference: &str, adopt_restored: bool) -> Result<()> {
         ));
         return Ok(());
     }
-    let mut next = (*writer.store).clone();
-    next.active.claude = Some(profile.id.clone());
-    let outcome = writer.commit(Op::Switch, next)?;
+    let tx::UsePlan::Switch(next) = tx::use_profile(&writer.store, &profile.id) else {
+        unreachable!("an already selected profile returned above");
+    };
+    let outcome = writer.commit(Op::Switch, *next)?;
     drop(writer);
     drop(_initialization_lock);
     println!("下一次请求会把已有的对话历史发给新服务商，prompt 缓存会重新建立，可能多花钱。");
@@ -1144,7 +1053,7 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    fn of(outcome: &store::CommitOutcome) -> Self {
+    pub(crate) fn of(outcome: &store::CommitOutcome) -> Self {
         Self {
             store_id: outcome.store_id.clone(),
             revision: outcome.revision,
@@ -1879,6 +1788,37 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
             report.ok("provider store", format!("revision {}", store.revision));
             if let Some(kind) = store::restored_kind(&paths, store, digest) {
                 report.error("provider store", store::restored_message(kind));
+            }
+            // Persisted evidence: what the proxy last recorded as applied,
+            // and each provider's egress (without proxy credentials).
+            match store::read_receipt_with(&paths, private_file::Repair::Inspect) {
+                Ok(None) => report.ok(
+                    "applied record",
+                    "none yet (no proxy has applied a provider store here)",
+                ),
+                Ok(Some(receipt)) => report.ok(
+                    "applied record",
+                    format!(
+                        "revision {} ({}), profile {}",
+                        receipt.applied.revision,
+                        receipt.applied.status,
+                        receipt.applied.active_profile.as_deref().unwrap_or("none")
+                    ),
+                ),
+                Err(error) => report.warn(
+                    "applied record",
+                    format!("{error:#}; `{bin} restart` writes it again"),
+                ),
+            }
+            for provider in &store.providers {
+                report.ok(
+                    "provider egress",
+                    format!(
+                        "{}: {}",
+                        provider.name,
+                        crate::redact::egress(&provider.egress)
+                    ),
+                );
             }
             // Saved vs applied, from the proxy's authenticated state.
             match config.as_ref().map(probe_state) {
