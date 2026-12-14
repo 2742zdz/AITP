@@ -2223,6 +2223,7 @@ async fn capabilities_path_and_probe() {
     let ca = test_ca();
     let ca_path = dir.path().join("ca.crt");
     std::fs::write(&ca_path, &ca.0).unwrap();
+    std::fs::write(ca_path.with_extension("key"), &ca.1).unwrap();
     let mut on = State::new(config_with_ca(
         &default.url,
         None,
@@ -2241,6 +2242,39 @@ async fn capabilities_path_and_probe() {
     assert_eq!(parsed.store_schemas, [1, 2]);
     assert_eq!(parsed.user, crate::provider_store::current_user());
     assert_eq!(parsed.run_id, on.profiles.as_ref().unwrap().run_id());
+    // Like the state path: only with the token bound to this path (no
+    // token, the state path's token, or another key's is the 204 fallback).
+    let capabilities = |token: Option<String>| {
+        let header = token
+            .map(|token| format!("{}: {token}\r\n", crate::local_proxy::STATE_TOKEN_HEADER))
+            .unwrap_or_default();
+        format!(
+            "GET {} HTTP/1.1\r\nHost: api.anthropic.com\r\n{header}Connection: close\r\n\r\n",
+            capabilities_path()
+        )
+    };
+    let key = on.ca_key_pem.to_string();
+    for (token, expected) in [
+        (None, 204),
+        (Some(crate::local_proxy::state_token(&key)), 204),
+        (
+            Some(crate::local_proxy::local_path_token(
+                &capabilities_path(),
+                "another key",
+            )),
+            204,
+        ),
+        (
+            Some(crate::local_proxy::local_path_token(
+                &capabilities_path(),
+                &key,
+            )),
+            200,
+        ),
+    ] {
+        let response = send(Arc::clone(&on), EntryPoint::Main, capabilities(token)).await;
+        assert_eq!(status(&response), expected, "{response}");
+    }
     let address = serve(Arc::clone(&on)).await;
     let config = probe_config(&address, &ca_path);
     let probed = tokio::task::spawn_blocking(move || probe_capabilities(&config))

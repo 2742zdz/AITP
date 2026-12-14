@@ -220,8 +220,10 @@ the page protects against.
   the proxy is not running; exit 3 when a running proxy did not confirm it).
   Changing the listener, the CA or the egress, or the default route while
   Codex has no route of its own, still restarts the proxy.
-- The state endpoint answers only a process of your user: the request
-  carries a token derived from the local CA's private key (other local
+- The state endpoint (and the capabilities endpoint model mapping asks
+  before its first schema 2 save) answers only a process of your user: the
+  request carries a token derived from the local CA's private key and the
+  path (other local
   users get the same empty 204 as any unknown path). `init` keeps a valid
   CA, so the token stays the same; it makes a new CA only when the old one
   is missing or invalid, and then restarts the proxy, which loads the new
