@@ -1165,15 +1165,78 @@ pub(crate) mod windows {
         verify_handle_writers(&handle, dir)
     }
 
-    /// [`verify_directory_writers`] for a file or a directory (a missing
-    /// path is fine); nothing is changed.
-    pub(crate) fn verify_writers(path: &Path) -> Result<()> {
-        let handle = match open_directory(path) {
+    /// Who besides this user, SYSTEM and Administrators may change a
+    /// routing input (read-only).
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum WriterCheck {
+        /// Not there (only `NotFound` counts).
+        Missing,
+        Fine,
+        Untrusted {
+            /// The owner, when it is not a trusted account.
+            owner: Option<String>,
+            /// Accounts an allow entry grants write rights to.
+            writers: Vec<String>,
+            /// An entry of a kind this check does not read.
+            unchecked: bool,
+        },
+    }
+
+    /// [`WriterCheck`] of a file or directory; an error is "unknown",
+    /// never "missing".
+    pub(crate) fn writer_check(path: &Path) -> std::io::Result<WriterCheck> {
+        let handle = match open_directory_io(path) {
             Ok(handle) => handle,
-            Err(_) if fs::symlink_metadata(path).is_err() => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(WriterCheck::Missing);
+            }
             Err(error) => return Err(error),
         };
-        verify_handle_writers(&handle, path)
+        let other = |error: anyhow::Error| std::io::Error::other(format!("{error:#}"));
+        let security = Security::of(&handle).map_err(other)?;
+        let user = process_user_sid().map_err(other)?;
+        let trusted = |sid: &str| sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
+        let owner = security.owner_sid().map_err(other)?;
+        let entries = security
+            .ace_entries()
+            .ok_or_else(|| std::io::Error::other("no access list"))?;
+        let mut writers = Vec::new();
+        let mut unchecked = false;
+        for (kind, flags, mask, sid) in entries {
+            match kind {
+                ACCESS_DENIED_ACE_TYPE => {}
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if flags & INHERIT_ONLY_ACE == 0
+                        && mask & WRITE_RIGHTS != 0
+                        && !trusted(&sid)
+                        && !writers.contains(&sid)
+                    {
+                        writers.push(sid);
+                    }
+                }
+                _ => unchecked = true,
+            }
+        }
+        let owner = (!trusted(&owner)).then_some(owner);
+        Ok(if owner.is_none() && writers.is_empty() && !unchecked {
+            WriterCheck::Fine
+        } else {
+            WriterCheck::Untrusted {
+                owner,
+                writers,
+                unchecked,
+            }
+        })
+    }
+
+    fn open_directory_io(path: &Path) -> std::io::Result<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
     }
 
     fn verify_handle_writers(handle: &fs::File, dir: &Path) -> Result<()> {

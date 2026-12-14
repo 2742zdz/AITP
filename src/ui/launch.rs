@@ -60,7 +60,20 @@ pub(crate) fn create(state_dir: &Path, port: u16, code: &str) -> Result<Launch> 
         dir: dir.clone(),
         file: file.clone(),
     };
+    // macOS: the new directory's effective ACL (inherited entries included)
+    // grants nobody else anything, before the code is written; then the
+    // file's.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = macos_acl::refuse(&dir, macos_acl::Rule::AnyAllow) {
+        let _ = launch.remove();
+        return Err(error);
+    }
     if let Err(error) = crate::private_file::write(&file, html(port, code).as_bytes()) {
+        let _ = launch.remove();
+        return Err(error);
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = macos_acl::refuse(&file, macos_acl::Rule::AnyAllow) {
         let _ = launch.remove();
         return Err(error);
     }
@@ -82,8 +95,8 @@ fn verify_not_replaceable(dir: &Path, parent: &Path) -> Result<()> {
     let dir_meta = std::fs::symlink_metadata(dir)?;
     #[cfg(target_os = "macos")]
     {
-        macos_acl::refuse_other_writers(dir)?;
-        macos_acl::refuse_other_writers(parent)?;
+        macos_acl::refuse(dir, macos_acl::Rule::Writes)?;
+        macos_acl::refuse(parent, macos_acl::Rule::Writes)?;
     }
     if !dir_meta.is_dir() || dir_meta.uid() != uid || dir_meta.mode() & 0o022 != 0 {
         anyhow::bail!(
@@ -108,9 +121,28 @@ fn verify_not_replaceable(dir: &Path, parent: &Path) -> Result<()> {
     for path in parent.ancestors() {
         chain.push(std::fs::symlink_metadata(path)?);
     }
+    // A shield also grants nobody else anything through an ACL (macOS):
+    // the mode bits alone do not show an ACL that allows search.
+    let closed = |index: usize, meta: &std::fs::Metadata| {
+        if meta.uid() != uid || meta.mode() & 0o011 != 0 {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let path = parent.ancestors().nth(index).unwrap_or(parent);
+            if macos_acl::refuse(path, macos_acl::Rule::AnyAllow).is_err() {
+                return false;
+            }
+        }
+        let _ = index;
+        true
+    };
     let shield = chain
         .iter()
-        .rposition(|meta| meta.uid() == uid && meta.mode() & 0o011 == 0)
+        .enumerate()
+        .rev()
+        .find(|(index, meta)| closed(*index, meta))
+        .map(|(index, _)| index)
         .unwrap_or(0);
     let trusted = |owner: u32| owner == uid || owner == 0;
     for index in shield..chain.len().saturating_sub(1) {
@@ -126,17 +158,16 @@ fn verify_not_replaceable(dir: &Path, parent: &Path) -> Result<()> {
             anyhow::bail!("{} could be changed by another user", path.display());
         }
         #[cfg(target_os = "macos")]
-        macos_acl::refuse_other_writers(path)?;
+        macos_acl::refuse(path, macos_acl::Rule::Writes)?;
     }
     Ok(())
 }
 
-/// macOS extended ACLs: the mode bits do not show an ALLOW entry that
-/// lets another principal add, delete or re-permission entries. Deny-only
-/// ACLs (the default `everyone deny delete` on a home directory) are fine;
-/// an ACL that cannot be read is a refusal.
+/// macOS extended ACLs: the mode bits do not show an ALLOW entry for
+/// another principal. Deny-only ACLs (the default `everyone deny delete`
+/// on a home directory) are fine; an ACL that cannot be read is a refusal.
 #[cfg(target_os = "macos")]
-mod macos_acl {
+pub(crate) mod macos_acl {
     use anyhow::Result;
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::os::unix::ffi::OsStrExt;
@@ -151,9 +182,11 @@ mod macos_acl {
     const ACL_NEXT_ENTRY: c_int = -1;
     const ACL_EXTENDED_ALLOW: c_int = 1;
     // sys/acl.h acl_perm_t
-    const ACL_ADD_FILE: c_int = 1 << 2;
+    const ACL_ADD_FILE: c_int = 1 << 2; // also ACL_WRITE_DATA
+    const ACL_WRITE_ATTRIBUTES: c_int = 1 << 8;
+    const ACL_WRITE_EXTATTRIBUTES: c_int = 1 << 10;
     const ACL_DELETE: c_int = 1 << 4;
-    const ACL_ADD_SUBDIRECTORY: c_int = 1 << 5;
+    const ACL_ADD_SUBDIRECTORY: c_int = 1 << 5; // also ACL_APPEND_DATA
     const ACL_DELETE_CHILD: c_int = 1 << 6;
     const ACL_WRITE_SECURITY: c_int = 1 << 12;
     const ACL_CHANGE_OWNER: c_int = 1 << 13;
@@ -181,7 +214,16 @@ mod macos_acl {
         }
     }
 
-    pub(super) fn refuse_other_writers(path: &Path) -> Result<()> {
+    /// What an ALLOW entry for another principal may not grant.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Rule {
+        /// Anything at all (secrecy: read, search, inheritable entries).
+        AnyAllow,
+        /// Writing, appending, deleting, re-permissioning or re-owning.
+        Writes,
+    }
+
+    pub(crate) fn refuse(path: &Path, rule: Rule) -> Result<()> {
         let refuse = || {
             anyhow::anyhow!(
                 "{} has an access list that lets others change it",
@@ -230,13 +272,15 @@ mod macos_acl {
                 ACL_ADD_SUBDIRECTORY,
                 ACL_DELETE,
                 ACL_DELETE_CHILD,
+                ACL_WRITE_ATTRIBUTES,
+                ACL_WRITE_EXTATTRIBUTES,
                 ACL_WRITE_SECURITY,
                 ACL_CHANGE_OWNER,
             ]
             .into_iter()
             // SAFETY: a valid permset.
             .any(|perm| unsafe { acl_get_perm_np(permset, perm) } == 1);
-            if !writes {
+            if rule == Rule::Writes && !writes {
                 continue;
             }
             // SAFETY: a valid entry; the qualifier is a 16-byte guid_t,
@@ -376,6 +420,22 @@ mod tests {
         assert!(!launch.dir.exists());
     }
 
+    /// Mirrors the walk's pruning: no directory above `path` is this user's
+    /// and closed to others' search.
+    fn reachable_by_others(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        std::fs::canonicalize(path)
+            .unwrap()
+            .ancestors()
+            .skip(1)
+            .all(|dir| {
+                let meta = std::fs::symlink_metadata(dir).unwrap();
+                !(meta.uid() == uid && meta.mode() & 0o011 == 0)
+            })
+    }
+
     #[test]
     fn refuses_a_state_directory_others_can_replace() {
         let root = tempfile::tempdir().unwrap();
@@ -402,7 +462,15 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&nested_state, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(create(&nested_state, 1, "X").is_err());
+        // Whether `outer` is within others' reach depends on where the
+        // temporary directory lives: under /tmp (1777) it is, so the walk
+        // must refuse; under a private directory of this user (macOS
+        // /var/folders/../T, 0700) it is not, and the walk prunes it.
+        if reachable_by_others(root.path()) {
+            assert!(create(&nested_state, 1, "X").is_err());
+        } else {
+            assert!(create(&nested_state, 1, "X").unwrap().remove());
+        }
         std::fs::set_permissions(
             root.path().join("outer"),
             std::fs::Permissions::from_mode(0o700),
@@ -481,5 +549,18 @@ mod macos_tests {
         assert!(create(&state, 1, "X").unwrap().remove());
         chmod("+a everyone allow add_file,delete_child", &state);
         assert!(create(&state, 1, "X").is_err());
+        // A read/search entry that the launch directory would inherit: its
+        // effective ACL is checked after creation, before the code is
+        // written.
+        let secret = root.path().join("secret");
+        std::fs::create_dir(&secret).unwrap();
+        mode(&secret, 0o700);
+        chmod(
+            "+a everyone allow list,search,read,file_inherit,directory_inherit",
+            &secret,
+        );
+        assert!(create(&secret, 1, "X").is_err());
+        let leftovers = std::fs::read_dir(&secret).unwrap().count();
+        assert_eq!(leftovers, 0, "nothing left behind");
     }
 }

@@ -77,6 +77,15 @@ impl Classified {
     }
 }
 
+/// A baseline as this process issues them: `absent` or 32 lowercase hex.
+pub(crate) fn baseline_shape(baseline: &str) -> bool {
+    baseline == "absent"
+        || (baseline.len() == 32
+            && baseline
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 pub(crate) fn baseline_of(store: &Store, digest: &str) -> String {
     let hash =
         store::sha256_hex(format!("{}\n{}\n{digest}", store.store_id, store.revision).as_bytes());
@@ -162,16 +171,8 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
         (&paths.config, false),
         (&paths.store, false),
     ] {
-        if let Some(fix) = untrusted_writers(path, directory) {
-            return refuse(
-                Some(config),
-                receipt,
-                repair(
-                    "permissions",
-                    "AITP 的数据目录或文件可被其他用户修改（或不属于你）",
-                    fix,
-                ),
-            );
+        if let Some(repair) = untrusted_writers(path, directory) {
+            return refuse(Some(config), receipt, repair);
         }
     }
     let listen = config.listen.parse().ok();
@@ -391,45 +392,126 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
     }
 }
 
-/// The command that closes `path` to others, when it is not this user's
-/// or others may write it (`None` when fine or missing). Read-only.
-fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<String> {
-    let quoted = path.display().to_string();
+fn untrusted(command: String) -> Option<Repair> {
+    Some(repair(
+        "permissions",
+        "AITP 的数据目录或文件可被其他用户修改（或不属于你）",
+        command,
+    ))
+}
+
+/// A routing input (the state directory, config.json, providers.json)
+/// others could change: the repair with the command that fixes it.
+/// Read-only. Only a missing path is fine without a check; any other error
+/// is "cannot be checked", never "missing". A link is never followed by
+/// the advice (it is to be replaced, not re-permissioned).
+fn untrusted_writers(path: &std::path::Path, directory: bool) -> Option<Repair> {
+    let shown = path.display().to_string();
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            return Some(repair(
+                "permissions_unknown",
+                "无法检查 AITP 的数据目录或文件的权限",
+                if cfg!(windows) {
+                    format!("icacls \"{shown}\"")
+                } else {
+                    format!("ls -ld '{}'", shown.replace('\'', "'\\''"))
+                },
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Some(repair(
+            "symlink",
+            "AITP 的数据目录或文件是符号链接：请删除这个链接，换成从可信副本恢复的普通文件或目录",
+            if cfg!(windows) {
+                format!("del \"{shown}\"")
+            } else {
+                format!("rm '{}'", shown.replace('\'', "'\\''"))
+            },
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // A directory is used only as itself; a file is read through a link.
-        let meta = if directory {
-            std::fs::symlink_metadata(path).ok()?
-        } else {
-            std::fs::metadata(path).ok()?
-        };
+        let _ = directory;
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
-        let quoted = format!("'{}'", quoted.replace('\'', "'\\''"));
+        let quoted = format!("'{}'", shown.replace('\'', "'\\''"));
         if meta.uid() != uid {
-            return Some(format!(
+            return untrusted(format!(
                 "sudo chown \"$(id -un)\" {quoted} && chmod go-w {quoted}"
             ));
         }
         if meta.mode() & 0o022 != 0 {
-            return Some(format!("chmod go-w {quoted}"));
+            return untrusted(format!("chmod go-w {quoted}"));
+        }
+        // macOS: an ALLOW entry granting another principal write rights.
+        #[cfg(target_os = "macos")]
+        if super::launch::macos_acl::refuse(path, super::launch::macos_acl::Rule::Writes).is_err() {
+            return untrusted(format!("chmod -N {quoted}"));
         }
         None
     }
     #[cfg(windows)]
     {
-        crate::private_file::windows::verify_writers(path).err()?;
-        let grant = if directory { "(OI)(CI)F" } else { "F" };
-        Some(format!(
-            "icacls \"{quoted}\" /inheritance:r /grant:r \"%USERNAME%:{grant}\" /grant:r \"SYSTEM:{grant}\""
-        ))
+        use crate::private_file::windows::{WriterCheck, writer_check};
+        match writer_check(path) {
+            Ok(WriterCheck::Missing) | Ok(WriterCheck::Fine) => None,
+            Ok(WriterCheck::Untrusted {
+                owner,
+                writers,
+                unchecked,
+            }) => untrusted(icacls_hint(
+                &shown,
+                directory,
+                owner.is_some(),
+                &writers,
+                unchecked,
+            )),
+            Err(_) => Some(repair(
+                "permissions_unknown",
+                "无法检查 AITP 的数据目录或文件的权限",
+                format!("icacls \"{shown}\""),
+            )),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (directory, quoted);
+        let _ = (directory, meta);
         None
     }
+}
+
+/// Windows: drop inherited entries, grant only this user, SYSTEM and
+/// Administrators, remove every other account that may write (explicit
+/// entries survive `/inheritance:r`), and take the ownership back.
+#[cfg(any(windows, test))]
+fn icacls_hint(
+    path: &str,
+    directory: bool,
+    owner: bool,
+    writers: &[String],
+    unchecked: bool,
+) -> String {
+    let grant = if directory { "(OI)(CI)F" } else { "F" };
+    let mut steps = vec![format!(
+        "icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:{grant}\" \"*S-1-5-18:{grant}\" \"*S-1-5-32-544:{grant}\""
+    )];
+    if !writers.is_empty() {
+        let sids: Vec<String> = writers.iter().map(|sid| format!("*{sid}")).collect();
+        steps.push(format!("icacls \"{path}\" /remove {}", sids.join(" ")));
+    }
+    if owner {
+        steps.push(format!("icacls \"{path}\" /setowner \"%USERNAME%\""));
+    }
+    if unchecked {
+        // Entries of other kinds: show them; the user removes them by hand.
+        steps.push(format!("icacls \"{path}\""));
+    }
+    steps.join(" && ")
 }
 
 pub(crate) fn receipt_repair() -> Repair {
@@ -511,6 +593,27 @@ pub(crate) fn settings_status(classified: &Classified) -> Settings {
         // Not an object: Claude Code's reading of it is unknown.
         Some(_) => return Settings::Unknown,
     };
+    // A routing-relevant key with a value that is not a string: how Claude
+    // Code reads it is unknown.
+    let relevant = |name: &str| {
+        ROUTING_DIVERTERS
+            .iter()
+            .chain(&[
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+                "ANTHROPIC_BASE_URL",
+                "NODE_EXTRA_CA_CERTS",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ])
+            .any(|key| key.eq_ignore_ascii_case(name))
+    };
+    if env
+        .iter()
+        .any(|(name, value)| relevant(name) && !value.is_string())
+    {
+        return Settings::Unknown;
+    }
     // Every value of a key, any case (as the startup migration reads them).
     let values = |key: &str| -> Vec<&str> {
         env.iter()
@@ -565,6 +668,65 @@ pub(crate) fn settings_status(classified: &Classified) -> Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_icacls_hint_removes_other_writers_and_takes_ownership() {
+        let hint = super::icacls_hint(
+            r"C:\Users\u\.aitp\config.json",
+            false,
+            true,
+            &["S-1-1-0".to_string()],
+            false,
+        );
+        assert!(hint.contains("/inheritance:r"), "{hint}");
+        assert!(hint.contains("/remove *S-1-1-0"), "{hint}");
+        assert!(hint.contains("/setowner"), "{hint}");
+        assert!(!hint.contains("(OI)(CI)"), "{hint}");
+    }
+
+    /// Windows: the hint, run, makes the check pass.
+    #[cfg(windows)]
+    #[test]
+    fn the_icacls_hint_fixes_what_it_reports() {
+        use crate::private_file::windows::{WriterCheck, writer_check};
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("config.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let grant = std::process::Command::new("icacls")
+            .arg(&file)
+            .args(["/grant", "*S-1-1-0:M"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(grant.success());
+        let WriterCheck::Untrusted {
+            owner,
+            writers,
+            unchecked,
+        } = writer_check(&file).unwrap()
+        else {
+            panic!("Everyone may write");
+        };
+        assert!(writers.iter().any(|sid| sid == "S-1-1-0"), "{writers:?}");
+        let hint = super::icacls_hint(
+            &file.display().to_string(),
+            false,
+            owner.is_some(),
+            &writers,
+            unchecked,
+        );
+        let status = std::process::Command::new("cmd")
+            .args(["/C", &hint])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{hint}");
+        assert_eq!(writer_check(&file).unwrap(), WriterCheck::Fine, "{hint}");
+        assert_eq!(
+            writer_check(&root.path().join("missing")).unwrap(),
+            WriterCheck::Missing
+        );
+    }
+
     /// The diverting keys are among the routing keys `init` manages.
     #[test]
     fn diverters_come_from_the_managed_routing_keys() {

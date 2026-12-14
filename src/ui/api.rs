@@ -100,6 +100,7 @@ fn valid_id(id: &str, prefix: &str) -> bool {
 }
 
 enum Action {
+    Hello,
     Session,
     AddProvider,
     Edit(String),
@@ -112,6 +113,7 @@ enum Action {
 fn post_action(path: &str) -> Option<Action> {
     let parts: Vec<&str> = path.split('/').collect();
     match parts.as_slice() {
+        ["", "api", "hello"] => Some(Action::Hello),
         ["", "api", "session"] => Some(Action::Session),
         ["", "api", "providers"] => Some(Action::AddProvider),
         ["", "api", "providers", id, action] if valid_id(id, "p_") => match *action {
@@ -141,7 +143,7 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             }
             if let Some(asset) = super::assets::find(&path) {
                 let body = if asset.path == "/" {
-                    super::assets::index_with_proof(&ui.take_proof_text())
+                    super::assets::index(ui.server_key.public_text())
                 } else {
                     asset.body.to_vec()
                 };
@@ -176,7 +178,7 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             };
             let action = post_action(&path);
             let seal = match action {
-                Some(Action::Session) => None,
+                Some(Action::Session | Action::Hello) => None,
                 _ => match session(ui, head) {
                     Ok(seal) => Some(seal),
                     Err(response) => return response,
@@ -189,13 +191,16 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                 return Response::status(400);
             };
             let Some(seal) = seal else {
-                return exchange(ui, &body);
+                return match action {
+                    Action::Hello => hello(ui, &body),
+                    _ => exchange(ui, &body),
+                };
             };
             // Each endpoint parses its own strict body from the raw bytes
             // (unknown or repeated fields refused) and counts as a user
             // action only once it is valid.
             match action {
-                Action::Session => unreachable!("handled above"),
+                Action::Session | Action::Hello => unreachable!("handled above"),
                 Action::AddProvider => add(ui, &path, &seal, &body).await,
                 Action::Edit(id) => edit(ui, &path, &seal, &id, &body).await,
                 Action::Delete(id) => delete(ui, &id, &body).await,
@@ -212,15 +217,43 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct HelloBody {
+    nonce: String,
+}
+
+/// The challenge: before the page sends any code it checks this process's
+/// signature over its own nonce. No session and no code; its own bucket.
+fn hello(ui: &Arc<Ui>, body: &[u8]) -> Response {
+    if !ui
+        .hello_bucket
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(Instant::now())
+    {
+        return Response::status(429);
+    }
+    let Ok(body) = parse_object::<HelloBody>(body) else {
+        return Response::status(400);
+    };
+    if !super::auth::valid_nonce(&body.nonce) {
+        return Response::status(400);
+    }
+    let signature = ui.server_key.sign(&super::auth::hello_message(&body.nonce));
+    Response::json(200, &json!({"ok": true, "signature": signature}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SessionBody {
+    nonce: String,
     code: String,
 }
 
 /// The exchange. A right code always passes; failures (a wrong, used or
 /// expired code, a malformed body) go through the bucket, and an empty
-/// bucket answers them 429. The response proves it comes from this
-/// process: HMAC-SHA256 under the page's proof key over the code as sent,
-/// the session and the seal key.
+/// bucket answers them 429. The response is signed (over the page's
+/// nonce, the code as sent, the session and the seal key) so the page
+/// accepts a session only from this process.
 fn exchange(ui: &Arc<Ui>, body: &[u8]) -> Response {
     let failed = |status: u16, code: &str, message: &str| {
         if count_failure(ui) {
@@ -229,8 +262,9 @@ fn exchange(ui: &Arc<Ui>, body: &[u8]) -> Response {
             Response::status(429)
         }
     };
-    let Ok(body) = serde_json::from_slice::<SessionBody>(body) else {
-        return failed(400, "bad_request", "请求无效");
+    let body = match parse_object::<SessionBody>(body) {
+        Ok(body) if super::auth::valid_nonce(&body.nonce) => body,
+        _ => return failed(400, "bad_request", "请求无效"),
     };
     let result = ui
         .auth
@@ -241,10 +275,15 @@ fn exchange(ui: &Arc<Ui>, body: &[u8]) -> Response {
         Exchange::Ok(session, seal) => {
             ui.remove_launch_file();
             ui.touch();
-            let proof = super::auth::proof(ui.proof_key(), &body.code, &session, &seal);
+            let signature = ui.server_key.sign(&super::auth::exchange_message(
+                &body.nonce,
+                &body.code,
+                &session,
+                &seal,
+            ));
             Response::json(
                 200,
-                &json!({"ok": true, "session": session.as_str(), "seal": seal.as_str(), "proof": proof}),
+                &json!({"ok": true, "session": session.as_str(), "seal": seal.as_str(), "signature": signature}),
             )
         }
         Exchange::Refused => failed(401, "code_refused", "登录码不对"),
@@ -467,11 +506,21 @@ fn parse<T: serde::de::DeserializeOwned>(
     body: &[u8],
     baseline: impl Fn(&T) -> &str,
 ) -> Result<T, Response> {
-    let parsed: T = serde_json::from_slice(body).map_err(|_| Response::status(400))?;
-    if baseline(&parsed).len() > 64 {
+    let parsed: T = parse_object(body).map_err(|_| Response::status(400))?;
+    if !state::baseline_shape(baseline(&parsed)) {
         return Err(Response::status(400));
     }
     Ok(parsed)
+}
+
+/// A body that is a JSON object (serde would also take a struct written
+/// as an array), parsed strictly into `T`.
+fn parse_object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ()> {
+    let first = body.iter().find(|b| !b.is_ascii_whitespace());
+    if first != Some(&b'{') {
+        return Err(());
+    }
+    serde_json::from_slice(body).map_err(|_| ())
 }
 
 fn tx_error(failure: &TxError) -> Response {
@@ -947,13 +996,19 @@ async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response 
                 .map_err(|_| tx_error(&TxError::Egress(anyhow::anyhow!("egress"))))?;
             let config = classified.config.as_ref().ok_or_else(unknown_result)?;
             // The self-loop check needs the real listen address.
-            let listen: std::net::SocketAddr = config.listen.parse().map_err(|_| {
-                error(
-                    409,
-                    "listen_invalid",
-                    "config.json 里的代理监听地址无效；运行 aitp init 修复",
-                )
-            })?;
+            // The same rule as the proxy's ingress: a loopback socket address.
+            let listen: std::net::SocketAddr = config
+                .listen
+                .parse()
+                .ok()
+                .filter(|listen: &std::net::SocketAddr| listen.ip().is_loopback())
+                .ok_or_else(|| {
+                    error(
+                        409,
+                        "listen_invalid",
+                        "config.json 里的代理监听地址无效（必须是本机回环地址）；运行 aitp init 修复",
+                    )
+                })?;
             // A regular file of bounded size (a FIFO would block); without it
             // no TLS root is trusted and an https test fails at `tls`.
             let ca = provider_cli::ca_file_ok(std::path::Path::new(&config.ca_cert_path))

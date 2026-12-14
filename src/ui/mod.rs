@@ -46,12 +46,10 @@ pub(crate) struct Ui {
     pub(crate) last_failure: Mutex<Option<(&'static str, net::Failure)>>,
     /// The launch code as shown (scrubbed from diagnostics).
     pub(crate) code: Zeroizing<String>,
-    /// The page's proof key (the exchange answers with an HMAC under it).
-    pub(crate) proof_key: Zeroizing<[u8; 32]>,
-    /// The key as text, embedded in the page the first time it is served
-    /// and never again (another local user who loads the page later gets
-    /// none, so cannot answer for this process after it exits).
-    pub(crate) proof_text: Mutex<Option<Zeroizing<String>>>,
+    /// This process's signing key (its public half is in every page).
+    pub(crate) server_key: auth::ServerKey,
+    /// Throttles the unauthenticated challenge.
+    pub(crate) hello_bucket: Mutex<auth::Bucket>,
     /// UI writes run one at a time (the locks also serialize them with
     /// every other writer).
     pub(crate) writes: tokio::sync::Mutex<()>,
@@ -59,19 +57,6 @@ pub(crate) struct Ui {
 }
 
 impl Ui {
-    pub(crate) fn proof_key(&self) -> &[u8; 32] {
-        &self.proof_key
-    }
-
-    /// The proof key for the first page served; empty afterwards.
-    pub(crate) fn take_proof_text(&self) -> Zeroizing<String> {
-        self.proof_text
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_default()
-    }
-
     pub(crate) fn paths(&self) -> StorePaths {
         StorePaths::for_dir(&self.state_dir)
     }
@@ -202,13 +187,6 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
     }
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    let proof_key = Zeroizing::new(rand::random::<[u8; 32]>());
-    let proof_text = {
-        use base64::Engine;
-        Zeroizing::new(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(proof_key.as_slice()),
-        )
-    };
     let ui = Arc::new(Ui {
         port,
         state_dir: paths.dir.clone(),
@@ -219,8 +197,8 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         launch_doomed: std::sync::atomic::AtomicBool::new(false),
         last_failure: Mutex::new(None),
         code: shown,
-        proof_key,
-        proof_text: Mutex::new(Some(proof_text)),
+        server_key: auth::ServerKey::new(),
+        hello_bucket: Mutex::new(auth::Bucket::new(20.0, 10.0)),
         writes: tokio::sync::Mutex::new(()),
         shutdown: tokio::sync::Notify::new(),
     });

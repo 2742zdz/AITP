@@ -179,15 +179,66 @@ impl AuthState {
     }
 }
 
-/// The exchange's proof: HMAC-SHA256 under the page's proof key over
-/// `code \n session \n seal`, base64url. The key is in the page this
-/// process served once; a process that takes the port later cannot make
-/// it, so the page refuses a session from it.
-pub(crate) fn proof(key: &[u8; 32], code: &str, session: &str, seal: &str) -> String {
+/// This process's ECDSA P-256 key. Every page served carries the public
+/// key; the page checks a signature over its own random nonce before it
+/// sends a code (so a program that took the port after this process
+/// exited never receives one), and over the exchange's result before it
+/// accepts a session.
+pub(crate) struct ServerKey {
+    signing: p256::ecdsa::SigningKey,
+    public_text: String,
+}
+
+/// The message the challenge signs.
+pub(crate) fn hello_message(nonce: &str) -> String {
+    format!("aitp-ui-hello\n{nonce}")
+}
+
+/// The message the exchange signs.
+pub(crate) fn exchange_message(nonce: &str, code: &str, session: &str, seal: &str) -> String {
+    format!("aitp-ui-exchange\n{nonce}\n{code}\n{session}\n{seal}")
+}
+
+/// A page nonce: 32 bytes, base64url without padding (43 characters).
+pub(crate) fn valid_nonce(nonce: &str) -> bool {
     use base64::Engine;
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-    let tag = ring::hmac::sign(&key, format!("{code}\n{session}\n{seal}").as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref())
+    nonce.len() == 43
+        && base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(nonce)
+            .is_ok_and(|bytes| bytes.len() == 32)
+}
+
+impl ServerKey {
+    pub(crate) fn new() -> Self {
+        use base64::Engine;
+        let signing = loop {
+            let seed = Zeroizing::new(rand::random::<[u8; 32]>());
+            // A seed outside the scalar range is drawn again.
+            if let Ok(key) = p256::ecdsa::SigningKey::from_slice(seed.as_slice()) {
+                break key;
+            }
+        };
+        let point = signing.verifying_key().to_encoded_point(false);
+        let public_text = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(point.as_bytes());
+        Self {
+            signing,
+            public_text,
+        }
+    }
+
+    /// The uncompressed SEC1 public key (WebCrypto "raw"), base64url.
+    pub(crate) fn public_text(&self) -> &str {
+        &self.public_text
+    }
+
+    /// An ECDSA P-256 / SHA-256 signature in IEEE P1363 form (r || s, 64
+    /// bytes, as WebCrypto verifies), base64url.
+    pub(crate) fn sign(&self, message: &str) -> String {
+        use base64::Engine;
+        use p256::ecdsa::signature::Signer;
+        let signature: p256::ecdsa::Signature = self.signing.sign(message.as_bytes());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes())
+    }
 }
 
 /// A global token bucket for failed exchanges and session checks.
@@ -218,6 +269,16 @@ impl Bucket {
     pub(crate) fn allows(&mut self, now: Instant) -> bool {
         self.refill(now);
         self.tokens >= 1.0
+    }
+
+    /// Takes a token when one is left (`false`: throttled).
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
     }
 
     /// A failed check takes a token.
@@ -301,20 +362,40 @@ mod tests {
         assert_eq!(won, 1);
     }
 
-    /// The page verifies this with WebCrypto (HMAC SHA-256, raw key).
+    /// Signatures verify against the published key in P1363 form; another
+    /// key's signature does not.
     #[test]
-    fn proof_is_hmac_over_code_session_and_seal() {
-        let key = [3_u8; 32];
-        let a = proof(&key, "AAAA-BBBB-CCCC-DDDD", "s", "k");
-        assert_eq!(a.len(), 43);
-        assert_ne!(a, proof(&key, "AAAA-BBBB-CCCC-DDDE", "s", "k"));
-        assert_ne!(a, proof(&key, "AAAA-BBBB-CCCC-DDDD", "s", "l"));
-        assert_ne!(a, proof(&[4_u8; 32], "AAAA-BBBB-CCCC-DDDD", "s", "k"));
-        // A WebCrypto vector (Node 24 crypto.subtle.sign("HMAC", …)).
-        assert_eq!(proof(&key, "code", "session", "seal"), WEBCRYPTO_PROOF);
+    fn signatures_verify_with_the_published_key_only() {
+        use base64::Engine;
+        use p256::ecdsa::signature::Verifier;
+        let decode = |text: &str| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(text)
+                .unwrap()
+        };
+        let key = ServerKey::new();
+        let public = decode(key.public_text());
+        assert_eq!(public.len(), 65);
+        assert_eq!(public[0], 4, "uncompressed");
+        let verifying = p256::ecdsa::VerifyingKey::from_sec1_bytes(&public).unwrap();
+        let message = hello_message("n");
+        let signature = decode(&key.sign(&message));
+        assert_eq!(signature.len(), 64, "r || s");
+        let signature = p256::ecdsa::Signature::from_slice(&signature).unwrap();
+        assert!(verifying.verify(message.as_bytes(), &signature).is_ok());
+        assert!(
+            verifying
+                .verify(hello_message("m").as_bytes(), &signature)
+                .is_err()
+        );
+        let other = decode(&ServerKey::new().sign(&message));
+        let other = p256::ecdsa::Signature::from_slice(&other).unwrap();
+        assert!(verifying.verify(message.as_bytes(), &other).is_err());
+        assert_ne!(hello_message("x"), exchange_message("x", "", "", ""));
+        assert!(valid_nonce(&"A".repeat(43)));
+        assert!(!valid_nonce(&"A".repeat(42)));
+        assert!(!valid_nonce(&"+".repeat(43)));
     }
-
-    const WEBCRYPTO_PROOF: &str = "_pWzYAZnHDvinotJyGV7ivSx7BLAVYT_S0ioLS9Rfzo";
 
     #[test]
     fn bucket_throttles_failures_and_refills() {

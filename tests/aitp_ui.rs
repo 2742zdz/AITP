@@ -24,6 +24,8 @@ const BINARY: &str = env!("CARGO_BIN_EXE_aitp");
 const STORED_KEY: &str = "SENTINEL-STORED-KEY-7f3a91";
 const OTHER_KEY: &str = "SENTINEL-OTHER-KEY-55c2e0";
 const PROXY_PASSWORD: &str = "SENTINELPROXYPW4411";
+/// A page nonce (32 bytes, base64url).
+const NONCE: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
 struct Sandbox {
     _temporary: tempfile::TempDir,
@@ -341,7 +343,10 @@ impl Ui {
     }
 
     fn login(&mut self) -> Reply {
-        let reply = self.post("/api/session", &json!({"code": self.code.clone()}));
+        let reply = self.post(
+            "/api/session",
+            &json!({"nonce": NONCE, "code": self.code.clone()}),
+        );
         assert_eq!(reply.status, 200, "{}", reply.text());
         self.session = Some(reply.json()["session"].as_str().unwrap().to_string());
         self.seal = Some(reply.json()["seal"].as_str().unwrap().to_string());
@@ -626,7 +631,10 @@ fn launch_code_is_one_time_and_throttled() {
     // Wrong codes: refused, then throttled (429), never an exit.
     let mut throttled = false;
     for _ in 0..40 {
-        let reply = ui.post("/api/session", &json!({"code": "AAAA-AAAA-AAAA-AAAB"}));
+        let reply = ui.post(
+            "/api/session",
+            &json!({"nonce": NONCE, "code": "AAAA-AAAA-AAAA-AAAB"}),
+        );
         assert!(matches!(reply.status, 401 | 429), "{}", reply.status);
         throttled |= reply.status == 429;
     }
@@ -640,7 +648,10 @@ fn launch_code_is_one_time_and_throttled() {
     let mut empty = false;
     for _ in 0..50 {
         if ui
-            .post("/api/session", &json!({"code": "AAAA-AAAA-AAAA-AAAB"}))
+            .post(
+                "/api/session",
+                &json!({"nonce": NONCE, "code": "AAAA-AAAA-AAAA-AAAB"}),
+            )
             .status
             == 429
         {
@@ -657,7 +668,7 @@ fn launch_code_is_one_time_and_throttled() {
             let code = code.clone();
             let origin = origin.clone();
             std::thread::spawn(move || {
-                let body = json!({"code": code}).to_string();
+                let body = json!({"nonce": NONCE, "code": code}).to_string();
                 raw(port, format!("POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).status
             })
         })
@@ -669,7 +680,10 @@ fn launch_code_is_one_time_and_throttled() {
         "{statuses:?}"
     );
     assert!(!dir.exists(), "the launch file is removed on exchange");
-    let reply = ui.post("/api/session", &json!({"code": ui.code.clone()}));
+    let reply = ui.post(
+        "/api/session",
+        &json!({"nonce": NONCE, "code": ui.code.clone()}),
+    );
     assert!(matches!(reply.status, 401 | 429), "{}", reply.status);
     ui.session = None;
 }
@@ -1241,7 +1255,7 @@ fn network_actions_and_redaction_sentinels() {
     replies.push(diagnostics);
     ui.session = None;
     replies.push(ui.get("/api/snapshot"));
-    replies.push(ui.post("/api/session", &json!({"code": code})));
+    replies.push(ui.post("/api/session", &json!({"nonce": NONCE, "code": code})));
     let sentinels = [
         STORED_KEY,
         OTHER_KEY,
@@ -1426,6 +1440,17 @@ fn settings_must_route_through_this_instance() {
     .unwrap();
     assert_eq!(ui.snapshot()["settings"], "foreign");
     let mut settings: Value = serde_json::from_slice(&original).unwrap();
+    settings["env"]["CLAUDE_CODE_USE_BEDROCK"] = json!(true);
+    std::fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ui.snapshot()["settings"],
+        "unknown",
+        "a non-string routing value"
+    );
     settings["env"] = json!(["not", "an", "object"]);
     std::fs::write(
         &settings_path,
@@ -1472,45 +1497,62 @@ fn settings_must_route_through_this_instance() {
 /// none). B7: a GET with a body, repeated or unknown fields: 400.
 #[test]
 fn the_exchange_is_proven_and_bodies_are_strict() {
-    use ring::hmac;
+    use p256::ecdsa::signature::Verifier;
     let sandbox = Sandbox::new();
     let gw = gateway();
     sandbox.init(&gw.url, STORED_KEY);
     let mut ui = sandbox.ui();
-    let page = ui.get("/").text();
-    let key = page
-        .split(r#"<meta name="aitp-proof" content=""#)
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap()
-        .to_string();
-    assert_eq!(key.len(), 43, "{page}");
-    let again = ui.get("/").text();
-    assert!(
-        again.contains(r#"<meta name="aitp-proof" content="">"#),
-        "served once"
+    let key_of = |page: &str| {
+        page.split(r#"<meta name="aitp-key" content=""#)
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    // Every copy of the page carries the same public key: an anonymous
+    // pre-read takes nothing away.
+    let key = key_of(&ui.get("/").text());
+    assert_eq!(key.len(), 87, "uncompressed P-256 point");
+    assert_eq!(key_of(&ui.get("/index.html").text()), key);
+    let decode = |text: &str| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .unwrap()
+    };
+    let verifying = p256::ecdsa::VerifyingKey::from_sec1_bytes(&decode(&key)).unwrap();
+    let verify = |message: String, signature: &str| {
+        let signature = p256::ecdsa::Signature::from_slice(&decode(signature)).unwrap();
+        verifying.verify(message.as_bytes(), &signature).is_ok()
+    };
+    // The challenge: no session, no code.
+    let hello = ui.post("/api/hello", &json!({"nonce": NONCE}));
+    assert_eq!(hello.status, 200, "{}", hello.text());
+    assert!(verify(
+        format!("aitp-ui-hello\n{NONCE}"),
+        hello.json()["signature"].as_str().unwrap()
+    ));
+    assert_eq!(
+        ui.post("/api/hello", &json!({"nonce": "short"})).status,
+        400
+    );
+    assert_eq!(
+        ui.post("/api/hello", &json!([NONCE])).status,
+        400,
+        "an array is not an object"
     );
     let code = ui.code.clone();
     let reply = ui.login();
     let data = reply.json();
-    let raw_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&key)
-        .unwrap();
-    let tag = hmac::sign(
-        &hmac::Key::new(hmac::HMAC_SHA256, &raw_key),
+    assert!(verify(
         format!(
-            "{code}\n{}\n{}",
+            "aitp-ui-exchange\n{NONCE}\n{code}\n{}\n{}",
             data["session"].as_str().unwrap(),
             data["seal"].as_str().unwrap()
-        )
-        .as_bytes(),
-    );
-    assert_eq!(
-        data["proof"].as_str().unwrap(),
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref())
-    );
+        ),
+        data["signature"].as_str().unwrap()
+    ));
     // A GET with a body.
     let session = ui.session.clone().unwrap();
     for extra in [
@@ -1548,6 +1590,14 @@ fn the_exchange_is_proven_and_bodies_are_strict() {
     assert_eq!(reply.status, 400);
     let reply = ui.post(&path, &json!({"baseline": baseline, "extra": 1}));
     assert_eq!(reply.status, 400);
+    for bad in ["", "ABSENT", "0123", &"g".repeat(32)] {
+        assert_eq!(
+            ui.post(&path, &json!({"baseline": bad})).status,
+            400,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(ui.post(&path, &json!([baseline])).status, 400, "an array");
 }
 
 /// B4: routing inputs others could change put the page in repair mode
@@ -1595,5 +1645,18 @@ fn untrusted_inputs_are_refused_and_the_receipt_is_not_repaired() {
         std::fs::metadata(&config).unwrap().mode() & 0o777,
         0o666,
         "nothing repaired"
+    );
+    // A link: replaced, never re-permissioned through it.
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let real = sandbox.root.join("config-real.json");
+    std::fs::rename(&config, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &config).unwrap();
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["repair"]["code"], "symlink", "{snapshot}");
+    assert!(
+        snapshot["repair"]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("rm '")
     );
 }
