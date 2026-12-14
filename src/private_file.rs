@@ -129,10 +129,15 @@ pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
         fs::rename(&temporary, path)
             .with_context(|| format!("failed to replace {}", path.display()))
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    if let Err(error) = result {
+        return Err(match fs::remove_file(&temporary) {
+            Err(cleanup) if cleanup.kind() != ErrorKind::NotFound => error.context(format!(
+                "the temporary file {} could not be removed ({cleanup}); delete it",
+                temporary.display()
+            )),
+            _ => error,
+        });
     }
-    result?;
     sync_directory(parent)
 }
 
@@ -831,10 +836,17 @@ pub(crate) mod windows {
             rename_by_handle(&file, target)
                 .with_context(|| format!("failed to replace {}", target.display()))
         })();
-        if result.is_err() {
-            delete_by_handle(&file);
+        match result {
+            Err(error) => Err(match delete_by_handle(&file) {
+                Ok(()) => error,
+                // The temporary file may hold the data: say where it is.
+                Err(cleanup) => error.context(format!(
+                    "the temporary file {} could not be removed ({cleanup:#}); delete it",
+                    temporary.display()
+                )),
+            }),
+            ok => ok,
         }
-        result
     }
 
     /// FILE_PERSISTENT_ACLS (winnt.h).
@@ -845,6 +857,9 @@ pub(crate) mod windows {
         /// Tests: the volume of a new private file reports no persistent
         /// ACLs (as FAT/exFAT do).
         pub(crate) static TEST_NO_PERSISTENT_ACLS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Tests: deleting a failed temporary file fails.
+        pub(crate) static TEST_DELETE_FAILS: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
     }
 
@@ -927,17 +942,27 @@ pub(crate) mod windows {
         Ok(())
     }
 
-    fn delete_by_handle(file: &fs::File) {
+    fn delete_by_handle(file: &fs::File) -> Result<()> {
+        #[cfg(test)]
+        if TEST_DELETE_FAILS.with(|flag| flag.get()) {
+            bail!("injected");
+        }
         let info = FILE_DISPOSITION_INFO { DeleteFile: true };
         // SAFETY: an open handle with DELETE access and a valid struct.
-        unsafe {
+        if unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle() as HANDLE,
                 FileDispositionInfo,
                 &info as *const FILE_DISPOSITION_INFO as *const _,
                 std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
             )
-        };
+        } == 0
+        {
+            return Err(last_error(
+                "SetFileInformationByHandle(FileDispositionInfo)",
+            ));
+        }
+        Ok(())
     }
 
     /// Owner and DACL of an open handle.
@@ -1465,5 +1490,23 @@ pub(crate) mod windows_tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("providers.json")]);
+
+        // A failed cleanup is reported with the temporary file's path.
+        windows::TEST_NO_PERSISTENT_ACLS.with(|flag| flag.set(true));
+        windows::TEST_DELETE_FAILS.with(|flag| flag.set(true));
+        let result = write(&path, b"SECRET-NEW");
+        windows::TEST_NO_PERSISTENT_ACLS.with(|flag| flag.set(false));
+        windows::TEST_DELETE_FAILS.with(|flag| flag.set(false));
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("the temporary file") && error.contains(".providers.json."),
+            "{error}"
+        );
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path != dir.path().join("providers.json") {
+                fs::remove_file(path).unwrap();
+            }
+        }
     }
 }
