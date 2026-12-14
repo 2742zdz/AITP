@@ -1650,13 +1650,13 @@ fn floor_check_table() {
         FloorCheck::Restored("store_replaced")
     );
     // No floor: the settings token is the trusted record.
-    let secret = sha256_bytes(store.local_secret.as_ref().unwrap().expose().as_bytes());
+    let secret = secret_digest(store.local_secret.as_ref().unwrap());
     assert_eq!(
-        check_floor(&store, &digest, None, Some(secret)),
+        check_floor(&store, &digest, None, Some(&secret)),
         FloorCheck::Accept
     );
     assert_eq!(
-        check_floor(&store, &digest, None, Some([7; 32])),
+        check_floor(&store, &digest, None, Some("7")),
         FloorCheck::Restored("store_replaced")
     );
     assert_eq!(check_floor(&store, &digest, None, None), FloorCheck::Accept);

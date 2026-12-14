@@ -1092,10 +1092,7 @@ impl Trusted {
             store_id: store.store_id.clone(),
             revision: store.revision,
             store_sha256: digest.to_string(),
-            secret_sha256: store
-                .local_secret
-                .as_ref()
-                .map(|secret| sha256_hex(secret.expose().as_bytes())),
+            secret_sha256: store.local_secret.as_ref().map(secret_digest),
         }
     }
 
@@ -1208,8 +1205,14 @@ pub(crate) fn read_floor(paths: &StorePaths) -> Option<Trusted> {
     }
 }
 
-/// The settings token's SHA-256 when it carries the local-secret prefix.
-pub(crate) fn settings_secret_sha256(settings_path: &Path) -> Option<[u8; 32]> {
+/// SHA-256 (hex, as in the receipt's `secret_sha256`) of a local secret.
+pub(crate) fn secret_digest(secret: &Secret) -> String {
+    sha256_hex(secret.expose().as_bytes())
+}
+
+/// The settings token's SHA-256 (hex, as [`secret_digest`]) when it carries
+/// the local-secret prefix.
+pub(crate) fn settings_secret_sha256(settings_path: &Path) -> Option<String> {
     let raw = private_file::read_owned(settings_path).ok()??;
     let settings = parse_json_object_bytes(settings_path, &raw).ok()?;
     let token = settings
@@ -1218,7 +1221,7 @@ pub(crate) fn settings_secret_sha256(settings_path: &Path) -> Option<[u8; 32]> {
         .as_str()?;
     token
         .starts_with(&local_secret_prefix())
-        .then(|| sha256_bytes(token.as_bytes()))
+        .then(|| sha256_hex(token.as_bytes()))
 }
 
 /// A store on disk compared with the trusted floor (§2.5).
@@ -1238,15 +1241,12 @@ pub(crate) fn check_floor(
     store: &Store,
     digest: &str,
     floor: Option<&Trusted>,
-    settings_secret: Option<[u8; 32]>,
+    settings_secret: Option<&str>,
 ) -> FloorCheck {
     let Some(floor) = floor else {
-        let store_secret = store
-            .local_secret
-            .as_ref()
-            .map(|secret| sha256_bytes(secret.expose().as_bytes()));
+        let store_secret = store.local_secret.as_ref().map(secret_digest);
         return match settings_secret {
-            Some(settings) if store_secret != Some(settings) => {
+            Some(settings) if store_secret.as_deref() != Some(settings) => {
                 FloorCheck::Restored("store_replaced")
             }
             _ => FloorCheck::Accept,
@@ -1280,7 +1280,12 @@ pub(crate) fn restored_kind(
     let settings = claude_paths()
         .ok()
         .and_then(|claude| settings_secret_sha256(&claude.settings_path));
-    match check_floor(store, digest, read_floor(paths).as_ref(), settings) {
+    match check_floor(
+        store,
+        digest,
+        read_floor(paths).as_ref(),
+        settings.as_deref(),
+    ) {
         FloorCheck::Accept => None,
         FloorCheck::Restored(kind) => Some(kind),
     }
@@ -1616,7 +1621,7 @@ fn run_settings_step(op: Op, store: &Store, config: &AppConfig) -> Result<()> {
     match op {
         // init, and the first Claude provider added to a Codex-only setup.
         Op::Init | Op::ProviderAdd => write_init_settings(store, config),
-        Op::Adopt => migrate_settings_token_for(store, config, TokenRule::LocalPrefix).map(|_| ()),
+        Op::Adopt => adopt_settings(store, config),
         _ => migrate_settings_token(store, config).map(|_| ()),
     }
 }
@@ -1692,6 +1697,36 @@ fn bypasses_anthropic(entry: &str) -> bool {
 /// provider's legacy-granted key. `Ok(true)` when written.
 pub(crate) fn migrate_settings_token(store: &Store, config: &AppConfig) -> Result<bool> {
     migrate_settings_token_for(store, config, TokenRule::GrantOfActive)
+}
+
+/// `--adopt-restored` with a new local secret: the settings this listener
+/// manages must end up holding it. Already holding it is success; a
+/// missing file, a missing `env`, or settings the guards refuse are errors
+/// (the command reports them and exits 3).
+fn adopt_settings(store: &Store, config: &AppConfig) -> Result<()> {
+    let secret = store
+        .local_secret
+        .as_ref()
+        .context("the store has no local secret")?;
+    let paths = claude_paths()?;
+    let raw = private_file::read_owned(&paths.settings_path)?.with_context(|| {
+        format!(
+            "the Claude Code settings file {} is missing",
+            paths.settings_path.display()
+        )
+    })?;
+    let settings = parse_json_object_bytes(&paths.settings_path, &raw)?;
+    let env = settings
+        .get("env")
+        .and_then(Value::as_object)
+        .context("the Claude Code settings have no env section")?;
+    if env.get("CLAUDE_CODE_OAUTH_TOKEN").and_then(Value::as_str) == Some(secret.expose()) {
+        return Ok(());
+    }
+    if !migrate_settings_token_for(store, config, TokenRule::LocalPrefix)? {
+        bail!("the Claude Code settings could not be updated");
+    }
+    Ok(())
 }
 
 /// Which settings token may be replaced by the local secret.

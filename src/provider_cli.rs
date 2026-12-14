@@ -1011,7 +1011,17 @@ fn use_profile(reference: &str, adopt_restored: bool) -> Result<()> {
         );
     }
     if adopt_restored {
-        println!("providers.json does not look restored; switching normally");
+        // Explicitly asked for: the same adoption (grants cleared, a new
+        // local secret unless the current one is the trusted one), also
+        // when no trusted record tells a restore apart.
+        println!("providers.json does not look restored; adopting it as requested");
+        return adopt(
+            writer,
+            _initialization_lock,
+            &profile.id,
+            &profile.name,
+            "requested",
+        );
     }
     if writer.store.active.claude.as_deref() == Some(profile.id.as_str()) {
         // Already selected (no commit): what the proxy applies is compared
@@ -1052,10 +1062,12 @@ fn adopt(
     let settings = store::claude_paths()
         .ok()
         .and_then(|paths| store::settings_secret_sha256(&paths.settings_path));
+    // One representation: the hex SHA-256 of the secret (as recorded in the
+    // receipt's floor and computed from the settings token).
     let trusted_secret = floor
         .as_ref()
         .and_then(|floor| floor.secret_sha256.clone())
-        .or_else(|| settings.map(|digest| store::sha256_hex(&digest)));
+        .or(settings);
     let mut next = (*writer.store).clone();
     next.revision = floor
         .as_ref()
@@ -1065,11 +1077,7 @@ fn adopt(
     next.adopted_from = floor.as_ref().map(Trusted::adopted_from);
     next.active.claude = Some(profile_id.to_string());
     let keeps_secret = trusted_secret.is_some()
-        && next
-            .local_secret
-            .as_ref()
-            .map(|secret| store::sha256_hex(secret.expose().as_bytes()))
-            == trusted_secret;
+        && next.local_secret.as_ref().map(store::secret_digest) == trusted_secret;
     if !keeps_secret {
         next.local_secret = Some(store::new_local_secret());
     }
@@ -1613,11 +1621,11 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
         ),
         Loaded::Ok(store, digest) => {
             let settings = if floor.is_none() {
-                settings_secret
+                settings_secret.clone()
             } else {
                 None
             };
-            match store::check_floor(&store, &digest, floor.as_ref(), settings) {
+            match store::check_floor(&store, &digest, floor.as_ref(), settings.as_deref()) {
                 FloorCheck::Accept => {
                     let routes = ActiveRoutes::from_loaded(
                         &store,

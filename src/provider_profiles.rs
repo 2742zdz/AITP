@@ -619,7 +619,12 @@ impl ProfileRuntime {
         } else {
             None
         };
-        match store::check_floor(&store, &digest, ledger.trusted.as_ref(), settings) {
+        match store::check_floor(
+            &store,
+            &digest,
+            ledger.trusted.as_ref(),
+            settings.as_deref(),
+        ) {
             FloorCheck::Restored(kind) => {
                 self.refuse(
                     &mut ledger,

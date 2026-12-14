@@ -3838,6 +3838,46 @@ mod profiles {
         assert_eq!(sandbox.receipt()["trusted"]["revision"], 3);
     }
 
+    /// Review B2 blocker 4: an explicit `--adopt-restored` always clears
+    /// the grants; it keeps the secret only when a trusted record (here the
+    /// settings token) names it, issues a new one otherwise, and a new
+    /// secret the settings cannot take is exit 3, not success.
+    #[test]
+    fn explicit_adopt_keeps_only_a_trusted_secret_and_reports_settings_it_cannot_update() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let secret = sandbox.token();
+        // Trusted record: the settings token (no receipt).
+        let text = sandbox.run(&["profile", "use", "127.0.0.1:9", "--adopt-restored"]);
+        assert!(text.contains("adopting it as requested"), "{text}");
+        assert!(!text.contains("new local secret"), "{text}");
+        assert_eq!(
+            sandbox.store()["local_secret"].as_str(),
+            Some(secret.as_str())
+        );
+        assert_eq!(sandbox.store()["legacy_grants"], serde_json::json!([]));
+        // No trusted record at all: a new secret, and settings without an
+        // env section cannot take it.
+        let settings = sandbox.home.join(".claude/settings.json");
+        std::fs::write(&settings, b"{}").unwrap();
+        let (code, text) = sandbox.exit(&["profile", "use", "127.0.0.1:9", "--adopt-restored"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("a new local secret was issued"), "{text}");
+        assert!(
+            text.contains("Claude Code settings were not updated"),
+            "{text}"
+        );
+        assert_ne!(
+            sandbox.store()["local_secret"].as_str(),
+            Some(secret.as_str())
+        );
+        // A missing settings file: the same.
+        std::fs::remove_file(&settings).unwrap();
+        let (code, text) = sandbox.exit(&["profile", "use", "127.0.0.1:9", "--adopt-restored"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("is missing"), "{text}");
+    }
+
     /// B2: init with a skipped start is still applied by the running
     /// proxy (its poller), and reported as such.
     #[cfg(target_os = "linux")]
