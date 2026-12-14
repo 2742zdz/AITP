@@ -4,7 +4,9 @@ The six gates a 0.2.0 release candidate must pass on real machines before it
 is announced. `scripts/e2e` (mock Gateways, deterministic) runs first; the
 scripts in `scripts/field/` add what mocks cannot show: a real Gateway, a
 real Claude Code session, a second OS account, the release program of the
-previous version, and the rollback steps of README exactly as written.
+previous version, and the rollback steps of README (as written in the
+Linux background-proxy drill; with one stated substitution in the
+foreground-proxy drills of macOS and Windows, see gate 4).
 
 | Gate | What | Linux | macOS | Windows | Script |
 | --- | --- | --- | --- | --- | --- |
@@ -18,6 +20,20 @@ previous version, and the rollback steps of README exactly as written.
 Every script prints `[PASS]` / `[FAIL]` / `[INFO]` / `[SKIP]` lines and a
 `summary:` line. Keep the whole output with the machine, OS version, program
 versions (`aitp --version`, its SHA-256, `claude --version`) and the date.
+
+**A run passes only with exit status 0 (or 4 where noted) and a `summary:`
+line with `FAIL=0`.** A traceback, a `STOP:` line, a timeout (exit 124 from
+a step, or the script killed), or a missing `summary:` line is never a
+pass, whatever `[PASS]` lines came before.
+
+| Script | 0 | 1 | 2 | 3 | 4 | 130 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `scripts/e2e/run_acceptance.py` | passed, cleanup verified | a check failed | setup error / unsafe environment | cleanup failed | passed, cleanup not verifiable (macOS, Windows) | interrupted |
+| `real_switch.py` | as `run_acceptance.py` | | | | | |
+| `rollback_drill.sh` / `.ps1` | passed, cleanup done | a check failed | STOP (setup error, old release not verified) | checks passed, cleanup failed | – | interrupted (sh) |
+| `second_user.sh` / `.ps1` | passed, cleanup done | a check failed | STOP (setup error, no usable second account) | checks passed, cleanup failed | – | interrupted (sh) |
+| `second_user_docker.sh` | exit status of `second_user.sh` in the container | | | | | |
+| `probe.py` (called by the `.ps1` scripts) | all its checks passed | a check failed or the probe could not run | | | | |
 
 ## Ground rules (every gate)
 
@@ -40,6 +56,12 @@ versions (`aitp --version`, its SHA-256, `claude --version`) and the date.
 - **Another proxy program on the machine** (for example one installed under
   `LOCALAPPDATA`) is never stopped or changed: the scripts stop only
   processes they started or whose executable lies in their own directory.
+- **What "protected" means per OS.** Unix (Linux, macOS): the mode bits of
+  each credential file give the owner read/write and nothing to group or
+  others (600; 400 is also accepted), whatever the directory's mode.
+  Windows: each credential file's ACL allows only the user, SYSTEM and
+  Administrators; `providers.json` and `config.json` additionally carry a
+  protected (not inherited) ACL that allows only the user.
 - **Accounts:** `second_user.sh` / `.ps1` never create or delete an OS
   account. `second_user_docker.sh` creates two accounts inside a disposable
   container (no network, removed with it); nothing on the host. A second
@@ -83,31 +105,40 @@ versions (`aitp --version`, its SHA-256, `claude --version`) and the date.
 
 ## Manual isolated environment (gates 1d, 2, 5)
 
-For the manual steps, a shell whose every variable points into a new
-directory (bash, Linux / macOS; on Windows set the same variables in a new
-PowerShell window: `$env:USERPROFILE`, `$env:LOCALAPPDATA`, `$env:APPDATA`,
-`$env:TEMP` and the AITP ones):
+For the manual steps, every variable points into a new directory and the
+program under test is called only as `"$A"` (never a bare `aitp`). Bash,
+Linux / macOS (on Windows set the same variables in a new PowerShell
+window: `$env:USERPROFILE`, `$env:LOCALAPPDATA`, `$env:APPDATA`, `$env:TEMP`
+and the AITP ones). **If any setup step fails, stop and start over in a new
+terminal** (`set -e` below closes the shell on a failure; `set +e` at the end
+turns it off again):
 
 ```bash
+set -e
 F=$(mktemp -d "${TMPDIR:-/tmp}/aitp-field-manual.XXXXXX"); chmod 700 "$F"; mkdir -m 700 "$F/home" "$F/tmp"
-cp <new aitp> "$F/aitp"; A="$F/aitp"                 # always call it as "$A"
-export HOME="$F/home" TMPDIR="$F/tmp" AITP_HOME="$F/home/.aitp" \
-  CLAUDE_CONFIG_DIR="$F/home/.claude" CODEX_HOME="$F/home/.codex" \
-  AITP_SKIP_START=1 AITP_UPSTREAM_PROXY=direct PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cp <new aitp> "$F/aitp"
+cat > "$F/env.sh" <<ENV
+export HOME="$F/home" TMPDIR="$F/tmp" AITP_HOME="$F/home/.aitp" \\
+  CLAUDE_CONFIG_DIR="$F/home/.claude" CODEX_HOME="$F/home/.codex" \\
+  AITP_SKIP_START=1 AITP_UPSTREAM_PROXY=direct PATH=/usr/bin:/bin:/usr/sbin:/sbin A="$F/aitp" F="$F"
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
-command -v aitp && echo "STOP: an aitp is on PATH"
+ENV
+. "$F/env.sh"                                        # a second terminal: . <F>/env.sh (same values)
+! command -v aitp                                    # an aitp on PATH stops here
 # a provider in front of the real Gateway, holding the real key itself:
 printf 'sk-field-C-%s\n' "$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')" > "$F/c.key"; chmod 600 "$F/c.key"
 python3 -I -B scripts/field/relay.py --id C --upstream-file <url file> \
   --accept-key-file "$F/c.key" --upstream-key-file <key file> --log "$F/relay-C.jsonl" > "$F/relay.out" &
-# READY port=<port> in "$F/relay.out"; then:
-"$A" init --base-url http://127.0.0.1:<port> --api-key "$(cat "$F/c.key")"   # synthetic key only
+RELAY_PID=$!; sleep 1; PORT=$(sed -n 's/^READY port=//p' "$F/relay.out"); [ -n "$PORT" ]
+"$A" init --base-url "http://127.0.0.1:$PORT" --api-key "$(cat "$F/c.key")"   # synthetic key only
 "$A" > "$F/proxy.log" 2>&1 &                         # the proxy, in the foreground mode
+PROXY_PID=$!
+set +e
 claude                                               # Claude Code, in this shell only
 ```
 
-Clean up: stop the proxy, the relay and Claude Code (`kill %1 %2`, exit
-Claude Code), then `rm -rf "$F"`.
+Clean up: exit Claude Code, `kill "$PROXY_PID" "$RELAY_PID"`, check that
+`kill -0 "$PROXY_PID" "$RELAY_PID"` reports both gone, then `rm -rf "$F"`.
 
 ## 0. Deterministic pre-check (mock Gateways)
 
@@ -125,7 +156,8 @@ Claude Code), then `rm -rf "$F"`.
    `field-other`. Expected, all `[PASS]`, exit 0:
    - control: the owner gets 200 through the proxy with the local secret;
    - every file holding a credential (`config.json`, `providers.json`,
-     `settings.json`, `aitp-ca.key`; found by content) has mode 600;
+     `settings.json`, `aitp-ca.key`; found by content) has mode 600 (400
+     is accepted too);
    - requests without the local secret (none, a wrong one, the secret as
      `x-api-key`, a wrong `x-api-key`) get exactly 401 and reach no Gateway;
    - the proxy's state endpoint carries no credential (`[INFO]` lists its
@@ -182,15 +214,15 @@ A checklist to finalize against the merged page (its command line, code
 file location and API paths). On each OS, with the second account of
 1a–1c and the owner in the manual isolated environment above:
 
-1. Owner: `aitp ui --no-open` in the workspace environment. Expected: it
+1. Owner: `"$A" ui --no-open` in the manual isolated environment. Expected: it
    prints `http://127.0.0.1:<port>` and a one-time code.
-2. Other account: list and read the directory `aitp ui` created for the
+2. Other account: list and read the directory `"$A" ui` created for the
    code in the owner's state directory. Expected: access denied.
 3. Other account: `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:<port>/`
    may load the static page; every API call (login with a guessed code, a
    read of providers, a write) must be refused (4xx) and the owner's
    `providers.json` must not change.
-4. Other account: `aitp ui` with the owner's `AITP_HOME`. Expected: it
+4. Other account: `"$A" ui` with the owner's `HOME` and `AITP_HOME`. Expected: it
    fails (cannot read or create the code), prints no code.
 5. Owner: the page still works after 2–4 (the code was not consumed).
 
@@ -201,17 +233,17 @@ environment above with a second provider added (`printf '%s\n' <key> |
 "$A" provider add --name second --base-url … --api-key-stdin`) and Claude Code
 connected. A checklist to finalize against the merged page:
 
-1. Run `aitp ui`. Expected: the default browser (set Safari / Edge as the
+1. Run `"$A" ui`. Expected: the default browser (set Safari / Edge as the
    default for this test, or paste the printed address and type the code)
    opens the page and logs in once; the address bar no longer shows the code.
 2. Reload the page. Expected: the session ends; the page asks to run
-   `aitp ui` again (no silent re-login).
+   `"$A" ui` again (no silent re-login).
 3. Add a provider (custom, a mock or the real Gateway). Expected: saved;
    the key shows only as `****` plus four characters.
 4. "Test connection" on it. Expected: success for a valid key; a clear
    error for a wrong key, without the key or the Gateway's response body.
 5. Switch the profile to it. Expected: the status bar shows saved and
-   applied revisions equal; `aitp profile list` in a terminal shows the
+   applied revisions equal; `"$A" profile list` in a terminal shows the
    same active profile.
 6. Edit the provider and leave the key empty. Expected: the key is kept.
 7. Remove a provider that is not in use. Expected: removed;
@@ -268,11 +300,14 @@ The installed program is `~/.local/bin/aitp` (Windows:
 accepts synthetic keys.
 
 1. Linux / macOS:
-   `scripts/field/rollback_drill.sh --new <new> --old <old dir>/aitp-<platform> --old-release-dir <old dir> [--claude <claude>]`
+   `scripts/field/rollback_drill.sh --new <new> --old <old dir>/aitp-<platform> --old-release-dir <old dir> --old-version 0.1.7 [--claude <claude>]`
    Windows:
-   `powershell -NoProfile -ExecutionPolicy Bypass -File <abs>\scripts\field\rollback_drill.ps1 -New <abs>\aitp.exe -Old <abs old dir>\aitp-windows-x86_64.exe -OldReleaseDir <abs old dir> -Python <abs>\python.exe [-Claude <abs>\claude.exe]`
-   Before anything runs, the old program must match its release's signed
-   manifest (otherwise `STOP`). With `--claude` / `-Claude`, "start Claude
+   `powershell -NoProfile -ExecutionPolicy Bypass -File <abs>\scripts\field\rollback_drill.ps1 -New <abs>\aitp.exe -Old <abs old dir>\aitp-windows-x86_64.exe -OldReleaseDir <abs old dir> -OldVersion 0.1.7 -Python <abs>\python.exe [-Claude <abs>\claude.exe]`
+   Before the old program runs at all (not even `--version`), it must match
+   the SHA-256 in its release's manifest, the manifest must name
+   `--old-version` and its signature must verify; otherwise `STOP` (exit 2).
+   The re-check at README step 3 stops the same way. Every aitp and Claude
+   Code call in the Unix script has a timeout (exit 124 = failure). With `--claude` / `-Claude`, "start Claude
    Code again" of README step 5 is a real `claude -p` (also after s4b);
    without it a request through the proxy stands in (reported as `[INFO]`).
 2. What it does, and expected after every step: a request through the
@@ -286,13 +321,14 @@ accepts synthetic keys.
       `aitp-previous`, `AITP_BINARY_UPDATED=1 aitp init`, key A).
       Expected: `settings.json` holds the local secret; a manual provider
       `field-keep` is added; `providers.json` lists both.
-   3. **s3, back to the old release, README "Going back to 0.1.x" steps 1–5
-      as written:** (1) no session open; (2) `aitp --environment claude
-      stop` with the new program, then the proxy no longer listens (macOS
-      and Windows run the proxy in the foreground: the script stops it
-      instead and says so); (3) the old program matches the SHA-256 in its
+   3. **s3, back to the old release, README "Going back to 0.1.x" steps
+      1–5** (as written in the Linux background-proxy drill; the
+      foreground-proxy drills of macOS, Windows and `--foreground` replace
+      step 2 by stopping their own foreground proxy, and say so): (1) no
+      session open; (2) `aitp --environment claude stop` with the new
+      program exits 0, then connecting to the proxy is refused; (3) the old program matches the SHA-256 in its
       release's manifest and the manifest signature verifies (minisign if
-      installed, else `scripts/release_manifest.py verify`), then it is
+      installed, else `scripts/release_manifest.py verify --version`), then it is
       copied over the installed program; (4) `<install dir>/aitp
       --environment claude init --base-url … --api-key <key A2>` exits 0
       and does not report "left running"; (5) `aitp --environment claude
@@ -303,7 +339,7 @@ accepts synthetic keys.
       program's configuration): `settings.json` holds a local secret again,
       the active provider (`provider list --json`) shows key A2's last four
       characters; provider ids and names equal s2's and `field-keep`'s whole
-      entry is byte-equal.
+      entry is content-equivalent (same parsed JSON).
    5. **s4b, new again through the installer path** (`init`, key A2):
       requests work, catalogue equal to s2, `doctor` passes.
 3. Expected: `summary: PASS=… FAIL=0`, exit 0. The mock Gateway runs with
@@ -317,7 +353,10 @@ Not runnable without a Claude subscription setup-token (`claude
 setup-token`); mock Gateways cannot stand in for it. With the token in a
 file readable only by you, on one machine, with a pinned Claude Code
 version, in the manual isolated environment above (custom provider = relay
-C in front of the real Gateway; its log shows what reaches it):
+C in front of the real Gateway; its log shows what reaches it). Claude Code
+runs in the first terminal; the `"$A"` commands run in a second terminal
+after `. <F>/env.sh` (the file the setup wrote), so both see the same
+variables and the same `"$A"`:
 
 1. Custom first: start Claude Code, short prompt. Expected: answered;
    `relay-C.jsonl` shows the request with `credential_matched: true`.
@@ -370,16 +409,18 @@ same Rust sources as cef1e1e (Linux x86_64 sha256 `ef7147ee…`, macOS arm64
 `88de2c7c…`, Windows x86_64 `57139328…`), all answering `aitp 0.1.7`;
 old = the v0.1.7 release assets (manifest signature verified). Real
 Gateway: an Anthropic-compatible coding-plan endpoint (it maps `claude-*`
-model names). Results after the review fixes of this pull request; exit
-code in brackets (4 = passed, cleanup not verifiable on that platform).
+model names). Each cell names the kit commit it ran with and the exit code
+in brackets (4 = passed, cleanup not verifiable on that platform). The
+macOS and Windows runs of gates 1 and 4 used a kit directory whose path
+holds a space and brackets (`aitp field [k]`).
 
 | Gate | Linux x86_64 (host; Ubuntu 22.04 container for gate 1) | macOS 15.8.3 arm64 | Windows 11 26200 x64 |
 | --- | --- | --- | --- |
-| 0 mock harness | PASS 34 [0] (1, 2, 3, 5; Claude Code 2.1.326) | not run | not run |
-| 1 second user | PASS 23 [0], two accounts | owner side PASS 11 [0]; second account not run (needs approval) | owner side PASS 12 [0]; second account not run (needs approval) |
+| 0 mock harness | kit f5569a1: PASS 34 [0] (1, 2, 3, 5 with `--allow-same-version`; Claude Code 2.1.326) | not run | not run |
+| 1 second user | kit f5569a1: PASS 23 [0], two accounts | kit f5569a1: owner side PASS 11 [0]; second account not run (needs approval) | kit f5569a1: owner side PASS 13 [0]; second account not run (needs approval) |
 | 2 browsers | – (needs `aitp ui`) | not run (needs `aitp ui`) | not run (needs `aitp ui`) |
-| 3 mid-session switch | Claude Code 2.1.326 PASS 9 [0]; raw PASS 7 [0] | raw PASS 7 [4] (no Node.js) | Claude Code 2.1.314 PASS 9 [4]; raw PASS 7 [4] (before the review fixes) |
-| 4 round trip | background + `--claude` PASS 41 [0]; foreground PASS 36 [0] | foreground PASS 36 [0] | foreground + `-Claude` PASS 38 [0] |
+| 3 mid-session switch | kit f5569a1: Claude Code 2.1.326 PASS 9 [0]; raw PASS 10 [0] | kit 281291f + first review fixes: raw PASS 7 [4] (no Node.js) | kit 281291f + first review fixes: Claude Code 2.1.314 PASS 9 [4] |
+| 4 round trip | kit f5569a1: background + `--claude` PASS 44 [0]; foreground PASS 38 [0]; wrong `--old-version` STOP [2] | kit f5569a1: foreground PASS 38 [0] | kit f5569a1: foreground + `-Claude` PASS 39 [0]; wrong `-OldVersion` STOP [2] |
 | 5 official | needs the user's setup-token | | |
 | 6 off-state | downstream CI | | |
 
