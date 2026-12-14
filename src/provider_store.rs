@@ -1041,6 +1041,17 @@ pub(crate) fn lock_providers(paths: &StorePaths) -> Result<fs::File> {
     Ok(file)
 }
 
+/// [`lock_providers`] that never changes a permission (the management
+/// page; its eligibility check refuses a directory others may write).
+pub(crate) fn lock_providers_inspect(paths: &StorePaths) -> Result<fs::File> {
+    private_file::check_directory_with(&paths.dir, private_file::Repair::Inspect)?;
+    fs::create_dir_all(&paths.dir)?;
+    private_file::check_directory_with(&paths.dir, private_file::Repair::Inspect)?;
+    let file = private_file::open_lock(&paths.lock)?;
+    file.lock().context("failed to lock the provider store")?;
+    Ok(file)
+}
+
 /// The lock file, in a directory of this user only, never through a link.
 fn open_lock(paths: &StorePaths) -> Result<fs::File> {
     private_file::check_directory(&paths.dir)?;
@@ -1739,7 +1750,7 @@ pub(crate) fn is_user_model_env(key: &str) -> bool {
 }
 
 /// A `no_proxy` entry that sends api.anthropic.com around the proxy.
-fn bypasses_anthropic(entry: &str) -> bool {
+pub(crate) fn bypasses_anthropic(entry: &str) -> bool {
     let entry = entry.trim().to_ascii_lowercase();
     if entry == "*" {
         return true;

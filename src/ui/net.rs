@@ -95,11 +95,8 @@ struct Budget {
 }
 
 impl Budget {
-    fn new() -> Self {
-        Self {
-            deadline: Instant::now() + BUDGET_TIME,
-            bytes: 0,
-        }
+    fn until(deadline: Instant) -> Self {
+        Self { deadline, bytes: 0 }
     }
 
     fn remaining(&self) -> Duration {
@@ -109,12 +106,14 @@ impl Budget {
 
 /// A transport error by stage (the chain is inspected here only, never
 /// shown).
-fn classify(error: &reqwest::Error, via_proxy: bool) -> Failure {
+fn classify(error: reqwest::Error, via_proxy: bool) -> Failure {
     if error.is_timeout() {
         return fail(Stage::Budget, None);
     }
+    // Without the URL: its host name must not steer the keywords below.
+    let error = error.without_url();
     let mut chain = String::new();
-    let mut source: Option<&dyn std::error::Error> = Some(error);
+    let mut source: Option<&dyn std::error::Error> = Some(&error);
     let mut tls = false;
     while let Some(current) = source {
         if current.downcast_ref::<rustls::Error>().is_some() {
@@ -148,11 +147,26 @@ async fn send(
     body: Option<&'static str>,
     budget: &mut Budget,
 ) -> Result<(u16, Vec<u8>), Failure> {
-    let via_proxy = matches!(target.egress, EgressChoice::Proxy(_));
-    let client = clients
-        .for_url_with(url.as_str(), &target.egress)
-        .await
-        .map_err(|_| fail(Stage::Proxy, None))?;
+    // A loopback target goes direct even with an egress proxy (as for
+    // inference): only a proxy actually used makes a failure `proxy`.
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost")
+        }
+        None => false,
+    };
+    let via_proxy = matches!(target.egress, EgressChoice::Proxy(_)) && !loopback;
+    let remaining = budget.remaining();
+    let client = tokio::time::timeout(
+        remaining,
+        clients.for_url_with(url.as_str(), &target.egress),
+    )
+    .await
+    .map_err(|_| fail(Stage::Budget, None))?
+    .map_err(|_| fail(Stage::Proxy, None))?;
     let mut builder = client
         .request(method, url)
         .header("anthropic-version", ANTHROPIC_VERSION)
@@ -189,7 +203,7 @@ async fn send(
     let mut response = tokio::time::timeout(remaining, builder.timeout(remaining).send())
         .await
         .map_err(|_| fail(Stage::Budget, None))?
-        .map_err(|error| classify(&error, via_proxy))?;
+        .map_err(|error| classify(error, via_proxy))?;
     let status = response.status().as_u16();
     let mut body = Vec::new();
     loop {
@@ -199,6 +213,9 @@ async fn send(
         }
         match tokio::time::timeout(remaining, response.chunk()).await {
             Err(_) => return Err(fail(Stage::Budget, Some(status))),
+            Ok(Err(error)) if error.is_timeout() => {
+                return Err(fail(Stage::Budget, Some(status)));
+            }
             Ok(Err(_)) => return Err(fail(Stage::Http, Some(status))),
             Ok(Ok(None)) => break,
             Ok(Ok(Some(chunk))) => {
@@ -225,8 +242,22 @@ fn models_path(after: Option<&str>) -> String {
     }
 }
 
-/// One page: IDs (too long ones left out), `has_more`, `last_id`.
-fn parse_page(body: &[u8]) -> Result<(Vec<String>, bool, bool, Option<String>), Failure> {
+/// An ID shown on the page: non-empty, at most 200 characters, no
+/// control characters, and never containing the credential (an upstream
+/// that echoes it gets it dropped).
+fn usable_id(id: &str, credential: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= MAX_ID_LEN
+        && !id.chars().any(char::is_control)
+        && (credential.is_empty() || !id.contains(credential))
+}
+
+/// One page: usable IDs, whether any was left out, `has_more`, and a
+/// usable `last_id`.
+fn parse_page(
+    body: &[u8],
+    credential: &str,
+) -> Result<(Vec<String>, bool, bool, Option<String>), Failure> {
     let value: Value = serde_json::from_slice(body).map_err(|_| fail(Stage::Parse, None))?;
     let data = value
         .get("data")
@@ -240,7 +271,7 @@ fn parse_page(body: &[u8]) -> Result<(Vec<String>, bool, bool, Option<String>), 
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| fail(Stage::Parse, None))?;
-        if id.is_empty() || id.chars().count() > MAX_ID_LEN || id.chars().any(char::is_control) {
+        if !usable_id(id, credential) {
             dropped = true;
             continue;
         }
@@ -250,6 +281,7 @@ fn parse_page(body: &[u8]) -> Result<(Vec<String>, bool, bool, Option<String>), 
     let last = value
         .get("last_id")
         .and_then(Value::as_str)
+        .filter(|last| usable_id(last, credential))
         .map(str::to_string);
     Ok((ids, dropped, has_more, last))
 }
@@ -257,8 +289,12 @@ fn parse_page(body: &[u8]) -> Result<(Vec<String>, bool, bool, Option<String>), 
 /// `GET <base>/v1/models`, following `has_more`/`last_id` with next pages
 /// built here (`after_id`) on the same checked URL; any URL the upstream
 /// supplies is ignored.
-pub(crate) async fn models(clients: &HttpClients, target: &Target) -> Result<Models, Failure> {
-    let mut budget = Budget::new();
+pub(crate) async fn models(
+    clients: &HttpClients,
+    deadline: Instant,
+    target: &Target,
+) -> Result<Models, Failure> {
+    let mut budget = Budget::until(deadline);
     let mut ids: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     let mut cursors = HashSet::new();
@@ -278,7 +314,8 @@ pub(crate) async fn models(clients: &HttpClients, target: &Target) -> Result<Mod
         if !(200..300).contains(&status) {
             return Err(fail(Stage::Http, Some(status)));
         }
-        let (page_ids, dropped, has_more, last) = parse_page(&body)?;
+        let (page_ids, dropped, has_more, last) = parse_page(&body, target.credential.expose())
+            .map_err(|failure| fail(failure.stage, Some(status)))?;
         truncated |= dropped;
         for id in page_ids {
             if ids.len() >= MAX_IDS {
@@ -314,9 +351,13 @@ pub(crate) async fn models(clients: &HttpClients, target: &Target) -> Result<Mod
 /// models page 1; only a 404/405 falls back to count_tokens (a fixed tiny
 /// body). 401/403, TLS and egress failures are reported, nothing more is
 /// sent.
-pub(crate) async fn test(clients: &HttpClients, target: &Target) -> Result<Tested, Failure> {
+pub(crate) async fn test(
+    clients: &HttpClients,
+    deadline: Instant,
+    target: &Target,
+) -> Result<Tested, Failure> {
     let started = Instant::now();
-    let mut budget = Budget::new();
+    let mut budget = Budget::until(deadline);
     let url = url_for(&target.base_url, "GET", "/v1/models")?;
     let (status, body) = send(
         clients,
@@ -330,15 +371,17 @@ pub(crate) async fn test(clients: &HttpClients, target: &Target) -> Result<Teste
     let millis = || started.elapsed().as_millis() as u64;
     match status {
         200..=299 => {
-            let count = parse_page(&body).map(|page| page.0.len()).unwrap_or(0);
+            // A 2xx that is not a model list is not "connected".
+            let (ids, _, _, _) = parse_page(&body, target.credential.expose())
+                .map_err(|failure| fail(failure.stage, Some(status)))?;
             Ok(Tested::Models {
-                count,
+                count: ids.len().min(MAX_IDS),
                 millis: millis(),
             })
         }
         404 | 405 => {
             let url = url_for(&target.base_url, "POST", "/v1/messages/count_tokens")?;
-            let (status, _) = send(
+            let (status, body) = send(
                 clients,
                 target,
                 reqwest::Method::POST,
@@ -347,11 +390,17 @@ pub(crate) async fn test(clients: &HttpClients, target: &Target) -> Result<Teste
                 &mut budget,
             )
             .await?;
-            if (200..300).contains(&status) {
-                Ok(Tested::CountTokens { millis: millis() })
-            } else {
-                Err(fail(Stage::Http, Some(status)))
+            if !(200..300).contains(&status) {
+                return Err(fail(Stage::Http, Some(status)));
             }
+            let counted = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|value| value.get("input_tokens").and_then(Value::as_u64))
+                .is_some();
+            if !counted {
+                return Err(fail(Stage::Parse, Some(status)));
+            }
+            Ok(Tested::CountTokens { millis: millis() })
         }
         status => Err(fail(Stage::Http, Some(status))),
     }
@@ -444,6 +493,10 @@ mod tests {
         }
     }
 
+    fn deadline() -> Instant {
+        Instant::now() + BUDGET_TIME
+    }
+
     fn ok(body: &str) -> Scripted {
         (200, body.to_string(), Vec::new(), Duration::ZERO)
     }
@@ -463,7 +516,11 @@ mod tests {
             vec![("Location", "http://127.0.0.1:9/elsewhere".to_string())],
             Duration::ZERO,
         )]);
-        let result = runtime().block_on(models(&clients(), &target(&url, AuthStyle::Bearer)));
+        let result = runtime().block_on(models(
+            &clients(),
+            deadline(),
+            &target(&url, AuthStyle::Bearer),
+        ));
         assert_eq!(result, Err(fail(Stage::Http, Some(302))));
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
@@ -478,7 +535,11 @@ mod tests {
         ]);
         let base = format!("{url}/prefix");
         let result = runtime()
-            .block_on(models(&clients(), &target(&base, AuthStyle::XApiKey)))
+            .block_on(models(
+                &clients(),
+                deadline(),
+                &target(&base, AuthStyle::XApiKey),
+            ))
             .unwrap();
         assert_eq!(result.ids, ["m1", "m2", "m3"]);
         assert!(!result.truncated);
@@ -507,7 +568,11 @@ mod tests {
             ok(page),
         ]);
         let result = runtime()
-            .block_on(models(&clients(), &target(&url, AuthStyle::Bearer)))
+            .block_on(models(
+                &clients(),
+                deadline(),
+                &target(&url, AuthStyle::Bearer),
+            ))
             .unwrap();
         assert!(result.truncated);
         assert_eq!(seen.lock().unwrap().len(), 2);
@@ -521,7 +586,11 @@ mod tests {
             .collect();
         let (url, seen) = mock(pages);
         let result = runtime()
-            .block_on(models(&clients(), &target(&url, AuthStyle::Bearer)))
+            .block_on(models(
+                &clients(),
+                deadline(),
+                &target(&url, AuthStyle::Bearer),
+            ))
             .unwrap();
         assert_eq!(result.ids.len(), MAX_PAGES);
         assert!(result.truncated);
@@ -535,7 +604,11 @@ mod tests {
         );
         let (url, _) = mock(vec![ok(&body)]);
         let result = runtime()
-            .block_on(models(&clients(), &target(&url, AuthStyle::Bearer)))
+            .block_on(models(
+                &clients(),
+                deadline(),
+                &target(&url, AuthStyle::Bearer),
+            ))
             .unwrap();
         assert_eq!(result.ids.len(), MAX_IDS);
         assert!(result.truncated);
@@ -546,7 +619,11 @@ mod tests {
     fn the_byte_and_time_budget_covers_the_whole_action() {
         let big = format!(r#"{{"data":[],"pad":"{}"}}"#, "x".repeat(BUDGET_BYTES + 10));
         let (url, _) = mock(vec![ok(&big)]);
-        let result = runtime().block_on(models(&clients(), &target(&url, AuthStyle::Bearer)));
+        let result = runtime().block_on(models(
+            &clients(),
+            deadline(),
+            &target(&url, AuthStyle::Bearer),
+        ));
         assert_eq!(result, Err(fail(Stage::Budget, Some(200))));
         let (url, _) = mock(vec![(
             200,
@@ -555,7 +632,11 @@ mod tests {
             BUDGET_TIME + Duration::from_secs(2),
         )]);
         let started = Instant::now();
-        let result = runtime().block_on(models(&clients(), &target(&url, AuthStyle::Bearer)));
+        let result = runtime().block_on(models(
+            &clients(),
+            deadline(),
+            &target(&url, AuthStyle::Bearer),
+        ));
         assert_eq!(result.unwrap_err().stage, Stage::Budget);
         assert!(started.elapsed() < BUDGET_TIME + Duration::from_secs(2));
     }
@@ -568,7 +649,11 @@ mod tests {
                 ok(r#"{"input_tokens":1}"#),
             ]);
             let result = runtime()
-                .block_on(test(&clients(), &target(&url, AuthStyle::Bearer)))
+                .block_on(test(
+                    &clients(),
+                    deadline(),
+                    &target(&url, AuthStyle::Bearer),
+                ))
                 .unwrap();
             assert!(matches!(result, Tested::CountTokens { .. }));
             let seen = seen.lock().unwrap();
@@ -584,7 +669,11 @@ mod tests {
                 ),
                 ok("{}"),
             ]);
-            let result = runtime().block_on(test(&clients(), &target(&url, AuthStyle::Bearer)));
+            let result = runtime().block_on(test(
+                &clients(),
+                deadline(),
+                &target(&url, AuthStyle::Bearer),
+            ));
             assert_eq!(result, Err(fail(Stage::Http, Some(status))));
             assert_eq!(seen.lock().unwrap().len(), 1, "{status}");
         }
@@ -596,7 +685,11 @@ mod tests {
     fn the_official_probe_sends_the_exact_header_set() {
         let (url, seen) = mock(vec![ok(r#"{"data":[{"id":"claude-x"}]}"#)]);
         let result = runtime()
-            .block_on(test(&clients(), &target(&url, AuthStyle::SetupToken)))
+            .block_on(test(
+                &clients(),
+                deadline(),
+                &target(&url, AuthStyle::SetupToken),
+            ))
             .unwrap();
         assert!(matches!(result, Tested::Models { count: 1, .. }));
         let seen = seen.lock().unwrap();
@@ -631,11 +724,60 @@ mod tests {
     }
 
     #[test]
+    fn echoed_credentials_and_malformed_successes_are_not_shown_as_success() {
+        let echo = r#"{"data":[{"id":"SENTINEL_STORED_KEY_0001"},{"id":"m-SENTINEL_STORED_KEY_0001"},{"id":"ok"}],"has_more":false}"#;
+        let (url, _) = mock(vec![ok(echo)]);
+        let result = runtime()
+            .block_on(models(
+                &clients(),
+                deadline(),
+                &target(&url, AuthStyle::Bearer),
+            ))
+            .unwrap();
+        assert_eq!(result.ids, ["ok"]);
+        assert!(result.truncated);
+        let (url, _) = mock(vec![ok("<html>not a model list</html>")]);
+        let result = runtime().block_on(test(
+            &clients(),
+            deadline(),
+            &target(&url, AuthStyle::Bearer),
+        ));
+        assert_eq!(result, Err(fail(Stage::Parse, Some(200))));
+        let (url, _) = mock(vec![
+            (404, String::new(), Vec::new(), Duration::ZERO),
+            ok("{}"),
+        ]);
+        let result = runtime().block_on(test(
+            &clients(),
+            deadline(),
+            &target(&url, AuthStyle::Bearer),
+        ));
+        assert_eq!(result, Err(fail(Stage::Parse, Some(200))));
+        // A cursor that is not a usable ID ends the listing.
+        let long = "x".repeat(MAX_ID_LEN + 1);
+        let page = format!(r#"{{"data":[{{"id":"m1"}}],"has_more":true,"last_id":"{long}"}}"#);
+        let (url, seen) = mock(vec![ok(&page), ok(&page)]);
+        let result = runtime()
+            .block_on(models(
+                &clients(),
+                deadline(),
+                &target(&url, AuthStyle::Bearer),
+            ))
+            .unwrap();
+        assert!(result.truncated);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_connection_failure_is_reported_by_stage() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        let result = runtime().block_on(test(&clients(), &target(&url, AuthStyle::Bearer)));
+        let result = runtime().block_on(test(
+            &clients(),
+            deadline(),
+            &target(&url, AuthStyle::Bearer),
+        ));
         assert_eq!(result.unwrap_err().stage, Stage::Connect);
     }
 }

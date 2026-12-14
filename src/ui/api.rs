@@ -62,37 +62,31 @@ pub(super) async fn connection(ui: Arc<Ui>, mut stream: TcpStream) {
     http::write(&mut stream, &response).await;
 }
 
-fn throttled(ui: &Ui) -> bool {
-    !ui.bucket
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allows(Instant::now())
-}
-
-fn failed_check(ui: &Ui) {
-    ui.bucket
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .fail(Instant::now());
-}
-
-/// The session check: `Ok(secret)` or the status to answer.
-fn session(ui: &Ui, head: &Head) -> Result<[u8; 32], Response> {
-    if throttled(ui) {
-        return Err(Response::status(429));
+/// A failed check, counted in one locked step: `true` when the bucket
+/// still had a token (answer 401), `false` when it is empty (429).
+fn count_failure(ui: &Ui) -> bool {
+    let mut bucket = ui.bucket.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if !bucket.allows(now) {
+        return false;
     }
+    bucket.fail(now);
+    true
+}
+
+/// The session check: `Ok(seal key)` or the status to answer. A valid
+/// session is never throttled; failures go through the bucket.
+fn session(ui: &Ui, head: &Head) -> Result<[u8; 32], Response> {
     let auth = ui.auth.lock().unwrap_or_else(|e| e.into_inner());
     let accepted = match (http::session_header(head), auth.session()) {
-        (Ok(Some(value)), Some(session)) if session.matches(value) => Some(*session.secret()),
+        (Ok(Some(value)), Some(session)) if session.matches(value) => Some(*session.seal()),
         _ => None,
     };
     drop(auth);
     match accepted {
-        Some(secret) => Ok(secret),
-        None => {
-            failed_check(ui);
-            Err(Response::status(401))
-        }
+        Some(seal) => Ok(seal),
+        None if count_failure(ui) => Err(Response::status(401)),
+        None => Err(Response::status(429)),
     }
 }
 
@@ -148,34 +142,39 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                     body: asset.body.to_vec(),
                 };
             }
-            match path.as_str() {
-                "/api/snapshot" | "/api/diagnostics" => {}
-                _ if path.starts_with("/api/") => return Response::status(404),
-                _ => return Response::status(404),
+            if !path.starts_with("/api/") {
+                return Response::status(404);
             }
+            // Private: the session first, then the route.
             if let Err(response) = session(ui, head) {
                 return response;
             }
-            if path == "/api/snapshot" {
-                snapshot(ui).await
-            } else {
-                diagnostics(ui).await
+            match path.as_str() {
+                "/api/snapshot" => snapshot(ui).await,
+                "/api/diagnostics" => {
+                    // A user action (copying the diagnostics), unlike polling.
+                    ui.touch();
+                    diagnostics(ui).await
+                }
+                _ => Response::status(404),
             }
         }
         "POST" => {
-            let Some(action) = post_action(&path) else {
-                return Response::status(404);
-            };
+            // The contract (Origin, content type, length) before anything.
             let length = match http::check_post(head, ui.port) {
                 Ok(length) => length,
                 Err(status) => return Response::status(status),
             };
-            let secret = match action {
-                Action::Session => None,
+            let action = post_action(&path);
+            let seal = match action {
+                Some(Action::Session) => None,
                 _ => match session(ui, head) {
-                    Ok(secret) => Some(secret),
+                    Ok(seal) => Some(seal),
                     Err(response) => return response,
                 },
+            };
+            let Some(action) = action else {
+                return Response::status(404);
             };
             let Some(body) = http::read_body(stream, started, length).await else {
                 return Response::status(400);
@@ -183,14 +182,14 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             let Ok(body) = serde_json::from_slice::<Value>(&body) else {
                 return Response::status(400);
             };
-            let Some(secret) = secret else {
+            let Some(seal) = seal else {
                 return exchange(ui, &body);
             };
             ui.touch();
             match action {
                 Action::Session => unreachable!("handled above"),
-                Action::AddProvider => add(ui, &path, &secret, body).await,
-                Action::Edit(id) => edit(ui, &path, &secret, &id, body).await,
+                Action::AddProvider => add(ui, &path, &seal, body).await,
+                Action::Edit(id) => edit(ui, &path, &seal, &id, body).await,
                 Action::Delete(id) => delete(ui, &id, body).await,
                 Action::Use(id) => use_profile(ui, &id, body).await,
                 Action::Test(id) => network(ui, &id, body, false).await,
@@ -204,7 +203,14 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
 // ------------------------------------------------------------------ Session
 
 fn exchange(ui: &Arc<Ui>, body: &Value) -> Response {
-    if throttled(ui) {
+    // An empty bucket refuses every exchange (also a right code) until it
+    // refills: guessing is rate-limited, nothing ends.
+    if !ui
+        .bucket
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allows(Instant::now())
+    {
         return Response::status(429);
     }
     let Some(code) = body
@@ -213,7 +219,7 @@ fn exchange(ui: &Arc<Ui>, body: &Value) -> Response {
         .and_then(|object| object.get("code"))
         .and_then(Value::as_str)
     else {
-        failed_check(ui);
+        count_failure(ui);
         return Response::status(400);
     };
     let result = ui
@@ -222,17 +228,20 @@ fn exchange(ui: &Arc<Ui>, body: &Value) -> Response {
         .unwrap_or_else(|e| e.into_inner())
         .exchange(code, Instant::now());
     match result {
-        Exchange::Ok(session) => {
+        Exchange::Ok(session, seal) => {
             ui.remove_launch_file();
             ui.touch();
-            Response::json(200, &json!({"ok": true, "session": session}))
+            Response::json(
+                200,
+                &json!({"ok": true, "session": session.as_str(), "seal": seal.as_str()}),
+            )
         }
         Exchange::Refused => {
-            failed_check(ui);
+            count_failure(ui);
             error(401, "code_refused", "登录码不对")
         }
         Exchange::Gone => {
-            failed_check(ui);
+            count_failure(ui);
             error(401, "code_gone", "登录码已使用或已过期；重新运行 aitp ui")
         }
     }
@@ -305,6 +314,15 @@ async fn diagnostics(ui: &Arc<Ui>) -> Response {
                 scrubber.add(provider.credential.expose());
                 if let Some(url) = &provider.egress.url {
                     scrubber.add(url.expose());
+                    // The password alone, as written and decoded.
+                    if let Ok(parsed) = url::Url::parse(url.expose())
+                        && let Some(password) = parsed.password()
+                    {
+                        scrubber.add(password);
+                        if let Ok(decoded) = percent_encoding_decode(password) {
+                            scrubber.add(&decoded);
+                        }
+                    }
                 }
             }
         }
@@ -320,6 +338,25 @@ async fn diagnostics(ui: &Arc<Ui>) -> Response {
         content_type: "text/plain; charset=utf-8",
         body: text.into_bytes(),
     }
+}
+
+/// `%XX` decoding of URL user information.
+fn percent_encoding_decode(text: &str) -> Result<String, ()> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes.get(index + 1..index + 3).ok_or(())?;
+            let hex = std::str::from_utf8(hex).map_err(|_| ())?;
+            decoded.push(u8::from_str_radix(hex, 16).map_err(|_| ())?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| ())
 }
 
 fn diagnostics_text(
@@ -516,7 +553,7 @@ async fn write(
     let paths = ui.paths();
     let Some(result) = blocking(move || -> Result<(Target, &'static str), Failed> {
         let initialization = crate::lock_initialization().map_err(|_| Failed::Unknown)?;
-        let providers = store::lock_providers(&paths).map_err(|_| Failed::Unknown)?;
+        let providers = store::lock_providers_inspect(&paths).map_err(|_| Failed::Unknown)?;
         let classified = state::classify(&paths);
         if let Some(repair) = &classified.repair {
             return Err(Failed::Response(repair_response(repair)));
@@ -603,12 +640,7 @@ pub(super) fn proxy_outcome(waited: &Waited, revision: u64) -> (&'static str, Op
 }
 
 /// Opens a sealed credential bound to this request.
-fn unseal(
-    secret: &[u8; 32],
-    path: &str,
-    baseline: &str,
-    value: &Value,
-) -> Result<Secret, Response> {
+fn unseal(seal: &[u8; 32], path: &str, baseline: &str, value: &Value) -> Result<Secret, Response> {
     let refused = || {
         error(
             400,
@@ -617,7 +649,7 @@ fn unseal(
         )
     };
     let sealed: Sealed = serde_json::from_value(value.clone()).map_err(|_| refused())?;
-    crypto::open(secret, &crypto::aad("POST", path, baseline), &sealed).ok_or_else(refused)
+    crypto::open(seal, &crypto::aad("POST", path, baseline), &sealed).ok_or_else(refused)
 }
 
 #[derive(Deserialize)]
@@ -645,19 +677,26 @@ struct EgressBody {
     proxy: Option<Value>,
 }
 
-async fn add(ui: &Arc<Ui>, path: &str, secret: &[u8; 32], body: Value) -> Response {
+async fn add(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], body: Value) -> Response {
     let Ok(body) = serde_json::from_value::<AddBody>(body) else {
         return Response::status(400);
     };
-    let key = match unseal(secret, path, &body.baseline, &body.credential) {
+    let key = match unseal(seal, path, &body.baseline, &body.credential) {
         Ok(key) => key,
         Err(response) => return response,
     };
     let official = body.template == "official";
     let egress = match (body.egress.mode.as_str(), &body.egress.proxy) {
         ("proxy", Some(sealed)) if !body.egress.keep => {
-            match unseal(secret, path, &body.baseline, sealed) {
-                Ok(url) => Some(url.expose().to_string()),
+            match unseal(seal, path, &body.baseline, sealed) {
+                // Only a proxy URL, never a mode word, as an edit checks it.
+                Ok(url)
+                    if store::EgressSetting::parse(url.expose())
+                        .is_ok_and(|setting| setting.mode == "proxy") =>
+                {
+                    Some(url.expose().to_string())
+                }
+                Ok(_) => return tx_error(&TxError::Egress(anyhow::anyhow!("egress"))),
                 Err(response) => return response,
             }
         }
@@ -718,13 +757,13 @@ struct EditBody {
     egress: Option<EgressBody>,
 }
 
-async fn edit(ui: &Arc<Ui>, path: &str, secret: &[u8; 32], id: &str, body: Value) -> Response {
+async fn edit(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], id: &str, body: Value) -> Response {
     let Ok(body) = serde_json::from_value::<EditBody>(body) else {
         return Response::status(400);
     };
     let credential = match &body.credential {
         None | Some(Value::Null) => None,
-        Some(value) => match unseal(secret, path, &body.baseline, value) {
+        Some(value) => match unseal(seal, path, &body.baseline, value) {
             Ok(key) => Some(key),
             Err(response) => return response,
         },
@@ -733,7 +772,7 @@ async fn edit(ui: &Arc<Ui>, path: &str, secret: &[u8; 32], id: &str, body: Value
         None => None,
         Some(egress) => match (egress.mode.as_str(), egress.keep, &egress.proxy) {
             ("proxy", true, None) => Some(tx::EgressEdit::ProxyKeep),
-            ("proxy", false, Some(sealed)) => match unseal(secret, path, &body.baseline, sealed) {
+            ("proxy", false, Some(sealed)) => match unseal(seal, path, &body.baseline, sealed) {
                 Ok(url) => Some(tx::EgressEdit::ProxyReplace(url)),
                 Err(response) => return response,
             },
@@ -829,79 +868,113 @@ async fn network(ui: &Arc<Ui>, id: &str, body: Value, models: bool) -> Response 
     let Some(baseline) = only_baseline(&body) else {
         return Response::status(400);
     };
+    let action = if models { "models" } else { "test" };
+    // One budget for the whole action, preparation included.
+    let deadline = Instant::now() + net::BUDGET_TIME;
+    let over_budget = |ui: &Arc<Ui>| {
+        let failure = net::Failure {
+            stage: net::Stage::Budget,
+            status: None,
+        };
+        let response = failure_response(&failure);
+        *ui.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some((action, failure));
+        response
+    };
     let paths = ui.paths();
     let id = id.to_string();
-    let prepared = blocking(move || -> Result<(net::Target, Option<String>, Option<std::net::SocketAddr>, String), Response> {
-        let classified = state::classify(&paths);
-        if let Some(repair) = &classified.repair {
-            return Err(repair_response(repair));
-        }
-        if classified.baseline().as_deref() != Some(baseline.as_str()) {
-            return Err(baseline_conflict());
-        }
-        let (current, _) = classified
-            .current()
-            .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
-        let provider = current
-            .provider(&id)
-            .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
-        let egress = provider
-            .egress
-            .choice()
-            .map_err(|_| tx_error(&TxError::Egress(anyhow::anyhow!("egress"))))?;
-        let config = classified.config.as_ref().ok_or_else(unknown_result)?;
-        let ca = std::fs::read_to_string(&config.ca_cert_path).unwrap_or_default();
-        let base_url = if provider.template == store::Template::Official {
-            store::OFFICIAL_BASE_URL.to_string()
-        } else {
-            provider.base_url.clone()
-        };
-        Ok((
-            net::Target {
-                base_url,
-                auth: provider.auth_style,
-                credential: provider.credential.clone(),
-                egress,
-            },
-            config.upstream_proxy.clone(),
-            config.listen.parse().ok(),
-            ca,
-        ))
-    })
+    type Prepared = (
+        net::Target,
+        Option<String>,
+        Option<std::net::SocketAddr>,
+        String,
+    );
+    let prepared = tokio::time::timeout_at(
+        deadline.into(),
+        blocking(move || -> Result<Prepared, Response> {
+            let classified = state::classify(&paths);
+            if let Some(repair) = &classified.repair {
+                return Err(repair_response(repair));
+            }
+            if classified.baseline().as_deref() != Some(baseline.as_str()) {
+                return Err(baseline_conflict());
+            }
+            let (current, _) = classified
+                .current()
+                .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
+            let provider = current
+                .provider(&id)
+                .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
+            let egress = provider
+                .egress
+                .choice()
+                .map_err(|_| tx_error(&TxError::Egress(anyhow::anyhow!("egress"))))?;
+            let config = classified.config.as_ref().ok_or_else(unknown_result)?;
+            // A regular file of bounded size (a FIFO would block); without it
+            // no TLS root is trusted and an https test fails at `tls`.
+            let ca = provider_cli::ca_file_ok(std::path::Path::new(&config.ca_cert_path))
+                .ok()
+                .and_then(|()| std::fs::read_to_string(&config.ca_cert_path).ok())
+                .unwrap_or_default();
+            let base_url = if provider.template == store::Template::Official {
+                store::OFFICIAL_BASE_URL.to_string()
+            } else {
+                provider.base_url.clone()
+            };
+            Ok((
+                net::Target {
+                    base_url,
+                    auth: provider.auth_style,
+                    credential: provider.credential.clone(),
+                    egress,
+                },
+                config.upstream_proxy.clone(),
+                config.listen.parse().ok(),
+                ca,
+            ))
+        }),
+    )
     .await;
     let (target, setting, listen, ca) = match prepared {
-        Some(Ok(prepared)) => prepared,
-        Some(Err(response)) => return response,
-        None => return unknown_result(),
+        Err(_) => return over_budget(ui),
+        Ok(Some(Ok(prepared))) => prepared,
+        Ok(Some(Err(response))) => return response,
+        Ok(None) => return unknown_result(),
     };
     // The inference client: provider egress, self-loop check against the
     // real listen address, the inference TLS roots, no redirects.
-    let Some(clients) = blocking(move || {
-        let upstream = UpstreamProxy::new(setting.as_deref(), listen, Vec::new()).track_system();
-        HttpClients::new(Arc::new(upstream), move || {
-            crate::upstream_tls::upstream_http_client_builder(&ca)
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(net::BUDGET_TIME)
-        })
-    })
-    .await
-    else {
-        return unknown_result();
+    let clients = tokio::time::timeout_at(
+        deadline.into(),
+        blocking(move || {
+            let upstream =
+                UpstreamProxy::new(setting.as_deref(), listen, Vec::new()).track_system();
+            HttpClients::new(Arc::new(upstream), move || {
+                crate::upstream_tls::upstream_http_client_builder(&ca)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(net::BUDGET_TIME)
+            })
+        }),
+    )
+    .await;
+    let clients = match clients {
+        Err(_) => return over_budget(ui),
+        Ok(Some(clients)) => clients,
+        Ok(None) => return unknown_result(),
     };
-    let action = if models { "models" } else { "test" };
     let result = if models {
-        net::models(&clients, &target).await.map(|models| {
+        net::models(&clients, deadline, &target).await.map(|models| {
             json!({"ok": true, "action": action, "models": models.ids, "truncated": models.truncated})
         })
     } else {
-        net::test(&clients, &target).await.map(|tested| match tested {
-            net::Tested::Models { count, millis } => {
-                json!({"ok": true, "action": action, "via": "models", "count": count, "millis": millis})
-            }
-            net::Tested::CountTokens { millis } => {
-                json!({"ok": true, "action": action, "via": "count_tokens", "millis": millis})
-            }
-        })
+        net::test(&clients, deadline, &target)
+            .await
+            .map(|tested| match tested {
+                net::Tested::Models { count, millis } => {
+                    json!({"ok": true, "action": action, "via": "models", "count": count, "millis": millis})
+                }
+                net::Tested::CountTokens { millis } => {
+                    json!({"ok": true, "action": action, "via": "count_tokens", "millis": millis})
+                }
+            })
     };
     match result {
         Ok(value) => Response::json(200, &value),

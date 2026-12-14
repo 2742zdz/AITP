@@ -1166,7 +1166,7 @@ pub(crate) mod windows {
         let user = process_user_sid()?;
         let trusted = |sid: &str| sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
         let owner = security.owner_sid()?;
-        if !trusted(&owner) && !owner_is_user(&owner)? {
+        if !trusted(&owner) {
             bail!("{} is owned by another account", dir.display());
         }
         let entries = security
@@ -1178,6 +1178,51 @@ pub(crate) mod windows {
                 ACCESS_ALLOWED_ACE_TYPE => {
                     if flags & INHERIT_ONLY_ACE == 0 && mask & WRITE_RIGHTS != 0 && !trusted(&sid) {
                         bail!("another account may change {}", dir.display());
+                    }
+                }
+                _ => bail!("{} has an access entry that is not checked", dir.display()),
+            }
+        }
+        Ok(())
+    }
+
+    /// NT SERVICE\\TrustedInstaller (owns the system drive's root).
+    const TRUSTED_INSTALLER_SID: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    /// Rights that let a principal delete, rename or re-permission a
+    /// directory, or delete or rename its entries.
+    const REPLACE_RIGHTS: u32 = 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x1000_0000; // GENERIC_ALL
+
+    /// A directory above the state directory: no account other than this
+    /// user, SYSTEM, Administrators and TrustedInstaller may delete,
+    /// rename or re-permission it, or delete or rename its entries.
+    pub(crate) fn verify_directory_not_replaceable(dir: &Path) -> Result<()> {
+        let handle = open_directory(dir)?;
+        let security = Security::of(&handle)?;
+        let user = process_user_sid()?;
+        let trusted = |sid: &str| {
+            sid == user
+                || sid == SYSTEM_SID
+                || sid == ADMINISTRATORS_SID
+                || sid == TRUSTED_INSTALLER_SID
+        };
+        if !trusted(&security.owner_sid()?) {
+            bail!("{} is owned by another account", dir.display());
+        }
+        let entries = security
+            .ace_entries()
+            .with_context(|| format!("{} has no access list", dir.display()))?;
+        for (kind, flags, mask, sid) in entries {
+            match kind {
+                ACCESS_DENIED_ACE_TYPE => {}
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if flags & INHERIT_ONLY_ACE == 0 && mask & REPLACE_RIGHTS != 0 && !trusted(&sid)
+                    {
+                        bail!("another account may replace {}", dir.display());
                     }
                 }
                 _ => bail!("{} has an access entry that is not checked", dir.display()),

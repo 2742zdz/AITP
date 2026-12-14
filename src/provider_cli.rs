@@ -1253,7 +1253,7 @@ const MAX_CA_BYTES: u64 = 1024 * 1024;
 
 /// The CA file must be a regular file of bounded size before it is opened
 /// (opening a FIFO, for example, would block past any deadline).
-fn ca_file_ok(path: &Path) -> std::result::Result<(), String> {
+pub(crate) fn ca_file_ok(path: &Path) -> std::result::Result<(), String> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_CA_BYTES => Ok(()),
         Ok(metadata) if metadata.is_file() => Err(format!(

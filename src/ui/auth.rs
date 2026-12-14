@@ -87,25 +87,38 @@ impl LaunchCode {
     }
 }
 
-/// The session secret: 32 random bytes; the page sends them base64url
-/// (no padding) in `X-AITP-Session`.
+/// The session: two independent 256-bit values handed to the page once,
+/// in the exchange response. The page sends `header` (base64url, no
+/// padding) in `X-AITP-Session` on every request; `seal` never leaves the
+/// page again: it is the key material credentials are encrypted under, so
+/// a listener that sees later requests (the session header, ciphertext,
+/// nonce and additional data) still cannot open them.
 pub(crate) struct Session {
-    secret: Zeroizing<[u8; 32]>,
     header: Zeroizing<String>,
+    seal: Zeroizing<[u8; 32]>,
+    seal_text: Zeroizing<String>,
 }
 
 impl Session {
     pub(crate) fn new() -> Self {
         use base64::Engine;
-        let secret = Zeroizing::new(rand::random::<[u8; 32]>());
-        let header = Zeroizing::new(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret.as_slice()),
-        );
-        Self { secret, header }
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let header = Zeroizing::new(rand::random::<[u8; 32]>());
+        let seal = Zeroizing::new(rand::random::<[u8; 32]>());
+        Self {
+            header: Zeroizing::new(encode(header.as_slice())),
+            seal_text: Zeroizing::new(encode(seal.as_slice())),
+            seal,
+        }
     }
 
-    pub(crate) fn secret(&self) -> &[u8; 32] {
-        &self.secret
+    /// The credential key material (never accepted as authentication).
+    pub(crate) fn seal(&self) -> &[u8; 32] {
+        &self.seal
+    }
+
+    pub(crate) fn seal_text(&self) -> &str {
+        &self.seal_text
     }
 
     pub(crate) fn header_value(&self) -> &str {
@@ -130,7 +143,8 @@ pub(crate) enum AuthState {
 }
 
 pub(crate) enum Exchange {
-    Ok(String),
+    /// The session header value and the seal key, base64url.
+    Ok(Zeroizing<String>, Zeroizing<String>),
     /// Wrong or malformed code (the code stays valid).
     Refused,
     /// Already exchanged or expired: nothing can log in any more.
@@ -147,9 +161,10 @@ impl AuthState {
             }
             Self::Waiting(code) if code.matches(candidate) => {
                 let session = Session::new();
-                let header = session.header_value().to_string();
+                let header = Zeroizing::new(session.header_value().to_string());
+                let seal = Zeroizing::new(session.seal_text().to_string());
                 *self = Self::Active(session);
-                Exchange::Ok(header)
+                Exchange::Ok(header, seal)
             }
             Self::Waiting(_) => Exchange::Refused,
             Self::Active(_) | Self::Expired => Exchange::Gone,
@@ -233,10 +248,12 @@ mod tests {
         let mut state = AuthState::Waiting(code);
         let now = Instant::now();
         assert!(matches!(state.exchange("AAAA", now), Exchange::Refused));
-        let Exchange::Ok(header) = state.exchange(&shown, now) else {
+        let Exchange::Ok(header, seal) = state.exchange(&shown, now) else {
             panic!("the code is accepted once");
         };
         assert!(state.session().unwrap().matches(&header));
+        assert_ne!(header, seal, "the seal key is not the session header");
+        assert!(!state.session().unwrap().matches(&seal));
         assert!(!state.session().unwrap().matches("x"));
         assert!(matches!(state.exchange(&shown, now), Exchange::Gone));
 
@@ -260,7 +277,7 @@ mod tests {
                 std::thread::spawn(move || {
                     matches!(
                         state.lock().unwrap().exchange(&shown, Instant::now()),
-                        Exchange::Ok(_)
+                        Exchange::Ok(..)
                     )
                 })
             })

@@ -7,7 +7,7 @@
  * - 缺失的字段显示为“未知”，从不当作 0、false 或隐藏。
  * - 测试/模型结果绑定服务商 ID 和基线，基线变化后作废。
  * - 凭证只存在于打开的对话框里，并在浏览器内加密后提交；关闭、保存、
- *   会话结束都会清空。
+ *   会话结束都会清空。加密密钥来自登录时一次性交付的 seal，之后不再发送。
  * - 任何网络错误都让页面失效：不重连、不重读，请重新运行 aitp ui。
  * - 渲染只用 textContent / DOM API，不拼 HTML。
  */
@@ -92,8 +92,10 @@
     switching: null,
     writing: false,
     results: new Map(),
+    netSeq: new Map(),
     notice: null,
     poll: null,
+    dialogWatch: null,
   };
 
   class Dead extends Error {}
@@ -179,8 +181,8 @@
     return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
 
-  async function deriveKey(session) {
-    const raw = b64urlDecode(session);
+  async function deriveKey(seal) {
+    const raw = b64urlDecode(seal);
     const base = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
     raw.fill(0);
     return crypto.subtle.deriveKey(
@@ -263,12 +265,15 @@
       if (error instanceof Dead) return;
       throw error;
     }
-    if (result.status === 200 && result.data && typeof result.data.session === "string") {
+    if (result.status === 200 && result.data && typeof result.data.session === "string" && typeof result.data.seal === "string") {
       S.session = result.data.session;
-      S.key = await deriveKey(S.session);
+      // 凭证密钥只在这里交付一次，之后从不随请求发送。
+      S.key = await deriveKey(result.data.seal);
+      result.data.seal = null;
       $("strip").hidden = false;
       $("rail").hidden = false;
       await refresh();
+      if (S.dead) return;
       S.poll = setInterval(() => {
         refresh().catch(() => {});
       }, 5000);
@@ -296,15 +301,30 @@
     }
     // 比最近一次写操作（或已采用的快照）更早发出的读取：丢弃。
     if (result.seq < S.lastWriteSeq || result.seq < S.appliedSeq) return;
-    if (result.status !== 200 || !result.data || result.data.ok !== true) {
-      toast("读取状态失败", "bad");
+    if (result.status !== 200 || !validSnapshot(result.data)) {
+      toast("读取状态失败（快照不完整）", "bad");
       return;
     }
     S.appliedSeq = result.seq;
     S.snap = result.data;
-    // 绑定旧基线的测试结果作废。
+    // 绑定旧基线的测试结果作废；旧修订的操作结论撤下。
     for (const [id, item] of S.results) if (item.baseline !== S.snap.baseline) S.results.delete(id);
+    if (S.notice && S.notice.revision !== S.snap.revision) S.notice = null;
     render();
+    if (S.dialogWatch) S.dialogWatch(S.snap);
+  }
+
+  /** 快照必须带齐这些键；缺键不当成空、0 或 false。 */
+  function validSnapshot(data) {
+    if (!data || data.ok !== true || (data.mode !== "ok" && data.mode !== "repair")) return false;
+    for (const key of ["baseline", "revision", "saved_active", "settings", "proxy", "receipt", "listen"]) if (!has(data, key)) return false;
+    if (!Array.isArray(data.providers) || !Array.isArray(data.profiles)) return false;
+    for (const provider of data.providers)
+      for (const key of ["id", "name", "template", "base_url", "auth", "credential", "egress", "source", "active"])
+        if (!has(provider, key)) return false;
+    for (const provider of data.providers) if (!has(provider.egress, "mode")) return false;
+    for (const profile of data.profiles) for (const key of ["id", "name", "provider_id", "active"]) if (!has(profile, key)) return false;
+    return true;
   }
 
   const providers = () => (S.snap && Array.isArray(S.snap.providers) ? S.snap.providers : []);
@@ -762,7 +782,12 @@
             ? el("button", { class: "btn ghost", disabled: S.writing, on: { click: () => openProvider(provider) } }, icon("edit", "sm"), "编辑服务商")
             : null,
           profile.active
-            ? el("button", { class: "btn", disabled: true }, icon("check", "sm"), "正在使用")
+            ? el(
+                "button",
+                { class: "btn", disabled: true },
+                icon("check", "sm"),
+                (S.snap.proxy || {}).state === "applied" ? "正在使用" : (S.snap.proxy || {}).state === "not_running" ? "已选中（代理未运行）" : "已选中（代理未确认生效）",
+              )
             : el(
                 "button",
                 {
@@ -868,7 +893,7 @@
             el(
               "div",
               { class: "row-actions" },
-              el("button", { class: "icon-btn", "aria-label": `测试连接 ${provider.name}`, title: "测试连接", disabled: S.writing, on: { click: () => runNetwork(provider, "test", null) } }, icon("test", "sm")),
+              el("button", { class: "icon-btn", "aria-label": `测试连接 ${provider.name}`, title: "测试连接", disabled: S.writing, on: { click: () => { if (confirmPlain(provider, "test")) runNetwork(provider, "test", null); } } }, icon("test", "sm")),
               el("button", { class: "icon-btn", "aria-label": `编辑 ${provider.name}`, title: "编辑", disabled: S.writing, on: { click: () => openProvider(provider) } }, icon("edit", "sm")),
             ),
           ),
@@ -906,8 +931,9 @@
   }
 
   // ---------------------------------------------------------------- 写操作
+  /** 操作结论绑定当前修订号：快照修订变化后自动撤下。 */
   function setNotice(kind, text) {
-    S.notice = { kind, text };
+    S.notice = { kind, text, revision: S.snap ? S.snap.revision : null };
   }
 
   /** 写操作：无论成功、失败还是结果未知，之后都重新读取快照。 */
@@ -1027,11 +1053,21 @@
   }
 
   // ---------------------------------------------------------------- 测试与模型
+  /** 明文 HTTP 发往非本机地址时先确认；返回是否继续。 */
+  function confirmPlain(provider, action) {
+    return !provider.plain_http_remote || confirm(`「${provider.name}」使用明文 HTTP 连接非本机地址，凭证会以明文发出。仍要${action === "test" ? "测试" : "拉取"}吗？`);
+  }
+
   async function runNetwork(provider, action, onDone) {
     const baseline = S.snap.baseline;
-    if (provider.plain_http_remote && !confirm(`「${provider.name}」使用明文 HTTP 连接非本机地址，凭证会以明文发出。仍要${action === "test" ? "测试" : "拉取"}吗？`)) return;
-    S.results.set(provider.id, { baseline, busy: true });
-    render();
+    // 每个服务商一个槽位：只有最后发出的请求能写入或清理结果。
+    const seq = (S.netSeq.get(provider.id) || 0) + 1;
+    S.netSeq.set(provider.id, seq);
+    const owns = () => S.netSeq.get(provider.id) === seq;
+    if (action === "test") {
+      S.results.set(provider.id, { baseline, busy: true });
+      render();
+    }
     let result;
     try {
       result = await call("POST", `/api/providers/${provider.id}/${action}`, { baseline });
@@ -1039,9 +1075,15 @@
       if (error instanceof Dead) return;
       throw error;
     }
+    if (S.dead) return;
+    if (!owns()) {
+      if (onDone) onDone(null);
+      return;
+    }
     // 基线已变：结果作废。
     if (!S.snap || S.snap.baseline !== baseline) {
-      S.results.delete(provider.id);
+      const current = S.results.get(provider.id);
+      if (current && current.baseline === baseline) S.results.delete(provider.id);
       render();
       if (onDone) onDone(null);
       return;
@@ -1052,10 +1094,6 @@
     else if (result.status === 200 && data.ok === false && data.stage) item = { baseline, ok: false, failure: { stage: data.stage, status: data.status } };
     else item = { baseline, ok: false, error: errorText(result) };
     if (action === "test") S.results.set(provider.id, item);
-    else {
-      const previous = S.results.get(provider.id);
-      if (previous && previous.busy) S.results.delete(provider.id);
-    }
     render();
     if (onDone) onDone(item);
     else if (!item.ok) toast(`「${provider.name}」测试失败：${item.failure ? stageText(item.failure) : item.error}`, "bad");
@@ -1077,23 +1115,60 @@
     if (S.writing || S.dead) return;
     const dialog = clear($("dlg-provider"));
     const editing = Boolean(provider);
-    const baseline = S.snap.baseline;
+    // 本对话框的基线：409 后只有用户确认才换成最新的。
+    let baseline = S.snap.baseline;
     let template = editing ? provider.template : kind === "official" ? "official" : "custom";
     const oneClick = editing && provider.source === "one_click";
     const close = () => {
       if (dialog.open) dialog.close();
     };
-    dialog.onclose = () => clear(dialog);
+    dialog.onclose = () => {
+      S.dialogWatch = null;
+      clear(dialog);
+    };
 
     const draw = () => {
       clear(dialog);
       const official = template === "official";
       const errorBox = el("div", { class: "form-error", role: "alert", hidden: true });
-      const showError = (text) => {
+      const showError = (text, action) => {
         clear(errorBox);
-        errorBox.append(icon("alert", "sm"), el("span", { text }));
+        errorBox.append(icon("alert", "sm"), el("span", { text }), action || null);
         errorBox.hidden = false;
       };
+      const staleBox = el("div", { class: "form-error", role: "status", hidden: true });
+      // 快照基线变了：测试结果作废、按钮停用，直到用户确认按最新数据继续。
+      S.dialogWatch = (snap) => {
+        if (!dialog.open) return;
+        const stale = snap.baseline !== baseline;
+        staleBox.hidden = !stale;
+        clear(staleBox);
+        if (stale) {
+          staleBox.append(icon("alert", "sm"), el("span", { text: "数据已被其他操作改变；保存会被拒绝。核对后可按最新数据继续。" }), adoptButton());
+          clear(testSlot);
+        }
+        for (const button of form.querySelectorAll("#btn-test, #btn-models, #btn-delete")) button.disabled = stale;
+      };
+      const adoptButton = () =>
+        el("button", {
+          type: "button",
+          class: "btn ghost",
+          text: "按最新数据继续",
+          on: {
+            click: () => {
+              if (!S.snap || S.dead) return;
+              const fresh = editing ? providerById(provider.id) : true;
+              if (!fresh) {
+                showError("这个服务商已被删除；关闭对话框。");
+                return;
+              }
+              baseline = S.snap.baseline;
+              errorBox.hidden = true;
+              staleBox.hidden = true;
+              for (const button of form.querySelectorAll("#btn-test, #btn-models, #btn-delete")) button.disabled = false;
+            },
+          },
+        });
       const name = el("input", { class: "input", id: "f-name", value: editing ? provider.name : "", placeholder: official ? "例如：官方 · 工作 Max" : "例如：我的中转站", maxlength: "64", autocomplete: "off" });
       const url = el("input", {
         class: "input mono",
@@ -1216,6 +1291,7 @@
         ),
         el("div", { class: "field" }, el("span", { class: "label", text: oneClick ? "出口（一键配置固定）" : "出口" }), egressRadios, egressExtra),
         testSlot,
+        staleBox,
         errorBox,
       );
 
@@ -1260,11 +1336,12 @@
           showError("数据已被其他操作改变；关闭后重新打开再测试。");
           return;
         }
+        if (!confirmPlain(provider, action)) return;
         clear(testSlot);
         testSlot.append(el("div", { class: "test-result" }, el("span", { class: "dot busy" }), el("span", { text: "正在请求（按本次 aitp ui 的环境，可能与后台代理的出口不同）…" })));
         for (const button of form.querySelectorAll("#btn-test, #btn-models")) button.disabled = true;
         await runNetwork(provider, action, (item) => {
-          if (!dialog.open) return;
+          if (!dialog.open || S.dead) return;
           for (const button of form.querySelectorAll("#btn-test, #btn-models")) button.disabled = false;
           clear(testSlot);
           if (!item) {
@@ -1297,7 +1374,7 @@
       async function removeProvider() {
         if (!confirm(`删除「${provider.name}」？使用它的配置也会一起删除。`)) return;
         const result = await write(`/api/providers/${provider.id}/delete`, { baseline });
-        if (!result) return;
+        if (!result || S.dead) return;
         if (result.status === 200 && result.data && result.data.ok) {
           close();
           const outcome = writeOutcome(result, `已删除「${provider.name}」`);
@@ -1308,72 +1385,83 @@
 
       async function save() {
         errorBox.hidden = true;
+        // 本次提交的快照：第一个 await 之前读完所有输入。
         const egressChecked = dialog.querySelector('input[name="egress"]:checked');
-        const mode = egressChecked ? egressChecked.value : "inherit";
+        const authChecked = dialog.querySelector('input[name="auth"]:checked');
+        const draft = {
+          baseline,
+          template,
+          mode: egressChecked ? egressChecked.value : "inherit",
+          name: name.value.trim(),
+          url: url.value.trim(),
+          auth: authChecked ? authChecked.value : "bearer",
+          credential: credential.value,
+          proxy: proxyInput.value.trim(),
+          keepProxy: Boolean(hasSavedProxy && keepProxy.checked),
+        };
         const path = editing ? `/api/providers/${provider.id}/edit` : "/api/providers";
-        const payload = { baseline };
+        const payload = { baseline: draft.baseline };
+        if (!editing && !draft.credential) {
+          showError(official ? "请填写 setup-token" : "请填写 API Key");
+          return;
+        }
+        if (draft.mode === "proxy" && !draft.keepProxy && !oneClick && !draft.proxy) {
+          showError("请填写代理地址，或选择其他出口");
+          return;
+        }
+        const controls = [...form.querySelectorAll("button, input")];
+        const locked = controls.filter((control) => !control.disabled);
+        for (const control of locked) control.disabled = true;
+        const unlock = () => {
+          if (!S.dead) for (const control of locked) control.disabled = false;
+        };
         try {
           if (!editing) {
-            if (!credential.value) {
-              showError(official ? "请填写 setup-token" : "请填写 API Key");
-              return;
-            }
-            payload.template = template;
-            if (name.value.trim()) payload.name = name.value.trim();
+            payload.template = draft.template;
+            if (draft.name) payload.name = draft.name;
             if (!official) {
-              payload.base_url = url.value.trim();
-              const auth = dialog.querySelector('input[name="auth"]:checked');
-              payload.auth = auth ? auth.value : "bearer";
+              payload.base_url = draft.url;
+              payload.auth = draft.auth;
             }
-            payload.credential = await seal(path, baseline, credential.value);
-            if (mode === "proxy") {
-              if (!proxyInput.value.trim()) {
-                showError("请填写代理地址，或选择其他出口");
-                return;
-              }
-              payload.egress = { mode: "proxy", proxy: await seal(path, baseline, proxyInput.value.trim()) };
-            } else payload.egress = { mode };
+            payload.credential = await seal(path, draft.baseline, draft.credential);
+            payload.egress = draft.mode === "proxy" ? { mode: "proxy", proxy: await seal(path, draft.baseline, draft.proxy) } : { mode: draft.mode };
           } else {
-            if (name.value.trim() !== provider.name) payload.name = name.value.trim();
+            if (draft.name !== provider.name) payload.name = draft.name;
             if (!official && !oneClick) {
-              if (url.value.trim() !== provider.base_url) payload.base_url = url.value.trim();
-              const auth = dialog.querySelector('input[name="auth"]:checked');
-              if (auth && auth.value !== provider.auth) payload.auth = auth.value;
+              if (draft.url !== provider.base_url) payload.base_url = draft.url;
+              if (draft.auth !== provider.auth) payload.auth = draft.auth;
             }
-            payload.credential = credential.value ? await seal(path, baseline, credential.value) : null;
+            payload.credential = draft.credential ? await seal(path, draft.baseline, draft.credential) : null;
             if (!oneClick) {
-              if (mode === "proxy") {
-                if (hasSavedProxy && keepProxy.checked) {
+              if (draft.mode === "proxy") {
+                if (draft.keepProxy) {
                   if (provider.egress.mode !== "proxy") payload.egress = { mode: "proxy", keep: true };
-                } else {
-                  if (!proxyInput.value.trim()) {
-                    showError("请填写代理地址，或选择其他出口");
-                    return;
-                  }
-                  payload.egress = { mode: "proxy", proxy: await seal(path, baseline, proxyInput.value.trim()) };
-                }
-              } else if (mode !== provider.egress.mode) payload.egress = { mode };
+                } else payload.egress = { mode: "proxy", proxy: await seal(path, draft.baseline, draft.proxy) };
+              } else if (draft.mode !== provider.egress.mode) payload.egress = { mode: draft.mode };
             }
           }
         } catch (_) {
-          showError("加密凭证失败；刷新页面会结束会话，请重新运行 aitp ui");
+          unlock();
+          showError("加密凭证失败；请重新运行 aitp ui");
           return;
         }
-        saveButton.disabled = true;
+        draft.credential = "";
+        draft.proxy = "";
         const result = await write(path, payload);
-        if (!result) return;
-        saveButton.disabled = false;
+        if (!result || S.dead) return;
         if (result.status === 200 && result.data && result.data.ok) {
           credential.value = "";
           proxyInput.value = "";
           close();
-          const outcome = writeOutcome(result, editing ? `已保存「${name.value.trim() || provider.name}」` : "已添加服务商");
+          const outcome = writeOutcome(result, editing ? `已保存「${draft.name || provider.name}」` : "已添加服务商");
           setNotice(outcome.kind, outcome.text + (editing ? "" : "。需要时在“配置”里切换。"));
           render();
           return;
         }
-        // 未提交：输入保留，从不自动重试。
-        showError(errorText(result));
+        unlock();
+        // 未提交：输入保留，从不自动重试；基线冲突时由用户确认后按最新数据再提交。
+        const conflict = result.data && result.data.error === "baseline";
+        showError(errorText(result), conflict ? adoptButton() : null);
       }
     };
     draw();
@@ -1391,6 +1479,7 @@
       if (error instanceof Dead) return;
       throw error;
     }
+    if (S.dead) return;
     if (result.status !== 200 || typeof result.data !== "string") {
       toast("读取诊断信息失败", "bad");
       return;
@@ -1410,6 +1499,7 @@
       ),
     );
     dialog.onclose = () => clear(dialog);
+    if (S.dead) return;
     dialog.showModal();
   }
 
@@ -1425,6 +1515,13 @@
 
   // ---------------------------------------------------------------- 启动
   async function start() {
+    // 刷新页面即结束会话（会话只在内存里）。
+    const navigation = performance.getEntriesByType("navigation")[0];
+    if (navigation && navigation.type === "reload") {
+      history.replaceState(null, "", "/");
+      showLogin("页面已刷新，会话已结束；重新运行 aitp ui 获取新的登录码。");
+      return;
+    }
     const hash = location.hash;
     if (hash.startsWith("#k=")) {
       const code = decodeURIComponent(hash.slice(3));

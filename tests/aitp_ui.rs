@@ -210,6 +210,7 @@ impl Sandbox {
             out,
             err,
             session: None,
+            seal: None,
         }
     }
 }
@@ -236,6 +237,8 @@ struct Ui {
     out: Arc<Mutex<String>>,
     err: Arc<Mutex<String>>,
     session: Option<String>,
+    /// The credential key material from the exchange (never sent again).
+    seal: Option<String>,
 }
 
 impl Drop for Ui {
@@ -330,6 +333,8 @@ impl Ui {
         let reply = self.post("/api/session", &json!({"code": self.code.clone()}));
         assert_eq!(reply.status, 200, "{}", reply.text());
         self.session = Some(reply.json()["session"].as_str().unwrap().to_string());
+        self.seal = Some(reply.json()["seal"].as_str().unwrap().to_string());
+        assert_ne!(self.session, self.seal);
         reply
     }
 
@@ -343,11 +348,15 @@ impl Ui {
         self.snapshot()["baseline"].as_str().unwrap().to_string()
     }
 
-    /// What the page does: AES-256-GCM under HKDF(session), bound to the
+    /// What the page does: AES-256-GCM under HKDF(seal key), bound to the
     /// method, path and baseline.
     fn seal(&self, path: &str, baseline: &str, plain: &str) -> Value {
+        self.seal_with(self.seal.as_ref().unwrap(), path, baseline, plain)
+    }
+
+    fn seal_with(&self, key: &str, path: &str, baseline: &str, plain: &str) -> Value {
         let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(self.session.as_ref().unwrap())
+            .decode(key)
             .unwrap();
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(&secret);
         let okm = prk
@@ -858,6 +867,16 @@ fn writes_follow_the_baseline_and_the_credential_rules() {
     let baseline = ui.baseline();
     let reply = ui.post("/api/providers", &json!({"baseline": baseline, "template": "custom", "base_url": url_b, "credential": "SENTINEL-PLAIN-KEY-0001", "egress": {"mode": "inherit"}}));
     assert_eq!(reply.status, 400);
+    // Sealed under the session header (all a later listener on the port
+    // would see): refused.
+    let under_header = ui.seal_with(
+        ui.session.as_ref().unwrap(),
+        "/api/providers",
+        &baseline,
+        "SENTINEL-PLAIN-KEY-0003",
+    );
+    let reply = ui.post("/api/providers", &json!({"baseline": baseline, "template": "custom", "base_url": url_b, "credential": under_header, "egress": {"mode": "inherit"}}));
+    assert_eq!(reply.json()["error"], "credential_sealed");
     // A credential sealed for another path or baseline does not open.
     let sealed = ui.seal("/api/providers", "absent", "SENTINEL-PLAIN-KEY-0002");
     let reply = ui.post("/api/providers", &json!({"baseline": baseline, "template": "custom", "base_url": url_b, "credential": sealed, "egress": {"mode": "inherit"}}));
@@ -1078,6 +1097,7 @@ fn network_actions_and_redaction_sentinels() {
     let code = ui.code.clone();
     let exchange = ui.login();
     let session = ui.session.clone().unwrap();
+    let seal = ui.seal.clone().unwrap();
     let local_secret = sandbox.settings_token();
     let mut replies: Vec<Reply> = Vec::new();
     // A provider with a proxy password (an unreachable proxy).
@@ -1163,6 +1183,7 @@ fn network_actions_and_redaction_sentinels() {
         code.as_str(),
         &code.replace('-', ""),
         session.as_str(),
+        seal.as_str(),
     ];
     for reply in &replies {
         let text = format!("{}\n{}", reply.head, reply.text());
@@ -1280,4 +1301,84 @@ fn use_is_applied_by_the_running_proxy() {
     assert_eq!(snapshot["proxy"]["state"], "applied", "{snapshot}");
     assert_eq!(snapshot["saved_active"], profile.as_str());
     assert_eq!(snapshot["receipt"]["status"], "present");
+}
+
+/// Switching needs Claude Code really routed through this instance; a
+/// settings token that is still a migrated key puts the page in repair
+/// mode (the proxy's next start replaces it, which needs its grant).
+#[test]
+fn settings_must_route_through_this_instance() {
+    use sha2::Digest;
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    sandbox.run(&[
+        "provider",
+        "add",
+        "--base-url",
+        &gw.url,
+        "--api-key",
+        OTHER_KEY,
+        "--name",
+        "B",
+    ]);
+    let settings_path = sandbox.home.join(".claude/settings.json");
+    let original = std::fs::read(&settings_path).unwrap();
+    let mut settings: Value = serde_json::from_slice(&original).unwrap();
+    settings["env"]["no_proxy"] = json!("localhost,api.anthropic.com");
+    std::fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    let mut ui = sandbox.ui();
+    ui.login();
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["settings"], "foreign", "{snapshot}");
+    let b = snapshot["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "B")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reply = ui.post(
+        &format!("/api/profiles/{b}/use"),
+        &json!({"baseline": snapshot["baseline"]}),
+    );
+    assert_eq!(reply.json()["error"], "not_connected", "{}", reply.text());
+    std::fs::write(&settings_path, &original).unwrap();
+    assert_eq!(ui.snapshot()["settings"], "this_instance");
+    // The settings hold the active provider's key with its legacy grant.
+    let store_path = sandbox.aitp_dir().join("providers.json");
+    let mut store = sandbox.store();
+    let active_profile = store["active"]["claude"].as_str().unwrap().to_string();
+    let provider_id = store["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == active_profile.as_str())
+        .unwrap()["tiers"]["default"]["provider"]
+        .clone();
+    let digest: String = sha2::Sha256::digest(STORED_KEY.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    store["legacy_grants"] = json!([{"provider": provider_id, "credential_sha256": digest, "created_at": "2026-01-01T00:00:00Z", "reason": "migration"}]);
+    std::fs::write(&store_path, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+    std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut settings: Value = serde_json::from_slice(&original).unwrap();
+    settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] = json!(STORED_KEY);
+    std::fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["mode"], "repair", "{snapshot}");
+    assert_eq!(snapshot["repair"]["code"], "settings_migration_pending");
+    assert_eq!(snapshot["repair"]["command"], "aitp restart");
+    assert!(!snapshot.to_string().contains(STORED_KEY));
 }

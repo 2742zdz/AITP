@@ -125,7 +125,7 @@ class Workspace {
     /** `aitp ui` (non-TTY): its address, and the launch file the opener got. */
     async startUi() {
         fs.rmSync(this.opened, {force: true});
-        const child = spawn(this.aitp, ['ui'], {env: this.env(), stdio: ['ignore', 'pipe', 'pipe']});
+        const child = spawn(this.aitp, ['ui'], {env: this.env(), stdio: ['ignore', 'pipe', 'pipe'], detached: true});
         this.children.push(child);
         let out = '';
         child.stdout.on('data', (data) => (out += data));
@@ -140,15 +140,24 @@ class Workspace {
         return {child, port, file, code, output: () => out};
     }
 
-    cleanup(keep) {
-        for (const child of this.children) {
-            try {
-                child.kill('SIGKILL');
-            } catch (_) {
-                /* already gone */
-            }
+    async cleanup(keep) {
+        for (const child of this.children) killGroup(child);
+        // Browser helper processes may still be writing their profile.
+        await sleep(500);
+        if (!keep) fs.rmSync(this.dir, {recursive: true, force: true, maxRetries: 10, retryDelay: 200});
+    }
+}
+
+/** Each spawned program leads its own process group: stop the whole group. */
+function killGroup(child) {
+    try {
+        process.kill(-child.pid, 'SIGKILL');
+    } catch (_) {
+        try {
+            child.kill('SIGKILL');
+        } catch (_) {
+            /* already gone */
         }
-        if (!keep) fs.rmSync(this.dir, {recursive: true, force: true});
     }
 }
 
@@ -206,7 +215,7 @@ async function withChrome(binary, ws, body) {
     const child = spawn(binary, [
         '--headless=new', '--no-sandbox', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
         '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
-    ], {env: ws.env(), stdio: ['ignore', 'ignore', 'pipe']});
+    ], {env: ws.env(), stdio: ['ignore', 'ignore', 'pipe'], detached: true});
     ws.children.push(child);
     const portFile = path.join(profile, 'DevToolsActivePort');
     const [port, browserPath] = await waitFor('Chrome DevTools', () =>
@@ -236,7 +245,7 @@ async function withChrome(binary, ws, body) {
         await body(page);
     } finally {
         cdp.close();
-        child.kill('SIGKILL');
+        killGroup(child);
     }
 }
 
@@ -255,7 +264,7 @@ async function withFirefox(binary, ws, body) {
     ].join('\n'));
     const port = await freePort();
     const child = spawn(binary, ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', String(port), 'about:blank'],
-        {env: ws.env({MOZ_DISABLE_AUTO_SAFE_MODE: '1'}), stdio: ['ignore', 'ignore', 'pipe']});
+        {env: ws.env({MOZ_DISABLE_AUTO_SAFE_MODE: '1'}), stdio: ['ignore', 'ignore', 'pipe'], detached: true});
     ws.children.push(child);
     let stderr = '';
     child.stderr.on('data', (data) => (stderr += data));
@@ -278,7 +287,7 @@ async function withFirefox(binary, ws, body) {
         await body(page);
     } finally {
         bidi.close();
-        child.kill('SIGKILL');
+        killGroup(child);
     }
 }
 
@@ -401,14 +410,14 @@ async function main() {
             const runner = name === 'chrome' ? withChrome : withFirefox;
             await runner(binary, ws, async (page) => {
                 const first = await launchFileFlow(page, ws, results, name);
-                if (first) first.child.kill('SIGTERM');
+                if (first) killGroup(first.child);
                 const second = await codeEntryFlow(page, ws, results, name);
                 if (second && name === 'chrome') await addAndSwitchFlow(page, ws, results, name);
             });
         } catch (error) {
             results.push(['FAIL', name, 'browser session', error.stack || error.message]);
         } finally {
-            ws.cleanup(args.keep);
+            await ws.cleanup(args.keep);
         }
     }
     for (const [status, browser, check, evidence] of results) {

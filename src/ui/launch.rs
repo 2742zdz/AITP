@@ -16,9 +16,13 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
-    pub(crate) fn remove(&self) {
-        let _ = std::fs::remove_file(&self.file);
-        let _ = std::fs::remove_dir(&self.dir);
+    /// `true` once the file and the directory are gone.
+    pub(crate) fn remove(&self) -> bool {
+        let gone = |result: std::io::Result<()>| match result {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        gone(std::fs::remove_file(&self.file)) && gone(std::fs::remove_dir(&self.dir))
     }
 }
 
@@ -57,7 +61,7 @@ pub(crate) fn create(state_dir: &Path, port: u16, code: &str) -> Result<Launch> 
         file: file.clone(),
     };
     if let Err(error) = crate::private_file::write(&file, html(port, code).as_bytes()) {
-        launch.remove();
+        let _ = launch.remove();
         return Err(error);
     }
     Ok(launch)
@@ -65,6 +69,11 @@ pub(crate) fn create(state_dir: &Path, port: u16, code: &str) -> Result<Launch> 
 
 // ------------------------------------------------------------------ Unix
 
+/// The state directory and its parent: this user's, closed to others
+/// (the parent may be writable by others only with the sticky bit). Every
+/// directory above: this user's or root's, and if others may write it, it
+/// has the sticky bit and the entry below it is this user's or root's (so
+/// nobody else can rename or replace any directory on the path).
 #[cfg(unix)]
 fn verify_not_replaceable(dir: &Path, parent: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -85,6 +94,32 @@ fn verify_not_replaceable(dir: &Path, parent: &Path) -> Result<()> {
         || (writable_by_others && !(sticky && dir_meta.uid() == uid))
     {
         anyhow::bail!("{} could be changed by another user", parent.display());
+    }
+    // The path from the parent up: an entry can be renamed or replaced by
+    // someone who can write its directory and reach it. A directory of this
+    // user that others cannot search shields everything below it, so the
+    // walk checks from the highest such directory up to the root.
+    let mut chain = Vec::new();
+    for path in parent.ancestors() {
+        chain.push(std::fs::symlink_metadata(path)?);
+    }
+    let shield = chain
+        .iter()
+        .rposition(|meta| meta.uid() == uid && meta.mode() & 0o011 == 0)
+        .unwrap_or(0);
+    let trusted = |owner: u32| owner == uid || owner == 0;
+    for index in shield..chain.len().saturating_sub(1) {
+        let (entry, directory) = (&chain[index], &chain[index + 1]);
+        let writable = directory.mode() & 0o022 != 0;
+        let sticky = directory.mode() & 0o1000 != 0;
+        if !directory.is_dir()
+            || !trusted(directory.uid())
+            || !trusted(entry.uid())
+            || (writable && !sticky)
+        {
+            let path = parent.ancestors().nth(index + 1).unwrap_or(parent);
+            anyhow::bail!("{} could be changed by another user", path.display());
+        }
     }
     Ok(())
 }
@@ -110,10 +145,17 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 
 // ------------------------------------------------------------------ Windows
 
+/// The state directory and its parent: only this user, SYSTEM and
+/// Administrators may write or delete in them. Every directory above:
+/// nobody else may delete, rename or re-permission it or its entries.
 #[cfg(windows)]
 fn verify_not_replaceable(dir: &Path, parent: &Path) -> Result<()> {
     crate::private_file::windows::verify_directory_writers(dir)?;
-    crate::private_file::windows::verify_directory_writers(parent)
+    crate::private_file::windows::verify_directory_writers(parent)?;
+    for ancestor in parent.ancestors().skip(1) {
+        crate::private_file::windows::verify_directory_not_replaceable(ancestor)?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -186,7 +228,7 @@ mod tests {
         let text = std::fs::read_to_string(&launch.file).unwrap();
         assert!(text.contains("url=http://127.0.0.1:4321/#k=ABCD-EFGH-IJKL-MNOP"));
         assert!(!text.contains("<script"));
-        launch.remove();
+        assert!(launch.remove());
         assert!(!launch.dir.exists());
     }
 
@@ -201,7 +243,28 @@ mod tests {
         assert!(create(&state, 1, "X").is_err());
         // With the sticky bit and our own entry, it is accepted.
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
-        create(&state, 1, "X").unwrap().remove();
+        assert!(create(&state, 1, "X").unwrap().remove());
+        // A directory above the parent that others may write (no sticky
+        // bit): the parent could be renamed away.
+        let nested = root.path().join("outer/inner");
+        let nested_state = nested.join(".aitp");
+        std::fs::create_dir_all(&nested_state).unwrap();
+        // Searchable by others, so `outer` is within their reach.
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            root.path().join("outer"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&nested_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(create(&nested_state, 1, "X").is_err());
+        std::fs::set_permissions(
+            root.path().join("outer"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert!(create(&nested_state, 1, "X").unwrap().remove());
         // The state directory itself writable by the group.
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o770)).unwrap();
@@ -221,7 +284,7 @@ mod windows_tests {
         let launch = create(&state, 4321, "ABCD-EFGH-IJKL-MNOP").unwrap();
         let text = std::fs::read_to_string(&launch.file).unwrap();
         assert!(text.contains("url=http://127.0.0.1:4321/#k=ABCD-EFGH-IJKL-MNOP"));
-        launch.remove();
+        assert!(launch.remove());
         assert!(!launch.dir.exists());
     }
 

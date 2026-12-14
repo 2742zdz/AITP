@@ -172,6 +172,9 @@ pub(crate) async fn read_head<R: AsyncRead + Unpin>(stream: &mut R) -> ReadHead 
     let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
     loop {
         if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            if end > MAX_HEAD {
+                return ReadHead::Reject(431);
+            }
             let rest = buffer[end + 4..].to_vec();
             return match parse_head(&buffer[..end]) {
                 Some(head) => ReadHead::Head(head, rest),

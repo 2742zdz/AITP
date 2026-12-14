@@ -83,8 +83,17 @@ pub(crate) fn baseline_of(store: &Store, digest: &str) -> String {
     hash[..32].to_string()
 }
 
+/// `aitp[ <selector>] <args>`: the command for this environment.
+fn command(args: &str) -> String {
+    format!(
+        "{}{} {args}",
+        bin(),
+        crate::environment_scope::selector_suffix()
+    )
+}
+
 fn init_command() -> String {
-    format!("{} init --base-url <地址> --api-key <Key>", bin())
+    command("init --base-url <地址> --api-key <Key>")
 }
 
 fn repair(code: &'static str, message: &'static str, command: String) -> Repair {
@@ -98,6 +107,19 @@ fn repair(code: &'static str, message: &'static str, command: String) -> Repair 
 /// An entry exists (a link is not followed).
 fn present(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
+}
+
+/// The Claude settings `env` object (`None` when missing or unreadable).
+fn settings_env() -> Option<serde_json::Map<String, Value>> {
+    let paths = store::claude_paths().ok()?;
+    let raw = private_file::read_owned(&paths.settings_path).ok()??;
+    match serde_json::from_slice::<Value>(&raw).ok()? {
+        Value::Object(mut settings) => match settings.remove("env") {
+            Some(Value::Object(env)) => Some(env),
+            _ => Some(serde_json::Map::new()),
+        },
+        _ => None,
+    }
 }
 
 /// The store, config, receipt and their repair state, read once.
@@ -135,30 +157,65 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
             );
         }
     };
+    // A store directory others may write: the CLI fixes it on its next
+    // read; the page never changes a permission and never writes there.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(&paths.dir).is_ok_and(|meta| meta.mode() & 0o022 != 0) {
+            return refuse(
+                Some(config),
+                receipt,
+                repair(
+                    "directory_writable",
+                    "AITP 的数据目录可被其他用户写入",
+                    command("provider list"),
+                ),
+            );
+        }
+    }
     let listen = config.listen.parse().ok();
     let loaded = store::inspect(&paths.store, listen);
-    // The command that runs a CLI writer (its recovery) on this store.
-    let writer = match loaded.store() {
-        Some((store, _)) => match store
-            .active
-            .claude
-            .as_deref()
-            .or_else(|| store.profiles.first().map(|profile| profile.id.as_str()))
-        {
-            Some(profile) => format!("{} profile use {profile}", bin()),
-            None => init_command(),
-        },
+    let floor = match &receipt {
+        ReceiptView::Present(receipt) => receipt.trusted.clone(),
+        _ => None,
+    };
+    let settings_secret = store::claude_paths()
+        .ok()
+        .and_then(|claude| store::settings_secret_sha256(&claude.settings_path));
+    // A store that looks restored first: its pending journal (if any) is
+    // never replayed; only adoption accepts it.
+    if let Loaded::Ok(store, digest) = &loaded
+        && let FloorCheck::Restored(_) =
+            store::check_floor(store, digest, floor.as_ref(), settings_secret.as_deref())
+    {
+        return refuse(
+            Some(config),
+            receipt,
+            repair(
+                "restored",
+                "providers.json 看起来是从备份恢复的",
+                command("profile use <名称> --adopt-restored"),
+            ),
+        );
+    }
+    // A CLI writer on the selected profile runs the recovery; with no
+    // selected profile only init does (a writer must not select one).
+    let writer = match loaded
+        .store()
+        .and_then(|(store, _)| store.active.claude.clone())
+    {
+        Some(profile) => command(&format!("profile use {profile}")),
         None => init_command(),
     };
     if present(&paths.journal) {
-        let command = writer.clone();
         return refuse(
             Some(config),
             receipt,
             repair(
                 "journal_pending",
                 "上一次修改被中断，尚未完成；网页不会替你恢复",
-                command,
+                writer,
             ),
         );
     }
@@ -215,8 +272,8 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
                 receipt,
                 repair(
                     "store_unreadable",
-                    "providers.json 无法读取（所有者或权限不对）",
-                    format!("{} doctor", bin()),
+                    "providers.json 无法读取（所有者或权限不对）；doctor 会指出原因",
+                    command("doctor claude"),
                 ),
             );
         }
@@ -227,7 +284,7 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
                 repair(
                     "store_future",
                     "providers.json 由更新版本写入",
-                    format!("{} update", bin()),
+                    command("update"),
                 ),
             );
         }
@@ -242,23 +299,52 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
     if matches!(receipt, ReceiptView::Corrupt) {
         return refuse(Some(config), receipt, receipt_repair());
     }
-    let floor = match &receipt {
-        ReceiptView::Present(receipt) => receipt.trusted.clone(),
-        _ => None,
-    };
-    let settings = store::claude_paths()
-        .ok()
-        .and_then(|claude| store::settings_secret_sha256(&claude.settings_path));
-    if let FloorCheck::Restored(_) =
-        store::check_floor(&store_box, &digest, floor.as_ref(), settings.as_deref())
+    // The same secret check an ordinary commit makes: a local secret other
+    // than the trusted one, without an adoption from exactly that floor.
+    if let Some(floor) = &floor
+        && floor.store_id == store_box.store_id
+        && let Some(expected) = &floor.secret_sha256
+        && store_box
+            .local_secret
+            .as_ref()
+            .map(store::secret_digest)
+            .as_ref()
+            != Some(expected)
+        && store_box.adopted_from.as_ref() != Some(&floor.adopted_from())
     {
         return refuse(
             Some(config),
             receipt,
             repair(
-                "restored",
-                "providers.json 看起来是从备份恢复的",
-                format!("{} profile use <名称> --adopt-restored", bin()),
+                "secret_untrusted",
+                "providers.json 的本机密钥与代理记录的不一致",
+                command("profile use <名称> --adopt-restored"),
+            ),
+        );
+    }
+    // Claude settings still holding a migrated provider key: the proxy
+    // replaces it with the local secret at its next start, which needs the
+    // key's legacy grant to stay as it is.
+    if let Some(token) = settings_env()
+        .as_ref()
+        .and_then(|env| env.get("CLAUDE_CODE_OAUTH_TOKEN"))
+        .and_then(Value::as_str)
+        && store_box
+            .local_secret
+            .as_ref()
+            .is_none_or(|secret| secret.expose() != token)
+        && store_box
+            .unambiguous_grants()
+            .iter()
+            .any(|(granted, _)| *granted == store::sha256_bytes(token.as_bytes()))
+    {
+        return refuse(
+            Some(config),
+            receipt,
+            repair(
+                "settings_migration_pending",
+                "Claude Code 设置里还是旧版本的 Key，代理下次启动时会换成本机密钥",
+                command("restart"),
             ),
         );
     }
@@ -266,14 +352,13 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
     match store::projection_check(&store_box, &config) {
         ProjectionCheck::Same => {}
         ProjectionCheck::Importable => {
-            let command = writer;
             return refuse(
                 Some(config),
                 receipt,
                 repair(
                     "import_pending",
                     "config.json 里有本版本之外改过的 Key，尚未导入",
-                    command,
+                    writer,
                 ),
             );
         }
@@ -292,7 +377,7 @@ fn receipt_repair() -> Repair {
     repair(
         "receipt_corrupt",
         "代理的生效记录（providers.applied.json）已损坏",
-        format!("{} restart", bin()),
+        command("restart"),
     )
 }
 
@@ -343,30 +428,51 @@ pub(crate) fn settings_status(classified: &Classified) -> Settings {
     if crate::coexistence::claude_settings_evidence(&settings).is_some() {
         return Settings::TakenOver;
     }
-    let env = settings.get("env").and_then(Value::as_object);
-    let proxy = env
-        .and_then(|env| env.get("https_proxy"))
-        .and_then(Value::as_str);
-    match proxy {
-        None | Some("") => Settings::NotConnected,
-        Some(proxy) if proxy == format!("http://{}", config.listen) => {
-            let token = env
-                .and_then(|env| env.get("CLAUDE_CODE_OAUTH_TOKEN"))
-                .and_then(Value::as_str);
-            let secret = classified
-                .current()
-                .and_then(|(store, _)| store.local_secret.as_ref())
-                .map(|secret| secret.expose());
-            match (token, secret) {
-                (Some(token), Some(secret))
-                    if subtle::ConstantTimeEq::ct_eq(token.as_bytes(), secret.as_bytes())
-                        .into() =>
-                {
-                    Settings::ThisInstance
-                }
-                _ => Settings::MissingToken,
-            }
+    let empty = serde_json::Map::new();
+    let env = settings
+        .get("env")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    // Every value of a key, any case (as the startup migration reads them).
+    let values = |key: &str| -> Vec<&str> {
+        env.iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+            .filter_map(|(_, value)| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect()
+    };
+    let ours = format!("http://{}", config.listen);
+    let proxies = values("https_proxy");
+    if proxies.is_empty() {
+        return Settings::NotConnected;
+    }
+    // Requests must reach this proxy as api.anthropic.com: no other API
+    // origin, no bypass, no second proxy, this environment's CA.
+    let routed = proxies.iter().all(|proxy| *proxy == ours)
+        && values("all_proxy").iter().all(|proxy| *proxy == ours)
+        && env.get("https_proxy").and_then(Value::as_str) == Some(ours.as_str())
+        && values("ANTHROPIC_BASE_URL").is_empty()
+        && !values("no_proxy").iter().any(|list| {
+            list.split(',').any(store::bypasses_anthropic)
+                || crate::upstream_proxy::no_proxy_matches(list, "api.anthropic.com", 443)
+        })
+        && env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str)
+            == Some(config.ca_cert_path.as_str());
+    if !routed {
+        return Settings::Foreign;
+    }
+    let token = env.get("CLAUDE_CODE_OAUTH_TOKEN").and_then(Value::as_str);
+    let secret = classified
+        .current()
+        .and_then(|(store, _)| store.local_secret.as_ref())
+        .map(|secret| secret.expose());
+    match (token, secret) {
+        (Some(token), Some(secret))
+            if subtle::ConstantTimeEq::ct_eq(token.as_bytes(), secret.as_bytes()).into() =>
+        {
+            Settings::ThisInstance
         }
-        Some(_) => Settings::Foreign,
+        _ => Settings::MissingToken,
     }
 }

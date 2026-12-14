@@ -1,8 +1,10 @@
 //! Credentials sent by the page are encrypted in the browser (WebCrypto
-//! AES-256-GCM): key = HKDF-SHA256(session secret, salt = empty,
+//! AES-256-GCM): key = HKDF-SHA256(the session's seal key, salt = empty,
 //! info = "aitp-ui-cred-v1"), a random 96-bit nonce, and the additional
-//! data `<method>\n<path>\n<baseline>`. A listener that squats the port
-//! after this process exits sees only ciphertext bound to this session.
+//! data `<method>\n<path>\n<baseline>`. The seal key is delivered once
+//! (in the exchange response) and is never sent again, so a listener that
+//! squats the port after this process exits sees the session header and
+//! ciphertext, but nothing that opens it.
 
 use crate::provider_store::Secret;
 use base64::Engine;

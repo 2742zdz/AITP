@@ -142,15 +142,19 @@ on the page, or when its one-time code expires unused (10 minutes).
 
 - **Login:** a one-time code (80 random bits) is handed to the browser
   through a file only your user can read (a new 0700 / owner-only
-  directory in the AITP state directory), or typed from the terminal. The
+  directory in the AITP state directory, used only when no other user can
+  rename or replace any directory on its path), or typed from the
+  terminal. The
   page exchanges it once for a session kept only in the page's memory;
   reloading the page or losing the connection ends it (run `aitp ui`
   again).
 - **Requests:** only `Host: 127.0.0.1:<port>` exactly, the page's own
   `Origin` on every write, a JSON body, and the session header; no CORS
   headers are ever sent. Provider keys and proxy passwords are encrypted
-  in the browser with a key derived from the session before they are
-  sent, and are never shown again (only the last four characters).
+  in the browser before they are sent, with a key the page receives once
+  at login and never sends back (a program that later takes over the port
+  sees only ciphertext), and are never shown again (only the last four
+  characters).
 - **Covered:** other ordinary users of the computer and web pages. They
   can open a TCP connection to the port and load the page's static files,
   and nothing more: no code, no data, no writes, no test request with a
@@ -344,11 +348,13 @@ Key 的请求（升级前已打开的会话还在发送的旧服务商 Key，转
 退出。
 
 - **登录：** 一次性登录码（80 位随机数）通过只有当前用户能读的文件交给浏览器（AITP
-  状态目录里新建的 0700 / 仅本人可访问的目录），或在终端里看到后手动输入。页面用它换
+  状态目录里新建的 0700 / 仅本人可访问的目录；只在路径上每一级目录都不能被其他用户改名
+  或替换时使用），或在终端里看到后手动输入。页面用它换
   一次会话，会话只保存在页面内存里；刷新页面或连接断开后会话结束（重新运行 `aitp ui`）。
 - **请求：** Host 必须正好是 `127.0.0.1:<端口>`，每个写操作必须带页面自己的
-  `Origin`、JSON 请求体和会话头；从不返回 CORS 头。服务商 Key 和代理密码在浏览器里用
-  会话派生的密钥加密后才发送，之后不再显示（只显示后四位）。
+  `Origin`、JSON 请求体和会话头；从不返回 CORS 头。服务商 Key 和代理密码在浏览器里加密
+  后才发送，密钥只在登录时交给页面一次、之后从不随请求发出（之后抢占这个端口的程序只能
+  看到密文）；保存后不再显示（只显示后四位）。
 - **能防：** 本机其他普通用户和网页。它们能连上这个端口、加载页面的静态文件，仅此而已：
   拿不到登录码和数据，不能修改，也不能让页面用保存的 Key 发测试请求。
 - **不能防：** 能访问该页面的浏览器扩展、你自己账户下的其他进程、管理员，以及在

@@ -58,9 +58,12 @@ impl Ui {
         *self.last_action.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
+    /// Removes the launch file and its directory; the record is kept (and
+    /// the removal tried again later) until both are gone.
     pub(crate) fn remove_launch_file(&self) {
-        if let Some(launch) = self.launch.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            launch.remove();
+        let mut launch = self.launch.lock().unwrap_or_else(|e| e.into_inner());
+        if launch.as_ref().is_some_and(launch::Launch::remove) {
+            *launch = None;
         }
     }
 }
@@ -108,6 +111,9 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         std::process::exit(2);
     }
     let paths = StorePaths::current()?;
+    // Classified first, with inspect semantics (nothing repaired or
+    // replayed); the page re-reads it for every request.
+    let repair = state::classify(&paths).repair;
     // The port comes from the listener this process holds, before anything
     // is printed or opened.
     let listener = bind().context("failed to listen on 127.0.0.1")?;
@@ -139,6 +145,12 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
             println!("访问 {url} 并输入 {}", shown.as_str());
         }
         println!("按 Ctrl-C 退出");
+        if let Some(repair) = &repair {
+            println!(
+                "注意：{}；管理页只显示修复方法。修复命令：{}",
+                repair.message, repair.command
+            );
+        }
     } else {
         println!("{url}");
         if launch_file.is_none() {
@@ -191,11 +203,16 @@ async fn serve(ui: Arc<Ui>, listener: std::net::TcpListener) -> String {
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let now = Instant::now();
+                // A pending removal (a file briefly in use) is retried.
+                ui.remove_launch_file();
                 let mut auth = ui.auth.lock().unwrap_or_else(|e| e.into_inner());
                 if let auth::AuthState::Waiting(code) = &*auth
                     && code.expired(now)
                 {
                     *auth = auth::AuthState::Expired;
+                }
+                // Expired here or by a late exchange: nobody can log in.
+                if matches!(*auth, auth::AuthState::Expired) {
                     drop(auth);
                     ui.remove_launch_file();
                     return format!(
@@ -255,5 +272,26 @@ mod tests {
             error.to_string().starts_with("Unknown command: ui"),
             "{error}"
         );
+    }
+
+    /// The listener is on 127.0.0.1 with a real port, and (Windows) another
+    /// socket cannot take the same port even with SO_REUSEADDR.
+    #[test]
+    fn binds_loopback_exclusively() {
+        let listener = super::bind().unwrap();
+        let address = listener.local_addr().unwrap();
+        assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(address.port(), 0);
+        #[cfg(windows)]
+        {
+            let other = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap();
+            other.set_reuse_address(true).unwrap();
+            assert!(other.bind(&address.into()).is_err());
+        }
     }
 }
