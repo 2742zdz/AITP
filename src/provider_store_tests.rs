@@ -3197,6 +3197,7 @@ fn first_schema2_commit_needs_the_capabilities_check() {
         edit(&two, &profile, set(MapTier::Sonnet, Some("glm-5-air"))),
         env.listen(),
         tx::Upgrade::Refuse,
+        FloorRead::Repair,
     )
     .unwrap();
     assert_eq!(fs::read(&env.paths.config).unwrap(), config_bytes);

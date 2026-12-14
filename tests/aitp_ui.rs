@@ -1859,15 +1859,10 @@ fn untrusted_inputs_are_refused_and_the_receipt_is_not_repaired() {
     assert_eq!(ui.snapshot()["mode"], "ok");
 }
 
-/// Stage 3b-1 review: until the page can confirm (3b-2), its production
-/// write path refuses every change that needs the cross-provider
-/// confirmation (enabling such a profile, a same-origin path change or an
-/// egress change of a provider the active one uses) and a delete that
-/// would remove a profile through a link it cannot show; nothing is written.
-#[test]
-fn cross_provider_changes_are_refused_by_the_page() {
-    let sandbox = Sandbox::new();
-    let gw = gateway();
+/// A store with providers A (the one-click one), B and C, where A's
+/// profile also sends Haiku to C as `kimi-x` (a hand edit: nothing creates
+/// such a profile), B's profile active. Returns (A's profile id, C's id).
+fn cross_store(sandbox: &Sandbox, gw: &Gateway) -> (String, String) {
     sandbox.init(&gw.url, STORED_KEY);
     for (name, path) in [("B", "b"), ("C", "c")] {
         sandbox.run(&[
@@ -1881,7 +1876,6 @@ fn cross_provider_changes_are_refused_by_the_page() {
             name,
         ]);
     }
-    // A's profile also sends Haiku to C (a hand edit: nothing creates one).
     let path = sandbox.aitp_dir().join("providers.json");
     let mut store = sandbox.store();
     let c = store["providers"][2]["id"].as_str().unwrap().to_string();
@@ -1896,60 +1890,133 @@ fn cross_provider_changes_are_refused_by_the_page() {
         .as_str()
         .unwrap()
         .to_string();
+    (a_profile, c)
+}
+
+/// The confirmation of a 409 `route_confirmation`, checked for its shape.
+fn route_confirmation(reply: &Reply) -> Value {
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert_eq!(
+        reply.json()["error"],
+        "route_confirmation",
+        "{}",
+        reply.text()
+    );
+    let confirm = reply.json()["confirm"].clone();
+    let token = confirm["token"].as_str().unwrap();
+    assert_eq!(token.len(), 32);
+    assert_eq!(confirm["after"].as_array().unwrap().len(), 5);
+    confirm
+}
+
+/// Stage 3b-2: every change that needs the cross-provider confirmation
+/// (enabling such a profile, a same-origin path change or an egress change
+/// of a provider the active one uses) is answered 409 with the rows before
+/// and after and a token; nothing is written until the same request comes
+/// back with that token. A wrong token, or one for another baseline, is
+/// refused. Deleting a provider another profile's tier uses removes that
+/// profile too (the page lists it from `removes`).
+#[test]
+fn cross_provider_changes_need_the_page_confirmation() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    let (a_profile, c) = cross_store(&sandbox, &gw);
+    let path = sandbox.aitp_dir().join("providers.json");
     let mut ui = sandbox.ui();
     ui.login();
-    let refused = |reply: Reply, code: &str, bytes: &[u8]| {
-        assert_eq!(reply.status, 409, "{}", reply.text());
-        assert_eq!(reply.json()["error"], code, "{}", reply.text());
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        reply.json()["message"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string()
-    };
+    let snapshot = ui.snapshot();
+    let c_dto = snapshot["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == c.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        c_dto["removes"],
+        json!([a_profile, snapshot["profiles"][2]["id"]])
+    );
+    assert!(
+        c_dto["used_by"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"profile_id": a_profile, "tier": "haiku"}))
+    );
     // Enabling the cross-provider profile.
     let bytes = std::fs::read(&path).unwrap();
+    let use_path = format!("/api/profiles/{a_profile}/use");
+    let baseline = ui.baseline();
+    let reply = ui.post(&use_path, &json!({"baseline": baseline}));
+    let confirm = route_confirmation(&reply);
+    assert_eq!(confirm["after"][2]["provider_id"], c.as_str());
+    assert_eq!(confirm["after"][2]["model"], "kimi-x");
+    assert_eq!(confirm["before"].as_array().unwrap().len(), 5);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let token = confirm["token"].as_str().unwrap().to_string();
     let reply = ui.post(
-        &format!("/api/profiles/{a_profile}/use"),
-        &json!({"baseline": ui.baseline()}),
+        &use_path,
+        &json!({"baseline": baseline, "confirm": "0".repeat(32)}),
     );
-    let message = refused(reply, "route_confirmation", &bytes);
-    assert!(message.contains("--yes"), "{message}");
-    // Deleting C would remove A's profile through its Haiku tier.
-    let reply = ui.post(
-        &format!("/api/providers/{c}/delete"),
-        &json!({"baseline": ui.baseline()}),
-    );
-    refused(reply, "provider_tier_reference", &bytes);
-    // With A enabled (command line), C's path and egress are A's route.
-    sandbox.run(&["profile", "use", &a_profile, "--yes"]);
-    let bytes = std::fs::read(&path).unwrap();
+    route_confirmation(&reply);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let reply = ui.post(&use_path, &json!({"baseline": baseline, "confirm": null}));
+    assert_eq!(reply.status, 400);
+    let reply = ui.post(&use_path, &json!({"baseline": baseline, "confirm": token}));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(sandbox.store()["active"]["claude"], a_profile.as_str());
+    // The same token after the store moved: the baseline refuses it first.
+    let reply = ui.post(&use_path, &json!({"baseline": baseline, "confirm": token}));
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.json()["error"], "baseline");
+    // C's path and egress are A's route now.
     let edit = format!("/api/providers/{c}/edit");
-    let reply = ui.post(
-        &edit,
-        &json!({"baseline": ui.baseline(), "base_url": format!("{}/c2", gw.url), "credential": null}),
-    );
-    let message = refused(reply, "route_confirmation", &bytes);
-    assert!(message.contains("单服务商"), "{message}");
-    let reply = ui.post(
-        &edit,
-        &json!({"baseline": ui.baseline(), "credential": null, "egress": {"mode": "direct"}}),
-    );
-    refused(reply, "route_confirmation", &bytes);
-    // A rename changes no destination.
+    for change in [
+        json!({"base_url": format!("{}/c2", gw.url)}),
+        json!({"egress": {"mode": "direct"}}),
+    ] {
+        let bytes = std::fs::read(&path).unwrap();
+        let mut body = json!({"baseline": ui.baseline(), "credential": null});
+        for (key, value) in change.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let confirm = route_confirmation(&ui.post(&edit, &body));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        body["confirm"] = confirm["token"].clone();
+        let reply = ui.post(&edit, &body);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    }
+    let stored = sandbox.store();
+    assert_eq!(stored["providers"][2]["base_url"], format!("{}/c2", gw.url));
+    assert_eq!(stored["providers"][2]["egress"]["mode"], "direct");
+    // A rename changes no destination: no confirmation.
     let reply = ui.post(
         &edit,
         &json!({"baseline": ui.baseline(), "name": "C2", "credential": null}),
     );
     assert_eq!(reply.status, 200, "{}", reply.text());
+    // Back on B, deleting C removes A's profile with it (listed).
+    sandbox.run(&["profile", "use", "B"]);
+    let reply = ui.post(
+        &format!("/api/providers/{c}/delete"),
+        &json!({"baseline": ui.baseline()}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let store = sandbox.store();
+    assert!(
+        store["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != a_profile.as_str())
+    );
 }
 
 /// Stage 3b-1 confirm round: a strict profile whose default tier forwards
 /// nothing (no model, passthrough off) and whose family tiers all go to
 /// another provider still sends `/v1/models` to its default provider, so
-/// the page refuses changing that provider's address or egress.
+/// changing that provider's address or egress needs the confirmation.
 #[test]
-fn a_default_provider_that_only_serves_models_is_still_a_destination() {
+fn a_default_provider_that_only_serves_models_still_needs_the_confirmation() {
     let sandbox = Sandbox::new();
     let gw = gateway();
     sandbox.init(&gw.url, STORED_KEY);
@@ -1989,9 +2056,220 @@ fn a_default_provider_that_only_serves_models_is_still_a_destination() {
         json!({"baseline": ui.baseline(), "base_url": format!("{}/b2", gw.url), "credential": null}),
         json!({"baseline": ui.baseline(), "credential": null, "egress": {"mode": "direct"}}),
     ] {
-        let reply = ui.post(&edit, &body);
-        assert_eq!(reply.status, 409, "{}", reply.text());
-        assert_eq!(reply.json()["error"], "route_confirmation");
+        let confirm = route_confirmation(&ui.post(&edit, &body));
+        // The default tier forwards nothing, but /v1/models goes to B.
+        assert_eq!(confirm["after"][4]["forwards"], false);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
+}
+
+/// Raw bytes to a POST endpoint (duplicate keys cannot be built as a
+/// `Value`).
+fn post_raw(ui: &Ui, path: &str, body: &str) -> Reply {
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nContent-Type: application/json\r\nX-AITP-Session: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        ui.host(),
+        ui.origin(),
+        ui.session.as_ref().unwrap(),
+        body.len()
+    );
+    raw(ui.port, request.as_bytes())
+}
+
+/// Stage 3b-2, `POST /api/profiles/<id>`: the tier DTO (three states, the
+/// preview from the same read), strict bodies (unknown, repeated, `null`
+/// and provider fields refused), `unchanged` for an empty form, a page
+/// that does not send a tier never clears it, the first schema 2 save with
+/// the proxy not running ("saved only"), an inactive profile's edit not
+/// waited on, a stale baseline refused with nothing written, and the
+/// errors of an invalid mapping.
+#[test]
+fn mapping_writes_through_the_page() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    sandbox.run(&[
+        "provider",
+        "add",
+        "--base-url",
+        &format!("{}/b", gw.url),
+        "--api-key",
+        OTHER_KEY,
+        "--name",
+        "B",
+    ]);
+    let path = sandbox.aitp_dir().join("providers.json");
+    let mut ui = sandbox.ui();
+    ui.login();
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["store_schema"], 1);
+    let profile = snapshot["profiles"][0].clone();
+    let a = profile["provider_id"].as_str().unwrap().to_string();
+    let id = profile["id"].as_str().unwrap().to_string();
+    let b_profile = snapshot["profiles"][1]["id"].as_str().unwrap().to_string();
+    let tiers: Vec<&str> = profile["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["tier"].as_str().unwrap())
+        .collect();
+    assert_eq!(tiers, ["opus", "sonnet", "haiku", "fable", "default"]);
+    assert_eq!(profile["tiers"][0]["state"], "inherit");
+    assert_eq!(profile["tiers"][4]["state"], "keep");
+    assert_eq!(profile["tiers"][0]["provider_id"], a.as_str());
+    assert_eq!(profile["passthrough"], true);
+    assert_eq!(profile["preview"][0]["sent"], "claude-opus-5-5");
+    assert_eq!(profile["preview"][0]["rule"], "passthrough");
+    let endpoint = format!("/api/profiles/{id}");
+    // An empty form: unchanged, nothing written.
+    let bytes = std::fs::read(&path).unwrap();
+    let reply = ui.post(&endpoint, &json!({"baseline": ui.baseline()}));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["disk"], "unchanged");
+    assert_eq!(reply.json()["proxy"], "not_waited");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    // Strict bodies.
+    let baseline = ui.baseline();
+    for body in [
+        json!({"baseline": baseline, "extra": 1}),
+        json!({"baseline": baseline, "tiers": null}),
+        json!({"baseline": baseline, "passthrough": null}),
+        json!({"baseline": baseline, "tiers": {"opus": null}}),
+        json!({"baseline": baseline, "tiers": {"sonnet_1m": {"op": "keep"}}}),
+        json!({"baseline": baseline, "tiers": {"opus": {"op": "set", "model": "x", "provider": a}}}),
+        json!({"baseline": baseline, "tiers": {"opus": {"op": "keep", "model": "x"}}}),
+        json!({"baseline": baseline, "tiers": {"opus": {"op": "set"}}}),
+        json!({"baseline": baseline, "tiers": {"opus": {"op": "remove", "model": null}}}),
+        json!({"baseline": baseline, "tiers": {"opus": {"op": "rename", "model": "x"}}}),
+    ] {
+        let reply = ui.post(&endpoint, &body);
+        assert_eq!(reply.status, 400, "{body}: {}", reply.text());
+    }
+    let reply = post_raw(
+        &ui,
+        &endpoint,
+        &format!(r#"{{"baseline":"{baseline}","passthrough":true,"passthrough":false}}"#),
+    );
+    assert_eq!(reply.status, 400);
+    let reply = post_raw(
+        &ui,
+        &endpoint,
+        &format!(
+            r#"{{"baseline":"{baseline}","tiers":{{"opus":{{"op":"keep"}},"opus":{{"op":"remove"}}}}}}"#
+        ),
+    );
+    assert_eq!(reply.status, 400);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    // Invalid mappings.
+    let reply = ui.post(
+        &endpoint,
+        &json!({"baseline": baseline, "tiers": {"default": {"op": "set", "model": " glm"}}}),
+    );
+    assert_eq!(reply.status, 400);
+    assert_eq!(reply.json()["error"], "mapping_invalid");
+    assert!(reply.json()["message"].as_str().unwrap().contains("其他"));
+    let reply = ui.post(
+        &endpoint,
+        &json!({"baseline": baseline, "tiers": {"default": {"op": "remove"}}}),
+    );
+    assert_eq!(reply.json()["error"], "mapping_invalid");
+    // The first schema 2 save, proxy not running: saved only.
+    let reply = ui.post(
+        &endpoint,
+        &json!({"baseline": baseline, "tiers": {"opus": {"op": "set", "model": "glm-5"}, "fable": {"op": "set", "model": "glm-5-plus"}}}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["disk"], "committed");
+    assert_eq!(reply.json()["proxy"], "not_running");
+    assert_eq!(sandbox.store()["schema"], 2);
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["store_schema"], 2);
+    let profile = &snapshot["profiles"][0];
+    assert_eq!(profile["tiers"][0]["state"], "model");
+    assert_eq!(profile["tiers"][0]["model"], "glm-5");
+    assert_eq!(profile["preview"][0]["sent"], "glm-5");
+    assert_eq!(profile["preview"][0]["rule"], "mapped");
+    // A page that sends only passthrough never clears Fable; strict mode
+    // shows the refused tiers.
+    let reply = ui.post(
+        &endpoint,
+        &json!({"baseline": ui.baseline(), "passthrough": false}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let store = sandbox.store();
+    assert_eq!(
+        store["profiles"][0]["tiers"]["fable"]["model"],
+        "glm-5-plus"
+    );
+    let snapshot = ui.snapshot();
+    let profile = &snapshot["profiles"][0];
+    assert_eq!(profile["tiers"][1]["forwards"], false);
+    assert_eq!(profile["preview"][1]["refused"], "mapping_not_mapped");
+    // A stale baseline: refused, nothing written.
+    let bytes = std::fs::read(&path).unwrap();
+    let reply = ui.post(
+        &endpoint,
+        &json!({"baseline": baseline, "passthrough": true}),
+    );
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.json()["error"], "baseline");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    // An inactive profile's edit: saved, not waited on.
+    let reply = ui.post(
+        &format!("/api/profiles/{b_profile}"),
+        &json!({"baseline": ui.baseline(), "tiers": {"haiku": {"op": "set", "model": "glm-4.5-air"}}}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["proxy"], "not_waited");
+    // A tier on another provider (hand edit): its override is not removed.
+    let mut store = sandbox.store();
+    let b = store["providers"][1]["id"].clone();
+    store["profiles"][0]["tiers"]["haiku"] = json!({"provider": b, "model": "kimi-x"});
+    std::fs::write(&path, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+    let reply = ui.post(
+        &endpoint,
+        &json!({"baseline": ui.baseline(), "tiers": {"haiku": {"op": "remove"}}}),
+    );
+    assert_eq!(reply.status, 400);
+    assert_eq!(reply.json()["error"], "cross_provider_remove");
+    // Renaming its target moves where "kimi-x" goes (B → refused): the
+    // active route changes, so it is confirmed first.
+    let body =
+        json!({"baseline": ui.baseline(), "tiers": {"haiku": {"op": "set", "model": "kimi-y"}}});
+    let confirm = route_confirmation(&ui.post(&endpoint, &body));
+    let mut confirmed = body.clone();
+    confirmed["confirm"] = confirm["token"].clone();
+    let reply = ui.post(&endpoint, &confirmed);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(
+        sandbox.store()["profiles"][0]["tiers"]["haiku"]["model"],
+        "kimi-y"
+    );
+}
+
+/// Stage 3b-2 with a running proxy: a page mapping edit of the active
+/// profile asks the proxy's capabilities first (supported), and the
+/// result is "applied"; the snapshot's saved status follows the receipt.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_mapping_edit_is_applied_by_the_running_proxy() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    let _background = Background(&sandbox);
+    let (code, text) = sandbox.managed(&["init", "--base-url", &gw.url, "--api-key", STORED_KEY]);
+    assert_eq!(code, Some(0), "{text}");
+    let mut ui = sandbox.ui();
+    ui.login();
+    let snapshot = ui.snapshot();
+    let id = snapshot["profiles"][0]["id"].as_str().unwrap().to_string();
+    let reply = ui.post(
+        &format!("/api/profiles/{id}"),
+        &json!({"baseline": ui.baseline(), "tiers": {"opus": {"op": "set", "model": "glm-5"}}}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["proxy"], "applied", "{}", reply.text());
+    let snapshot = ui.snapshot();
+    assert_eq!(snapshot["store_schema"], 2);
+    assert_eq!(snapshot["saved_status"], "applied");
+    assert_eq!(snapshot["proxy"]["state"], "applied");
 }

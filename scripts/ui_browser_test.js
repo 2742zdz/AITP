@@ -16,11 +16,20 @@
 //   - test and models interleaved and resolved in reverse order;
 //   - 409 after the provider's URL changed: "按最新数据继续" shows the change
 //     and asks for the key again;
+//   - model mapping (stage 3b-2): the pulled model list offered, only the
+//     changed tier sent, the tier table and the saved-profile preview
+//     following; an older snapshot after a mapping write dropped; a
+//     snapshot missing the tiers refused; the delete confirmation naming
+//     the profiles it removes; a cross-provider switch confirmed with the
+//     tiers listed, a stale confirmation refused, the resubmitted request
+//     being the first plus the token; a provider edit's confirmation
+//     resubmitting the validated request;
 //   - repair mode starting while a dialog is open: dialog closed, inputs
 //     cleared;
 //   - disconnect: the page goes dead, every input empty and disabled;
 //   - reload: dead, no login form.
-// Firefox: launch file -> page -> exchange, code entry, reload.
+// Firefox: launch file -> page -> exchange, code entry, reload, a mapping
+// edit through the dialog.
 //
 // Everything runs in a throwaway home (HOME, AITP_HOME, CLAUDE_CONFIG_DIR,
 // CODEX_HOME, TMPDIR) under the system temp directory; the platform opener
@@ -290,14 +299,18 @@ async function withChrome(binary, ws, body) {
         const {sessionId} = await cdp.send('Target.attachToTarget', {targetId, flatten: true});
         await cdp.send('Network.enable', {}, sessionId);
         await cdp.send('Page.enable', {}, sessionId);
-        // Accept confirm() dialogs (plain-HTTP warning, delete).
+        // Accept confirm() dialogs (plain-HTTP warning, delete); their texts
+        // are kept for the checks.
+        const dialogMessages = [];
         cdp.listeners.push((event) => {
             if (event.method === 'Page.javascriptDialogOpening' && event.sessionId === sessionId) {
+                dialogMessages.push(event.params.message);
                 cdp.send('Page.handleJavaScriptDialog', {accept: true}, sessionId).catch(() => {});
             }
         });
         const page = {
             browser: 'chrome',
+            dialogMessages,
             navigate: (url) => cdp.send('Page.navigate', {url}, sessionId),
             reload: () => cdp.send('Page.reload', {}, sessionId),
             evaluate: async (expression) => {
@@ -324,7 +337,16 @@ async function withChrome(binary, ws, body) {
                     if (event.method !== 'Fetch.requestPaused' || event.sessionId !== sessionId) return;
                     const verdict = decide(event.params);
                     if (verdict === 'hold') held.set(event.params.requestId, event.params);
-                    else if (verdict === 'fail500') {
+                    else if (typeof verdict === 'function') {
+                        // A response rewritten by `verdict(json)` (Response stage).
+                        const requestId = event.params.requestId;
+                        cdp.send('Fetch.getResponseBody', {requestId}, sessionId).then((got) => {
+                            const text = got.base64Encoded ? Buffer.from(got.body, 'base64').toString('utf8') : got.body;
+                            const body = JSON.stringify(verdict(JSON.parse(text)));
+                            return cdp.send('Fetch.fulfillRequest', {requestId, responseCode: 200,
+                                responseHeaders: [{name: 'Content-Type', value: 'application/json'}], body: Buffer.from(body).toString('base64')}, sessionId);
+                        }).catch(() => {});
+                    } else if (verdict === 'fail500') {
                         cdp.send('Fetch.fulfillRequest', {requestId: event.params.requestId, responseCode: 500, body: Buffer.from('{}').toString('base64')}, sessionId).catch(() => {});
                     } else cdp.send('Fetch.continueRequest', {requestId: event.params.requestId}, sessionId).catch(() => {});
                 };
@@ -681,6 +703,188 @@ async function chromeSession(page, ws, results, gateway) {
         assert.equal(saved.egress.mode, 'direct');
         assert.ok((await page.evaluate('document.body.innerText')).includes('操作时：'), 'the notice is labelled as an observation');
     });
+    // M1. Model mapping through the dialog: the pulled list is offered, only
+    //     the changed tier is sent, the table and the saved-profile preview
+    //     follow the snapshot read after the write.
+    const gatewayProfile = () => ws.store().profiles.find((profile) => profile.tiers.default.provider === ws.store().providers.find((p) => p.name === 'gateway').id);
+    const mappingBodies = [];
+    const captureMapping = async () => page.intercept([{urlPattern: '*/api/profiles/*', requestStage: 'Request'}], (params) => {
+        if (params.request.method === 'POST') mappingBodies.push({url: params.request.url, body: JSON.parse(params.request.postData || '{}')});
+        return 'continue';
+    });
+    const openMappingDialog = async () => {
+        await page.evaluate(click(byText('.tab', '配置')));
+        await page.evaluate(click(byText('.rail-item', '127.0.0.1:')));
+        await waitFor('the mapping button', () => page.evaluate('Boolean(document.getElementById("mapping-btn")) && !document.getElementById("mapping-btn").disabled'));
+        await page.evaluate(click('document.getElementById("mapping-btn")'));
+        await waitFor('the mapping dialog', () => page.evaluate('document.getElementById("dlg-mapping").open'));
+    };
+    const setTier = (tier, choice, model) => `(() => { const select = document.getElementById('m-choice-${tier}'); select.value = ${JSON.stringify(choice)};
+        select.dispatchEvent(new Event('change')); ${model === undefined ? '' : `document.getElementById('m-model-${tier}').value = ${JSON.stringify(model)};`} return true; })()`;
+    await check(results, 'chrome', 'model mapping: pulled list offered, only the changed tier sent, table and preview follow', async () => {
+        const capture = await captureMapping();
+        await openMappingDialog();
+        await page.evaluate(click('document.querySelector("#dlg-mapping [data-pull]")'));
+        await waitFor('the pulled models offered', () => page.evaluate(`document.querySelectorAll('#m-list-opus option').length === 2`));
+        await page.evaluate(setTier('opus', 'model', 'model-a'));
+        await page.evaluate(`(() => { document.querySelector('#dlg-mapping form').requestSubmit(); return true; })()`);
+        await waitFor('the dialog to close after saving', async () => !(await page.evaluate('document.getElementById("dlg-mapping").open')));
+        await capture.stop();
+        assert.equal(mappingBodies.length, 1);
+        const sent = mappingBodies[0].body;
+        assert.deepEqual(Object.keys(sent).sort(), ['baseline', 'tiers']);
+        assert.deepEqual(sent.tiers, {opus: {op: 'set', model: 'model-a'}});
+        assert.equal(gatewayProfile().tiers.opus.model, 'model-a');
+        assert.equal(ws.store().schema, 2);
+        await waitFor('the tier row', () => page.evaluate(`document.querySelector('#tier-table tr[data-tier="opus"]').innerText.includes('model-a')`));
+        const preview = await page.evaluate('document.getElementById("preview").innerText');
+        assert.ok(preview.includes('model-a') && preview.includes('改名'), preview);
+        const body = await page.evaluate('document.body.innerText');
+        assert.ok(body.includes('仅保存'), 'the outcome is "saved only" (proxy not running)');
+        assert.ok(!body.includes('已切换到'), 'never the switch text');
+    });
+    // M2. An older snapshot resolving after a mapping write does not undo it.
+    await check(results, 'chrome', 'model mapping: an older snapshot arriving after the write is dropped', async () => {
+        let first = true;
+        const hold = await page.intercept([{urlPattern: '*/api/snapshot', requestStage: 'Response'}], () => {
+            if (first) {
+                first = false;
+                return 'hold';
+            }
+            return 'continue';
+        });
+        await waitFor('a poll held', () => hold.held.size === 1, 12000);
+        await openMappingDialog();
+        await page.evaluate(setTier('sonnet', 'model', 'model-b'));
+        await page.evaluate(`(() => { document.querySelector('#dlg-mapping form').requestSubmit(); return true; })()`);
+        await waitFor('saved', () => gatewayProfile().tiers.sonnet && gatewayProfile().tiers.sonnet.model === 'model-b');
+        await waitFor('the dialog to close', async () => !(await page.evaluate('document.getElementById("dlg-mapping").open')));
+        const [requestId] = hold.held.keys();
+        hold.held.clear();
+        await hold.release(requestId);
+        await sleep(500);
+        await hold.stop();
+        assert.ok(await page.evaluate(`document.querySelector('#tier-table tr[data-tier="sonnet"]').innerText.includes('model-b')`));
+    });
+    // M3. A snapshot with a missing key is refused (never read as empty).
+    await check(results, 'chrome', 'a snapshot missing the tiers is refused, the page keeps the last valid one', async () => {
+        let mutated = 0;
+        const gate = await page.intercept([{urlPattern: '*/api/snapshot', requestStage: 'Response'}], () => (json) => {
+            mutated += 1;
+            for (const profile of json.profiles) delete profile.tiers;
+            return json;
+        });
+        await waitFor('the refusal', () => page.evaluate(`document.getElementById('toast').innerText.includes('快照不完整')`), 12000);
+        await gate.stop();
+        assert.ok(mutated >= 1);
+        assert.ok(await page.evaluate(`document.querySelector('#tier-table tr[data-tier="opus"]').innerText.includes('model-a')`));
+    });
+    // M4. The delete confirmation names every profile the delete removes.
+    await check(results, 'chrome', 'delete lists the profiles removed with the provider', async () => {
+        ws.run('provider', 'add', '--base-url', 'http://127.0.0.1:9/c', '--api-key', 'sk-browser-c-0123456789', '--name', 'browser-c');
+        const store = ws.store();
+        const c = store.providers.find((p) => p.name === 'browser-c').id;
+        const b = store.providers.find((p) => p.name === 'browser-b2').id;
+        const bProfile = store.profiles.find((profile) => profile.tiers.default.provider === b);
+        bProfile.tiers.haiku = {provider: c, model: 'c-model'};
+        store.revision += 1;
+        ws.writeStore(store);
+        await page.evaluate(click(byText('.tab', '服务商')));
+        await waitFor('browser-c listed', () => page.evaluate(byText('.rail-item', 'browser-c') + ' !== undefined'), 12000);
+        await page.evaluate(click(byText('.rail-item', 'browser-c')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
+        await waitFor('used-by shown', () => page.evaluate(`document.getElementById('used-by').innerText.includes('Haiku')`));
+        const before = page.dialogMessages.length;
+        await page.evaluate(click('document.getElementById("btn-delete")'));
+        await waitFor('deleted', () => !ws.store().providers.some((p) => p.name === 'browser-c'));
+        const message = page.dialogMessages.slice(before).join('\n');
+        assert.ok(message.includes(`「${bProfile.name}」`) && message.includes('「browser-c」'), message);
+        assert.ok(!ws.store().profiles.some((profile) => profile.id === bProfile.id), 'the profile using it went with it');
+    });
+    // M5. A cross-provider switch: the route confirmation lists the tiers;
+    //     a confirmation gone stale cannot be confirmed; the resubmitted
+    //     request is the first one plus the token.
+    await check(results, 'chrome', 'cross-provider switch: confirmation, stale refusal, same request plus token', async () => {
+        // browser-b2 gets its own profile again (the delete removed it).
+        ws.run('profile', 'list');
+        const store = ws.store();
+        const b = store.providers.find((p) => p.name === 'browser-b2').id;
+        if (!store.profiles.some((profile) => profile.tiers.default.provider === b)) {
+            store.profiles.push({id: 'c_0000000000bb', name: 'browser-b-again', passthrough: true, tiers: {default: {provider: b, model: null}}, source: {kind: 'manual'}});
+        }
+        const gp = store.profiles.find((profile) => profile.id === gatewayProfile().id);
+        gp.tiers.haiku = {provider: b, model: 'kimi-x'};
+        store.revision += 1;
+        ws.writeStore(store);
+        const useBodies = [];
+        const capture = await page.intercept([{urlPattern: '*/use', requestStage: 'Request'}], (params) => {
+            useBodies.push(JSON.parse(params.request.postData || '{}'));
+            return 'continue';
+        });
+        const switchTo = async (name) => {
+            await page.evaluate(click(byText('.tab', '配置')));
+            await waitFor(`${name} listed`, () => page.evaluate(byText('.rail-item', name) + ' !== undefined'), 12000);
+            await page.evaluate(click(byText('.rail-item', name)));
+            await waitFor('the switch button', () => page.evaluate('Boolean(document.getElementById("switch-btn")) && !document.getElementById("switch-btn").disabled'));
+            await page.evaluate(click('document.getElementById("switch-btn")'));
+            await waitFor('the switch confirmation', () => page.evaluate('document.getElementById("dlg-switch").open'));
+            await page.evaluate(click('document.querySelector(\'#dlg-switch button[value="ok"]\')'));
+        };
+        const bProfileName = ws.store().profiles.find((profile) => profile.tiers.default.provider === b).name;
+        // Away from the cross profile to a single-provider one: no route dialog.
+        await switchTo(bProfileName);
+        await waitFor('switched to B', () => ws.store().active.claude === ws.store().profiles.find((profile) => profile.name === bProfileName).id);
+        assert.equal(await page.evaluate('document.getElementById("dlg-route").open'), false);
+        // Back to the cross profile: the route confirmation.
+        await switchTo('127.0.0.1:');
+        await waitFor('the route confirmation', () => page.evaluate('document.getElementById("dlg-route").open'));
+        const diff = await page.evaluate('document.getElementById("route-diff").innerText');
+        assert.ok(diff.includes('Haiku') && diff.includes('browser-b2') && diff.includes('kimi-x'), diff);
+        // The store moves while it is open: stale, cannot be confirmed.
+        const moved = ws.store();
+        moved.providers.find((p) => p.name === 'browser-b2').updated_at = '2026-01-01T00:00:00Z';
+        moved.revision += 1;
+        ws.writeStore(moved);
+        await waitFor('the confirmation stale', () => page.evaluate('document.getElementById("route-ok").disabled'), 12000);
+        await page.evaluate(click(byText('#dlg-route button', '取消')));
+        await waitFor('not switched notice', () => page.evaluate(`document.body.innerText.includes('未确认，没有切换')`));
+        assert.notEqual(ws.store().active.claude, gatewayProfile().id);
+        // Again, confirmed.
+        const before = useBodies.length;
+        await switchTo('127.0.0.1:');
+        await waitFor('the route confirmation', () => page.evaluate('document.getElementById("dlg-route").open'));
+        await page.evaluate(click('document.getElementById("route-ok")'));
+        await waitFor('switched to the cross profile', () => ws.store().active.claude === gatewayProfile().id);
+        await capture.stop();
+        const [first, second] = useBodies.slice(before);
+        assert.deepEqual(Object.keys(first), ['baseline']);
+        assert.deepEqual(second, Object.assign({}, first, {confirm: second.confirm}));
+        assert.match(second.confirm, /^[0-9a-f]{32}$/);
+    });
+    // M6. A provider edit under the active cross profile: the request sent
+    //     after the confirmation is the one validated first (a field changed
+    //     meanwhile is not taken).
+    await check(results, 'chrome', 'provider edit confirmation resubmits the validated request', async () => {
+        const bodies = [];
+        const capture = await page.intercept([{urlPattern: '*/edit', requestStage: 'Request'}], (params) => {
+            bodies.push(JSON.parse(params.request.postData || '{}'));
+            return 'continue';
+        });
+        await page.evaluate(click(byText('.tab', '服务商')));
+        await page.evaluate(click(byText('.rail-item', 'browser-b2')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
+        await waitFor('used-by shown', () => page.evaluate(`document.getElementById('used-by').innerText.includes('Haiku')`));
+        await page.evaluate(`(() => { document.getElementById('f-url').value = 'http://127.0.0.2:9/changed2'; document.querySelector('#dlg-provider form').requestSubmit(); return true; })()`);
+        await waitFor('the route confirmation', () => page.evaluate('document.getElementById("dlg-route").open'));
+        await page.evaluate(`(() => { document.getElementById('f-url').value = 'http://127.0.0.2:9/typed-later'; return true; })()`);
+        await page.evaluate(click('document.getElementById("route-ok")'));
+        await waitFor('the dialog to close after saving', async () => !(await page.evaluate('document.getElementById("dlg-provider").open')));
+        await capture.stop();
+        assert.equal(bodies.length, 2);
+        assert.equal(bodies[0].base_url, 'http://127.0.0.2:9/changed2');
+        assert.deepEqual(bodies[1], Object.assign({}, bodies[0], {confirm: bodies[1].confirm}));
+        assert.equal(ws.store().providers.find((p) => p.name === 'browser-b2').base_url, 'http://127.0.0.2:9/changed2');
+    });
     // 9. Repair mode while the dialog is open: closed, inputs cleared.
     await check(results, 'chrome', 'repair mode closes an open dialog and clears its inputs', async () => {
         await page.evaluate(click(byText('.rail-item', 'browser-b2')));
@@ -732,6 +936,16 @@ async function firefoxSession(page, ws, results) {
         await waitFor('code entry', () => page.evaluate('Boolean(document.getElementById("code"))'));
         await page.evaluate(`(() => { const input = document.getElementById('code'); input.value = ${JSON.stringify(ui.code)}; input.form.requestSubmit(); return true; })()`);
         await waitFor('logged in from the typed code', () => page.evaluate(LOGGED_IN));
+    });
+    await check(results, 'firefox', 'model mapping through the dialog', async () => {
+        await waitFor('the mapping button', () => page.evaluate('Boolean(document.getElementById("mapping-btn")) && !document.getElementById("mapping-btn").disabled'));
+        await page.evaluate(click('document.getElementById("mapping-btn")'));
+        await waitFor('the mapping dialog', () => page.evaluate('document.getElementById("dlg-mapping").open'));
+        await page.evaluate(`(() => { const select = document.getElementById('m-choice-opus'); select.value = 'model'; select.dispatchEvent(new Event('change'));
+            document.getElementById('m-model-opus').value = 'ff-model'; document.querySelector('#dlg-mapping form').requestSubmit(); return true; })()`);
+        await waitFor('the dialog to close after saving', async () => !(await page.evaluate('document.getElementById("dlg-mapping").open')));
+        assert.equal(ws.store().profiles[0].tiers.opus.model, 'ff-model');
+        await waitFor('the tier row', () => page.evaluate(`document.querySelector('#tier-table tr[data-tier="opus"]').innerText.includes('ff-model')`));
     });
 }
 

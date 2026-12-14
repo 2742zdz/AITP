@@ -4,7 +4,9 @@
 //! appears); credentials appear only as their masked tail.
 
 use super::state::{Classified, ReceiptView, Repair, Settings, StoreView};
-use crate::provider_cli::Probe;
+use crate::model_map::Tier as MapTier;
+use crate::model_map::decide::Rule;
+use crate::provider_cli::{Probe, SavedStatus};
 use crate::provider_store::{Store, Template};
 use crate::redact;
 use serde::Serialize;
@@ -53,17 +55,74 @@ pub(crate) struct ProviderDto {
     /// Plain HTTP to a host that is not this machine (warned before a
     /// test).
     pub(crate) plain_http_remote: bool,
+    /// Every tier that sends to this provider (a family tier without an
+    /// override sends to its profile's default provider).
+    pub(crate) used_by: Vec<UseDto>,
+    /// The profiles deleting this provider removes with it.
+    pub(crate) removes: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct UseDto {
+    pub(crate) profile_id: String,
+    pub(crate) tier: &'static str,
+}
+
+/// One tier of a profile as it routes now.
+#[derive(Serialize)]
+pub(crate) struct TierDto {
+    /// `opus`, `sonnet`, `haiku`, `fable` or `default` ("other").
+    pub(crate) tier: &'static str,
+    /// `inherit`: no override (the default tier's provider, the requested
+    /// name); `keep`: an override sending the requested name; `model`: an
+    /// override sending `model`. The default tier is `keep` or `model`.
+    pub(crate) state: &'static str,
+    /// Where the tier sends.
+    pub(crate) provider_id: String,
+    pub(crate) model: Option<String>,
+    /// `false`: no model and passthrough off, refused locally.
+    pub(crate) forwards: bool,
+}
+
+/// One row of the saved profile's preview (the decision requests get).
+#[derive(Serialize)]
+pub(crate) struct PreviewDto {
+    pub(crate) name: &'static str,
+    pub(crate) tier: Option<&'static str>,
+    pub(crate) provider_id: Option<String>,
+    pub(crate) sent: Option<String>,
+    /// `mapped`, `already_target` or `passthrough`; `null` when refused.
+    pub(crate) rule: Option<&'static str>,
+    /// The refusal kind; `null` when sent.
+    pub(crate) refused: Option<&'static str>,
+}
+
+/// A model variable of the Claude settings under the active mapping
+/// profile (only a hint; the settings are never changed).
+#[derive(Serialize)]
+pub(crate) struct HintDto {
+    pub(crate) variable: &'static str,
+    pub(crate) value: String,
+    /// The tier whose target it is; `null`: handled as "other".
+    pub(crate) tier: Option<&'static str>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct ProfileDto {
     pub(crate) id: String,
     pub(crate) name: String,
+    /// The default tier's provider.
     pub(crate) provider_id: String,
-    /// Always `null` in schema 1: sent as Claude Code chose it.
+    /// The default tier's model (`null`: the requested name).
     pub(crate) model: Option<String>,
     pub(crate) active: bool,
     pub(crate) source: &'static str,
+    pub(crate) passthrough: bool,
+    /// The tiers send to more than one provider.
+    pub(crate) cross_provider: bool,
+    /// Five rows, in the page's order (Opus, Sonnet, Haiku, Fable, other).
+    pub(crate) tiers: Vec<TierDto>,
+    pub(crate) preview: Vec<PreviewDto>,
 }
 
 #[derive(Serialize)]
@@ -98,6 +157,13 @@ pub(crate) struct SnapshotDto {
     pub(crate) listen: Option<String>,
     pub(crate) notice: Option<String>,
     pub(crate) version: &'static str,
+    /// The schema of providers.json on disk (`null` without a store).
+    pub(crate) store_schema: Option<u64>,
+    /// What the receipt on disk says about exactly the saved store:
+    /// `applied`, `refused` (the proxy does not read its schema) or
+    /// `unconfirmed`; `null` without a store or a readable receipt.
+    pub(crate) saved_status: Option<&'static str>,
+    pub(crate) model_hints: Vec<HintDto>,
 }
 
 fn plain_http_remote(base_url: &str) -> bool {
@@ -145,25 +211,121 @@ pub(crate) fn providers(store: &Store) -> Vec<ProviderDto> {
             },
             active: active == Some(provider.id.as_str()),
             plain_http_remote: plain_http_remote(&provider.base_url),
+            used_by: store
+                .profiles
+                .iter()
+                .flat_map(|profile| {
+                    let mapping = profile.mapping();
+                    MapTier::ALL
+                        .into_iter()
+                        .filter(move |tier| mapping.effective(*tier).provider == provider.id)
+                        .map(|tier| UseDto {
+                            profile_id: profile.id.clone(),
+                            tier: tier.key(),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+            removes: store
+                .profiles_using(&provider.id)
+                .into_iter()
+                .map(|profile| profile.id.clone())
+                .collect(),
         })
         .collect()
+}
+
+fn rule_code(rule: Rule) -> &'static str {
+    match rule {
+        Rule::Mapped => "mapped",
+        Rule::AlreadyTarget => "already_target",
+        Rule::Passthrough => "passthrough",
+    }
 }
 
 pub(crate) fn profiles(store: &Store) -> Vec<ProfileDto> {
     store
         .profiles
         .iter()
-        .map(|profile| ProfileDto {
-            id: profile.id.clone(),
-            name: profile.name.clone(),
-            provider_id: profile.tiers.default.provider.clone(),
-            model: None,
-            active: store.active.claude.as_deref() == Some(profile.id.as_str()),
-            source: if profile.source.slot().is_some() {
-                "one_click"
-            } else {
-                "manual"
-            },
+        .map(|profile| {
+            let mapping = profile.mapping();
+            let tiers = MapTier::ALL
+                .into_iter()
+                .map(|tier| {
+                    let effective = mapping.effective(tier);
+                    TierDto {
+                        tier: tier.key(),
+                        state: match (mapping.tier(tier), effective.model) {
+                            (None, _) => "inherit",
+                            (Some(_), None) => "keep",
+                            (Some(_), Some(_)) => "model",
+                        },
+                        provider_id: effective.provider.to_string(),
+                        model: effective.model.map(str::to_string),
+                        forwards: effective.model.is_some() || mapping.passthrough,
+                    }
+                })
+                .collect();
+            let preview = crate::provider_cli::PREVIEW_NAMES
+                .iter()
+                .map(
+                    |name| match crate::model_map::plan::preview(&mapping, name) {
+                        Ok(preview) => PreviewDto {
+                            name,
+                            tier: Some(preview.tier.key()),
+                            provider_id: Some(preview.provider),
+                            sent: Some(preview.model),
+                            rule: Some(rule_code(preview.rule)),
+                            refused: None,
+                        },
+                        Err(rejection) => PreviewDto {
+                            name,
+                            tier: None,
+                            provider_id: None,
+                            sent: None,
+                            rule: None,
+                            refused: Some(rejection.kind()),
+                        },
+                    },
+                )
+                .collect();
+            ProfileDto {
+                id: profile.id.clone(),
+                name: profile.name.clone(),
+                provider_id: profile.tiers.default.provider.clone(),
+                model: profile.tiers.default.model.clone(),
+                active: store.active.claude.as_deref() == Some(profile.id.as_str()),
+                source: if profile.source.slot().is_some() {
+                    "one_click"
+                } else {
+                    "manual"
+                },
+                passthrough: profile.passthrough,
+                cross_provider: profile.is_cross_provider(),
+                tiers,
+                preview,
+            }
+        })
+        .collect()
+}
+
+/// The settings model variables under the active profile, when it maps.
+fn model_hints(classified: &Classified, store: &Store) -> Vec<HintDto> {
+    let Some(profile) = store
+        .active_profile()
+        .filter(|profile| !profile.is_trivial())
+    else {
+        return Vec::new();
+    };
+    let Some(env) = super::state::settings_env(classified) else {
+        return Vec::new();
+    };
+    crate::provider_cli::model_hint_rows(&env, &profile.mapping())
+        .into_iter()
+        .map(|hint| HintDto {
+            variable: hint.variable,
+            value: hint.value,
+            tier: hint.tier.map(MapTier::key),
         })
         .collect()
 }
@@ -248,6 +410,23 @@ pub(crate) fn snapshot(
         ),
         _ => (None, None, Vec::new(), Vec::new()),
     };
+    let (store_schema, saved_status, model_hints) = match &classified.store {
+        Some(StoreView::Present(store, digest)) => (
+            Some(store.schema),
+            match &classified.receipt {
+                ReceiptView::Present(receipt) => Some(
+                    match crate::provider_cli::saved_status(receipt, store, digest) {
+                        SavedStatus::Applied => "applied",
+                        SavedStatus::Refused => "refused",
+                        SavedStatus::Unconfirmed => "unconfirmed",
+                    },
+                ),
+                _ => None,
+            },
+            self::model_hints(classified, store),
+        ),
+        _ => (None, None, Vec::new()),
+    };
     SnapshotDto {
         mode: if classified.repair.is_some() {
             "repair"
@@ -269,6 +448,9 @@ pub(crate) fn snapshot(
             .map(|config| config.listen.clone()),
         notice: classified.notice.clone(),
         version: crate::runtime::version(),
+        store_schema,
+        saved_status,
+        model_hints,
     }
 }
 

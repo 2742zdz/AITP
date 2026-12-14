@@ -429,3 +429,11 @@ dialog[open] { animation: rise 220ms var(--ease); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+.mapping-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  margin-top: 12px; padding: 10px 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--raised);
+}
+#dlg-mapping .tiers td { padding: 8px 10px; }
+#dlg-mapping select.input { min-width: 0; }
+#dlg-mapping .row-gap { flex-wrap: wrap; }

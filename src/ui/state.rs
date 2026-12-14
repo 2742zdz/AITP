@@ -764,6 +764,21 @@ impl Settings {
     }
 }
 
+/// The `env` object of the Claude settings, read as `settings_status`
+/// reads them (nothing repaired); `None` when missing or unreadable.
+pub(crate) fn settings_env(classified: &Classified) -> Option<serde_json::Map<String, Value>> {
+    classified.config.as_ref()?;
+    let paths = store::claude_paths().ok()?;
+    let raw = private_file::read_owned(&paths.settings_path).ok()??;
+    match serde_json::from_slice::<Value>(&raw).ok()? {
+        Value::Object(mut settings) => match settings.remove("env")? {
+            Value::Object(env) => Some(env),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn settings_status(classified: &Classified) -> Settings {
     let Some(config) = &classified.config else {
         return Settings::Unknown;

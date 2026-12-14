@@ -191,11 +191,13 @@ also ends after 30 minutes without an action), prints the address and a
 one-time code, and opens the browser through a file only you can read. It
 never writes Claude Code's settings: adding a provider does not select it,
 and switching needs Claude Code already connected (one-line setup or
-`aitp init`). The page does not edit model mapping yet (use `aitp profile
-edit`), refuses a change that needs the cross-provider confirmation
-below, and refuses to delete a provider a mapping tier of another profile
-uses (`aitp provider rm` lists those profiles). See `SECURITY.md` for what
-the page protects against.
+`aitp init`). Each profile shows its five tiers (Opus, Sonnet, Haiku, Fable,
+other) with the provider and model each sends to, the passthrough switch and
+a preview of the saved profile; "编辑模型映射" changes them (a model list is
+fetched only when you ask). A change that needs the cross-provider
+confirmation below opens it in the page, a provider's dialog lists the tiers
+that use it, and deleting a provider lists the profiles removed with it. See
+`SECURITY.md` for what the page protects against.
 
 - Claude Code's settings no longer hold a provider key: `init` writes a
   random local secret (`aitp-local-…`) as `CLAUDE_CODE_OAUTH_TOKEN`. The
