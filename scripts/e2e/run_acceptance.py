@@ -17,7 +17,10 @@ Scenarios (see README.md):
 1. baseline: requests through the proxy reach Gateway A with A's key and the
    exact request bytes;
 2. switch while a stream is in flight (``--switch reinit|profile-use|all``);
-3. rollback drill old -> new -> old (new key) -> new (needs ``--old-aitp``).
+3. rollback drill old -> new -> old (new key) -> new (needs ``--old-aitp``);
+5. upgrade with a running Claude Code session: the session started on the old
+   binary follows ``aitp profile use`` after the upgrade (needs ``--old-aitp``
+   and ``--claude``).
 
 ``--claude <path>`` adds the real Claude Code binary as a second driver for
 scenarios 1 and 2.
@@ -56,8 +59,13 @@ ANTHROPIC_HOST = "api.anthropic.com"
 IS_LINUX = sys.platform.startswith("linux")
 IS_WINDOWS = os.name == "nt"
 POSIX = os.name == "posix"
-SCENARIOS = ("1", "2", "3")
+SCENARIOS = ("1", "2", "3", "5")
 SHIM_MARKER = "E2E-SERVICE-MANAGER-SHIM"
+# Scenario 5: seconds between the upgrade writing settings.json and the
+# turn that must follow the switch. Claude Code 2.1.326 re-reads
+# settings.json from a file watcher a moment after it changes (under 3 s
+# observed), not at its next request.
+UPGRADE_SETTLE_S = 3.0
 PROXY_ENV = (
     "http_proxy",
     "https_proxy",
@@ -1358,24 +1366,24 @@ class Run:
             self.keys["B"],
         )
         use = ws.aitp(self.args.aitp, "profile", "use", "e2e-b")
-        # Foreground: the proxy is the harness's, not the managed service, so
-        # aitp saves the provider and the switch and answers 3 ("not applied"); the harness
-        # restarts the proxy it holds, as a user would.
-        accepted = (0, 3) if ws.mode == "foreground" else (0,)
-        if add.returncode not in accepted or use.returncode not in accepted:
+        # The running proxy applies the switch itself (hot switch), also the
+        # harness's own foreground proxy: `profile use` must confirm it
+        # (exit 0, "已切换到"), with nothing restarted.
+        if add.returncode != 0 or use.returncode != 0 or "已切换到 e2e-b" not in use.stdout:
             raise RuntimeError(
                 f"profile switch failed: add={add.returncode} {add.stderr.strip()[:200]} "
-                f"use={use.returncode} {use.stderr.strip()[:200]}"
+                f"use={use.returncode} {(use.stdout + use.stderr).strip()[:300]}"
             )
-        if ws.mode == "foreground":
-            ws.restart_foreground(self.args.aitp)
         return f"aitp provider add + profile use (exit {use.returncode}): {use.stdout.strip()[:200]}"
 
     def scenario_switch(self, strategy: str) -> None:
         name = f"2 switch ({strategy}, {self.args.mode})"
         ws = self.workspace(f"switch-{strategy}")
+        support, evidence = self.profile_support(ws)
+        # With provider profiles a session holds the local secret, which
+        # follows any switch (also a re-init): B's key is on the wire.
+        profiles = support == "yes"
         if strategy == "profile-use":
-            support, evidence = self.profile_support(ws)
             if support == "unknown-command":
                 self.results.add(name, "switch", "SKIP", f"this build has no `aitp profile`: {evidence}")
                 return
@@ -1444,10 +1452,11 @@ class Run:
             time.sleep(0.05)
         ends = self.gateway_a.tagged(tag, "response_end")
         end = ends[0] if ends else {}
-        # profile-use applies a switch by restarting the proxy until the hot
-        # switch lands (provider profiles B2): a cut stream is a known gap.
+        # Only `reinit` restarts the proxy (the default route changes while
+        # Codex has no route of its own); `profile-use` is a hot switch and
+        # every one of its checks is a hard requirement.
         gap = strategy == "reinit"
-        stream_gap = gap or strategy == "profile-use"
+        stream_gap = gap
         foreground_reinit = gap and ws.mode == "foreground"
         self.results.check(
             name,
@@ -1514,7 +1523,7 @@ class Run:
             f"session token sha256={key_hash(session_key)} (A={key_hash(self.keys['A'])}, "
             f"B={key_hash(self.keys['B'])}); B saw "
             f"{b_records[0]['headers'].get('authorization') if b_records else None}; status={nxt.status}",
-            gap=gap,
+            gap=(gap and not profiles) or foreground_reinit,
             known_failure=stale or (foreground_reinit and refused),
         )
         # A new session re-reads settings.json.
@@ -1593,8 +1602,8 @@ class Run:
             exit_evidence = session.close()
             self.gateway_a.configure(chunk_delay=0.0, chunks=4)
         end = (self.gateway_a.by_id(request_id, "response_end") or [{}])[0]
-        # profile-use restarts the proxy until the hot switch (B2) lands.
-        gap = strategy in ("reinit", "profile-use")
+        # profile-use is a hot switch: turn 1 must finish from A.
+        gap = strategy == "reinit"
         # The known failure: A's stream to the proxy was cut by the restart AND
         # the client's own turn-1 result shows the known retry outcome: the
         # retry answered by B (background: same port) or ECONNREFUSED on the
@@ -1742,6 +1751,143 @@ class Run:
         self.results.add(name, "evidence", "INFO", f"snapshots in {self.evidence_dir}")
         ws.stop_proxy()
 
+    # ---------------------------------------------------------- scenario 5
+
+    def scenario_upgrade_session(self) -> None:
+        """upgrade_with_running_session_follows_switch: a Claude Code session
+        started on the old binary keeps running across the upgrade (the new
+        binary re-runs init, as setup.sh does), and after `aitp profile use`
+        its next turn reaches B with B's key."""
+        name = "5 upgrade with a running session"
+        old, new, claude = self.args.old_aitp, self.args.aitp, self.args.claude
+        if not old or not claude:
+            self.results.add(name, "session follows the switch", "SKIP", "needs --old-aitp and --claude")
+            return
+        if self.profile_support(self.workspace("upgrade-probe"))[0] != "yes":
+            self.results.add(name, "session follows the switch", "SKIP", "this build has no `aitp profile`")
+            return
+        ws = self.workspace("upgrade-session")
+        self.bring_up(ws, old, self.gateway_a.url, self.keys["A"])
+        self.gateway_a.configure(chunk_delay=0.0, chunks=4)
+        self.gateway_b.configure(chunk_delay=0.0, chunks=4)
+        a0 = len(self.gateway_a.messages())
+        b0 = len(self.gateway_b.messages())
+        session = ClaudeSession(ws, claude, self.cleanup)
+        turn1 = turn2 = turn3 = turn4 = None
+        token = ""
+        use = None
+        marks = {}
+        try:
+            session.send("Turn 1: reply with anything.")
+            turn1 = session.wait_result(1, 120)
+            marks["a1"] = len(self.gateway_a.messages())
+            if turn1 is not None:
+                if ws.mode == "foreground":
+                    ws.stop_foreground()
+                ws.init(new, self.gateway_a.url, self.keys["A"], binary_updated=True)
+                if ws.mode == "foreground":
+                    ws.start_foreground(new)
+                marks["upgraded_at"] = time.monotonic()
+                token = ws.session_key()
+                session.send("Turn 2: reply with anything.")
+                turn2 = session.wait_result(2, 120)
+                marks["a2"] = len(self.gateway_a.messages())
+            if turn2 is not None:
+                ws.aitp(
+                    new, "provider", "add", "--name", "e2e-b", "--base-url", self.gateway_b.url,
+                    "--api-key", self.keys["B"],
+                )
+                use = ws.aitp(new, "profile", "use", "e2e-b")
+                marks["b2"] = len(self.gateway_b.messages())
+                marks["a2b"] = len(self.gateway_a.messages())
+                # Right after the switch (within Claude Code's settings
+                # re-read moment, observed on 2.1.326): the session may
+                # still send the old key. It must then reach only A, with
+                # A's key, through its legacy grant; with the secret it
+                # reaches B with B's key. Nothing else.
+                marks["turn3_after"] = time.monotonic() - marks["upgraded_at"]
+                session.send("Turn 3: reply with anything.")
+                turn3 = session.wait_result(3, 120)
+                marks["a3"] = len(self.gateway_a.messages())
+                marks["b3"] = len(self.gateway_b.messages())
+                # After the moment: the session holds the secret and
+                # follows the switch.
+                settle = UPGRADE_SETTLE_S - (time.monotonic() - marks["upgraded_at"])
+                if settle > 0:
+                    time.sleep(settle)
+                marks["turn4_after"] = time.monotonic() - marks["upgraded_at"]
+                session.send("Turn 4: reply with anything.")
+                turn4 = session.wait_result(4, 120)
+                marks["a4"] = len(self.gateway_a.messages())
+        finally:
+            exit_evidence = session.close()
+        a_msgs, b_msgs = self.gateway_a.messages(), self.gateway_b.messages()
+        turn1_records = a_msgs[a0:marks.get("a1", a0)]
+        self.results.check(
+            name,
+            "turn 1 (old binary) is answered by A with A's key",
+            answered_with(turn1, expected_text("A", 4))
+            and bool(turn1_records)
+            and all(auth_hash_of(r) == key_hash(self.keys["A"]) for r in turn1_records),
+            f"turn 1: {short_result(turn1)}\n" + "\n".join(gateway_evidence(r) for r in turn1_records[:4]),
+        )
+        self.results.check(
+            name,
+            "after the upgrade settings.json holds the local secret",
+            token.startswith("aitp-local-"),
+            f"token sha256={key_hash(token) if token else None}",
+        )
+        turn2_records = a_msgs[marks.get("a1", a0):marks.get("a2", a0)]
+        self.results.check(
+            name,
+            "turn 2 (same session, new binary) is answered by A with A's key",
+            answered_with(turn2, expected_text("A", 4))
+            and bool(turn2_records)
+            and all(auth_hash_of(r) == key_hash(self.keys["A"]) for r in turn2_records),
+            f"turn 2: {short_result(turn2)}\n" + "\n".join(gateway_evidence(r) for r in turn2_records[:4]),
+        )
+        use_text = ((use.stdout + use.stderr) if use else "").strip()
+        self.results.check(
+            name,
+            "`aitp profile use e2e-b` is applied by the running proxy (exit 0)",
+            use is not None and use.returncode == 0 and "已切换到 e2e-b" in use.stdout,
+            f"exit {use.returncode if use else None}: {use_text[:300]}",
+        )
+        # Turn 3: sent right after the switch.
+        turn3_b = b_msgs[marks.get("b2", b0):marks.get("b3", b0)]
+        turn3_a = a_msgs[marks.get("a2b", a0):marks.get("a3", a0)]
+        self.results.check(
+            name,
+            "turn 3 right after the switch: the old key reaches only A (A's key), the secret only B (B's key)",
+            turn3 is not None
+            and (
+                answered_with(turn3, expected_text("A", 4)) or answered_with(turn3, expected_text("B", 4))
+            )
+            and bool(turn3_a or turn3_b)
+            and all(auth_hash_of(r) == key_hash(self.keys["A"]) for r in turn3_a)
+            and all(auth_hash_of(r) == key_hash(self.keys["B"]) for r in turn3_b),
+            f"turn 3: {short_result(turn3)}; sent {marks.get('turn3_after', 0):.1f} s after the upgrade\n"
+            f"A received {len(turn3_a)}, B received {len(turn3_b)} request(s)\n"
+            + "\n".join(gateway_evidence(r) for r in (turn3_a + turn3_b)[:4]),
+        )
+        # Turn 4: after Claude Code's settings re-read moment.
+        turn4_b = b_msgs[marks.get("b3", b0):]
+        turn4_a = a_msgs[marks.get("a3", a0):marks.get("a4", a0)]
+        self.results.check(
+            name,
+            "turn 4 (after the re-read moment) is answered by B with B's key, session exits 0",
+            answered_with(turn4, expected_text("B", 4))
+            and bool(turn4_b)
+            and all(auth_hash_of(r) == key_hash(self.keys["B"]) for r in turn4_b)
+            and not turn4_a
+            and session.clean_exit,
+            f"turn 4: {short_result(turn4)}; session {exit_evidence}; sent "
+            f"{marks.get('turn4_after', 0):.1f} s after the upgrade\n"
+            f"B received {len(turn4_b)}, A received {len(turn4_a)} request(s) during turn 4\n"
+            + "\n".join(gateway_evidence(r) for r in (turn4_b + turn4_a)[:4]),
+        )
+        ws.stop_proxy()
+
     def store_hooks(self, label: str, snap: dict) -> None:
         """TODO(profiles PR): assert the provider catalogue, Codex config and
         compatibility projection (config.json api_key / providers.claude)
@@ -1759,6 +1905,8 @@ class Run:
                 self.scenario_switch(strategy)
         if "3" in self.args.scenarios:
             self.scenario_rollback()
+        if "5" in self.args.scenarios:
+            self.scenario_upgrade_session()
         counts = self.results.summary()
         print("\nsummary: " + " ".join(f"{k}={v}" for k, v in counts.items()))
         checks = sum(counts[s] for s in ("PASS", "FAIL", "XFAIL", "XPASS"))
@@ -1792,7 +1940,7 @@ def main(argv=None) -> int:
         "foreground: AITP_SKIP_START=1 and the harness runs `aitp` itself",
     )
     parser.add_argument("--switch", choices=("reinit", "profile-use", "all"), default="all")
-    parser.add_argument("--scenarios", type=parse_scenarios, default=list(SCENARIOS), help="comma list of 1,2,3")
+    parser.add_argument("--scenarios", type=parse_scenarios, default=list(SCENARIOS), help="comma list of 1,2,3,5")
     parser.add_argument("--strict", action="store_true", help="XFAIL (known gaps) also fail the run")
     parser.add_argument("--keep", action="store_true", help="keep the temp workspace")
     parser.add_argument("--evidence-dir", help="new directory for rollback snapshots (kept; must not exist)")

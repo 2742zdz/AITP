@@ -21,6 +21,9 @@ pub(crate) const STORE_FILE: &str = "providers.json";
 pub(crate) const LOCK_FILE: &str = "providers.lock";
 pub(crate) const JOURNAL_FILE: &str = "providers.journal.json";
 pub(crate) const APPLIED_FILE: &str = "providers.applied.json";
+/// Held (exclusively) for its lifetime by the one proxy process that may
+/// write `providers.applied.json`.
+pub(crate) const APPLIED_LOCK_FILE: &str = "providers.applied.lock";
 /// Present while an unreadable or superseded journal left the store and
 /// config.json disagreeing: writers refuse (and nothing is imported) until a
 /// successful `init` removes it.
@@ -28,18 +31,23 @@ pub(crate) const RECONCILE_FILE: &str = "providers.journal.json.reconcile";
 
 /// Files of this feature in an environment directory (uninstall owns them).
 pub(crate) fn is_store_file(name: &str) -> bool {
-    [STORE_FILE, LOCK_FILE, JOURNAL_FILE, APPLIED_FILE]
-        .iter()
-        .any(|file| {
-            name == *file
-                || name.starts_with(&format!("{file}.bak-"))
-                || name.starts_with(&format!("{file}.corrupt-"))
-                || name.starts_with(&format!(
-                    ".{file}.{}-",
-                    crate::brand::BRAND.config.temp_file_infix
-                ))
-        })
-        || name == RECONCILE_FILE
+    [
+        STORE_FILE,
+        LOCK_FILE,
+        JOURNAL_FILE,
+        APPLIED_FILE,
+        APPLIED_LOCK_FILE,
+    ]
+    .iter()
+    .any(|file| {
+        name == *file
+            || name.starts_with(&format!("{file}.bak-"))
+            || name.starts_with(&format!("{file}.corrupt-"))
+            || name.starts_with(&format!(
+                ".{file}.{}-",
+                crate::brand::BRAND.config.temp_file_infix
+            ))
+    }) || name == RECONCILE_FILE
 }
 
 /// A base URL for messages: scheme, host, port and path only (no userinfo,
@@ -323,7 +331,7 @@ pub(crate) struct LastProjection {
 
 /// Written by a later version's `--adopt-restored`; kept until the next
 /// ordinary commit, which removes it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AdoptedFrom {
     pub(crate) store_id: String,
@@ -974,9 +982,13 @@ pub(crate) fn never_enabled(paths: &StorePaths) -> bool {
 /// Whether the Claude settings token carries the local-secret prefix; an
 /// unreadable settings file is an error ("not proven").
 pub(crate) fn settings_local_token() -> Result<bool> {
-    let paths = claude_paths()?;
-    let settings = match private_file::read_owned(&paths.settings_path)? {
-        Some(raw) => parse_json_object_bytes(&paths.settings_path, &raw)?,
+    settings_has_local_token(&claude_paths()?.settings_path)
+}
+
+/// [`settings_local_token`] for a known settings file.
+pub(crate) fn settings_has_local_token(settings_path: &Path) -> Result<bool> {
+    let settings = match private_file::read_owned(settings_path)? {
+        Some(raw) => parse_json_object_bytes(settings_path, &raw)?,
         None => return Ok(false),
     };
     Ok(settings
@@ -1066,6 +1078,258 @@ pub(crate) fn try_lock_bounded(paths: &StorePaths) -> Result<Option<(fs::File, f
     }
 }
 
+// ------------------------------------------------------------------ Receipt and trusted floor
+
+/// Largest receipt read (it holds ids and digests only).
+const MAX_RECEIPT_BYTES: usize = 64 * 1024;
+
+/// A store identity: `(store_id, revision, sha256 of its bytes)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Trusted {
+    pub(crate) store_id: String,
+    pub(crate) revision: u64,
+    pub(crate) store_sha256: String,
+    /// SHA-256 (hex) of the local secret that store carried.
+    pub(crate) secret_sha256: Option<String>,
+}
+
+impl Trusted {
+    pub(crate) fn of(store: &Store, digest: &str) -> Self {
+        Self {
+            store_id: store.store_id.clone(),
+            revision: store.revision,
+            store_sha256: digest.to_string(),
+            secret_sha256: store.local_secret.as_ref().map(secret_digest),
+        }
+    }
+
+    pub(crate) fn adopted_from(&self) -> AdoptedFrom {
+        AdoptedFrom {
+            store_id: self.store_id.clone(),
+            revision: self.revision,
+            digest: self.store_sha256.clone(),
+        }
+    }
+}
+
+/// What the proxy applies (`applied` in the receipt and the state path).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AppliedBlock {
+    pub(crate) store_id: Option<String>,
+    pub(crate) revision: u64,
+    pub(crate) store_sha256: Option<String>,
+    pub(crate) active_profile: Option<String>,
+    pub(crate) status: String,
+}
+
+/// The latest store the proxy refused to apply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RefusedBlock {
+    pub(crate) store_id: Option<String>,
+    pub(crate) revision: Option<u64>,
+    pub(crate) store_sha256: Option<String>,
+    pub(crate) reason: String,
+}
+
+/// `providers.applied.json`: written by the process that bound the
+/// listener (and, for a rebuilt or adopted store, the new floor by the CLI
+/// that committed it). The same document is served on the authenticated
+/// local-only state path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Receipt {
+    pub(crate) schema: u64,
+    pub(crate) run_id: String,
+    pub(crate) pid: u32,
+    pub(crate) listen: String,
+    pub(crate) user: String,
+    pub(crate) applied: AppliedBlock,
+    pub(crate) trusted: Option<Trusted>,
+    pub(crate) last_refused: Option<RefusedBlock>,
+    pub(crate) pending_journal: bool,
+    pub(crate) written_at: String,
+}
+
+impl Receipt {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        let value: Value = serde_json::from_slice(bytes).ok()?;
+        if value.get("schema").and_then(Value::as_u64) != Some(1) {
+            return None;
+        }
+        serde_json::from_value(value).ok()
+    }
+
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+}
+
+/// What the authenticated local-only state path serves: only what the
+/// CLI decides on (the run, the user it runs as, the applied store and the
+/// last refusal). No pid, no secret digest, no journal details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StateResponse {
+    pub(crate) schema: u64,
+    pub(crate) run_id: String,
+    pub(crate) user: String,
+    pub(crate) applied: AppliedBlock,
+    pub(crate) last_refused: Option<RefusedBlock>,
+}
+
+impl StateResponse {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        let value: Value = serde_json::from_slice(bytes).ok()?;
+        if value.get("schema").and_then(Value::as_u64) != Some(1) {
+            return None;
+        }
+        serde_json::from_value(value).ok()
+    }
+}
+
+/// This process's user, as the receipt records it (`uid:<n>`; Windows
+/// reports `unknown` until its identity check lands).
+pub(crate) fn current_user() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        format!("uid:{}", unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        "unknown".to_string()
+    }
+}
+
+pub(crate) fn receipt_path(paths: &StorePaths) -> PathBuf {
+    paths.dir.join(APPLIED_FILE)
+}
+
+/// The receipt on disk: `Ok(None)` when missing, `Err` when present but
+/// unreadable or invalid.
+pub(crate) fn read_receipt(paths: &StorePaths) -> Result<Option<Receipt>> {
+    match private_file::read(&receipt_path(paths), MAX_RECEIPT_BYTES) {
+        private_file::PrivateRead::Missing => Ok(None),
+        private_file::PrivateRead::Unreadable(reason) => {
+            bail!("{APPLIED_FILE} is unreadable ({reason})")
+        }
+        private_file::PrivateRead::Bytes { bytes, .. } => Receipt::parse(&bytes)
+            .map(Some)
+            .with_context(|| format!("{APPLIED_FILE} is not a valid receipt")),
+    }
+}
+
+/// The trusted floor recorded on disk (`None` when there is none, or with
+/// a warning when the receipt cannot be read).
+pub(crate) fn read_floor(paths: &StorePaths) -> Option<Trusted> {
+    match read_receipt(paths) {
+        Ok(receipt) => receipt.and_then(|receipt| receipt.trusted),
+        Err(error) => {
+            eprintln!("warning: {error:#}; restored-store detection uses the settings only");
+            None
+        }
+    }
+}
+
+/// SHA-256 (hex, as in the receipt's `secret_sha256`) of a local secret.
+pub(crate) fn secret_digest(secret: &Secret) -> String {
+    sha256_hex(secret.expose().as_bytes())
+}
+
+/// The settings token's SHA-256 (hex, as [`secret_digest`]) when it carries
+/// the local-secret prefix.
+pub(crate) fn settings_secret_sha256(settings_path: &Path) -> Option<String> {
+    let raw = private_file::read_owned(settings_path).ok()??;
+    let settings = parse_json_object_bytes(settings_path, &raw).ok()?;
+    let token = settings
+        .get("env")?
+        .get("CLAUDE_CODE_OAUTH_TOKEN")?
+        .as_str()?;
+    token
+        .starts_with(&local_secret_prefix())
+        .then(|| sha256_hex(token.as_bytes()))
+}
+
+/// A store on disk compared with the trusted floor (§2.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloorCheck {
+    /// No floor, the floor itself, a later revision of it, or a store
+    /// adopted from it.
+    Accept,
+    Restored(&'static str),
+}
+
+/// §2.5: same id and a lower revision, the same revision with other bytes,
+/// or another store id (unless it was adopted from this floor) is refused.
+/// Without a floor, a settings token with the local prefix that is not
+/// this store's secret marks a replaced store.
+pub(crate) fn check_floor(
+    store: &Store,
+    digest: &str,
+    floor: Option<&Trusted>,
+    settings_secret: Option<&str>,
+) -> FloorCheck {
+    let Some(floor) = floor else {
+        let store_secret = store.local_secret.as_ref().map(secret_digest);
+        return match settings_secret {
+            Some(settings) if store_secret.as_deref() != Some(settings) => {
+                FloorCheck::Restored("store_replaced")
+            }
+            _ => FloorCheck::Accept,
+        };
+    };
+    if store.store_id != floor.store_id {
+        return if store
+            .adopted_from
+            .as_ref()
+            .is_some_and(|adopted| *adopted == floor.adopted_from())
+        {
+            FloorCheck::Accept
+        } else {
+            FloorCheck::Restored("store_replaced")
+        };
+    }
+    match store.revision.cmp(&floor.revision) {
+        std::cmp::Ordering::Greater => FloorCheck::Accept,
+        std::cmp::Ordering::Less => FloorCheck::Restored("revision_regressed"),
+        std::cmp::Ordering::Equal if digest == floor.store_sha256 => FloorCheck::Accept,
+        std::cmp::Ordering::Equal => FloorCheck::Restored("digest_conflict"),
+    }
+}
+
+/// The writer-side check: the recorded floor, else the settings token.
+pub(crate) fn restored_kind(
+    paths: &StorePaths,
+    store: &Store,
+    digest: &str,
+) -> Option<&'static str> {
+    let settings = claude_paths()
+        .ok()
+        .and_then(|claude| settings_secret_sha256(&claude.settings_path));
+    match check_floor(
+        store,
+        digest,
+        read_floor(paths).as_ref(),
+        settings.as_deref(),
+    ) {
+        FloorCheck::Accept => None,
+        FloorCheck::Restored(kind) => Some(kind),
+    }
+}
+
+/// The message writers print for a restored store (`init` never adopts).
+pub(crate) fn restored_message(kind: &str) -> String {
+    format!(
+        "providers.json looks restored from a backup ({kind}); run `{} profile use <name> --adopt-restored` to use it",
+        bin()
+    )
+}
+
 // ------------------------------------------------------------------ Journal
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1079,6 +1343,8 @@ pub(crate) enum Op {
     Import,
     CodexInit,
     UpstreamProxy,
+    /// `profile use --adopt-restored`.
+    Adopt,
 }
 
 impl Op {
@@ -1092,6 +1358,7 @@ impl Op {
             Self::Import => "import",
             Self::CodexInit => "codex_init",
             Self::UpstreamProxy => "upstream_proxy",
+            Self::Adopt => "adopt",
         }
     }
 
@@ -1209,10 +1476,67 @@ pub(crate) fn commit(
     listen: Option<SocketAddr>,
 ) -> Result<CommitOutcome> {
     let warnings = next.drop_invalid_grants();
-    next.adopted_from = None;
-    next.revision = current
-        .map(|(store, _)| store.revision)
-        .unwrap_or(0)
+    // §2.5: a store that looks restored is never healed by an ordinary
+    // commit, and the local secret never changes behind the floor.
+    if let Some((store, digest)) = current
+        && op != Op::Adopt
+    {
+        if let Some(kind) = restored_kind(paths, store, digest) {
+            bail!(restored_message(kind));
+        }
+        // The secret never changes in an ordinary commit. The store's own
+        // secret is trusted when the floor names it, or when the store
+        // records an adoption (`--adopt-restored` issued it; the floor
+        // follows once the proxy confirms the store).
+        let current_secret = store.local_secret.as_ref().map(secret_digest);
+        let next_secret = next.local_secret.as_ref().map(secret_digest);
+        if current_secret.is_some() && next_secret != current_secret {
+            bail!("refusing to change the local secret of a trusted store");
+        }
+        // A secret other than the floor's is trusted only through an
+        // adoption recorded from exactly this floor (store id, revision and
+        // digest); any other `adopted_from` is not evidence.
+        if let Some(floor) = read_floor(paths)
+            && floor.store_id == store.store_id
+            && let Some(expected) = &floor.secret_sha256
+            && current_secret.as_ref() != Some(expected)
+            && store.adopted_from.as_ref() != Some(&floor.adopted_from())
+        {
+            bail!(
+                "the local secret of providers.json is not the trusted one; run `{bin} init …` or `{bin} profile use <name> --adopt-restored`",
+                bin = bin()
+            );
+        }
+    }
+    // Written by the commit that adopts a store (`--adopt-restored`, or init
+    // rebuilding a missing or corrupt one). An ordinary commit keeps it
+    // until the floor on disk names this store (the proxy confirmed it):
+    // the proxy accepts a store of another id only through it.
+    if !(op == Op::Adopt || (op == Op::Init && current.is_none())) {
+        next.adopted_from = current.and_then(|(store, _)| {
+            // Confirmed: the floor names this store with its secret (an
+            // adoption of the same id that issued a new secret is not
+            // confirmed by a floor that still names the old one).
+            let confirmed = read_floor(paths).is_some_and(|floor| {
+                floor.store_id == store.store_id
+                    && floor.secret_sha256 == store.local_secret.as_ref().map(secret_digest)
+            });
+            if confirmed {
+                None
+            } else {
+                store.adopted_from.clone()
+            }
+        });
+    }
+    let base = current.map(|(store, _)| store.revision).unwrap_or(0);
+    // An adopted store continues above the floor's revision (the caller
+    // puts it in `next.revision`).
+    let base = if op == Op::Adopt {
+        base.max(next.revision)
+    } else {
+        base
+    };
+    next.revision = base
         .checked_add(1)
         .context("the store revision cannot advance any further")?;
     if let Some(projection) = next.projection() {
@@ -1345,6 +1669,7 @@ fn run_settings_step(op: Op, store: &Store, config: &AppConfig) -> Result<()> {
     match op {
         // init, and the first Claude provider added to a Codex-only setup.
         Op::Init | Op::ProviderAdd => write_init_settings(store, config),
+        Op::Adopt => adopt_settings(store, config),
         _ => migrate_settings_token(store, config).map(|_| ()),
     }
 }
@@ -1362,7 +1687,16 @@ pub(crate) fn write_init_settings(store: &Store, config: &AppConfig) -> Result<(
         .remove("env")
         .and_then(as_object)
         .unwrap_or_default();
+    // The user's model choices stay: the active provider changes, the
+    // models Claude Code asks for are the user's (only the keys this
+    // program manages are rewritten).
+    let models: Vec<(String, Value)> = env_obj
+        .iter()
+        .filter(|(key, _)| is_user_model_env(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     apply_common_claude_env(&mut env_obj, secret.expose());
+    env_obj.extend(models);
     apply_claude_local_proxy_env(
         &mut env_obj,
         &config.listen,
@@ -1381,6 +1715,20 @@ pub(crate) fn write_init_settings(store: &Store, config: &AppConfig) -> Result<(
     private_file::write(&paths.state_path, &bytes)
 }
 
+/// Model selections in the Claude settings (`ANTHROPIC_MODEL`, the tier
+/// defaults with their labels, the small/fast and custom model options, the
+/// subagent model): kept when init rewrites the settings with profiles on.
+pub(crate) fn is_user_model_env(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    key == "ANTHROPIC_MODEL"
+        || key == "ANTHROPIC_SMALL_FAST_MODEL"
+        || key == "CLAUDE_CODE_SUBAGENT_MODEL"
+        || key.starts_with("ANTHROPIC_CUSTOM_MODEL_OPTION")
+        || ["OPUS", "SONNET", "HAIKU"]
+            .iter()
+            .any(|tier| key.starts_with(&format!("ANTHROPIC_DEFAULT_{tier}_MODEL")))
+}
+
 /// A `no_proxy` entry that sends api.anthropic.com around the proxy.
 fn bypasses_anthropic(entry: &str) -> bool {
     let entry = entry.trim().to_ascii_lowercase();
@@ -1396,6 +1744,53 @@ fn bypasses_anthropic(entry: &str) -> bool {
 /// only in settings this listener manages that still carry the active
 /// provider's legacy-granted key. `Ok(true)` when written.
 pub(crate) fn migrate_settings_token(store: &Store, config: &AppConfig) -> Result<bool> {
+    migrate_settings_token_for(store, config, TokenRule::GrantOfActive)
+}
+
+/// `--adopt-restored` with a new local secret: the settings this listener
+/// manages must end up holding it. Already holding it is success; a
+/// missing file, a missing `env`, or settings the guards refuse are errors
+/// (the command reports them and exits 3).
+fn adopt_settings(store: &Store, config: &AppConfig) -> Result<()> {
+    let secret = store
+        .local_secret
+        .as_ref()
+        .context("the store has no local secret")?;
+    let paths = claude_paths()?;
+    let raw = private_file::read_owned(&paths.settings_path)?.with_context(|| {
+        format!(
+            "the Claude Code settings file {} is missing",
+            paths.settings_path.display()
+        )
+    })?;
+    let settings = parse_json_object_bytes(&paths.settings_path, &raw)?;
+    let env = settings
+        .get("env")
+        .and_then(Value::as_object)
+        .context("the Claude Code settings have no env section")?;
+    if env.get("CLAUDE_CODE_OAUTH_TOKEN").and_then(Value::as_str) == Some(secret.expose()) {
+        return Ok(());
+    }
+    if !migrate_settings_token_for(store, config, TokenRule::LocalPrefix)? {
+        bail!("the Claude Code settings could not be updated");
+    }
+    Ok(())
+}
+
+/// Which settings token may be replaced by the local secret.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenRule {
+    /// The active provider's legacy-granted key (startup migration).
+    GrantOfActive,
+    /// A local secret of this program (`--adopt-restored` re-issues it).
+    LocalPrefix,
+}
+
+pub(crate) fn migrate_settings_token_for(
+    store: &Store,
+    config: &AppConfig,
+    rule: TokenRule,
+) -> Result<bool> {
     let Some(secret) = store.local_secret.as_ref() else {
         return Ok(false);
     };
@@ -1462,12 +1857,21 @@ pub(crate) fn migrate_settings_token(store: &Store, config: &AppConfig) -> Resul
         bail!("Claude Code settings do not point at this local proxy");
     }
     let digest = sha256_bytes(token.as_bytes());
-    if !store
-        .unambiguous_grants()
-        .iter()
-        .any(|(granted, provider)| *granted == digest && *provider == active.id)
-    {
-        bail!("the Claude Code token is not the migrated key of the active provider");
+    match rule {
+        TokenRule::GrantOfActive => {
+            if !store
+                .unambiguous_grants()
+                .iter()
+                .any(|(granted, provider)| *granted == digest && *provider == active.id)
+            {
+                bail!("the Claude Code token is not the migrated key of the active provider");
+            }
+        }
+        TokenRule::LocalPrefix => {
+            if !token.starts_with(&local_secret_prefix()) {
+                bail!("the Claude Code token is not a local secret of {}", bin());
+            }
+        }
     }
     env.insert(
         "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
@@ -1506,7 +1910,7 @@ pub(crate) struct Recovery {
     pub(crate) refuse_writes: bool,
 }
 
-fn quarantine_journal(paths: &StorePaths) -> Result<()> {
+pub(crate) fn quarantine_journal(paths: &StorePaths) -> Result<()> {
     let target = paths
         .dir
         .join(format!("{JOURNAL_FILE}.corrupt-{}", timestamp()));
@@ -1888,6 +2292,9 @@ pub(crate) struct Prepared {
     pub(crate) settings_error: Option<String>,
     /// init only: the store migrated from a legacy route, not yet saved.
     pub(crate) migrated: Option<Store>,
+    /// The store on disk looked restored (§2.5) before anything ran:
+    /// nothing was recovered, migrated or imported.
+    pub(crate) restored: Option<&'static str>,
 }
 
 /// Everything a locked writer or the proxy startup does before its own
@@ -1904,6 +2311,34 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
         .ok()
         .flatten()
         .and_then(|config| config.listen.parse().ok());
+    // §2.5 before any replay: the trusted floor and the settings token are
+    // read and the store on disk is classified first. A store that looks
+    // restored is never the target of a recovery: an old journal restored
+    // with it must not rewrite config.json or the settings (the token there
+    // is the evidence that tells the restore apart).
+    let before = load(&paths.store, listen);
+    if let Loaded::Ok(store, digest) = &before
+        && !journal_finishes_adopt(paths, store, digest)
+        && let Some(kind) = restored_kind(paths, store, digest)
+    {
+        let config = match preparer {
+            Preparer::Init => read_config(paths).ok().flatten(),
+            _ => read_config(paths)?,
+        };
+        return Ok(Prepared {
+            recovery: Recovery {
+                pending_journal: paths.journal.exists(),
+                refuse_writes: paths.dir.join(RECONCILE_FILE).exists(),
+                ..Recovery::default()
+            },
+            config,
+            loaded: before,
+            notices: Vec::new(),
+            settings_error: None,
+            migrated: None,
+            restored: Some(kind),
+        });
+    }
     let recovery = recover(paths, caller, listen)?;
     let mut notices: Vec<String> = recovery.message.iter().cloned().collect();
     let mut settings_error = None;
@@ -1953,8 +2388,11 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
             loaded = load(&paths.store, listen);
         }
     }
+    // A store that looks restored is never imported into (§2.5): only
+    // `--adopt-restored` accepts it.
     if !recovery.refuse_writes
         && let (Some(current), Loaded::Ok(store, digest)) = (&config, &loaded)
+        && restored_kind(paths, store, digest).is_none()
     {
         match check_projection(paths, store, digest, current, listen)? {
             Mismatch::None => {}
@@ -1972,6 +2410,31 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
         notices,
         settings_error,
         migrated: pending_migration,
+        restored: None,
+    })
+}
+
+/// A pending journal of `--adopt-restored` whose target is exactly the
+/// store on disk (same id, same bytes): an adoption interrupted before its
+/// settings step. It is finished before any restored-store classification
+/// (the settings still hold the secret it replaced).
+fn journal_finishes_adopt(paths: &StorePaths, store: &Store, digest: &str) -> bool {
+    // The recovery's checked read: one handle, a regular file of this user,
+    // at most the journal cap (a FIFO or an oversized file is not read).
+    let private_file::PrivateRead::Bytes { bytes, .. } =
+        private_file::read(&paths.journal, MAX_JOURNAL_BYTES)
+    else {
+        return false;
+    };
+    if bytes.len() > MAX_JOURNAL_BYTES {
+        return false;
+    }
+    serde_json::from_slice::<Journal>(&bytes).is_ok_and(|journal| {
+        journal.schema == 1
+            && journal.op == Op::Adopt
+            && journal.store_id == store.store_id
+            && journal.target_revision == store.revision
+            && journal.target_store_sha256 == digest
     })
 }
 

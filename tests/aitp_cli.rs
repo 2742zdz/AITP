@@ -240,6 +240,15 @@ impl Sandbox {
                 } else if kind.is_dir() {
                     pending.push(path);
                 } else if kind.is_file() {
+                    // The receipt lock is empty and held by a running proxy
+                    // (Windows byte-range locks refuse reads): nothing to
+                    // check in it.
+                    if path
+                        .file_name()
+                        .is_some_and(|name| name == "providers.applied.lock")
+                    {
+                        continue;
+                    }
                     files += 1;
                     let bytes = std::fs::read(&path).unwrap();
                     assert_eq!(
@@ -3151,7 +3160,14 @@ mod profiles {
     /// One HTTPS request through the program's proxy (its own CA).
     fn through_proxy(sandbox: &Sandbox, host: &str, request: &str) -> String {
         let config = sandbox.config();
-        let listen = config["listen"].as_str().unwrap();
+        let listen = config["listen"].as_str().unwrap().to_string();
+        through_listen(sandbox, &listen, host, request)
+    }
+
+    #[cfg(target_os = "linux")]
+    /// [`through_proxy`] to an explicit listener address.
+    fn through_listen(sandbox: &Sandbox, listen: &str, host: &str, request: &str) -> String {
+        let config = sandbox.config();
         let ca = config["ca_cert_path"].as_str().unwrap();
         let mut tcp = std::net::TcpStream::connect(listen).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -3255,8 +3271,40 @@ mod profiles {
     }
 
     #[cfg(target_os = "linux")]
+    impl Sandbox {
+        /// The background proxy's pid (its pid file).
+        fn proxy_pid(&self) -> String {
+            std::fs::read_to_string(self.aitp_dir().join("aitp.pid"))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        }
+
+        fn receipt(&self) -> serde_json::Value {
+            read_json(&self.aitp_dir().join("providers.applied.json"))
+        }
+    }
+
+    /// The local-only state path over the TLS connection verified against
+    /// this environment's CA.
+    #[cfg(target_os = "linux")]
+    fn proxy_state(sandbox: &Sandbox) -> serde_json::Value {
+        let response = through_proxy(
+            sandbox,
+            "api.anthropic.com",
+            "GET /.well-known/aitp-local-proxy/state HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body = &response[response.find("\r\n\r\n").unwrap() + 4..];
+        serde_json::from_str(body).unwrap()
+    }
+
+    /// B2 hot switch: `provider add --use` and `profile use` are applied by
+    /// the running proxy (same process), and the next request reaches the
+    /// new provider with its own key.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn switch_restarts_and_next_request_reaches_b() {
+    fn switch_applies_without_restart_and_next_request_reaches_b() {
         let (a, b) = (gateway("A"), gateway("B"));
         let sandbox = Sandbox::new();
         let _background = Background(&sandbox);
@@ -3268,6 +3316,9 @@ mod profiles {
             "TEST_ONLY_KEY_A1",
         ]);
         assert!(text.contains("已切换到 127.0.0.1:"), "{text}");
+        assert!(text.contains("代理已生效"), "{text}");
+        let pid = sandbox.proxy_pid();
+        assert!(!pid.is_empty());
         let secret = sandbox.token();
         let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
         assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
@@ -3282,14 +3333,28 @@ mod profiles {
             "B",
             "--use",
         ]);
-        assert!(text.contains("已切换到 B（已重启代理"), "{text}");
+        assert!(
+            text.contains("已切换到 B（revision 2，代理已生效）"),
+            "{text}"
+        );
         let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
         assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
         let name_a = a.url.trim_start_matches("http://").to_string();
         let text = sandbox.run_managed(&["profile", "use", &name_a]);
-        assert!(text.contains(&format!("已切换到 {name_a}")), "{text}");
+        assert!(
+            text.contains(&format!("已切换到 {name_a}（revision 3，代理已生效）")),
+            "{text}"
+        );
         let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
         assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        // Already selected: no commit, the proxy confirms the full triple.
+        let text = sandbox.run_managed(&["profile", "use", &name_a]);
+        assert!(
+            text.contains(&format!("{name_a} 已是当前配置，代理已生效（revision 3）")),
+            "{text}"
+        );
+        // Never restarted.
+        assert_eq!(sandbox.proxy_pid(), pid);
         assert_eq!(
             a.authorizations(),
             ["Bearer TEST_ONLY_KEY_A1", "Bearer TEST_ONLY_KEY_A1"]
@@ -3301,12 +3366,98 @@ mod profiles {
                 assert!(!headers.iter().any(|(_, value)| value.contains(&secret)));
             }
         }
+        // A provider removed while the proxy runs: confirmed applied.
+        let text = sandbox.run_managed(&["provider", "rm", "B"]);
+        assert!(
+            text.contains("removed provider B (revision 4，代理已生效)"),
+            "{text}"
+        );
+        assert_eq!(sandbox.proxy_pid(), pid);
     }
 
-    /// Review B8: a saved change that the running proxy does not load is
-    /// never reported as applied (start skipped while a proxy listens).
+    /// §8.2 `receipt_only_after_bind_and_identifies_run`: the run id on the
+    /// TLS-verified state path is the receipt's; a deleted receipt is
+    /// republished by the same run.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_running_proxy_that_was_not_restarted_is_reported() {
+    fn receipt_identifies_the_run_and_is_republished() {
+        let a = gateway("A");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let state = proxy_state(&sandbox);
+        let receipt = sandbox.receipt();
+        assert_eq!(state["run_id"], receipt["run_id"]);
+        assert_eq!(state["applied"], receipt["applied"]);
+        assert_eq!(receipt["applied"]["status"], "active");
+        assert_eq!(receipt["applied"]["revision"], 1);
+        assert_eq!(receipt["trusted"]["revision"], 1);
+        assert_eq!(
+            receipt["trusted"]["store_sha256"],
+            receipt["applied"]["store_sha256"]
+        );
+        let path = sandbox.aitp_dir().join("providers.applied.json");
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&path).unwrap().permissions()
+            ) & 0o777,
+            0o600
+        );
+        // Neither the secret nor a key is in the receipt.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("aitp-local-"), "{text}");
+        assert!(!text.contains("TEST_ONLY_KEY"), "{text}");
+        std::fs::remove_file(&path).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline, "not republished");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sandbox.receipt()["run_id"], state["run_id"]);
+    }
+
+    /// A receipt left by another run (or forged) never counts as applied:
+    /// only the authenticated state path does.
+    #[test]
+    fn stale_receipt_from_previous_run_ignored() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let bytes = std::fs::read(sandbox.aitp_dir().join("providers.json")).unwrap();
+        let store = sandbox.store();
+        let digest = sha256_text(&bytes);
+        let receipt = serde_json::json!({
+            "schema": 1, "run_id": "11111111-1111-4111-8111-111111111111", "pid": 1,
+            "listen": sandbox.config()["listen"], "user": "uid:0",
+            "applied": {"store_id": store["store_id"], "revision": 1, "store_sha256": digest,
+                        "active_profile": store["active"]["claude"], "status": "active"},
+            "trusted": {"store_id": store["store_id"], "revision": 1, "store_sha256": digest,
+                        "secret_sha256": null},
+            "last_refused": null, "pending_journal": false, "written_at": "t"
+        });
+        std::fs::write(
+            sandbox.aitp_dir().join("providers.applied.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        let text = sandbox.run(&["profile", "use", "127.0.0.1:9"]);
+        assert!(
+            text.contains("已在磁盘选中（revision 1）；代理未运行"),
+            "{text}"
+        );
+        assert!(!text.contains("代理已生效"), "{text}");
+    }
+
+    /// Review B8: a saved change that a listener does not confirm (not this
+    /// environment's proxy) is never reported as applied.
+    #[test]
+    fn a_listener_that_is_not_the_proxy_is_never_reported_applied() {
         let sandbox = Sandbox::new();
         sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
         sandbox.run(&[
@@ -3321,34 +3472,34 @@ mod profiles {
         ]);
         // Something listens on the proxy address: the "old" proxy.
         let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
-        let _listener = TcpListener::bind(&listen).unwrap();
-        for args in [
-            vec!["profile", "use", "B"],
-            vec![
-                "provider",
-                "add",
-                "--base-url",
-                "http://127.0.0.1:9/c",
-                "--api-key",
-                "TEST_ONLY_KEY_C1",
-                "--name",
-                "C",
-            ],
-            vec!["profile", "use", "B"],
-        ] {
-            let (code, text) = sandbox.exit(&args);
-            assert_eq!(code, Some(3), "{args:?}: {text}");
-            assert!(text.contains("但代理未确认生效"), "{text}");
-        }
+        let listener = TcpListener::bind(&listen).unwrap();
+        // It answers CONNECT but not with this environment's CA.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut buffer = [0u8; 1024];
+                    let _ = stream.read(&mut buffer);
+                    let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                    let _ = stream.read(&mut buffer);
+                    let _ = stream.write_all(b"not tls");
+                });
+            }
+        });
+        let (code, text) = sandbox.exit(&["profile", "use", "B"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("但代理未确认生效"), "{text}");
+        assert!(text.contains("not this environment's proxy"), "{text}");
         // (init moves to a free port when an unmanaged process holds the
         // old one, as before, so its settings never reach that process.)
     }
 
-    /// Review B8: init that switches between two profiles with the same
-    /// URL and key (config.json unchanged) still restarts the proxy.
+    /// B2: init that switches between two profiles with the same URL and
+    /// key (config.json unchanged) leaves the proxy running; its poller
+    /// applies the switch.
     #[cfg(target_os = "linux")]
     #[test]
-    fn init_restarts_when_only_the_route_changes() {
+    fn init_switch_with_the_same_route_is_applied_without_restart() {
         let g = gateway("G");
         let sandbox = Sandbox::new();
         let _background = Background(&sandbox);
@@ -3366,6 +3517,7 @@ mod profiles {
             "x-api-key",
             "--use",
         ]);
+        let pid = sandbox.proxy_pid();
         let response = through_proxy(
             &sandbox,
             "api.anthropic.com",
@@ -3374,8 +3526,9 @@ mod profiles {
         assert!(response.contains(r#"{"gw":"G"}"#), "{response}");
         let text =
             sandbox.run_managed(&["init", "--base-url", &g.url, "--api-key", "TEST_ONLY_KEY_1"]);
-        assert!(!text.contains("left running"), "{text}");
+        assert!(text.contains("left running"), "{text}");
         assert!(text.contains("代理已生效"), "{text}");
+        assert_eq!(sandbox.proxy_pid(), pid);
         through_proxy(
             &sandbox,
             "api.anthropic.com",
@@ -3430,11 +3583,774 @@ mod profiles {
         assert!(response.contains(r#"{"gw":"G"}"#), "{response}");
     }
 
-    /// Review round 2, item 3: init retried after a skipped start reloads
-    /// the running proxy even though the store on disk already matches.
+    #[cfg(target_os = "linux")]
+    impl Sandbox {
+        fn store_path(&self) -> PathBuf {
+            self.aitp_dir().join("providers.json")
+        }
+
+        fn put_private(path: &Path, bytes: &[u8]) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(path, bytes).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// §8.2 `startup_reads_trusted_floor_before_receipt_overwrite`, then
+    /// `init_never_adopts_restored` and `adopt_restored_secret_handling`
+    /// (restored secret == trusted: kept; grants cleared; the running proxy
+    /// accepts the adopted store).
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_retried_init_reloads_the_proxy() {
+    fn a_restored_store_is_refused_until_adopted() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let old = std::fs::read(sandbox.store_path()).unwrap();
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+            "--use",
+        ]);
+        let name_a = a.url.trim_start_matches("http://").to_string();
+        sandbox.run_managed(&["profile", "use", &name_a]);
+        assert_eq!(sandbox.receipt()["trusted"]["revision"], 3);
+        sandbox.run_managed(&["stop"]);
+        // Restored from an older backup (revision 1).
+        Sandbox::put_private(&sandbox.store_path(), &old);
+        sandbox.run_managed(&["start"]);
+        let secret = sandbox.token();
+        let seen = (a.seen.lock().unwrap().len(), b.seen.lock().unwrap().len());
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(
+            response.contains("looks restored from a backup"),
+            "{response}"
+        );
+        assert!(response.contains("--adopt-restored"), "{response}");
+        assert!(response.contains("x-should-retry: false"), "{response}");
+        // §1.9: the list commands refuse it too (exit 1), also with --json.
+        for args in [
+            vec!["profile", "list"],
+            vec!["provider", "list", "--json"],
+            vec!["profile", "list", "--json"],
+        ] {
+            let (code, text) = sandbox.exit(&args);
+            assert_eq!(code, Some(1), "{args:?}: {text}");
+            assert!(text.contains("--adopt-restored"), "{args:?}: {text}");
+        }
+        let grant = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request("TEST_ONLY_KEY_A1"),
+        );
+        assert!(grant.starts_with("HTTP/1.1 503"), "{grant}");
+        assert_eq!(
+            (a.seen.lock().unwrap().len(), b.seen.lock().unwrap().len()),
+            seen
+        );
+        // The new run kept the floor.
+        let receipt = sandbox.receipt();
+        assert_eq!(receipt["trusted"]["revision"], 3);
+        assert_eq!(receipt["applied"]["status"], "broken");
+        assert_eq!(receipt["last_refused"]["reason"], "revision_regressed");
+        // init never adopts (O2); writers refuse; nothing changes.
+        let (code, text) = sandbox.exit(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("--adopt-restored"), "{text}");
+        let (code, text) = sandbox.exit(&["profile", "use", &name_a]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("looks restored from a backup"), "{text}");
+        assert_eq!(std::fs::read(sandbox.store_path()).unwrap(), old);
+        let doctor = sandbox
+            .output(&mut sandbox.managed(&["doctor", "claude"]))
+            .1;
+        assert!(doctor.contains("looks restored from a backup"), "{doctor}");
+        // Adopted: same secret (it is the trusted one), above the floor,
+        // grants cleared, applied by the running proxy.
+        let text = sandbox.run_managed(&["profile", "use", &name_a, "--adopt-restored"]);
+        assert!(
+            text.contains("adopted the restored providers.json"),
+            "{text}"
+        );
+        assert!(!text.contains("new local secret"), "{text}");
+        assert!(
+            text.contains(&format!("已切换到 {name_a}（revision 4，代理已生效）")),
+            "{text}"
+        );
+        assert_eq!(sandbox.token(), secret);
+        let store = sandbox.store();
+        assert_eq!(store["revision"], 4);
+        assert_eq!(store["legacy_grants"], serde_json::json!([]));
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        assert_eq!(sandbox.receipt()["trusted"]["revision"], 4);
+    }
+
+    /// §8.2 `restore_with_floor_absent_uses_settings_secret` and the
+    /// re-issue half of `adopt_restored_secret_handling`: without a
+    /// receipt, a store whose secret is not the settings token is refused;
+    /// adopting it issues a new secret, rewrites the settings, and the old
+    /// secret gets 401.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_store_without_a_receipt_is_refused_and_adopted_with_a_new_secret() {
+        let a = gateway("A");
+        let other = Sandbox::new();
+        other.init(&a.url, "TEST_ONLY_KEY_X1");
+        let foreign = std::fs::read(other.store_path()).unwrap();
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let secret = sandbox.token();
+        sandbox.run_managed(&["stop"]);
+        std::fs::remove_file(sandbox.aitp_dir().join("providers.applied.json")).unwrap();
+        Sandbox::put_private(&sandbox.store_path(), &foreign);
+        sandbox.run_managed(&["start"]);
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(response.contains("--adopt-restored"), "{response}");
+        let other_secret = other.token();
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&other_secret),
+        );
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(a.seen.lock().unwrap().is_empty());
+        let name = a.url.trim_start_matches("http://").to_string();
+        let text = sandbox.run_managed(&["profile", "use", &name, "--adopt-restored"]);
+        assert!(text.contains("a new local secret was issued"), "{text}");
+        assert!(text.contains("代理已生效"), "{text}");
+        let new_secret = sandbox.token();
+        assert!(new_secret.starts_with("aitp-local-"));
+        assert_ne!(new_secret, secret);
+        assert_ne!(new_secret, other_secret);
+        assert_eq!(
+            sandbox.store()["local_secret"].as_str(),
+            Some(new_secret.as_str())
+        );
+        for old in [&secret, &other_secret] {
+            let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(old));
+            assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        }
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&new_secret));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        assert_eq!(a.authorizations(), ["Bearer TEST_ONLY_KEY_X1"]);
+    }
+
+    /// §8.2 `full_rollback_detection_limit`: the store, the receipt and the
+    /// settings restored together are self-consistent and adopted (the
+    /// documented limit); only the restored secret works.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_rollback_detection_limit() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let files = [
+            sandbox.store_path(),
+            sandbox.aitp_dir().join("providers.applied.json"),
+            sandbox.home.join(".claude/settings.json"),
+        ];
+        let saved: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+            "--use",
+        ]);
+        sandbox.run_managed(&["stop"]);
+        for (file, bytes) in files.iter().zip(&saved) {
+            Sandbox::put_private(file, bytes);
+        }
+        sandbox.run_managed(&["start"]);
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        assert_eq!(sandbox.receipt()["applied"]["revision"], 1);
+    }
+
+    /// Review B2 blocker 7: while the running proxy cannot write its
+    /// receipt (the floor), a switch is neither applied nor confirmed; it
+    /// is applied once the floor can be written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_switch_is_not_confirmed_before_its_floor_is_on_disk() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        let receipt = sandbox.aitp_dir().join("providers.applied.json");
+        std::fs::remove_file(&receipt).unwrap();
+        std::fs::create_dir(&receipt).unwrap();
+        let (code, text) = sandbox.exit(&["profile", "use", "B"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("但代理未确认生效"), "{text}");
+        let secret = sandbox.token();
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        let state = proxy_state(&sandbox);
+        assert!(
+            state["applied"]["revision"].as_u64().unwrap() < 3,
+            "{state}"
+        );
+        // The state path carries no floor, pid or secret digest.
+        assert!(state.get("trusted").is_none(), "{state}");
+        assert!(state.get("pid").is_none(), "{state}");
+        std::fs::remove_dir(&receipt).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+            if response.contains(r#"{"gw":"B"}"#) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{response}");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert_eq!(sandbox.receipt()["trusted"]["revision"], 3);
+    }
+
+    /// Review B2 blocker 4: an explicit `--adopt-restored` always clears
+    /// the grants; it keeps the secret only when a trusted record (here the
+    /// settings token) names it, issues a new one otherwise, and a new
+    /// secret the settings cannot take is exit 3, not success.
+    #[test]
+    fn explicit_adopt_keeps_only_a_trusted_secret_and_reports_settings_it_cannot_update() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let secret = sandbox.token();
+        // Trusted record: the settings token (no receipt).
+        let text = sandbox.run(&["profile", "use", "127.0.0.1:9", "--adopt-restored"]);
+        assert!(text.contains("adopting it as requested"), "{text}");
+        assert!(!text.contains("new local secret"), "{text}");
+        assert_eq!(
+            sandbox.store()["local_secret"].as_str(),
+            Some(secret.as_str())
+        );
+        assert_eq!(sandbox.store()["legacy_grants"], serde_json::json!([]));
+        // No trusted record at all: a new secret, and settings without an
+        // env section cannot take it.
+        let settings = sandbox.home.join(".claude/settings.json");
+        std::fs::write(&settings, b"{}").unwrap();
+        let (code, text) = sandbox.exit(&["profile", "use", "127.0.0.1:9", "--adopt-restored"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("a new local secret was issued"), "{text}");
+        assert!(
+            text.contains("Claude Code settings were not updated"),
+            "{text}"
+        );
+        assert_ne!(
+            sandbox.store()["local_secret"].as_str(),
+            Some(secret.as_str())
+        );
+        // A missing settings file: the same.
+        std::fs::remove_file(&settings).unwrap();
+        let (code, text) = sandbox.exit(&["profile", "use", "127.0.0.1:9", "--adopt-restored"]);
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("is missing"), "{text}");
+    }
+
+    /// Review B2 blocker 6: the 8 s wait is one absolute deadline over
+    /// every probe step. A listener that answers CONNECT slowly and then
+    /// stalls the TLS handshake (each probe step under its own bound) never
+    /// stretches the wait beyond it; the result is exit 3, not applied.
+    #[test]
+    fn the_wait_ends_at_its_deadline_against_a_stalling_listener() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        sandbox.run(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        let listener = TcpListener::bind(&listen).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut buffer = [0u8; 4096];
+                    let _ = stream.read(&mut buffer);
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                    // Reads the ClientHello, never answers it.
+                    let _ = stream.read(&mut buffer);
+                    std::thread::sleep(Duration::from_secs(60));
+                });
+            }
+        });
+        let started = Instant::now();
+        let (code, text) = sandbox.exit(&["profile", "use", "B"]);
+        let elapsed = started.elapsed();
+        assert_eq!(code, Some(3), "{text}");
+        assert!(text.contains("did not apply it within 8 s"), "{text}");
+        assert!(elapsed < Duration::from_millis(9500), "{elapsed:?}");
+    }
+
+    /// Review B2 (should): a startup whose recovery fails (a journal that
+    /// cannot be read at that moment) still runs the poller and publishes
+    /// receipts, so a later switch is applied without a restart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_startup_recovery_keeps_the_poller() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        sandbox.run_managed(&["stop"]);
+        let journal = sandbox.aitp_dir().join("providers.journal.json");
+        std::fs::create_dir(&journal).unwrap();
+        sandbox.run_managed(&["start"]);
+        let secret = sandbox.token();
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        std::fs::remove_dir(&journal).unwrap();
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+            "--use",
+        ]);
+        let response = through_proxy(&sandbox, "api.anthropic.com", &claude_request(&secret));
+        assert!(response.contains(r#"{"gw":"B"}"#), "{response}");
+    }
+
+    /// Review B2 (nit): init refuses a store at the largest revision in its
+    /// preflight, before it touches the settings or their backups.
+    #[test]
+    fn init_refuses_a_revision_that_cannot_advance_before_touching_anything() {
+        let sandbox = Sandbox::new();
+        sandbox.init(URL_A, "TEST_ONLY_KEY_A1");
+        let path = sandbox.aitp_dir().join("providers.json");
+        let mut store = sandbox.store();
+        store["revision"] = serde_json::json!(u64::MAX);
+        std::fs::write(&path, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+        let claude = sandbox.home.join(".claude");
+        let before: Vec<_> = std::fs::read_dir(&claude)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let settings = std::fs::read(claude.join("settings.json")).unwrap();
+        let (code, text) =
+            sandbox.exit(&["init", "--base-url", URL_A, "--api-key", "TEST_ONLY_KEY_A2"]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("cannot advance any further"), "{text}");
+        let after: Vec<_> = std::fs::read_dir(&claude)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(before.len(), after.len(), "{after:?}");
+        assert_eq!(
+            std::fs::read(claude.join("settings.json")).unwrap(),
+            settings
+        );
+    }
+
+    /// Review B2 (should): §8.2 `a_b_a_between_polls_reports_superseded`
+    /// with real writers racing a running proxy. Every waiter reports
+    /// either its own revision applied or that a later one superseded it
+    /// (never "not applied", never "applied" for a revision the proxy did
+    /// not show), and the proxy ends on the last committed profile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn racing_switches_report_applied_or_superseded() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        let name_a = a.url.trim_start_matches("http://").to_string();
+        for _ in 0..3 {
+            let mut children = Vec::new();
+            for target in ["B", name_a.as_str(), "B"] {
+                let log = sandbox.root.join(format!("race-{}.log", uuid_like()));
+                let file = std::fs::File::create(&log).unwrap();
+                let mut command = sandbox.managed(&["profile", "use", target]);
+                command.stdout(file.try_clone().unwrap()).stderr(file);
+                children.push((command.spawn().unwrap(), log));
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            for (mut child, log) in children {
+                let status = child.wait().unwrap();
+                let text = std::fs::read_to_string(&log).unwrap();
+                let applied = text.contains("代理已生效");
+                let superseded = text.contains("已被后续操作取代");
+                assert!(applied || superseded, "{text}");
+                assert_eq!(status.code(), Some(if applied { 0 } else { 3 }), "{text}");
+            }
+        }
+        // The last committed profile is the one in effect.
+        let active = sandbox.store()["active"]["claude"].clone();
+        let state = proxy_state(&sandbox);
+        assert_eq!(state["applied"]["active_profile"], active);
+        let store = sandbox.store();
+        let name = store["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["id"] == active)
+            .unwrap()["name"]
+            .clone();
+        let expected = if name == "B" {
+            r#"{"gw":"B"}"#
+        } else {
+            r#"{"gw":"A"}"#
+        };
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(expected), "{name}: {response}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn uuid_like() -> String {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
+    /// Review B2 round 2 (A, B): two proxy processes of one environment
+    /// at once (the second on another port). Only the first, which holds
+    /// providers.applied.lock, writes the receipt; the second answers 503
+    /// and never lowers the floor. When the first exits, the second takes
+    /// over, re-reads the floor and the store, and serves the switch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_proxy_waits_for_the_receipt_lock() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            &b.url,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        let first_listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        let first_run = sandbox.receipt()["run_id"].clone();
+        // A second proxy of the same environment on another port.
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_listen = free.local_addr().unwrap().to_string();
+        drop(free);
+        let config_path = sandbox.aitp_dir().join("config.json");
+        let mut config = sandbox.config();
+        config["listen"] = second_listen.clone().into();
+        Sandbox::put_private(&config_path, &serde_json::to_vec_pretty(&config).unwrap());
+        let log = std::fs::File::create(sandbox.root.join("second.log")).unwrap();
+        let mut second = sandbox
+            .command(&[])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::net::TcpStream::connect(&second_listen).is_err() {
+            assert!(Instant::now() < deadline, "second proxy did not listen");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        let secret = sandbox.token();
+        let response = through_listen(
+            &sandbox,
+            &second_listen,
+            "api.anthropic.com",
+            &claude_request(&secret),
+        );
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        // The holder applies a switch; the second still writes nothing.
+        let mut store = sandbox.store();
+        let b_profile = store["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["name"] == "B")
+            .unwrap()["id"]
+            .clone();
+        store["active"]["claude"] = b_profile;
+        store["revision"] = (store["revision"].as_u64().unwrap() + 1).into();
+        Sandbox::put_private(
+            &sandbox.store_path(),
+            &serde_json::to_vec_pretty(&store).unwrap(),
+        );
+        let revision = store["revision"].as_u64().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let response = through_listen(
+                &sandbox,
+                &first_listen,
+                "api.anthropic.com",
+                &claude_request(&secret),
+            );
+            if response.contains(r#"{"gw":"B"}"#) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{response}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let receipt = sandbox.receipt();
+        assert_eq!(receipt["run_id"], first_run);
+        assert_eq!(receipt["trusted"]["revision"].as_u64(), Some(revision));
+        // The first exits: the second takes over without lowering it.
+        let pid = read_json(&sandbox.aitp_dir().join("aitp.pid"))["pid"]
+            .as_u64()
+            .unwrap();
+        Command::new("kill").arg(pid.to_string()).status().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let response = through_listen(
+                &sandbox,
+                &second_listen,
+                "api.anthropic.com",
+                &claude_request(&secret),
+            );
+            if response.contains(r#"{"gw":"B"}"#) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{response}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let receipt = sandbox.receipt();
+        assert_ne!(receipt["run_id"], first_run);
+        assert_eq!(receipt["trusted"]["revision"].as_u64(), Some(revision));
+        let _ = second.kill();
+        let _ = second.wait();
+    }
+
+    /// Review B2 round 2 (C): with the proxy stopped, adopting a restored
+    /// store of the same id issues a new secret; the floor on disk still
+    /// names the old one until the proxy confirms the store, and ordinary
+    /// writes keep working meanwhile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writes_continue_after_an_offline_adopt_with_a_new_secret() {
+        let a = gateway("A");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let mut old = sandbox.store();
+        sandbox.run_managed(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B1",
+            "--name",
+            "B",
+        ]);
+        sandbox.run_managed(&["stop"]);
+        // An older backup of the same store that carried another secret.
+        old["local_secret"] = format!("aitp-local-{}", "Q".repeat(43)).into();
+        Sandbox::put_private(
+            &sandbox.store_path(),
+            &serde_json::to_vec_pretty(&old).unwrap(),
+        );
+        let name = a.url.trim_start_matches("http://").to_string();
+        let text = sandbox.run_managed(&["profile", "use", &name, "--adopt-restored"]);
+        assert!(text.contains("a new local secret was issued"), "{text}");
+        assert!(text.contains("代理未运行"), "{text}");
+        let (code, text) = sandbox.exit(&[
+            "provider",
+            "add",
+            "--base-url",
+            URL_B,
+            "--api-key",
+            "TEST_ONLY_KEY_B2",
+            "--name",
+            "C",
+        ]);
+        assert_eq!(code, Some(0), "{text}");
+        // And again (the adoption is kept until the proxy confirms it).
+        let (code, text) = sandbox.exit(&["provider", "rm", "C"]);
+        assert_eq!(code, Some(0), "{text}");
+        sandbox.run_managed(&["start"]);
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    }
+
+    /// Review B2 round 3 (2): with no receipt yet, the store a proxy read at
+    /// startup is only a candidate. A legitimate rebuild (init over a
+    /// missing store) that lands before the proxy holds the receipt lock is
+    /// applied on takeover, and the never-applied first store is never
+    /// recorded as the floor.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rebuild_before_the_first_takeover_is_applied() {
+        let (a, b) = (gateway("A"), gateway("B"));
+        let sandbox = Sandbox::new();
+        sandbox.init(&a.url, "TEST_ONLY_KEY_A1");
+        let first_id = sandbox.store()["store_id"].clone();
+        assert!(!sandbox.aitp_dir().join("providers.applied.json").exists());
+        // Something else holds the receipt lock (an exiting proxy).
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(sandbox.aitp_dir().join("providers.applied.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
+        let log = std::fs::File::create(sandbox.root.join("proxy.log")).unwrap();
+        let mut proxy = sandbox
+            .command(&[])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::net::TcpStream::connect(&listen).is_err() {
+            assert!(Instant::now() < deadline, "proxy did not listen");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // A rebuild to B while the proxy waits for the lock.
+        std::fs::remove_file(sandbox.store_path()).unwrap();
+        sandbox.init(&b.url, "TEST_ONLY_KEY_B1");
+        let rebuilt = sandbox.store()["store_id"].clone();
+        assert_ne!(rebuilt, first_id);
+        drop(lock);
+        let secret = sandbox.token();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let response = through_listen(
+                &sandbox,
+                &listen,
+                "api.anthropic.com",
+                &claude_request(&secret),
+            );
+            if response.contains(r#"{"gw":"B"}"#) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{response}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let receipt = sandbox.receipt();
+        assert_eq!(receipt["trusted"]["store_id"], rebuilt);
+        assert!(a.seen.lock().unwrap().is_empty());
+        let _ = proxy.kill();
+        let _ = proxy.wait();
+    }
+
+    /// B2: init with a skipped start is still applied by the running
+    /// proxy (its poller), and reported as such.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn init_with_a_skipped_start_is_applied_by_the_running_proxy() {
         let (a, b) = (gateway("A"), gateway("B"));
         let sandbox = Sandbox::new();
         let _background = Background(&sandbox);
@@ -3454,14 +4370,6 @@ mod profiles {
         ]);
         skipped.env("AITP_SKIP_START", "1");
         let (_, text) = sandbox.output(&mut skipped);
-        assert!(text.contains("但代理未确认生效"), "{text}");
-        let text = sandbox.run_managed(&[
-            "init",
-            "--base-url",
-            &b.url,
-            "--api-key",
-            "TEST_ONLY_KEY_B1",
-        ]);
         assert!(text.contains("代理已生效"), "{text}");
         let response = through_proxy(
             &sandbox,
@@ -3643,6 +4551,25 @@ mod profiles {
             seen
         );
         assert_eq!(sandbox.store()["providers"].as_array().unwrap().len(), 1);
+        // The hint followed: init with the other URL is applied by the
+        // running proxy (no restart); the secret now reaches it.
+        let pid = sandbox.proxy_pid();
+        let text = sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &other.url,
+            "--api-key",
+            "TEST_ONLY_KEY_O1",
+        ]);
+        assert!(text.contains("代理已生效"), "{text}");
+        assert_eq!(sandbox.proxy_pid(), pid);
+        let response = through_proxy(
+            &sandbox,
+            "api.anthropic.com",
+            &claude_request(&sandbox.token()),
+        );
+        assert!(response.contains(r#"{"gw":"O"}"#), "{response}");
+        assert_eq!(sandbox.config()["providers"]["codex"], codex_before);
     }
 
     #[test]

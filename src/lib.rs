@@ -1033,10 +1033,12 @@ fn init_claude(args: InitArgs) -> Result<()> {
         {
             stop_proxy_before_secret();
         }
+        let first_secret = session.first_secret();
         committed = Some(session.commit(&update.config)?);
-        // A running proxy always reloads after init: whether it already
-        // holds this store cannot be known in this version (no receipt).
-        update.changed = true;
+        // A profile-only change reaches a running proxy through its poller
+        // (§1.7: `changed` ignores the Claude projection). The first local
+        // secret (also a rebuilt store) restarts it: it was stopped above.
+        update.changed |= first_secret;
         update
     } else {
         let app_config = update_app_provider_config(ProviderKind::Claude, credential, ca_paths)?;
@@ -1093,26 +1095,19 @@ fn init_claude(args: InitArgs) -> Result<()> {
         return Ok(());
     };
     // Provider profiles: the store is saved; a failed start is a warning
-    // (installers depend on exit 0), and the result line says what applies.
+    // (installers depend on exit 0), and the result line says what the
+    // running proxy applies.
     let skipped =
         should_skip_initialization_proxy_start(env::var(BRAND.env.skip_start).ok().as_deref());
     let applied = match start_managed_service_after_initialization(app_config.changed || ca_changed)
     {
-        Err(error) => provider_cli::Applied::Failed(format!("{error:#}")),
-        Ok(()) if skipped => {
-            if configured_local_proxy_reachable() {
-                provider_cli::Applied::Failed(format!(
-                    "the start was skipped ({}=1) and a running proxy keeps its previous store",
-                    BRAND.env.skip_start
-                ))
-            } else {
-                provider_cli::Applied::NotRunning
+        Err(error) => provider_cli::Waited::Unconfirmed(format!("{error:#}")),
+        Ok(()) => {
+            if !skipped {
+                wait_configured_listener(Duration::from_secs(10));
             }
+            committed.wait()
         }
-        Ok(()) if wait_configured_listener(Duration::from_secs(10)) => {
-            provider_cli::Applied::Restarted
-        }
-        Ok(()) => provider_cli::Applied::Failed("the proxy is not listening".to_string()),
     };
     provider_cli::report_init(committed, &applied);
 
@@ -4584,23 +4579,17 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
     {
         eprintln!("warning: could not update Codex respect_system_proxy: {error:#}");
     }
-    // Provider profiles: the store is recovered, migrated and loaded once
-    // per start (a switch restarts the proxy); config.json may change.
+    // Provider profiles: the store is recovered, migrated and loaded at
+    // start (later changes arrive through the poller); config.json may
+    // change.
     let (cfg, profiles) = if let Some(startup) = startup {
         // The Desktop guard and the proxy state come from this one read.
         let cfg = read_app_config()?;
-        let profiles = match startup {
-            Ok(startup) => startup.into_runtime(cfg.providers.claude.as_ref()),
-            Err(error) => {
-                eprintln!("provider store: {error:#}");
-                provider_profiles::ProfileRuntime {
-                    routes: provider_profiles::ActiveRoutes::with_status(
-                        provider_profiles::StoreStatus::Broken("startup".to_string()),
-                    ),
-                    desktop_block: Some("the provider store could not be loaded".to_string()),
-                }
-            }
-        };
+        // A runtime that could not even locate its store would never
+        // poll or publish a receipt: the start fails instead.
+        let profiles = startup
+            .context("provider store: the proxy cannot start without its store directory")?
+            .into_runtime(cfg.providers.claude.as_ref());
         (cfg, Some(profiles))
     } else {
         (cfg, None)
@@ -4694,38 +4683,6 @@ fn stop_proxy_before_secret() {
         println!(
             "warning: a proxy that is not the managed service is listening; stop it before using Claude Code",
         );
-    }
-}
-
-/// B1 switching: restarts the managed proxy so it loads the saved store,
-/// then checks that it listens.
-fn restart_proxy_for_profiles() -> provider_cli::Applied {
-    if should_skip_initialization_proxy_start(env::var(BRAND.env.skip_start).ok().as_deref()) {
-        return if configured_local_proxy_reachable() {
-            provider_cli::Applied::Failed(format!(
-                "the restart was skipped ({}=1) and a running proxy keeps its previous store",
-                BRAND.env.skip_start
-            ))
-        } else {
-            provider_cli::Applied::NotRunning
-        };
-    }
-    if !managed_service_is_active() {
-        return if configured_local_proxy_reachable() {
-            provider_cli::Applied::Failed(format!(
-                "the running proxy is not the managed service; restart it (`{} restart`)",
-                BRAND.binary_name
-            ))
-        } else {
-            provider_cli::Applied::NotRunning
-        };
-    }
-    match run_service_start() {
-        Ok(()) if wait_configured_listener(Duration::from_secs(10)) => {
-            provider_cli::Applied::Restarted
-        }
-        Ok(()) => provider_cli::Applied::Failed("the proxy did not come back".to_string()),
-        Err(error) => provider_cli::Applied::Failed(format!("{error:#}")),
     }
 }
 
@@ -6130,6 +6087,10 @@ fn claude_settings_override_locations(settings: &Map<String, Value>) -> Vec<Stri
     let mut locations = Vec::new();
     if let Some(env) = settings.get("env").and_then(Value::as_object) {
         for key in CLAUDE_SETTINGS_LEGACY_ENV_OVERRIDES {
+            // Provider profiles keep the user's model choices on purpose.
+            if provider_profiles::enabled() && provider_store::is_user_model_env(key) {
+                continue;
+            }
             if json_value_is_set(env.get(key)) {
                 locations.push(format!("env.{key}"));
             }
@@ -11881,6 +11842,71 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             ..previous.clone()
         };
         assert!(!proxy_runtime_config_changed(Some(&previous), &current));
+    }
+
+    /// Provider profiles (§1.7): a diff only in `providers.claude` does not
+    /// restart the proxy; the default route does while Codex uses it.
+    #[test]
+    fn changed_rule_profiles_form() {
+        let route = |url: &str, key: &str| ProviderCredential {
+            base_url: url.to_string(),
+            api_key: key.to_string(),
+        };
+        let previous = AppConfig {
+            version: CONFIG_VERSION.get(),
+            base_url: "https://a.example.test".to_string(),
+            api_key: "TEST_ONLY_A".to_string(),
+            listen: "127.0.0.1:19908".to_string(),
+            ca_cert_path: "/tmp/ktest-ca.crt".to_string(),
+            ca_key_path: "/tmp/ktest-ca.key".to_string(),
+            chatgpt_chat_passthrough: true,
+            desktop_browser_use: true,
+            upstream_proxy: None,
+            providers: ProviderCredentials {
+                claude: Some(route("https://a.example.test", "TEST_ONLY_A")),
+                codex: None,
+            },
+        };
+        let changed = |current: &AppConfig| {
+            (
+                proxy_runtime_config_changed_for(Some(&previous), current, false),
+                proxy_runtime_config_changed_for(Some(&previous), current, true),
+            )
+        };
+        // Only the Claude projection: 0.1.7 restarts, profiles do not.
+        let mut projection_only = previous.clone();
+        projection_only.providers.claude = Some(route("https://b.example.test", "TEST_ONLY_B"));
+        assert_eq!(changed(&projection_only), (true, false));
+        // init: top level too, Codex on the default route: both restart.
+        let mut init = projection_only.clone();
+        init.base_url = "https://b.example.test".to_string();
+        init.api_key = "TEST_ONLY_B".to_string();
+        assert_eq!(changed(&init), (true, true));
+        // A key-only init change with Codex on the default route restarts.
+        let mut key_only = previous.clone();
+        key_only.api_key = "TEST_ONLY_A2".to_string();
+        key_only.providers.claude = Some(route("https://a.example.test", "TEST_ONLY_A2"));
+        assert_eq!(changed(&key_only), (true, true));
+        // Codex has its own route: the default route is unused.
+        let mut with_codex = previous.clone();
+        with_codex.providers.codex = Some(route("https://c.example.test", "TEST_ONLY_C"));
+        let mut init_with_codex = with_codex.clone();
+        init_with_codex.base_url = "https://b.example.test".to_string();
+        init_with_codex.api_key = "TEST_ONLY_B".to_string();
+        init_with_codex.providers.claude = Some(route("https://b.example.test", "TEST_ONLY_B"));
+        assert!(!proxy_runtime_config_changed_for(
+            Some(&with_codex),
+            &init_with_codex,
+            true
+        ));
+        // Listener, CA, egress and Codex changes still restart.
+        let mut listen = previous.clone();
+        listen.listen = "127.0.0.1:19909".to_string();
+        assert_eq!(changed(&listen), (true, true));
+        let mut egress = previous.clone();
+        egress.upstream_proxy = Some("direct".to_string());
+        assert_eq!(changed(&egress), (true, true));
+        assert_eq!(changed(&with_codex), (true, true));
     }
 
     #[test]

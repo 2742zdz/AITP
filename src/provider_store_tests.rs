@@ -1556,3 +1556,979 @@ fn init_migrates_inside_its_own_operation() {
     assert_eq!(env.settings_token(), store.local_secret.unwrap().expose());
     assert_eq!(store.legacy_grants.len(), 1);
 }
+
+// ------------------------------------------------------------------ Runtime: poller, receipt, floor (B2)
+
+use crate::provider_profiles::{
+    ActiveRoutes, FAST_PATH_BLIND, ProfileRuntime, StartupState, StoreSource, StoreStatus,
+};
+
+/// A runtime over `env`'s store as the proxy builds it at startup (the
+/// store on disk accepted, its floor recorded), with the receipt written.
+fn runtime(env: &Env) -> ProfileRuntime {
+    let (store, digest) = env.loaded();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::from_loaded(&store, &digest, true).unwrap(),
+            trusted: Some(Trusted::of(&store, &digest)),
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    runtime
+}
+
+fn receipt(env: &Env) -> Receipt {
+    read_receipt(&env.paths).unwrap().unwrap()
+}
+
+fn commit_next(env: &Env, next: Store) -> CommitOutcome {
+    let (store, digest) = env.loaded();
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    commit(
+        &env.paths,
+        Some((&store, &digest)),
+        Op::Switch,
+        next,
+        Some(&target),
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap()
+}
+
+/// The full table of §2.5 for a store against a floor.
+#[test]
+fn floor_check_table() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let floor = Trusted::of(&store, &digest);
+    assert_eq!(
+        check_floor(&store, &digest, Some(&floor), None),
+        FloorCheck::Accept
+    );
+    let mut later = store.clone();
+    later.revision += 1;
+    assert_eq!(
+        check_floor(&later, "x", Some(&floor), None),
+        FloorCheck::Accept
+    );
+    assert_eq!(
+        check_floor(&store, "other", Some(&floor), None),
+        FloorCheck::Restored("digest_conflict")
+    );
+    let mut older = store.clone();
+    older.revision = 0;
+    assert_eq!(
+        check_floor(&older, &digest, Some(&floor), None),
+        FloorCheck::Restored("revision_regressed")
+    );
+    let mut foreign = store.clone();
+    foreign.store_id = Uuid::new_v4().to_string();
+    foreign.revision = 99;
+    assert_eq!(
+        check_floor(&foreign, "f", Some(&floor), None),
+        FloorCheck::Restored("store_replaced")
+    );
+    // Adopted from exactly this floor: accepted; from anything else: not.
+    foreign.adopted_from = Some(floor.adopted_from());
+    assert_eq!(
+        check_floor(&foreign, "f", Some(&floor), None),
+        FloorCheck::Accept
+    );
+    foreign.adopted_from.as_mut().unwrap().revision += 1;
+    assert_eq!(
+        check_floor(&foreign, "f", Some(&floor), None),
+        FloorCheck::Restored("store_replaced")
+    );
+    // No floor: the settings token is the trusted record.
+    let secret = secret_digest(store.local_secret.as_ref().unwrap());
+    assert_eq!(
+        check_floor(&store, &digest, None, Some(&secret)),
+        FloorCheck::Accept
+    );
+    assert_eq!(
+        check_floor(&store, &digest, None, Some("7")),
+        FloorCheck::Restored("store_replaced")
+    );
+    assert_eq!(check_floor(&store, &digest, None, None), FloorCheck::Accept);
+}
+
+/// §8.2: a later revision is applied by the poller and the floor moves;
+/// the same revision with other bytes is refused, the routes are kept, and
+/// writers refuse until `--adopt-restored`.
+#[test]
+fn same_revision_different_digest_conflict() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    let outcome = commit_next(&env, with_b(&store, true));
+    runtime.poll_once();
+    let applied = receipt(&env).applied;
+    assert_eq!(applied.revision, 2);
+    assert_eq!(
+        applied.store_sha256.as_deref(),
+        Some(outcome.digest.as_str())
+    );
+    assert_eq!(receipt(&env).trusted.unwrap().revision, 2);
+    // Same revision, other bytes (a hand edit or a restore).
+    let (mut conflicting, _) = env.loaded();
+    conflicting.providers[1].name = "B2".to_string();
+    private_file::write(&env.paths.store, &conflicting.to_bytes().unwrap()).unwrap();
+    runtime.poll_once();
+    let after = receipt(&env);
+    assert_eq!(after.applied, applied, "routes kept");
+    let refused = after.last_refused.unwrap();
+    assert_eq!(refused.reason, "digest_conflict");
+    assert_eq!(refused.revision, Some(2));
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+    // Writers refuse; an ordinary commit never heals it.
+    let (disk, digest) = env.loaded();
+    assert_eq!(
+        restored_kind(&env.paths, &disk, &digest),
+        Some("digest_conflict")
+    );
+    let error = commit(
+        &env.paths,
+        Some((&disk, &digest)),
+        Op::Switch,
+        disk.clone(),
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("--adopt-restored"), "{error:#}");
+}
+
+/// §8.2: the poller writes only the receipt (never the store, the
+/// journal, config.json or the settings).
+#[test]
+fn poller_never_writes_store_or_config() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let runtime = runtime(&env);
+    let snapshot = |env: &Env| -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
+        let mut files = Vec::new();
+        for dir in [&env.paths.dir, &env.claude] {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // The receipt is the poller's own file; the receipt lock
+                // is held (Windows byte-range locks refuse reads) and
+                // never written.
+                if name == APPLIED_FILE || name == APPLIED_LOCK_FILE {
+                    continue;
+                }
+                let metadata = entry.metadata().unwrap();
+                files.push((
+                    name,
+                    fs::read(entry.path()).unwrap(),
+                    metadata.modified().unwrap(),
+                ));
+            }
+        }
+        files.sort();
+        files
+    };
+    let before = snapshot(&env);
+    for _ in 0..3 {
+        runtime.poll_once();
+    }
+    assert_eq!(snapshot(&env), before);
+    commit_next(&env, with_b(&store, true));
+    let before = snapshot(&env);
+    for _ in 0..3 {
+        runtime.poll_once();
+    }
+    assert_eq!(snapshot(&env), before);
+    assert_eq!(receipt(&env).applied.revision, 2);
+}
+
+/// §8.2: a change the metadata fast path cannot see (fast path blinded)
+/// is applied by the forced recheck, well within the 8 s wait budget.
+#[test]
+fn wait_budget_exceeds_forced_recheck() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    FAST_PATH_BLIND.store(true, std::sync::atomic::Ordering::SeqCst);
+    struct Unblind;
+    impl Drop for Unblind {
+        fn drop(&mut self) {
+            FAST_PATH_BLIND.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _unblind = Unblind;
+    let started = std::time::Instant::now();
+    let outcome = commit_next(&env, with_b(&store, true));
+    loop {
+        runtime.poll_once();
+        let applied = receipt(&env).applied;
+        if applied.store_sha256.as_deref() == Some(outcome.digest.as_str()) {
+            break;
+        }
+        assert!(
+            started.elapsed() < crate::provider_cli::WAIT_BUDGET - Duration::from_millis(500),
+            "not applied within the wait budget"
+        );
+        std::thread::sleep(crate::provider_profiles::POLL_INTERVAL);
+    }
+    assert!(
+        started.elapsed() >= Duration::from_secs(3),
+        "fast path was not blinded"
+    );
+}
+
+/// §2.5 at runtime: a store adopted from the current floor is accepted
+/// (the floor moves to it); a forged `adopted_from` is refused.
+#[test]
+fn adopted_from_must_name_the_floor() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    let floor = Trusted::of(&store, &digest);
+    // A foreign store claiming another floor.
+    let mut forged = Store::new_empty();
+    forged.revision = 5;
+    forged.ensure_local_secret();
+    let mut fake = floor.adopted_from();
+    fake.digest = "0".repeat(64);
+    forged.adopted_from = Some(fake);
+    private_file::write(&env.paths.store, &forged.to_bytes().unwrap()).unwrap();
+    runtime.poll_once();
+    let after = receipt(&env);
+    assert_eq!(after.last_refused.unwrap().reason, "store_replaced");
+    assert_eq!(
+        after.applied.store_id.as_deref(),
+        Some(store.store_id.as_str())
+    );
+    assert_eq!(after.trusted, Some(floor.clone()));
+    // Adopted from the floor: applied, and the floor follows.
+    forged.adopted_from = Some(floor.adopted_from());
+    let bytes = forged.to_bytes().unwrap();
+    private_file::write(&env.paths.store, &bytes).unwrap();
+    runtime.poll_once();
+    let after = receipt(&env);
+    assert_eq!(
+        after.applied.store_id.as_deref(),
+        Some(forged.store_id.as_str())
+    );
+    assert_eq!(after.trusted.unwrap().store_id, forged.store_id);
+    assert!(after.last_refused.is_none());
+    assert_eq!(runtime.snapshot().status, StoreStatus::NoActiveProfile);
+}
+
+/// A proxy that started without a store (Unknown) moves to Active when a
+/// store appears, and to Broken when an unreadable one does.
+#[test]
+fn unknown_moves_when_a_store_appears() {
+    let env = Env::new();
+    let paths = StorePaths::for_dir(&env.paths.dir);
+    let source = || StoreSource {
+        paths: StorePaths::for_dir(&env.paths.dir),
+        listen: env.listen(),
+        settings_path: Some(env.settings_path()),
+    };
+    let unknown = || StartupState {
+        routes: ActiveRoutes::with_status(StoreStatus::Unknown),
+        trusted: None,
+        last_refused: None,
+        pending_journal: false,
+    };
+    // Evidence that profiles were enabled: a local-prefix settings token.
+    env.write_settings(new_local_secret().expose());
+    let runtime = ProfileRuntime::started(unknown(), None, Some(source()));
+    runtime.bound(LISTEN);
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Unknown);
+    fs::write(&paths.store, b"{not json").unwrap();
+    runtime.poll_once();
+    assert_eq!(
+        runtime.snapshot().status,
+        StoreStatus::Broken("corrupt".to_string())
+    );
+    // (the next process takes the receipt lock once this one is gone)
+    drop(runtime);
+    let runtime = ProfileRuntime::started(unknown(), None, Some(source()));
+    runtime.bound(LISTEN);
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+    assert_eq!(receipt(&env).trusted.unwrap().store_id, store.store_id);
+}
+
+/// A never-enabled proxy (Inactive, nothing applied) writes no receipt:
+/// the receipt is itself evidence that profiles were enabled.
+#[test]
+fn inactive_writes_no_receipt() {
+    let env = Env::new();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::with_status(StoreStatus::Inactive),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    runtime.poll_once();
+    assert!(!env.paths.dir.join(APPLIED_FILE).exists());
+    assert!(never_enabled(&env.paths));
+}
+
+/// `--adopt-restored` commits above the floor, keeps `adopted_from`, and
+/// the next ordinary commit removes it.
+#[test]
+fn adopt_commit_keeps_adopted_from_until_the_next_commit() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let floor = Trusted::of(&store, &digest);
+    let mut next = store.clone();
+    next.revision = 7;
+    next.adopted_from = Some(floor.adopted_from());
+    let outcome = commit(
+        &env.paths,
+        Some((&store, &digest)),
+        Op::Adopt,
+        next,
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    assert_eq!(outcome.revision, 8);
+    let (adopted, adopted_digest) = env.loaded();
+    assert_eq!(adopted.adopted_from, Some(floor.adopted_from()));
+    // Nothing confirmed this store yet (no floor names it): kept.
+    commit_next(&env, adopted.clone());
+    assert_eq!(env.loaded().0.adopted_from, Some(floor.adopted_from()));
+    assert_eq!(env.loaded().0.revision, 9);
+    // Once the floor on disk names this store, the next commit drops it.
+    let confirmed = Receipt {
+        schema: 1,
+        run_id: "r".to_string(),
+        pid: 1,
+        listen: LISTEN.to_string(),
+        user: current_user(),
+        applied: AppliedBlock::default(),
+        trusted: Some(Trusted::of(&adopted, &adopted_digest)),
+        last_refused: None,
+        pending_journal: false,
+        written_at: String::new(),
+    };
+    private_file::write(&receipt_path(&env.paths), &confirmed.to_bytes().unwrap()).unwrap();
+    commit_next(&env, env.loaded().0);
+    assert_eq!(env.loaded().0.adopted_from, None);
+    assert_eq!(env.loaded().0.revision, 10);
+}
+
+/// Review B2 blocker 2: a proxy still on store A; a store B adopted from
+/// A is committed, then an ordinary commit of B lands before the proxy
+/// polled. B keeps `adopted_from`, so the proxy accepts it.
+#[test]
+fn an_ordinary_commit_before_the_proxy_confirms_keeps_the_adoption() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    let floor = Trusted::of(&store, &digest);
+    let mut foreign = Store::new_empty();
+    foreign.revision = 3;
+    foreign.ensure_local_secret();
+    let provider = foreign.new_provider(
+        "B",
+        Template::Custom,
+        URL_B,
+        KEY_B,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+        Source::manual(),
+    );
+    let profile = foreign.add_provider_with_profile(provider);
+    foreign.active.claude = Some(profile);
+    private_file::write(&env.paths.store, &foreign.to_bytes().unwrap()).unwrap();
+    let (on_disk, on_disk_digest) = env.loaded();
+    let mut adopted = on_disk.clone();
+    adopted.adopted_from = Some(floor.adopted_from());
+    commit(
+        &env.paths,
+        Some((&on_disk, &on_disk_digest)),
+        Op::Adopt,
+        adopted,
+        None,
+        SettingsStep::None,
+        env.listen(),
+    )
+    .unwrap();
+    // The next writer, before any poll.
+    let (next, _) = env.loaded();
+    let outcome = commit_next(&env, next);
+    runtime.poll_once();
+    let after = receipt(&env);
+    assert_eq!(
+        after.applied.store_sha256.as_deref(),
+        Some(outcome.digest.as_str())
+    );
+    assert_eq!(after.trusted.unwrap().store_id, foreign.store_id);
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+}
+
+/// init with profiles on keeps the user's model choices in the settings
+/// and rewrites only the keys this program manages.
+#[test]
+fn init_settings_keep_the_users_model_choices() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let settings = serde_json::json!({"env": {
+        "ANTHROPIC_MODEL": "claude-user-choice",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "opus-user",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku (user)",
+        "ANTHROPIC_SMALL_FAST_MODEL": "fast-user",
+        "CLAUDE_CODE_SUBAGENT_MODEL": "sub-user",
+        "ANTHROPIC_API_KEY": "sk-should-go",
+        "ANTHROPIC_BASE_URL": "https://should.go",
+        "UNRELATED": "keep",
+    }});
+    fs::write(env.settings_path(), serde_json::to_vec(&settings).unwrap()).unwrap();
+    write_init_settings(&store, &env.config()).unwrap();
+    let written: Value = serde_json::from_slice(&fs::read(env.settings_path()).unwrap()).unwrap();
+    let written = &written["env"];
+    assert_eq!(written["ANTHROPIC_MODEL"], "claude-user-choice");
+    assert_eq!(written["ANTHROPIC_DEFAULT_OPUS_MODEL"], "opus-user");
+    assert_eq!(
+        written["ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"],
+        "Haiku (user)"
+    );
+    assert_eq!(written["ANTHROPIC_SMALL_FAST_MODEL"], "fast-user");
+    assert_eq!(written["CLAUDE_CODE_SUBAGENT_MODEL"], "sub-user");
+    assert_eq!(written["UNRELATED"], "keep");
+    assert!(written.get("ANTHROPIC_API_KEY").is_none());
+    assert!(written.get("ANTHROPIC_BASE_URL").is_none());
+    assert_eq!(
+        written["CLAUDE_CODE_OAUTH_TOKEN"],
+        store.local_secret.as_ref().unwrap().expose()
+    );
+}
+
+/// Review B2 blocker 7: a new floor is on disk before the routes and the
+/// state path report it. A receipt that cannot be written applies
+/// nothing; the next tick applies once it can.
+#[test]
+fn a_floor_that_cannot_be_written_is_not_applied() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    let receipt_path = receipt_path(&env.paths);
+    fs::remove_file(&receipt_path).unwrap();
+    fs::create_dir(&receipt_path).unwrap();
+    let outcome = commit_next(&env, with_b(&store, true));
+    runtime.poll_once();
+    assert_eq!(
+        runtime.snapshot().revision,
+        1,
+        "applied without a floor on disk"
+    );
+    let state = StateResponse::parse(&runtime.state_body()).unwrap();
+    assert_eq!(state.applied.revision, 1);
+    fs::remove_dir(&receipt_path).unwrap();
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().revision, 2);
+    let disk = receipt(&env);
+    assert_eq!(disk.trusted.unwrap().store_sha256, outcome.digest);
+    assert_eq!(disk.applied.revision, 2);
+}
+
+/// Review B2 blocker 7: a run whose startup snapshot is older than the
+/// floor on disk (written after it read the receipt) never lowers it.
+#[test]
+fn a_starting_run_never_lowers_a_later_floor() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    // The floor on disk is a later revision of the same store.
+    let mut later = Trusted::of(&store, &digest);
+    later.revision = 5;
+    later.store_sha256 = "f".repeat(64);
+    let mut disk = Receipt {
+        schema: 1,
+        run_id: "earlier".to_string(),
+        pid: 1,
+        listen: LISTEN.to_string(),
+        user: current_user(),
+        applied: AppliedBlock::default(),
+        trusted: Some(later.clone()),
+        last_refused: None,
+        pending_journal: false,
+        written_at: String::new(),
+    };
+    disk.applied.status = "active".to_string();
+    private_file::write(&receipt_path(&env.paths), &disk.to_bytes().unwrap()).unwrap();
+    let runtime = runtime(&env);
+    assert_eq!(receipt(&env).trusted, Some(later.clone()));
+    // The store on disk (revision 1) is below that floor: refused.
+    runtime.poll_once();
+    assert_eq!(receipt(&env).trusted, Some(later));
+    assert_eq!(
+        receipt(&env).last_refused.unwrap().reason,
+        "revision_regressed"
+    );
+}
+
+/// Review B2 blocker 3: an old store restored together with its old,
+/// unfinished init journal is classified before any replay: neither
+/// config.json nor the settings (whose token tells the restore apart) are
+/// rewritten, and the journal stays.
+#[test]
+fn a_restored_store_is_classified_before_its_journal_is_replayed() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let next = with_b(&store, true);
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    target.base_url = URL_B.to_string();
+    crash_after(Some(Step::Store));
+    assert!(
+        commit(
+            &env.paths,
+            Some((&store, &digest)),
+            Op::Init,
+            next,
+            Some(&target),
+            SettingsStep::WriteLocalSecret,
+            env.listen(),
+        )
+        .is_err()
+    );
+    crash_after(None);
+    assert!(env.journal_exists());
+    // Meanwhile this environment moved on: its floor is a later revision
+    // and the settings hold another secret.
+    let (disk, disk_digest) = env.loaded();
+    let mut floor = Trusted::of(&disk, &disk_digest);
+    floor.revision = 9;
+    floor.store_sha256 = "a".repeat(64);
+    let receipt = Receipt {
+        schema: 1,
+        run_id: "r".to_string(),
+        pid: 1,
+        listen: LISTEN.to_string(),
+        user: current_user(),
+        applied: AppliedBlock::default(),
+        trusted: Some(floor),
+        last_refused: None,
+        pending_journal: false,
+        written_at: String::new(),
+    };
+    private_file::write(&receipt_path(&env.paths), &receipt.to_bytes().unwrap()).unwrap();
+    let newer = new_local_secret();
+    env.write_settings(newer.expose());
+    let settings_before = fs::read(env.settings_path()).unwrap();
+    let config_before = env.config_digest();
+    for preparer in [Preparer::Writer, Preparer::Init, Preparer::Proxy] {
+        let prepared = prepare(&env.paths, preparer).unwrap();
+        assert_eq!(prepared.restored, Some("revision_regressed"));
+        assert_eq!(fs::read(env.settings_path()).unwrap(), settings_before);
+        assert_eq!(env.config_digest(), config_before);
+        assert!(env.journal_exists());
+    }
+}
+
+/// Review B2 blocker 8: a proxy that started with profiles provably never
+/// enabled (Inactive, Preserve) re-derives that proof while no store is
+/// applied: evidence that appeared since (a journal, a local-prefix
+/// settings token) moves it to Unknown (503), never Preserve.
+#[test]
+fn never_enabled_is_rechecked_while_nothing_is_applied() {
+    let env = Env::new();
+    for evidence in ["journal", "settings"] {
+        // (each case from a clean directory: the Unknown proxy of the
+        // previous case wrote a receipt, itself evidence)
+        let _ = fs::remove_file(&env.paths.journal);
+        let _ = fs::remove_file(receipt_path(&env.paths));
+        let runtime = ProfileRuntime::started(
+            StartupState {
+                routes: ActiveRoutes::with_status(StoreStatus::Inactive),
+                trusted: None,
+                last_refused: None,
+                pending_journal: false,
+            },
+            None,
+            Some(StoreSource {
+                paths: StorePaths::for_dir(&env.paths.dir),
+                listen: env.listen(),
+                settings_path: Some(env.settings_path()),
+            }),
+        );
+        runtime.bound(LISTEN);
+        runtime.poll_once();
+        assert_eq!(runtime.snapshot().status, StoreStatus::Inactive);
+        match evidence {
+            "journal" => fs::write(&env.paths.journal, b"{}").unwrap(),
+            _ => env.write_settings(new_local_secret().expose()),
+        }
+        // (providers.json itself did not change)
+        runtime.poll_once();
+        assert_eq!(
+            runtime.snapshot().status,
+            StoreStatus::Unknown,
+            "{evidence}"
+        );
+    }
+}
+
+/// Review B2 blocker 8 / deviation 7: a store removed after a good apply
+/// keeps the last good routes and is recorded as missing.
+#[test]
+fn a_removed_store_keeps_the_routes_and_is_recorded_missing() {
+    let env = Env::new();
+    env.migrated();
+    let runtime = runtime(&env);
+    runtime.poll_once();
+    fs::remove_file(&env.paths.store).unwrap();
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+    assert_eq!(runtime.snapshot().revision, 1);
+    assert_eq!(receipt(&env).last_refused.unwrap().reason, "missing");
+}
+
+/// Review B2 (should): without a floor, a store refused against the
+/// settings token is applied on the next tick once the settings hold its
+/// secret, although providers.json itself did not change.
+#[test]
+fn a_settings_refusal_is_rechecked_every_tick() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(new_local_secret().expose());
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::with_status(StoreStatus::Unknown),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    runtime.poll_once();
+    assert_eq!(
+        runtime.snapshot().status,
+        StoreStatus::Broken("store_restored".to_string())
+    );
+    runtime.poll_once();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+}
+
+/// Review B2 round 2 (A): only the holder of providers.applied.lock writes
+/// the receipt. A second process of the same environment enables nothing
+/// (Unknown, 503) and writes nothing until the first is gone; then it
+/// re-reads the floor and the store on disk and takes over.
+#[test]
+fn only_the_lock_holder_writes_the_receipt_and_enables_routes() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let first = runtime(&env);
+    first.poll_once();
+    assert_eq!(first.snapshot().status, StoreStatus::Active);
+    let first_receipt = receipt(&env);
+    let second = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::from_loaded(&store, "", true).unwrap(),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    second.bound(LISTEN);
+    second.poll_once();
+    assert_eq!(second.snapshot().status, StoreStatus::Unknown);
+    assert_eq!(receipt(&env), first_receipt, "the second process wrote");
+    // The first applies a later revision; the second still writes nothing.
+    let outcome = commit_next(&env, with_b(&store, true));
+    first.poll_once();
+    second.poll_once();
+    let after = receipt(&env);
+    assert_eq!(after.run_id, first_receipt.run_id);
+    assert_eq!(after.trusted.as_ref().unwrap().revision, 2);
+    // The first exits: the second takes the lock, takes the floor on disk
+    // and applies the store.
+    drop(first);
+    second.poll_once();
+    let taken = receipt(&env);
+    assert_ne!(taken.run_id, first_receipt.run_id);
+    assert_eq!(taken.trusted.unwrap().store_sha256, outcome.digest);
+    assert_eq!(second.snapshot().status, StoreStatus::Active);
+    assert_eq!(second.snapshot().revision, 2);
+}
+
+/// Review B2 round 2 (B): at startup, routes are enabled only once their
+/// floor is on disk; while the receipt cannot be written, Unknown (503).
+#[test]
+fn startup_enables_routes_only_after_the_floor_is_written() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let path = receipt_path(&env.paths);
+    fs::create_dir(&path).unwrap();
+    let (loaded, digest) = env.loaded();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::from_loaded(&loaded, &digest, true).unwrap(),
+            trusted: Some(Trusted::of(&loaded, &digest)),
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    assert_eq!(runtime.snapshot().status, StoreStatus::Unknown);
+    let state = StateResponse::parse(&runtime.state_body()).unwrap();
+    assert_eq!(state.applied.status, "unknown");
+    fs::remove_dir(&path).unwrap();
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+    assert_eq!(receipt(&env).trusted.unwrap().revision, 1);
+}
+
+/// Review B2 round 2 (D): a legitimate `--adopt-restored` interrupted
+/// after writing its store (new secret) and before the settings step is
+/// resumed by the next writer: the journal's target is exactly the store on
+/// disk, so it is finished before the store is classified (the settings
+/// still hold the secret it replaced).
+#[test]
+fn an_interrupted_adopt_is_finished_before_classification() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let mut next = store.clone();
+    next.local_secret = Some(new_local_secret());
+    let new_secret = next.local_secret.as_ref().unwrap().expose().to_string();
+    let mut target = env.config();
+    target.providers.claude = next.projection();
+    crash_after(Some(Step::Store));
+    assert!(
+        commit(
+            &env.paths,
+            Some((&store, &digest)),
+            Op::Adopt,
+            next,
+            Some(&target),
+            SettingsStep::WriteLocalSecret,
+            env.listen(),
+        )
+        .is_err()
+    );
+    crash_after(None);
+    assert!(env.journal_exists());
+    let prepared = prepare(&env.paths, Preparer::Writer).unwrap();
+    assert_eq!(prepared.restored, None);
+    assert!(!env.journal_exists());
+    assert_eq!(env.settings_token(), new_secret);
+    let (disk, disk_digest) = env.loaded();
+    assert_eq!(restored_kind(&env.paths, &disk, &disk_digest), None);
+}
+
+/// Review B2 round 2 (F): a proxy that started with profiles never
+/// enabled (Inactive) sees a valid profiles store whose floor it cannot
+/// write: never Preserve again (Unknown, 503) until it can apply it.
+#[test]
+fn a_store_that_cannot_be_applied_ends_preserve() {
+    let env = Env::new();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::with_status(StoreStatus::Inactive),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    assert_eq!(runtime.snapshot().status, StoreStatus::Inactive);
+    fs::create_dir(receipt_path(&env.paths)).unwrap();
+    env.migrated();
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Unknown);
+    fs::remove_dir(receipt_path(&env.paths)).unwrap();
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Active);
+}
+
+fn write_floor(env: &Env, floor: Trusted) {
+    let receipt = Receipt {
+        schema: 1,
+        run_id: "r".to_string(),
+        pid: 1,
+        listen: LISTEN.to_string(),
+        user: current_user(),
+        applied: AppliedBlock::default(),
+        trusted: Some(floor),
+        last_refused: None,
+        pending_journal: false,
+        written_at: String::new(),
+    };
+    private_file::write(&receipt_path(&env.paths), &receipt.to_bytes().unwrap()).unwrap();
+}
+
+/// Review B2 round 3 (3): a store of the floor's id whose secret is not the
+/// floor's is written to only when it records an adoption from exactly that
+/// floor (id, revision, digest); any other `adopted_from` is refused with
+/// the repair hint.
+#[test]
+fn a_new_secret_needs_an_adoption_from_exactly_the_floor() {
+    let env = Env::new();
+    let (store, digest) = env.migrated();
+    let floor = Trusted::of(&store, &digest);
+    write_floor(&env, floor.clone());
+    for (adopted_from, allowed) in [
+        (
+            {
+                let mut forged = floor.adopted_from();
+                forged.digest = "0".repeat(64);
+                Some(forged)
+            },
+            false,
+        ),
+        (
+            {
+                let mut forged = floor.adopted_from();
+                forged.revision += 1;
+                Some(forged)
+            },
+            false,
+        ),
+        (Some(floor.adopted_from()), true),
+    ] {
+        let mut swapped = store.clone();
+        swapped.revision = 5;
+        swapped.local_secret = Some(new_local_secret());
+        swapped.adopted_from = adopted_from;
+        private_file::write(&env.paths.store, &swapped.to_bytes().unwrap()).unwrap();
+        let (disk, disk_digest) = env.loaded();
+        let result = commit(
+            &env.paths,
+            Some((&disk, &disk_digest)),
+            Op::Switch,
+            disk.clone(),
+            None,
+            SettingsStep::None,
+            env.listen(),
+        );
+        match result {
+            Ok(_) => assert!(allowed),
+            Err(error) => {
+                assert!(!allowed, "{error:#}");
+                assert!(error.to_string().contains("--adopt-restored"), "{error:#}");
+            }
+        }
+    }
+}
+
+/// Review B2 round 3 (5): the adopt-journal pre-check uses the recovery's
+/// checked, bounded read: a journal path that is a FIFO without a writer
+/// never blocks the writer (it is reported as unreadable instead).
+#[cfg(unix)]
+#[test]
+fn a_fifo_journal_never_blocks_the_pre_check() {
+    let env = Env::new();
+    env.migrated();
+    let path = std::ffi::CString::new(env.paths.journal.to_str().unwrap()).unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let dir = env.paths.dir.clone();
+    let claude = env.claude.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = Some(claude));
+        let result = prepare(&StorePaths::for_dir(&dir), Preparer::Writer);
+        let _ = sender.send(result.err().map(|error| format!("{error:#}")));
+    });
+    let outcome = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the journal pre-check blocked");
+    assert!(
+        outcome
+            .as_deref()
+            .is_some_and(|error| error.contains("journal is unreadable")),
+        "{outcome:?}"
+    );
+}
+
+/// Review B2 round 3 (6): an applied store without a local secret
+/// (Inactive) whose settings then gain a local-prefix token computes
+/// Unknown; if that state cannot be written, the proxy still leaves
+/// Preserve (Unknown, 503) instead of staying Inactive.
+#[test]
+fn leaving_preserve_follows_the_computed_state() {
+    let env = Env::new();
+    let mut empty = Store::new_empty();
+    empty.revision = 1;
+    private_file::write(&env.paths.store, &empty.to_bytes().unwrap()).unwrap();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::with_status(StoreStatus::Inactive),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StorePaths::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    runtime.bound(LISTEN);
+    assert_eq!(runtime.snapshot().status, StoreStatus::Inactive);
+    assert!(runtime.snapshot().store_id.is_some());
+    let path = receipt_path(&env.paths);
+    let _ = fs::remove_file(&path);
+    fs::create_dir(&path).unwrap();
+    env.write_settings(new_local_secret().expose());
+    runtime.poll_once();
+    assert_eq!(runtime.snapshot().status, StoreStatus::Unknown);
+}

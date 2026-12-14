@@ -377,6 +377,15 @@ pub(crate) type AccountSidecarResponse = (
     &'static [(&'static str, &'static str)],
 );
 
+/// Stops a background task when the owner goes away.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn run(cfg: Config) -> Result<()> {
     run_with_profiles(cfg, None).await
@@ -398,6 +407,21 @@ pub(crate) async fn run_with_profiles(
     let listener = TcpListener::bind(&state.listen)
         .await
         .with_context(|| format!("failed to bind local proxy on {}", state.listen))?;
+    // Provider profiles: the receipt is written only after a successful
+    // bind, then the read-only poller applies saved changes. Nothing of this
+    // exists with profiles off.
+    let _poller = match &state.profiles {
+        Some(profiles) => {
+            let bound = listener
+                .local_addr()
+                .map(|address| address.to_string())
+                .unwrap_or_else(|_| state.listen.clone());
+            let first = Arc::clone(profiles);
+            let _ = tokio::task::spawn_blocking(move || first.bound(&bound)).await;
+            profiles.spawn_poller().map(AbortOnDrop)
+        }
+        None => None,
+    };
 
     let mut desktop_listener = match crate::claude_desktop::bind_if_initialized(
         state.desktop_config_root.as_deref(),
@@ -1227,6 +1251,30 @@ async fn serve_managed_tls_on(
             }
             continue;
         }
+        if host == ANTHROPIC_HOST
+            && entry == EntryPoint::Main
+            && let Some(profiles) = &state.profiles
+            && request.method == "GET"
+            && request_path(&request.target).ok().as_deref() == Some(state_path().as_str())
+            && state_request_names_this_host(&request)
+        {
+            // Provider profiles: the proxy's applied state, only over a TLS
+            // connection verified against this environment's CA. Never
+            // forwarded; with profiles off this path is the 204 fallback.
+            write_static_response_with_headers(
+                reader.get_mut(),
+                StatusCode::OK,
+                "application/json",
+                &profiles.state_body(),
+                close_after,
+                &[("Cache-Control", "no-store")],
+            )
+            .await?;
+            if close_after {
+                return Ok(());
+            }
+            continue;
+        }
         if host == ANTHROPIC_HOST {
             if let Some(resp) = local_sidecar_response(&request) {
                 if state.verbose {
@@ -1284,12 +1332,26 @@ async fn serve_managed_tls_on(
                                             "inbound credential rejected path={path} kind={kind} status={status}"
                                         );
                                     }
-                                    write_static_response(
+                                    // No profile selected, or a store that
+                                    // cannot be used: a local state the user
+                                    // must fix, so Claude Code shows it at
+                                    // once instead of retrying. (`unknown`
+                                    // and `restart_pending` clear by
+                                    // themselves: retries help there.)
+                                    let headers: &[(&str, &str)] = if status == 503
+                                        && matches!(kind, "no_active_profile" | "broken")
+                                    {
+                                        &[("x-should-retry", "false")]
+                                    } else {
+                                        &[]
+                                    };
+                                    write_static_response_with_headers(
                                         reader.get_mut(),
                                         StatusCode::from_u16(status)?,
                                         "application/json",
                                         &body,
                                         close_after,
+                                        headers,
                                     )
                                     .await?;
                                     if close_after {
@@ -2950,6 +3012,44 @@ fn local_sidecar_response(request: &IncomingRequest) -> Option<StaticResponse> {
         }),
         _ => None,
     }
+}
+
+/// The state path is answered only when the request inside the verified
+/// tunnel names the same authority as the tunnel: exactly one `Host` of
+/// `api.anthropic.com` (`:443` allowed) and, for an absolute target, the
+/// same authority over https. Anything else falls through (204 fallback).
+fn state_request_names_this_host(request: &IncomingRequest) -> bool {
+    let this = |authority: &str| {
+        let authority = authority.trim().to_ascii_lowercase();
+        authority == ANTHROPIC_HOST || authority == format!("{ANTHROPIC_HOST}:443")
+    };
+    let hosts: Vec<&str> = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if hosts.len() != 1 || !this(hosts[0]) {
+        return false;
+    }
+    if request.target.starts_with('/') {
+        return true;
+    }
+    Url::parse(&request.target).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(this)
+            && url.port().is_none_or(|port| port == 443)
+    })
+}
+
+/// The local-only path that reports a provider-profiles proxy's state.
+pub(crate) fn state_path() -> String {
+    format!(
+        "/.well-known/{}-local-proxy/state",
+        crate::provider_profiles::bin()
+    )
 }
 
 fn is_forwarded_anthropic_path(path: &str) -> bool {
