@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 # Nothing is written next to the kernel's sources.
@@ -283,6 +284,32 @@ class PrintedCommandTests(unittest.TestCase):
 
 
 class BrandAndReleaseTests(unittest.TestCase):
+    def test_verify_an_older_release_with_an_explicit_version(self):
+        # A checkout at 0.2.0 verifies the signed 0.1.7 release only when
+        # told the version; every other check still applies.
+        primary = TestKey()
+        keys = [primary.public_text(), TestKey().public_text()]
+        carried = b"\0".join(key.encode() for key in keys)
+        with tempfile.TemporaryDirectory() as temporary:
+            dist = Path(temporary)
+            for index, name in enumerate(rm.PROGRAMS):
+                (dist / name).write_bytes(carried + bytes([index]) * (1024 * 1024 + index))
+            for name in rm.SCRIPTS:
+                (dist / name).write_bytes(f"# {name}\n".encode())
+            manifest = rm.render_manifest("aitp", "0.1.7", {name: rm.file_metadata(dist / name) for name in rm.ASSETS})
+            (dist / rm.MANIFEST_NAME).write_bytes(manifest)
+            (dist / (rm.MANIFEST_NAME + rm.SIGNATURE_SUFFIX)).write_bytes(primary.sign(manifest))
+            argv = ["verify", "--manifest", str(dist / rm.MANIFEST_NAME), "--dist", str(dist)]
+            with mock.patch.object(rm, "cargo_version", return_value="0.2.0"), \
+                    mock.patch.object(rm, "brand_keys", return_value=keys), \
+                    mock.patch.object(rm, "brand_distribution", return_value="aitp"), \
+                    mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                self.assertEqual(rm.main(argv), 1)  # 0.1.7 is not the checkout's 0.2.0
+                self.assertEqual(rm.main(argv + ["--version", "0.1.7"]), 0)
+                self.assertEqual(rm.main(argv + ["--version", "0.1.8"]), 1)
+                (dist / "setup.sh").write_bytes(b"# changed\n")
+                self.assertEqual(rm.main(argv + ["--version", "0.1.7"]), 1)
+
     def test_key_lists_are_read_as_string_literals(self):
         a, b = TestKey(key_id=b"\xff" * 8), TestKey()
         # Base64 with "//" inside a literal, and comments between literals.
