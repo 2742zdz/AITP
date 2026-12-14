@@ -925,7 +925,7 @@ fn restart_quietly(revision: u64) {
 /// The store side of the proxy startup: recovery, migration, import and
 /// the settings migration (only when both locks are free), then the routes
 /// of the store on disk. Writes nothing when the locks are busy.
-pub(crate) fn proxy_startup(_verbose: bool) -> Result<ProfileRuntime> {
+pub(crate) fn proxy_startup() -> Result<StartupStore> {
     let paths = StorePaths::current()?;
     let config = store::read_config(&paths).ok().flatten();
     let listen = listen_of(config.as_ref());
@@ -970,9 +970,8 @@ pub(crate) fn proxy_startup(_verbose: bool) -> Result<ProfileRuntime> {
             bin()
         ),
     }
-    let config = store::read_config(&paths).ok().flatten();
     let loaded = store::load(&paths.store, listen);
-    let (routes, store) = match &loaded {
+    let (routes, store) = match loaded {
         Loaded::Missing => (
             ActiveRoutes::with_status(if store::never_enabled(&paths) {
                 StoreStatus::Inactive
@@ -982,8 +981,8 @@ pub(crate) fn proxy_startup(_verbose: bool) -> Result<ProfileRuntime> {
             None,
         ),
         Loaded::Ok(store, _) => (
-            ActiveRoutes::from_store(store, store::settings_local_token().unwrap_or(true))?,
-            Some(&**store),
+            ActiveRoutes::from_store(&store, store::settings_local_token().unwrap_or(true))?,
+            Some(store),
         ),
         other => (
             ActiveRoutes::with_status(StoreStatus::Broken(
@@ -992,14 +991,6 @@ pub(crate) fn proxy_startup(_verbose: bool) -> Result<ProfileRuntime> {
             None,
         ),
     };
-    let claude = config
-        .as_ref()
-        .and_then(|config| config.providers.claude.as_ref());
-    let desktop_block = provider_profiles::desktop_block(
-        &routes.status,
-        store,
-        claude.map(|route| (route.base_url.as_str(), route.api_key.as_str())),
-    );
     let active = routes
         .active
         .as_ref()
@@ -1011,10 +1002,28 @@ pub(crate) fn proxy_startup(_verbose: bool) -> Result<ProfileRuntime> {
         routes.revision,
         routes.legacy_len()
     );
-    Ok(ProfileRuntime {
-        routes,
-        desktop_block,
-    })
+    Ok(StartupStore { routes, store })
+}
+
+/// The store the proxy loaded at startup.
+pub(crate) struct StartupStore {
+    routes: ActiveRoutes,
+    store: Option<Box<Store>>,
+}
+
+impl StartupStore {
+    /// The runtime, with the Claude Desktop guard computed from `claude`:
+    /// exactly the route the proxy state is built from.
+    pub(crate) fn into_runtime(self, claude: Option<&ProviderCredential>) -> ProfileRuntime {
+        let desktop_block = provider_profiles::desktop_block(
+            self.store.as_deref(),
+            claude.map(|route| (route.base_url.as_str(), route.api_key.as_str())),
+        );
+        ProfileRuntime {
+            routes: self.routes,
+            desktop_block,
+        }
+    }
 }
 
 /// The §1.8 notice for read-only commands (nothing is imported here).
@@ -1114,7 +1123,6 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
             }
             if let Some(config) = &config
                 && let Some(reason) = provider_profiles::desktop_block(
-                    &StoreStatus::Active,
                     Some(store),
                     config
                         .providers

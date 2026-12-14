@@ -4548,16 +4548,22 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
     // Provider profiles: the store is recovered, migrated and loaded once
     // per start (a switch restarts the proxy); config.json may change.
     let (cfg, profiles) = if provider_profiles::enabled() {
-        let profiles = provider_cli::proxy_startup(verbose).unwrap_or_else(|error| {
-            eprintln!("provider store: {error:#}");
-            provider_profiles::ProfileRuntime {
-                routes: provider_profiles::ActiveRoutes::with_status(
-                    provider_profiles::StoreStatus::Broken("startup".to_string()),
-                ),
-                desktop_block: Some(format!("{error:#}")),
+        let startup = provider_cli::proxy_startup();
+        // The Desktop guard and the proxy state come from this one read.
+        let cfg = read_app_config()?;
+        let profiles = match startup {
+            Ok(startup) => startup.into_runtime(cfg.providers.claude.as_ref()),
+            Err(error) => {
+                eprintln!("provider store: {error:#}");
+                provider_profiles::ProfileRuntime {
+                    routes: provider_profiles::ActiveRoutes::with_status(
+                        provider_profiles::StoreStatus::Broken("startup".to_string()),
+                    ),
+                    desktop_block: Some("the provider store could not be loaded".to_string()),
+                }
             }
-        });
-        (read_app_config()?, Some(profiles))
+        };
+        (cfg, Some(profiles))
     } else {
         (cfg, None)
     };

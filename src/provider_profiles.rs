@@ -393,13 +393,11 @@ impl ProfileRuntime {
 /// refused unless that route is exactly one store provider that the
 /// Desktop path can honor (custom, Bearer, inherited egress).
 pub(crate) fn desktop_block(
-    status: &StoreStatus,
     store: Option<&Store>,
     claude_route: Option<(&str, &str)>,
 ) -> Option<String> {
-    if *status == StoreStatus::Inactive {
-        return None;
-    }
+    // Computed whenever profiles are on (also never enabled: Desktop would
+    // otherwise fall back to another route's key).
     let bin = bin();
     let unmatched = || {
         Some(format!(

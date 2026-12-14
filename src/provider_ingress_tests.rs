@@ -149,6 +149,10 @@ fn profile_state(store: &Store, default_url: &str) -> Arc<State> {
 
 /// One request over the managed TLS entry; the full response bytes.
 async fn send(state: Arc<State>, entry: EntryPoint, request: String) -> String {
+    send_to(state, entry, "api.anthropic.com", request).await
+}
+
+async fn send_to(state: Arc<State>, entry: EntryPoint, host: &str, request: String) -> String {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(&state.ca_cert_pem)) {
         roots.add(cert.unwrap()).unwrap();
@@ -166,14 +170,14 @@ async fn send(state: Arc<State>, entry: EntryPoint, request: String) -> String {
     });
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream
-        .write_all(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n")
+        .write_all(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
         .await
         .unwrap();
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         head.push(stream.read_u8().await.unwrap());
     }
-    let name = rustls::pki_types::ServerName::try_from("api.anthropic.com").unwrap();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
     let mut tls = connector.connect(name, stream).await.unwrap();
     tls.write_all(request.as_bytes()).await.unwrap();
     let mut response = Vec::new();
@@ -833,8 +837,7 @@ fn desktop_guard() {
     );
     store.active.claude = Some(a);
     store.validate(None).unwrap();
-    let active = StoreStatus::Active;
-    let check = |route: (&str, &str)| desktop_block(&active, Some(&store), Some(route));
+    let check = |route: (&str, &str)| desktop_block(Some(&store), Some(route));
     assert_eq!(check(("https://a.example", KEY_A)), None);
     assert!(
         check(("https://p.example", "sk-test-P"))
@@ -872,7 +875,7 @@ fn desktop_guard() {
     );
     twins.add_provider_with_profile(twin);
     assert!(
-        desktop_block(&active, Some(&twins), Some(("https://a.example", KEY_A)))
+        desktop_block(Some(&twins), Some(("https://a.example", KEY_A)))
             .unwrap()
             .contains("unmatched")
     );
@@ -880,23 +883,13 @@ fn desktop_guard() {
     let mut other_active = store.clone();
     other_active.active.claude = Some(other_active.profiles[2].id.clone());
     assert_eq!(
-        desktop_block(
-            &active,
-            Some(&other_active),
-            Some(("https://a.example", KEY_A))
-        ),
+        desktop_block(Some(&other_active), Some(("https://a.example", KEY_A))),
         None
     );
     // No store, or profiles never enabled.
-    assert!(
-        desktop_block(
-            &StoreStatus::Unknown,
-            None,
-            Some(("https://a.example", KEY_A))
-        )
-        .is_some()
-    );
-    assert_eq!(desktop_block(&StoreStatus::Inactive, None, None), None);
+    assert!(desktop_block(None, Some(("https://a.example", KEY_A))).is_some());
+    // Never enabled: Desktop would fall back to another route's key.
+    assert!(desktop_block(None, None).is_some());
 }
 
 #[tokio::test]
@@ -1071,4 +1064,25 @@ async fn a_proxy_without_profiles_never_forwards_a_local_secret() {
         assert_eq!(status(&response), 503, "{response}");
     }
     assert!(default.requests().is_empty());
+}
+
+#[tokio::test]
+async fn desktop_model_catalog_is_503_with_the_reason_when_blocked() {
+    // Review B5: the model selector reports the guard, not a 502.
+    let root = tempfile::tempdir().unwrap();
+    let identity = crate::claude_desktop::Identity::prepare(root.path()).unwrap();
+    let (a, default) = (mock("A").await, mock("D").await);
+    let state = with_routes(
+        base_state(&default.url, Some(root.path())),
+        ActiveRoutes::with_status(StoreStatus::Inactive),
+        Some("Claude Desktop uses the route ktest loaded at start (unmatched)".into()),
+    );
+    let request = format!(
+        "GET /api/organizations/{}/model_selector/code HTTP/1.1\r\nHost: claude.ai\r\nCookie: sessionKey={}\r\nConnection: close\r\n\r\n",
+        identity.organization, identity.session
+    );
+    let response = send_to(state, EntryPoint::ClaudeDesktop, "claude.ai", request).await;
+    assert_eq!(status(&response), 503, "{response}");
+    assert!(response.contains("desktop_route_unsupported"), "{response}");
+    assert!(a.requests().is_empty() && default.requests().is_empty());
 }
