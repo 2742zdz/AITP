@@ -147,7 +147,14 @@ check_proxy() {
   [ "$(printf '%s\n' "$1" | wc -l | tr -d '[:space:]')" = 1 ] || die "--proxy is not a single line"
   port="${1%/}"
   port="${port##*:}"
-  [ "${port}" -ge 1 ] && [ "${port}" -le 65535 ] || die "--proxy has no valid port (the value is not shown)"
+  # Digits only before any numeric test: `[` would echo a non-number (which
+  # can be part of the password) in its error.
+  case "${port}" in
+    '' | *[!0-9]*) die "--proxy has no valid port (the value is not shown)" ;;
+  esac
+  if [ "${#port}" -gt 5 ] || [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
+    die "--proxy has no valid port (the value is not shown)"
+  fi
 }
 
 # download URL FILE LIMIT (through main's local `download_proxy` when set)
