@@ -2331,13 +2331,21 @@ where
         );
     }
     let started = Instant::now();
-    let response = builder.body(request.body).send().await.with_context(|| {
-        format!(
-            "request phase failed forwarding {request_method} {request_target} to {upstream_url}"
-        )
-    })?;
+    let full_url = url_with_query(&request.target, &upstream_url);
+    let response = builder
+        .body(request.body)
+        .send()
+        .await
+        // The client error carries the full URL (with the query).
+        .map_err(|error| error.without_url())
+        .with_context(|| {
+            format!(
+                "request phase failed forwarding {request_method} {request_target} to {upstream_url}"
+            )
+        })?;
     let outcome = write_upstream_response(writer, response, close_after)
         .await
+        .map_err(|error| without_query(error, full_url.as_deref(), &upstream_url))
         .with_context(|| {
             format!("response phase failed forwarding {request_method} {request_target}")
         })?;
@@ -2354,6 +2362,25 @@ where
     }
     drop(route);
     Ok(())
+}
+
+/// `upstream` with the target's query, when it has one.
+fn url_with_query(target: &str, upstream: &str) -> Option<String> {
+    let (_, query) = target.split_once('?')?;
+    Some(format!("{upstream}?{query}"))
+}
+
+/// An error whose text no longer names the URL with its query (body
+/// errors of the HTTP client carry it); the chain is flattened.
+fn without_query(error: anyhow::Error, full_url: Option<&str>, upstream: &str) -> anyhow::Error {
+    let Some(full_url) = full_url else {
+        return error;
+    };
+    let text = format!("{error:#}");
+    if !text.contains(full_url) {
+        return error;
+    }
+    anyhow::anyhow!(text.replace(full_url, upstream))
 }
 
 /// The provider URL for a forwarded Claude request: the base URL joined

@@ -1086,3 +1086,53 @@ async fn desktop_model_catalog_is_503_with_the_reason_when_blocked() {
     assert!(response.contains("desktop_route_unsupported"), "{response}");
     assert!(a.requests().is_empty() && default.requests().is_empty());
 }
+
+#[tokio::test]
+async fn a_failed_provider_request_never_logs_the_query() {
+    // Review round 2, item 11: the client error keeps the full URL.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let mut store = new_store();
+    let (_, profile) = provider(
+        &mut store,
+        "A",
+        &dead,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    let state = profile_state(&store, "http://127.0.0.1:1");
+    let request = IncomingRequest {
+        method: "GET".into(),
+        target: "/v1/models?cursor=PRIVATE_MARKER".into(),
+        http_version: "HTTP/1.1".into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let route = state
+        .profiles
+        .as_ref()
+        .unwrap()
+        .routes
+        .active
+        .clone()
+        .unwrap();
+    let mut sink = Vec::new();
+    let error = forward_to_provider(&state, &mut sink, request, true, route)
+        .await
+        .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(!text.contains("PRIVATE_MARKER"), "{text}");
+    assert!(text.contains("request phase failed"), "{text}");
+    assert!(
+        without_query(
+            anyhow::anyhow!("x for url (http://h/v1/models?cursor=SECRET)"),
+            Some("http://h/v1/models?cursor=SECRET"),
+            "http://h/v1/models"
+        )
+        .to_string()
+        .contains("http://h/v1/models)")
+    );
+}
