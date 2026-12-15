@@ -222,8 +222,18 @@ impl EnvIdentity {
             Err(DirProblem::Missing) => return Verified::Missing,
             Err(DirProblem::Unusable(reason)) => return Verified::Unusable(reason),
         }
-        if !root.join(crate::CONFIG_FILENAME.get()).is_file() {
-            return Verified::Missing;
+        let config = root.join(crate::CONFIG_FILENAME.get());
+        match std::fs::symlink_metadata(&config) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Verified::Unusable(format!("{} is not a regular file", config.display()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Verified::Missing;
+            }
+            Err(error) => {
+                return Verified::Unusable(format!("cannot inspect {}: {error}", config.display()));
+            }
         }
         for family in self.id.families() {
             let default = self.home.join(family.rule().default_dir);
@@ -367,7 +377,7 @@ fn owned_dir(path: &Path) -> Result<(), DirProblem> {
         }
     }
     #[cfg(windows)]
-    if let Err(error) = crate::private_file::windows::verify_directory_writers(path) {
+    if let Err(error) = crate::private_file::windows::verify_directory_owned_by_user(path) {
         return Err(DirProblem::Unusable(format!("{error:#}")));
     }
     Ok(())
@@ -426,19 +436,40 @@ fn private_group(gid: u32) -> bool {
         static WALK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _walk = WALK.lock().unwrap_or_else(|error| error.into_inner());
         libc::setpwent();
-        let mut others = false;
+        let mut private = true;
         loop {
+            // NULL is the end only with errno untouched; else an error.
+            set_errno(0);
             let next = libc::getpwent();
             if next.is_null() {
+                if std::io::Error::last_os_error().raw_os_error() != Some(0) {
+                    private = false;
+                }
                 break;
             }
             if (*next).pw_gid == gid && (*next).pw_uid != uid {
-                others = true;
+                private = false;
                 break;
             }
         }
         libc::endpwent();
-        !others
+        private
+    }
+}
+
+/// Sets `errno` (to tell a failed user-database read from its end).
+#[cfg(unix)]
+fn set_errno(value: i32) {
+    // SAFETY: the calling thread's errno location.
+    unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            *libc::__errno_location() = value;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        {
+            *libc::__error() = value;
+        }
     }
 }
 
@@ -446,11 +477,7 @@ fn private_group(gid: u32) -> bool {
 /// 4 KiB of UTF-8, one line (one trailing newline is dropped, nothing else
 /// is trimmed), an absolute path. `Ok(None)` when there is none.
 fn read_product_dir(path: &Path) -> Result<Option<PathBuf>, String> {
-    let bytes = match crate::private_file::read_with(
-        path,
-        MAX_PRODUCT_DIR_BYTES,
-        crate::private_file::Repair::Inspect,
-    ) {
+    let bytes = match crate::private_file::read_strict(path, MAX_PRODUCT_DIR_BYTES) {
         crate::private_file::PrivateRead::Missing => return Ok(None),
         crate::private_file::PrivateRead::Unreadable(reason) => {
             return Err(format!("{} is unreadable ({reason})", path.display()));
@@ -510,8 +537,8 @@ mod tests {
             let dir = id.dir(&root);
             crate::private_file::create_state_dir(&root.join("environments")).unwrap();
             crate::private_file::create_state_dir(&dir).unwrap();
-            fs::write(
-                dir.join(PRODUCT_DIR_FILENAME),
+            crate::private_file::write(
+                &dir.join(PRODUCT_DIR_FILENAME),
                 product.to_str().unwrap().as_bytes(),
             )
             .unwrap();
@@ -529,7 +556,8 @@ mod tests {
         }
 
         fn record(&self, bytes: &[u8]) {
-            fs::write(self.id.dir(&self.root).join(PRODUCT_DIR_FILENAME), bytes).unwrap();
+            crate::private_file::write(&self.id.dir(&self.root).join(PRODUCT_DIR_FILENAME), bytes)
+                .unwrap();
         }
     }
 

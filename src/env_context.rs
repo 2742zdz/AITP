@@ -870,9 +870,9 @@ mod registered_tests {
         .unwrap();
         let dir = id.dir(&layout.root);
         private_dir(&dir);
-        fs::write(
-            dir.join(crate::environment_scope::PRODUCT_DIR_FILENAME),
-            product.to_str().unwrap(),
+        crate::private_file::write(
+            &dir.join(crate::environment_scope::PRODUCT_DIR_FILENAME),
+            product.to_str().unwrap().as_bytes(),
         )
         .unwrap();
         private_dir(&dir.join("desktop"));

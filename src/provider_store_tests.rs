@@ -4387,9 +4387,9 @@ fn registered_environments_touch_only_their_own_directories() {
         let id = EnvId::parse(&environment_scope::environment_name("claude", &product)).unwrap();
         let dir = id.dir(&root);
         private_dir(&dir);
-        fs::write(
-            dir.join(environment_scope::PRODUCT_DIR_FILENAME),
-            product.to_str().unwrap(),
+        private_file::write(
+            &dir.join(environment_scope::PRODUCT_DIR_FILENAME),
+            product.to_str().unwrap().as_bytes(),
         )
         .unwrap();
         let identity = EnvIdentity::verify(&root, &home, id);
@@ -4490,4 +4490,84 @@ fn only_a_published_apply_is_bound_active() {
     // Writable again: the next tick applies, publishes, and is Active.
     fs::remove_dir_all(env.paths.dir.join(APPLIED_FILE)).unwrap();
     assert_eq!(takes_writer_lock(&runtime), Bound::Active);
+}
+
+/// A first apply that queued for the environment's blocking limit and was
+/// retired meanwhile takes no lock and writes no receipt; a runtime tied to
+/// a retirement that has happened refuses the same way.
+#[test]
+fn a_retired_first_apply_takes_no_lock_and_writes_no_receipt() {
+    use crate::local_proxy::generation::{Retire, first_apply};
+    use crate::provider_profiles::Bound;
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let runtime = || {
+        std::sync::Arc::new(ProfileRuntime::started(
+            StartupState {
+                routes: ActiveRoutes::with_status(StoreStatus::Unknown),
+                trusted: None,
+                last_refused: None,
+                pending_journal: false,
+            },
+            None,
+            Some(StoreSource {
+                paths: StoreCtx::for_dir(&env.paths.dir),
+                listen: env.listen(),
+                settings_path: Some(env.settings_path()),
+            }),
+        ))
+    };
+    let lock_is_free = || {
+        private_file::open_lock(&env.paths.dir.join(APPLIED_LOCK_FILE))
+            .unwrap()
+            .try_lock()
+            .is_ok()
+    };
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Queued behind the limit, retired while queued.
+    let profiles = runtime();
+    let blocking = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let held = tokio
+        .block_on(std::sync::Arc::clone(&blocking).acquire_owned())
+        .unwrap();
+    let retire = Retire::new();
+    let queued = {
+        let (profiles, blocking, retire) = (
+            std::sync::Arc::clone(&profiles),
+            std::sync::Arc::clone(&blocking),
+            std::sync::Arc::clone(&retire),
+        );
+        tokio.spawn(
+            async move { first_apply(&profiles, &blocking, &retire, LISTEN.to_string()).await },
+        )
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    retire.retire();
+    drop(held);
+    assert_eq!(tokio.block_on(queued).unwrap().unwrap(), None);
+    assert!(lock_is_free());
+    assert!(!env.paths.dir.join(APPLIED_FILE).exists());
+    // A runtime watching a retirement that already happened.
+    let profiles = runtime();
+    let gone = Retire::new();
+    gone.retire();
+    {
+        let gone = std::sync::Arc::clone(&gone);
+        profiles.watch_retirement(move || gone.is_retired());
+    }
+    assert!(matches!(profiles.bound(LISTEN), Bound::Refused(_)));
+    assert!(lock_is_free());
+    assert!(!env.paths.dir.join(APPLIED_FILE).exists());
+    // Not retired: it applies and publishes.
+    let profiles = runtime();
+    let live = Retire::new();
+    let applied = tokio
+        .block_on(first_apply(&profiles, &blocking, &live, LISTEN.to_string()))
+        .unwrap();
+    assert_eq!(applied, Some(Bound::Active));
+    assert!(env.paths.dir.join(APPLIED_FILE).exists());
 }

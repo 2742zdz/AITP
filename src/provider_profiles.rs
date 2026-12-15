@@ -482,6 +482,9 @@ pub(crate) struct ProfileRuntime {
     user: String,
     ledger: Mutex<Ledger>,
     source: Option<StoreSource>,
+    /// The single service: its generation's retirement, seen at once by
+    /// every step that takes the lock or writes (before `retire`).
+    retirement: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// The startup result the runtime is built from (§2.3).
@@ -533,6 +536,7 @@ impl ProfileRuntime {
                 ..Ledger::default()
             }),
             source,
+            retirement: std::sync::OnceLock::new(),
         }
     }
 
@@ -603,7 +607,7 @@ impl ProfileRuntime {
     /// Writes `content` as the receipt (atomically); the ledger remembers
     /// what was written only when the write succeeded.
     fn persist(&self, source: &StoreSource, ledger: &mut Ledger, content: Receipt) -> Result<()> {
-        if ledger.retired {
+        if self.is_retired(ledger) {
             bail!("this proxy generation was retired");
         }
         if ledger.writer.is_none() {
@@ -699,7 +703,7 @@ impl ProfileRuntime {
     /// floor (only holders write it, and only forward), and a full check
     /// follows. `false` while another process of this environment holds it.
     fn acquire_writer(&self, source: &StoreSource, ledger: &mut Ledger) -> bool {
-        if ledger.retired {
+        if self.is_retired(ledger) {
             return false;
         }
         if ledger.writer.is_some() {
@@ -770,7 +774,7 @@ impl ProfileRuntime {
             return Bound::Active;
         }
         let ledger = self.ledger();
-        if ledger.retired {
+        if self.is_retired(&ledger) {
             return Bound::Refused("retired".to_string());
         }
         if ledger.writer.is_none() {
@@ -796,6 +800,16 @@ impl ProfileRuntime {
         }
     }
 
+    /// Ties this runtime to its generation's retirement: once `retired`
+    /// says so, it takes no lock and writes nothing, as after `retire`.
+    pub(crate) fn watch_retirement(&self, retired: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.retirement.set(Box::new(retired));
+    }
+
+    fn is_retired(&self, ledger: &Ledger) -> bool {
+        ledger.retired || self.retirement.get().is_some_and(|retired| retired())
+    }
+
     /// Ends this runtime for good (§2.4 step 3): inside the ledger's lock,
     /// marks it retired and releases `providers.applied.lock`, so a poller
     /// tick already under way can neither take the lock again nor apply or
@@ -811,7 +825,7 @@ impl ProfileRuntime {
         let Some(source) = &self.source else {
             return;
         };
-        if self.ledger().retired {
+        if self.is_retired(&self.ledger()) {
             return;
         }
         if !self.acquire_writer(source, &mut self.ledger()) {
@@ -851,7 +865,7 @@ impl ProfileRuntime {
         let pending_journal = source.paths.journal.exists();
         let current = self.snapshot();
         let mut ledger = self.ledger();
-        if ledger.retired {
+        if self.is_retired(&ledger) {
             return;
         }
         ledger.stamp = stamp;
@@ -1080,7 +1094,7 @@ impl ProfileRuntime {
             return;
         };
         let mut ledger = self.ledger();
-        if ledger.retired || ledger.writer.is_none() {
+        if self.is_retired(&ledger) || ledger.writer.is_none() {
             return;
         }
         Self::merge_disk_floor(source, &mut ledger);

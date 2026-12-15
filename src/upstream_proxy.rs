@@ -121,11 +121,26 @@ impl Endpoint {
     /// `HTTPS_PROXY` that the program set for a Claude or Codex child.
     pub(crate) fn is_listener(&self, listen: impl Into<Listen>) -> bool {
         let listen = listen.into();
+        if listen.any_loopback && self.is_loopback() {
+            return true;
+        }
         listen
             .own
             .into_iter()
             .chain(listen.managed.iter().copied())
             .any(|address| self.is_address(address))
+    }
+
+    /// The proxy's host is this machine's (loopback, localhost or an
+    /// unspecified address).
+    fn is_loopback(&self) -> bool {
+        let host = normalize_host(&self.host);
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host
+                .parse::<IpAddr>()
+                .map(|ip| ip.to_canonical())
+                .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
     }
 
     /// True when the proxy is the listener `listen`.
@@ -150,14 +165,23 @@ impl Endpoint {
 pub(crate) struct Listen {
     own: Option<SocketAddr>,
     managed: Arc<[SocketAddr]>,
+    /// The managed listeners are not all known: every proxy on this
+    /// machine counts as one of them (refused, never a possible loop).
+    any_loopback: bool,
 }
 
 impl Listen {
-    /// `own` and the other managed listeners `managed`.
-    pub(crate) fn managed(own: Option<SocketAddr>, managed: Vec<SocketAddr>) -> Self {
+    /// `own` and the other managed listeners `managed`; `complete`:
+    /// whether those are all of them.
+    pub(crate) fn managed(
+        own: Option<SocketAddr>,
+        managed: Vec<SocketAddr>,
+        complete: bool,
+    ) -> Self {
         Self {
             own,
             managed: managed.into(),
+            any_loopback: !complete,
         }
     }
 }
@@ -167,6 +191,7 @@ impl From<Option<SocketAddr>> for Listen {
         Self {
             own,
             managed: Arc::new([]),
+            any_loopback: false,
         }
     }
 }
@@ -2542,7 +2567,7 @@ mod tests {
     fn every_managed_listener_counts_as_this_proxy() {
         let own: SocketAddr = "127.0.0.1:19908".parse().unwrap();
         let other: SocketAddr = "127.0.0.1:19911".parse().unwrap();
-        let managed = Listen::managed(Some(own), vec![other]);
+        let managed = Listen::managed(Some(own), vec![other], true);
         let endpoint = Endpoint::parse("http://localhost:19911").unwrap();
         assert!(endpoint.is_listener(&managed));
         assert!(!endpoint.is_listener(Some(own)));
@@ -2568,5 +2593,23 @@ mod tests {
             &managed,
         );
         assert!(matches!(policy, Policy::Direct), "{description}");
+        // Not every managed listener known: any proxy on this machine is
+        // refused, one elsewhere is not.
+        let unknown = Listen::managed(Some(own), vec![other], false);
+        assert!(
+            Endpoint::parse("http://127.0.0.1:7890")
+                .unwrap()
+                .is_listener(&unknown)
+        );
+        assert!(
+            Endpoint::parse("http://localhost:3128")
+                .unwrap()
+                .is_listener(&unknown)
+        );
+        assert!(
+            !Endpoint::parse("http://corp:3128")
+                .unwrap()
+                .is_listener(&unknown)
+        );
     }
 }

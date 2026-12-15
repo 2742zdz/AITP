@@ -338,6 +338,12 @@ impl DesktopGuard {
 }
 
 impl EnvShared {
+    /// Tests: holds the Desktop lock (as a Desktop write under way does).
+    #[cfg(test)]
+    pub(crate) fn hold_desktop(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.desktop.lock().unwrap()
+    }
+
     /// Waits for a Desktop write under way (blocking): after a generation
     /// was retired, this returns once none of its writes can still commit.
     fn desktop_barrier(&self) {
@@ -417,6 +423,10 @@ pub(crate) struct GenStatus {
     /// The CA certificate this generation serves with (PEM), once bound:
     /// the supervisor keeps it for the other environments' managed set.
     pub(crate) ca_pem: Option<String>,
+    /// Retired, but blocking work that holds the provider writer lock or a
+    /// Desktop write outlived the grace: the slot reports it and starts no
+    /// new generation until it ends.
+    pub(crate) stuck: bool,
 }
 
 impl GenStatus {
@@ -429,6 +439,7 @@ impl GenStatus {
             desktop_listen: None,
             profile_run_id: None,
             ca_pem: None,
+            stuck: false,
         }
     }
 }
@@ -525,6 +536,10 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         start_failure(crate::service_registry::reason::CONFIG_UNREADABLE, error)
     })?;
     state.profiles = profiles.map(Arc::new);
+    if let Some(profiles) = &state.profiles {
+        let retire = Arc::clone(&retire);
+        profiles.watch_retirement(move || retire.is_retired());
+    }
     state.retire = Some(Arc::clone(&retire));
     state.desktop_guard = Some(DesktopGuard {
         shared: Arc::clone(&shared),
@@ -558,7 +573,7 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
     // the async workers). 4: no Desktop write commits after this.
     let profiles = state.profiles.clone();
     let barrier = Arc::clone(&shared);
-    let retired = spawn_blocking_env(move || {
+    let mut retired = spawn_blocking_env(move || {
         if let Some(profiles) = profiles {
             profiles.retire();
         }
@@ -566,15 +581,29 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
     });
     // 2, 3, 5 in parallel, all bounded by the same deadline: dispatched
     // requests, the poller's last tick, the refresh task.
-    let poller = tasks.poller.take();
+    let mut poller = tasks.poller.take();
     let refresh = tasks.refresh.take();
     let mut connections = std::mem::take(&mut tasks.connections);
-    tokio::join!(
-        finish_by(deadline, Some(retired)),
-        finish_by(deadline, poller),
+    let (barrier_done, poller_done, (), ()) = tokio::join!(
+        wait_by(deadline, Some(&mut retired)),
+        wait_by(deadline, poller.as_mut()),
         finish_by(deadline, refresh),
         drain(deadline, &mut connections),
     );
+    // Blocking work cannot be stopped: the lock it may hold and a Desktop
+    // write under way are waited out, however long; the slot meanwhile
+    // reports the generation as stuck and starts none.
+    if !(barrier_done && poller_done) {
+        eprintln!(
+            "generation {generation} is still finishing blocking work after its grace; no new generation starts until it ends"
+        );
+        update(&status, |status| status.stuck = true);
+        let _ = retired.await;
+        if let Some(poller) = poller {
+            let _ = poller.await;
+        }
+        update(&status, |status| status.stuck = false);
+    }
     eprintln!(
         "{brand_binary} local proxy generation {generation} stopped",
         brand_binary = BRAND.binary_name
@@ -589,6 +618,17 @@ async fn finish_by<T>(deadline: tokio::time::Instant, task: Option<tokio::task::
     };
     if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
         task.abort();
+    }
+}
+
+/// Waits for `task` until `deadline` (never aborting it); whether it ended.
+async fn wait_by<T>(
+    deadline: tokio::time::Instant,
+    task: Option<&mut tokio::task::JoinHandle<T>>,
+) -> bool {
+    match task {
+        None => true,
+        Some(task) => tokio::time::timeout_at(deadline, task).await.is_ok(),
     }
 }
 
@@ -609,6 +649,28 @@ async fn drain(deadline: tokio::time::Instant, connections: &mut tokio::task::Jo
             }
         }
     }
+}
+
+/// The first apply after the bind, behind the environment's blocking
+/// limit; `None` when the generation was retired while it queued or before
+/// it started (then no lock is taken and no receipt is written; one
+/// retired while it runs stops at its next step, see
+/// `ProfileRuntime::watch_retirement`).
+pub(crate) async fn first_apply(
+    profiles: &Arc<ProfileRuntime>,
+    blocking: &Arc<Semaphore>,
+    retire: &Arc<Retire>,
+    bound: String,
+) -> Result<Option<Bound>> {
+    let permit = Arc::clone(blocking).acquire_owned().await?;
+    let profiles = Arc::clone(profiles);
+    let retire = Arc::clone(retire);
+    spawn_blocking_env(move || {
+        let _permit = permit;
+        (!retire.is_retired()).then(|| profiles.bound(&bound))
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("the first provider apply failed: {error}"))
 }
 
 /// The generation from the bind to its retirement (or failure); every
@@ -665,15 +727,10 @@ async fn run(
             update(status, |status| {
                 status.profile_run_id = Some(profiles.run_id().to_string())
             });
-            let profiles = Arc::clone(profiles);
-            let _permit = Arc::clone(&shared.blocking).acquire_owned().await?;
-            if retire.is_retired() {
-                return Ok(());
+            match first_apply(profiles, &shared.blocking, retire, bound.clone()).await? {
+                Some(first) => first,
+                None => return Ok(()),
             }
-            let bound = bound.clone();
-            spawn_blocking_env(move || profiles.bound(&bound))
-                .await
-                .map_err(|error| anyhow::anyhow!("the first provider apply failed: {error}"))?
         }
         None => Bound::Active,
     };

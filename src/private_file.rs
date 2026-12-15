@@ -918,6 +918,47 @@ pub(crate) fn read_with(path: &Path, cap: usize, repair: Repair) -> PrivateRead 
     read_capped(file, cap, fixed_mode)
 }
 
+/// The single service's read of its own state files (the registry, the
+/// receipt, `service.pid`, `product-dir`): a regular file of this user,
+/// not a link, that nobody else may write (Unix: no group or other write
+/// bit); nothing is repaired. `Missing` only when it does not exist.
+/// Windows: [`read_with`] without repair (type, owner, no link).
+pub(crate) fn read_strict(path: &Path, cap: usize) -> PrivateRead {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file = match open_no_follow(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return PrivateRead::Missing,
+            Err(error) if is_link_error(&error) => {
+                return PrivateRead::Unreadable("symlink".to_string());
+            }
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                return PrivateRead::Unreadable("permission".to_string());
+            }
+            Err(error) => return PrivateRead::Unreadable(format!("open: {error}")),
+        };
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => return PrivateRead::Unreadable(format!("stat: {error}")),
+        };
+        if !metadata.is_file() {
+            return PrivateRead::Unreadable("not_a_file".to_string());
+        }
+        if metadata.uid() != effective_uid() {
+            return PrivateRead::Unreadable("foreign_owner".to_string());
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return PrivateRead::Unreadable("writable_by_others".to_string());
+        }
+        read_capped(file, cap, false)
+    }
+    #[cfg(windows)]
+    {
+        read_with(path, cap, Repair::Inspect)
+    }
+}
+
 /// Windows: one handle (the reparse point itself, never its target) is
 /// checked for type, owner and DACL, repaired if others have access, and
 /// read.
@@ -1817,6 +1858,28 @@ pub(crate) mod windows {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(dir)
             .with_context(|| format!("failed to open {}", dir.display()))
+    }
+
+    /// The single service's strict check of an environment's directory:
+    /// owned by this user's own account (never SYSTEM or Administrators,
+    /// so a directory an elevated process created is refused) and, as in
+    /// [`verify_directory_writers`], writable by nobody else. Anything
+    /// that cannot be read is a refusal.
+    pub(crate) fn verify_directory_owned_by_user(dir: &Path) -> Result<()> {
+        let handle = open_directory(dir)?;
+        if !handle.metadata()?.is_dir() {
+            bail!("{} is not a directory", dir.display());
+        }
+        let security = Security::of(&handle)?;
+        let user = process_user_sid()?;
+        let owner = security.owner_sid()?;
+        if owner != user {
+            bail!(
+                "{} is owned by another account ({owner}), not this user",
+                dir.display()
+            );
+        }
+        check_writers(&security, &user, dir)
     }
 
     /// Only this user, SYSTEM and Administrators may write, rename or

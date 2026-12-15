@@ -240,10 +240,6 @@ struct Slot {
     config_unreadable: bool,
     /// The current generation's phase when last seen (`since` follows it).
     seen_phase: Option<Phase>,
-    /// The listener and CA of the last generation that ran: the other
-    /// environments' managed set keeps them even when this environment's
-    /// config can no longer be read.
-    served: Option<(String, String)>,
 }
 
 impl Slot {
@@ -263,7 +259,6 @@ impl Slot {
             retry_at: None,
             config_unreadable: false,
             seen_phase: None,
-            served: None,
         }
     }
 
@@ -312,6 +307,11 @@ impl Slot {
                 };
                 (state, reason, status)
             }
+            None if self.draining.iter().any(|old| old.status().stuck) => (
+                SlotState::Failed,
+                Some(reason::DRAINING_STUCK.to_string()),
+                self.last.clone(),
+            ),
             None if !self.draining.is_empty() => {
                 (SlotState::Draining, self.reason.clone(), self.last.clone())
             }
@@ -626,10 +626,6 @@ impl Supervisor {
         let phase = slot.current.as_ref().map(|current| current.status().phase);
         if phase == Some(Phase::Running) {
             slot.failures = 0;
-            let status = slot.current.as_ref().expect("running").status();
-            if let (Some(listen), Some(ca)) = (status.listen, status.ca_pem) {
-                slot.served = Some((listen, ca));
-            }
         }
         if phase != slot.seen_phase {
             slot.seen_phase = phase;
@@ -719,8 +715,15 @@ impl Supervisor {
         if slot.retry_at.is_some_and(|at| Instant::now() < at) || !slot.handoff_ready() {
             return;
         }
-        if !config.is_file() {
-            slot.settle(SlotState::Failed, Some(reason::MISSING));
+        // Missing and unreadable are different failures.
+        let unusable = match std::fs::symlink_metadata(&config) {
+            Ok(metadata) if metadata.is_file() => None,
+            Ok(_) => Some(reason::CONFIG_UNREADABLE),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(reason::MISSING),
+            Err(_) => Some(reason::CONFIG_UNREADABLE),
+        };
+        if let Some(why) = unusable {
+            slot.settle(SlotState::Failed, Some(why));
             slot.retry_at = Some(Instant::now() + FULL_INTERVAL);
             return;
         }
@@ -744,13 +747,19 @@ impl Supervisor {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // What the other environments' running generations serve with now
+        // (never an earlier generation's).
         let known = others
             .iter()
             .map(|other| {
-                (
-                    *other,
-                    self.slots.get(other).and_then(|slot| slot.served.clone()),
-                )
+                let serving = self
+                    .slots
+                    .get(other)
+                    .and_then(|slot| slot.current.as_ref())
+                    .map(Gen::status)
+                    .filter(|status| status.phase == Phase::Running)
+                    .and_then(|status| Some((status.listen?, status.ca_pem?)));
+                (*other, serving)
             })
             .collect::<Vec<_>>();
         let slot = self.slots.get_mut(&id).expect("slot exists");
@@ -943,7 +952,7 @@ struct Prepare {
     home: PathBuf,
     id: EnvId,
     /// The other registered environments, with the listener and CA their
-    /// last running generation served with (if any).
+    /// running generation serves with now (if any).
     others: Vec<(EnvId, Option<(String, String)>)>,
     /// This generation's retirement: nothing with an effect is done once
     /// it is retired.
@@ -990,8 +999,12 @@ impl Prepare {
             return Ok(None);
         }
         // As the foreground start: store recovery comes first.
+        let retire = Arc::clone(&self.retire);
         let startup = (crate::policy().claude_routing == crate::ClaudeRouting::Store)
-            .then(|| crate::provider_cli::proxy_startup(&env));
+            .then(|| crate::provider_cli::proxy_startup_until(&env, &|| retire.is_retired()));
+        if self.retire.is_retired() {
+            return Ok(None);
+        }
         let cfg = env
             .read_app_config()
             .map_err(|error| start_failure(reason::CONFIG_UNREADABLE, error))?;
@@ -1083,36 +1096,41 @@ impl Prepare {
                 false
             }
         };
-        for (other, served) in &self.others {
+        // Complete only when every other environment's configuration names
+        // a listener and a CA that parses; a running generation's listener
+        // and CA are added (they may differ from a changed configuration)
+        // but never make an unknown configuration known.
+        for (other, serving) in &self.others {
             let path = other.dir(&self.root).join(crate::CONFIG_FILENAME.get());
             let config = crate::app_config::read_app_config_at_if_present(&path)
                 .ok()
                 .flatten();
-            let mut listen_known = false;
-            let mut ca_known = false;
+            let mut known = false;
             if let Some(config) = &config {
-                if let Ok(address) = config.listen.parse() {
+                let listen = config.listen.parse().ok();
+                if let Some(address) = listen {
                     managed.listens.push(address);
-                    listen_known = true;
                 }
-                if let Ok(pem) = std::fs::read_to_string(&config.ca_cert_path) {
-                    ca_known = add_ca(&mut managed, pem);
+                let ca = std::fs::read_to_string(&config.ca_cert_path)
+                    .ok()
+                    .is_some_and(|pem| add_ca(&mut managed, pem));
+                known = listen.is_some() && ca;
+            }
+            if let Some((listen, pem)) = serving {
+                if let Ok(address) = listen.parse()
+                    && !managed.listens.contains(&address)
+                {
+                    managed.listens.push(address);
+                }
+                if !managed.ca_pems.contains(pem) {
+                    add_ca(&mut managed, pem.clone());
                 }
             }
-            if let Some((listen, pem)) = served {
-                if let Ok(address) = listen.parse() {
-                    if !managed.listens.contains(&address) {
-                        managed.listens.push(address);
-                    }
-                    listen_known = true;
-                }
-                ca_known = add_ca(&mut managed, pem.clone()) || ca_known;
-            }
-            if !(listen_known && ca_known) {
+            if !known {
                 env_log(
                     &self.id.to_string(),
                     &format!(
-                        "the listener or CA of environment {other} cannot be read; upstream TLS trusts the bundled roots only"
+                        "the configured listener or CA of environment {other} cannot be read; upstream TLS trusts the bundled roots only and no proxy on this machine is used"
                     ),
                 );
                 managed.complete = false;

@@ -103,11 +103,7 @@ pub(crate) fn registry_path(root: &Path) -> PathBuf {
 }
 
 pub(crate) fn read_registry(root: &Path) -> RegistryRead {
-    let bytes = match crate::private_file::read_with(
-        &registry_path(root),
-        MAX_FILE_BYTES,
-        crate::private_file::Repair::Inspect,
-    ) {
+    let bytes = match crate::private_file::read_strict(&registry_path(root), MAX_FILE_BYTES) {
         crate::private_file::PrivateRead::Missing => return RegistryRead::Missing,
         crate::private_file::PrivateRead::Unreadable(reason) => {
             return RegistryRead::Unreadable(reason);
@@ -285,6 +281,8 @@ pub(crate) mod reason {
     pub(crate) const REVISION_REGRESSED: &str = "revision_regressed";
     pub(crate) const WRITER_WAIT: &str = "writer_wait";
     pub(crate) const REGISTRY_UNREADABLE: &str = "registry_unreadable";
+    /// A retired generation's blocking work outlived its grace.
+    pub(crate) const DRAINING_STUCK: &str = "draining_stuck";
     /// Any other start failure (the log has the detail).
     pub(crate) const START_FAILED: &str = "start_failed";
 }
@@ -308,11 +306,7 @@ pub(crate) fn write_receipt(root: &Path, receipt: &ServiceReceipt) -> Result<()>
 /// The receipt, or `None` when it is missing or cannot be read as one (an
 /// unreadable receipt means "not confirmed").
 pub(crate) fn read_receipt(root: &Path) -> Option<ServiceReceipt> {
-    match crate::private_file::read_with(
-        &receipt_path(root),
-        MAX_FILE_BYTES,
-        crate::private_file::Repair::Inspect,
-    ) {
+    match crate::private_file::read_strict(&receipt_path(root), MAX_FILE_BYTES) {
         crate::private_file::PrivateRead::Bytes { bytes, .. } => {
             reject_duplicate_keys(&bytes).ok()?;
             serde_json::from_slice::<ServiceReceipt>(&bytes)
@@ -341,11 +335,7 @@ pub(crate) fn service_pid_path(root: &Path) -> PathBuf {
 }
 
 pub(crate) fn read_service_pid(root: &Path) -> Option<ServicePid> {
-    match crate::private_file::read_with(
-        &service_pid_path(root),
-        4096,
-        crate::private_file::Repair::Inspect,
-    ) {
+    match crate::private_file::read_strict(&service_pid_path(root), 4096) {
         crate::private_file::PrivateRead::Bytes { bytes, .. } => {
             serde_json::from_slice::<ServicePid>(&bytes)
                 .ok()
@@ -409,39 +399,64 @@ fn lock_until(root: &Path, name: &str, deadline: std::time::Instant) -> Result<f
 
 /// A process's creation time, as text: Linux start ticks, Windows creation
 /// time, macOS the start time `ps` reports. `None` when no such process
-/// runs (a Linux zombie counts as gone).
+/// runs or it cannot be read (see [`process_start_checked`]).
 pub(crate) fn process_start(pid: u32) -> Option<String> {
+    process_start_checked(pid).ok().flatten()
+}
+
+/// [`process_start`] that tells "no such process" (`Ok(None)`, a Linux
+/// zombie included) from a query that failed (`Err`).
+pub(crate) fn process_start_checked(pid: u32) -> std::result::Result<Option<String>, String> {
     #[cfg(target_os = "linux")]
     {
-        let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let close = raw.rfind(')')?;
-        let fields = raw[close + 1..].split_whitespace().collect::<Vec<_>>();
-        if fields.first() == Some(&"Z") {
-            return None;
+        let raw = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("/proc/{pid}/stat: {error}")),
+        };
+        let parsed = (|| {
+            let close = raw.rfind(')')?;
+            let fields = raw[close + 1..].split_whitespace().collect::<Vec<_>>();
+            Some((
+                *fields.first()? == "Z",
+                fields.get(19)?.parse::<u64>().ok()?,
+            ))
+        })();
+        match parsed {
+            Some((true, _)) => Ok(None),
+            Some((false, ticks)) => Ok(Some(format!("ticks:{ticks}"))),
+            None => Err(format!("/proc/{pid}/stat cannot be parsed")),
         }
-        let ticks = fields.get(19)?.parse::<u64>().ok()?;
-        Some(format!("ticks:{ticks}"))
     }
     #[cfg(target_os = "windows")]
     {
-        let process = crate::windows_background::Process::open(pid, false).ok()??;
-        process
-            .running()
-            .then(|| format!("filetime:{}", process.created))
+        match crate::windows_background::Process::open(pid, false) {
+            Ok(None) => Ok(None),
+            Ok(Some(process)) => Ok(process
+                .running()
+                .then(|| format!("filetime:{}", process.created))),
+            Err(error) => Err(format!("{error:#}")),
+        }
     }
     #[cfg(target_os = "macos")]
     {
         let output = std::process::Command::new("/bin/ps")
             .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
             .output()
-            .ok()?;
+            .map_err(|error| format!("ps: {error}"))?;
         let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (output.status.success() && !text.is_empty()).then(|| format!("lstart:{text}"))
+        match (output.status.code(), text.is_empty()) {
+            (Some(0), false) => Ok(Some(format!("lstart:{text}"))),
+            // ps exits 1 with nothing printed when no process matches.
+            (Some(1), true) if output.stderr.is_empty() => Ok(None),
+            _ => Err(format!("ps exited with {}", output.status)),
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = pid;
-        None
+        Err("process identity is not supported here".to_string())
     }
 }
 
@@ -463,6 +478,18 @@ pub(crate) fn systemd_unit() -> String {
 /// The supervisor's launchd label.
 pub(crate) fn launchd_label() -> String {
     format!("{}.service", BRAND.service.launchd_label)
+}
+
+/// The arguments that ask the user's service manager (never the system
+/// one) for the supervisor's main process.
+pub(crate) fn systemd_main_pid_args() -> [String; 5] {
+    [
+        "--user".to_string(),
+        "show".to_string(),
+        "-p".to_string(),
+        "MainPID".to_string(),
+        systemd_unit(),
+    ]
 }
 
 /// `MainPID=<n>` of `systemctl show -p MainPID`.
@@ -495,23 +522,6 @@ pub(crate) enum Validity {
     NotCurrent,
     /// Could not be decided (a query failed): never treated as current.
     Unknown(String),
-}
-
-/// [`process_start`], telling "no such process" (`Ok(None)`) from a
-/// failed query.
-pub(crate) fn process_start_checked(pid: u32) -> std::result::Result<Option<String>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        match fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!("/proc/{pid}/stat: {error}")),
-            Ok(_) => Ok(process_start(pid)),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(process_start(pid))
-    }
 }
 
 /// Whether `run` is the supervisor of `root` running now: that process
@@ -561,7 +571,7 @@ fn manager_main_pid() -> std::result::Result<Option<u32>, String> {
     #[cfg(target_os = "linux")]
     {
         let output = crate::systemctl_user_command()
-            .args(["show", "-p", "MainPID", &systemd_unit()])
+            .args(systemd_main_pid_args())
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|error| format!("systemctl: {error}"))?;
@@ -898,6 +908,11 @@ mod tests {
             None
         );
         assert!(systemd_unit().ends_with("-service.service"));
+        // The user manager, never the system one.
+        assert_eq!(
+            systemd_main_pid_args(),
+            ["--user", "show", "-p", "MainPID", &systemd_unit()]
+        );
         assert!(launchd_label().ends_with(".service"));
     }
 

@@ -2281,6 +2281,16 @@ pub(crate) fn already_active_line(name: &str, target: &Target, waited: &Waited) 
 /// locks are free), then the store on disk is checked against the floor.
 /// Writes nothing when the locks are busy.
 pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
+    proxy_startup_until(env, &|| false)
+}
+
+/// [`proxy_startup`] that writes nothing once `cancelled` (the single
+/// service's retired generation): checked before the locks, before the
+/// recovery and before the settings migration.
+pub(crate) fn proxy_startup_until(
+    env: &Arc<EnvContext>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<StartupStore> {
     let paths = StoreCtx::new(Arc::clone(env))?;
     // 1–2: trusted records, before anything is adopted or written.
     let floor = match store::read_receipt(&paths) {
@@ -2304,8 +2314,14 @@ pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
     // leaves the store on disk to the checks below and the poller, which
     // keeps its source: the proxy recovers once the file is readable.
     let prepare = || -> Result<()> {
+        if cancelled() {
+            bail!("cancelled");
+        }
         match store::try_lock_bounded(&paths)? {
             Some(_locks) => {
+                if cancelled() {
+                    bail!("cancelled");
+                }
                 let prepared = store::prepare(&paths, store::Preparer::Proxy)?;
                 for notice in &prepared.notices {
                     svc_log!("provider store: {notice}");
@@ -2331,6 +2347,7 @@ pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
                 } else if let (Some(config), Loaded::Ok(store, digest)) =
                     (&prepared.config, &prepared.loaded)
                     && store::check_floor(store, digest, floor.as_ref(), None) == FloorCheck::Accept
+                    && !cancelled()
                 {
                     // A key imported (or migrated earlier) for the active
                     // provider: the settings follow it to the local secret.

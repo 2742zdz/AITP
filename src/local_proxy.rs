@@ -681,7 +681,11 @@ impl State {
             None => UpstreamProxy::new(cfg.upstream_proxy.as_deref(), Some(listen_addr), gateways),
             Some(managed) => UpstreamProxy::new_with(
                 cfg.upstream_proxy.as_deref(),
-                crate::upstream_proxy::Listen::managed(Some(listen_addr), managed.listens.clone()),
+                crate::upstream_proxy::Listen::managed(
+                    Some(listen_addr),
+                    managed.listens.clone(),
+                    managed.complete,
+                ),
                 gateways,
                 managed.blocking.clone(),
             ),

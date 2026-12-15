@@ -52,9 +52,9 @@ impl Root {
                 let dir = id.dir(&self.root);
                 crate::private_file::create_state_dir(&self.root.join("environments")).unwrap();
                 crate::private_file::create_state_dir(&dir).unwrap();
-                std::fs::write(
-                    dir.join(crate::environment_scope::PRODUCT_DIR_FILENAME),
-                    product.to_str().unwrap(),
+                crate::private_file::write(
+                    &dir.join(crate::environment_scope::PRODUCT_DIR_FILENAME),
+                    product.to_str().unwrap().as_bytes(),
                 )
                 .unwrap();
                 (id, dir)
@@ -542,10 +542,10 @@ fn missing_unconfirmed_and_held_environments_do_not_run() {
     let b = root.environment(Some("claude"), "127.0.0.1:0");
     let c = root.environment(Some("codex"), "127.0.0.1:0");
     // C's record names another directory.
-    std::fs::write(
-        c.dir(&root.root)
+    crate::private_file::write(
+        &c.dir(&root.root)
             .join(crate::environment_scope::PRODUCT_DIR_FILENAME),
-        root.home.to_str().unwrap(),
+        root.home.to_str().unwrap().as_bytes(),
     )
     .unwrap();
     let registry = Registry {
@@ -807,10 +807,10 @@ fn a_running_environment_is_rechecked() {
     root.wait("rewritten", |receipt| {
         state_of(receipt, b) == Some(SlotState::Running)
     });
-    std::fs::write(
-        b.dir(&root.root)
+    crate::private_file::write(
+        &b.dir(&root.root)
             .join(crate::environment_scope::PRODUCT_DIR_FILENAME),
-        root.home.to_str().unwrap(),
+        root.home.to_str().unwrap().as_bytes(),
     )
     .unwrap();
     root.wait("identity no longer confirmed", |receipt| {
@@ -892,9 +892,9 @@ fn tree(root: &Path) -> Vec<(PathBuf, u64)> {
 }
 
 /// The managed set of a generation: complete only when every other
-/// environment's listener and CA are known, from its config or from what
-/// its running generation served with; a CA that does not parse on its own
-/// does not count. Unreadable configurations make the reserved ports
+/// environment's configuration names a listener and a CA that parses on
+/// its own; what a running generation serves with is added but never
+/// completes it. Unreadable configurations make the reserved ports
 /// unknown.
 #[test]
 fn the_managed_set_is_complete_only_with_every_listener_and_ca() {
@@ -923,13 +923,19 @@ fn the_managed_set_is_complete_only_with_every_listener_and_ca() {
     assert!(!managed.complete);
     assert_eq!(managed.excluded_ca_pem("own"), "");
     assert_eq!(reserved, None);
+    // A running generation of B does not make its unreadable configuration
+    // known (its listener and CA are still excluded).
     let (managed, _) = prepare(Some(("127.0.0.1:41002".to_string(), b_ca.clone()))).managed();
-    assert!(managed.complete);
+    assert!(!managed.complete);
     assert_eq!(managed.ca_pems, std::slice::from_ref(&b_ca));
+    assert_eq!(managed.listens, ["127.0.0.1:41002".parse().unwrap()]);
     // A CA file that is not a certificate.
     std::fs::write(&config, saved).unwrap();
     std::fs::write(b.dir(&root.root).join("ca.pem"), b"not a certificate").unwrap();
     let (managed, _) = prepare(None).managed();
+    assert!(!managed.complete);
+    // A new CA unreadable: the running generation's CA does not stand in.
+    let (managed, _) = prepare(Some(("127.0.0.1:41002".to_string(), b_ca.clone()))).managed();
     assert!(!managed.complete);
     assert!(!ca_parses(
         "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
@@ -1000,4 +1006,51 @@ fn the_service_entry_is_dispatched_as_an_unknown_command_without_the_single_serv
         assert_eq!(*result, results[0].replace("__not-a-command", "__service"));
     }
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+/// A retired generation whose blocking work (here: a Desktop write that
+/// holds the environment's Desktop lock) outlives the grace keeps the
+/// next generation from starting: the slot reports it stuck, and the next
+/// generation starts only once that work returned.
+#[test]
+fn a_new_generation_waits_for_the_old_ones_blocking_work() {
+    let root = Root::new();
+    let a = root.environment(None, "127.0.0.1:0");
+    root.registry(1, &[(a, true, 0)]);
+    let mut supervisor = root.supervisor();
+    let shared = EnvShared::with_limit(generation::CONNECTION_LIMIT);
+    supervisor.slots.insert(a, Slot::new(Arc::clone(&shared)));
+    let _running = Running::start(supervisor);
+    root.wait("running", |receipt| {
+        state_of(receipt, a) == Some(SlotState::Running)
+    });
+    // A "Desktop write" under way: the lock is held until released.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held, holding) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let _lock = shared.hold_desktop();
+            held.send(()).unwrap();
+            released.recv().unwrap();
+        })
+    };
+    holding.recv().unwrap();
+    root.registry(2, &[(a, true, 1)]);
+    let receipt = root.wait("stuck", |receipt| {
+        slot(receipt, a).is_some_and(|slot| {
+            slot.state == SlotState::Failed
+                && slot.reason.as_deref() == Some(reason::DRAINING_STUCK)
+        })
+    });
+    // No new generation while the old one's work is under way.
+    assert_eq!(slot(&receipt, a).unwrap().generation, 1);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(slot(&root.receipt().unwrap(), a).unwrap().generation, 1);
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    root.wait("the next generation", |receipt| {
+        slot(receipt, a)
+            .is_some_and(|slot| slot.generation == 2 && slot.state == SlotState::Running)
+    });
 }
