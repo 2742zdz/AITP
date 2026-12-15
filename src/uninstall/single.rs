@@ -575,6 +575,7 @@ pub(super) fn stop_old_services(
         &migration::directory_verdict,
         deadline,
         &mut || Ok(()),
+        None,
     );
     for note in &report.notes {
         println!("NOTE {note}");

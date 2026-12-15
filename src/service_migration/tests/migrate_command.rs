@@ -1348,3 +1348,51 @@ fn the_pause_variable_works_only_with_the_test_hooks() {
         assert!(status.is_some_and(|status| status.success()), "{status:?}");
     }
 }
+
+/// The image check happens after discovery; by the time an environment's
+/// stop runs, its record may name another process. That one is refused,
+/// never stopped.
+#[test]
+fn stop_for_update_refuses_a_record_that_changed_after_the_check() {
+    let legacy = Legacy::new(Platform::Windows);
+    let installed = installed_program(&legacy.fixture);
+    legacy
+        .host
+        .rows
+        .borrow_mut()
+        .extend([worker_row(101, &installed), worker_row(102, &installed)]);
+    let claude = legacy.claude.1.clone();
+    let swapped = Cell::new(false);
+    let result = legacy.run_printing(
+        &Mode::StopForUpdate {
+            installed: installed.clone(),
+        },
+        &check_listens,
+        &|line: &str| {
+            // After the first stop, before claude's: its worker is
+            // replaced by a new process (same program, new pid).
+            if line.starts_with("stopped: ") && !swapped.replace(true) {
+                windows_state(&claude, 302, 1302, &claude);
+                legacy.host.win.borrow_mut().insert(
+                    302,
+                    WindowsProcess::Present {
+                        created: 1302,
+                        running: true,
+                        restricted: false,
+                    },
+                );
+                legacy
+                    .host
+                    .rows
+                    .borrow_mut()
+                    .push(worker_row(302, &installed));
+            }
+            Ok(())
+        },
+    );
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("pid 302"), "{error}");
+    assert_eq!(*legacy.host.win_stopped.borrow(), vec![101]);
+    assert!(legacy.host.win.borrow().contains_key(&302));
+    assert_eq!(legacy.service.stops.get(), 0);
+}

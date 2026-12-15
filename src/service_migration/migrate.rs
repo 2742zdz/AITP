@@ -483,6 +483,9 @@ pub(crate) fn migrate(
             BRAND.binary_name
         );
     }
+    // `--stop-for-update` (Windows): the workers whose image was checked;
+    // the stop refuses any other process a record names by then.
+    let mut windows_checked: Option<BTreeSet<(u32, u64)>> = None;
     machine.service.check_owner(root).with_context(|| {
         format!(
             "nothing was changed; fix this, then run `{} {COMMAND}` again",
@@ -492,7 +495,11 @@ pub(crate) fn migrate(
     if let Mode::StopForUpdate { installed } = mode
         && machine.host.platform() == super::Platform::Windows
     {
-        workers_run_the_program(machine.host, &discovery, installed)?;
+        windows_checked = Some(workers_run_the_program(
+            machine.host,
+            &discovery,
+            installed,
+        )?);
     }
     for note in &discovery.notes {
         say(&format!("note: {note}"));
@@ -542,6 +549,7 @@ pub(crate) fn migrate(
                     _ => Ok(()),
                 }
             },
+            windows_checked.as_ref(),
         );
         if unreported {
             bail!("the update cannot go on:\n  {}", report.errors.join("\n  "));
@@ -661,25 +669,33 @@ fn own_supervisor(service: &dyn Service, root: &Path) -> Option<u32> {
 /// `--stop-for-update` (Windows), before anything is stopped: every old
 /// worker discovery found running runs the installed program (or a legal
 /// renamed-aside copy of it) by its current image; a record naming
-/// another program's process is not this update's to stop.
-fn workers_run_the_program(host: &dyn Host, discovery: &Discovery, installed: &Path) -> Result<()> {
+/// another program's process is not this update's to stop. Returns the
+/// (pid, creation time) of every checked worker.
+fn workers_run_the_program(
+    host: &dyn Host,
+    discovery: &Discovery,
+    installed: &Path,
+) -> Result<BTreeSet<(u32, u64)>> {
     let scan = scan_installed(host, installed)?;
-    let unproven = discovery
-        .definitions
-        .iter()
-        .filter_map(|definition| match (&definition.kind, &definition.process) {
-            (Kind::WindowsWorker { .. }, ProcessState::Running { pid, .. }) => {
-                let proven = pid.is_some_and(|pid| {
-                    (scan.workers.iter()).any(|worker| worker.pid == pid && worker.legal_image)
-                });
-                (!proven).then(|| match pid {
-                    Some(pid) => format!("{} (pid {pid})", definition.describe()),
-                    None => format!("{} (pid unknown)", definition.describe()),
-                })
+    let mut checked = BTreeSet::new();
+    let mut unproven = Vec::new();
+    for definition in &discovery.definitions {
+        let (Kind::WindowsWorker { .. }, ProcessState::Running { pid, started }) =
+            (&definition.kind, &definition.process)
+        else {
+            continue;
+        };
+        let proven = pid.is_some_and(|pid| {
+            (scan.workers.iter()).any(|worker| worker.pid == pid && worker.legal_image)
+        });
+        match (pid, started) {
+            (Some(pid), Some(started)) if proven => {
+                checked.insert((*pid, *started));
             }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+            (Some(pid), _) => unproven.push(format!("{} (pid {pid})", definition.describe())),
+            (None, _) => unproven.push(format!("{} (pid unknown)", definition.describe())),
+        }
+    }
     if !unproven.is_empty() {
         bail!(
             "nothing was stopped: these background proxies are not running {} (or a copy the setup script renamed aside):\n  {}\nEnd them, then retry",
@@ -687,7 +703,7 @@ fn workers_run_the_program(host: &dyn Host, discovery: &Discovery, installed: &P
             unproven.join("\n  ")
         );
     }
-    Ok(())
+    Ok(checked)
 }
 
 /// `--stop-for-update`, at the end (Windows): nothing may run the installed

@@ -15,6 +15,7 @@ use super::{
 };
 use anyhow::{Context as _, Result, bail};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -173,7 +174,11 @@ pub(crate) struct EnvironmentStop {
 /// added to the intent first (rev 6.1 B1: never lose a running one).
 /// `on_stopped` runs once, as soon as a stop of this environment's service
 /// is confirmed and before its definition is deleted; when it fails,
-/// nothing more is stopped or deleted.
+/// nothing more is stopped or deleted. `windows_checked`
+/// (`--stop-for-update`): the Windows workers (pid, creation time) whose
+/// image was checked; a record naming any other process now is refused,
+/// never stopped.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stop_environment(
     root: &Path,
     dir: &Path,
@@ -182,6 +187,7 @@ pub(crate) fn stop_environment(
     verify: IdentityCheck,
     deadline: Instant,
     on_stopped: &mut dyn FnMut() -> Result<()>,
+    windows_checked: Option<&BTreeSet<(u32, u64)>>,
 ) -> EnvironmentStop {
     let cx = Context { root, host, verify };
     let mut report = EnvironmentStop {
@@ -224,7 +230,7 @@ pub(crate) fn stop_environment(
                         report.intent_added.push(id.clone());
                     }
                 }
-                stop_judged(cx, definition, fresh, &mut report.notes)
+                stop_judged(cx, definition, fresh, &mut report.notes, windows_checked)
             }
         };
         if matches!(stop, Ok(StepOutcome::Done)) && !report.stopped {
@@ -274,7 +280,7 @@ fn stop_locked(
     notes: &mut Vec<String>,
 ) -> Result<StepOutcome> {
     let fresh = current(cx, definition)?;
-    stop_judged(cx, definition, fresh, notes)
+    stop_judged(cx, definition, fresh, notes, None)
 }
 
 /// Stops `definition` as `fresh` (its judgment under the lock) shows it.
@@ -283,6 +289,7 @@ fn stop_judged(
     definition: &Definition,
     fresh: Option<Definition>,
     notes: &mut Vec<String>,
+    windows_checked: Option<&BTreeSet<(u32, u64)>>,
 ) -> Result<StepOutcome> {
     let Some(fresh) = fresh else {
         return Ok(StepOutcome::AlreadyDone);
@@ -340,6 +347,14 @@ fn stop_judged(
                 pid: Some(pid),
                 started: Some(created),
             } => {
+                if let Some(checked) = windows_checked
+                    && !checked.contains(&(pid, created))
+                {
+                    bail!(
+                        "{}: names pid {pid} now, whose program was not checked before the stop; not stopped",
+                        definition.describe()
+                    );
+                }
                 cx.host.windows_stop(pid, created)?;
                 // Confirmed by the process itself: a later failure to judge
                 // the definition again does not undo this stop.

@@ -188,6 +188,7 @@ fn stop_all(
             verify,
             deadline,
             &mut || Ok(()),
+            None,
         );
         units_changed |= definitions
             .iter()
