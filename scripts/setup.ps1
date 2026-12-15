@@ -24,7 +24,25 @@
 # and SHA-256 against the manifest, installs it (default
 # %LOCALAPPDATA%\AITP\bin\aitp.exe, added to the user PATH), then runs
 # `aitp init`, which configures Claude Code and starts (or refreshes) the
-# local proxy.
+# local proxy, and then `aitp migrate`, which moves the local proxies of every
+# environment onto the one local service.
+#
+# Replacing an installed aitp.exe: first the downloaded program runs
+# `aitp migrate --stop-for-update --installed-exe <installed aitp.exe>`, which
+# stops everything that runs the installed program and prints one line
+# `stopped: <environment directory>` for each local proxy it stopped. If it
+# fails, the installed program starts those again
+# (`aitp --instance-dir <directory> start`) and nothing is replaced. With
+# -InstallOnly, -NoStart or AITP_SKIP_START=1 no migrate command runs: the
+# running Claude and Codex proxies are stopped, the program replaced and the
+# proxies started again (a failure to start one fails the setup), and the
+# summary says to run `aitp migrate`. Windows lets a running program be
+# renamed, so a replacement succeeds under a program that still runs: in both
+# modes the downloaded program's read-only
+# `aitp __check-replaced --installed-exe <installed aitp.exe>` must exit with 0
+# (nothing runs from aitp.exe or an .aitp.replace.*.bak it was renamed to)
+# after the replacement, and in the second mode also before it. Only exit
+# code 0 counts as success, for every command setup runs.
 #
 # Trust: the manifest and the program are trusted because they come over
 # HTTPS from GitHub. This script does not check the manifest's minisign
@@ -92,9 +110,11 @@ Usage: Install-Aitp -BaseUrl URL -ApiKey KEY [options]
   -ApiKey KEY           The Gateway API key. Omitted: asked for on the console.
   -InstallDir DIR       Install directory (default: %LOCALAPPDATA%\AITP\bin).
   -NoStart              Configure, but do not start the local proxy (a proxy
-                        stopped to replace the program is started again).
+                        stopped to replace the program is started again) and
+                        do not run `aitp migrate` (run it later).
   -Codex                Also configure Codex (`aitp init-codex`).
   -InstallOnly          Only install or update the program; configure nothing
+                        and do not run `aitp migrate`
                         (-BaseUrl and -ApiKey are then optional).
   -Proxy URL            Download through this HTTP proxy
                         (http://host:port or http://user:password@host:port).
@@ -264,6 +284,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         $startInfo.FileName = $Path
         $startInfo.UseShellExecute = $false
         $startInfo.RedirectStandardOutput = [bool]$Quiet
+        if ($Quiet) { $startInfo.StandardOutputEncoding = New-Object Text.UTF8Encoding -ArgumentList $false }
         $startInfo.Arguments = [string]::Join(" ", [string[]]@($Arguments | ForEach-Object { ConvertTo-Argument $_ }))
         foreach ($name in $Environment.Keys) {
             $startInfo.EnvironmentVariables[$name] = [string]$Environment[$name]
@@ -306,25 +327,108 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         }
     }
 
-    # Starts again the proxies this run stopped ($State.Stopped) that do not run
-    # now: after a failure, and after `aitp init` (which starts only its own).
+    # Starts again, once, the proxies this run stopped ($State.Stopped) that do
+    # not run now: after a failure, and after `aitp init` (which starts only its
+    # own). Entries are environment directories (stopped by `aitp migrate
+    # --stop-for-update`: `aitp --instance-dir <directory> start`) or products
+    # (stopped by `aitp --environment <product> stop`). Returns one message per
+    # proxy that could not be started again (none: nothing).
     function Restore-Proxies {
         if ($State.Stopped.Count -eq 0) { return }
+        $stopped = @($State.Stopped)
+        $State.Stopped.Clear()
         $path = $State.Program
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-            Write-Setup "warning: the stopped AITP proxies ($($State.Stopped -join ', ')) cannot be started again: $path is missing"
+        if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            "the stopped AITP local proxies ($($stopped -join ', ')) cannot be started again: $path is missing"
             return
         }
-        foreach ($product in $State.Stopped) {
-            if (Test-ProxyActive $path $product) { continue }
-            Write-Detail "starting the AITP local proxy ($product) again"
+        foreach ($entry in $stopped) {
+            if ($State.ByDirectory) {
+                $arguments = @("--instance-dir", $entry, "start")
+                $shown = "aitp --instance-dir `"$entry`" start"
+            }
+            else {
+                if (Test-ProxyActive $path $entry) { continue }
+                $arguments = @("--environment", $entry, "start")
+                $shown = "aitp --environment $entry start"
+            }
+            Write-Detail "starting the AITP local proxy ($entry) again"
             try {
-                $code = Invoke-Program $path @("--environment", $product, "start")
-                if ($code -ne 0) { Write-Setup "warning: aitp --environment $product start exited with $code" }
+                $code = Invoke-Program $path $arguments
+                if ($code -ne 0) { "$shown exited with $code" }
             }
             catch {
-                Write-Setup "warning: could not start the AITP local proxy ($product): $($_.Exception.Message)"
+                "could not start the AITP local proxy ($entry): $($_.Exception.Message)"
             }
+        }
+    }
+
+    # Restore-Proxies on the way to success: a proxy that cannot be started
+    # again fails the setup.
+    function Assert-ProxiesRestored {
+        $failures = @(Restore-Proxies)
+        if ($failures.Count -eq 0) { return }
+        foreach ($failure in $failures) { Write-Setup "error: $failure" }
+        throw "Not every AITP local proxy stopped to replace the program could be started again (see above); start it with the command shown."
+    }
+
+    # `aitp migrate --stop-for-update --installed-exe <installed>`, run by the
+    # downloaded program before the installed one is replaced. It starts no
+    # proxy, so its standard output (UTF-8) is read: every line
+    # `stopped: <environment directory>` goes to $State.Stopped (started again
+    # with the installed program if anything fails before the replacement);
+    # the rest is shown on failure or with -Verbose. Returns its exit code.
+    function Invoke-StopForUpdate {
+        param([string]$Program, [string]$Installed)
+        $startInfo = New-Object Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $Program
+        $startInfo.UseShellExecute = $false
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.StandardOutputEncoding = New-Object Text.UTF8Encoding -ArgumentList $false
+        $startInfo.Arguments = [string]::Join(" ", [string[]]@(@("migrate", "--stop-for-update", "--installed-exe", $Installed) | ForEach-Object { ConvertTo-Argument $_ }))
+        $State.Program = $Installed
+        $State.ByDirectory = $true
+        try {
+            $process = [Diagnostics.Process]::Start($startInfo)
+        }
+        catch {
+            throw "Could not run the downloaded program ($($_.Exception.Message)); nothing was replaced."
+        }
+        try {
+            $output = $process.StandardOutput.ReadToEnd()
+            $process.WaitForExit()
+            $code = [int]$process.ExitCode
+        }
+        finally {
+            $process.Dispose()
+        }
+        $other = New-Object Collections.ArrayList
+        foreach ($line in ($output -split "\r?\n")) {
+            if ($line.StartsWith("stopped: ", [StringComparison]::Ordinal) -and $line.Length -gt 9) {
+                $stoppedDirectory = $line.Substring(9)
+                if (-not $State.Stopped.Contains($stoppedDirectory)) { $null = $State.Stopped.Add($stoppedDirectory) }
+                Write-Detail "stopped the AITP local proxy in $stoppedDirectory to replace the program"
+            }
+            elseif ($line.Length -gt 0) { $null = $other.Add($line) }
+        }
+        if ($code -ne 0 -or $Verbose) {
+            foreach ($line in $other) { [Console]::Error.WriteLine($line) }
+        }
+        return $code
+    }
+
+    # Whether anything still runs the installed program $Installed (or an old
+    # program that Move-Replace renamed aside: Windows lets a running program
+    # be renamed, and it goes on running from the .aitp.replace.*.bak):
+    # `aitp __check-replaced --installed-exe <installed>`, read-only, run by
+    # the downloaded program (never by the one at $Installed). Exit 0: nothing
+    # runs from there; anything else (1: something does, its pids on standard
+    # output, shown) counts as not checked. Throws $Failure then.
+    function Assert-NothingRuns {
+        param([string]$Program, [string]$Installed, [string]$Failure, [string]$Then)
+        $code = Invoke-Program $Program @("__check-replaced", "--installed-exe", $Installed) -Quiet
+        if ($code -ne 0) {
+            throw "$Failure (aitp __check-replaced exited with $code; see above). Close the program it names (an aitp claude, aitp logs or aitp ui terminal, or a local proxy), then run $Then."
         }
     }
 
@@ -501,6 +605,11 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             if ($key.Contains("`r") -or $key.Contains("`n")) { throw "The API key must be a single line." }
         }
 
+        # AITP_SKIP_START=1 skips the start as -NoStart does. Only a run that
+        # configures and starts moves the proxies onto the single service.
+        $skipStart = if ($NoStart) { "1" } else { [string]$env:AITP_SKIP_START }
+        $migrate = (-not $InstallOnly) -and ($skipStart -ne "1")
+
         $defaultDirectory = $false
         if ([string]::IsNullOrEmpty($directory)) {
             if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw "LOCALAPPDATA is not set; pass -InstallDir." }
@@ -528,6 +637,12 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             Write-Detail "latest release: aitp $($release.Version) ($asset)"
 
             $null = New-Item -ItemType Directory -Path $directory -Force
+            # Old programs an earlier update renamed aside while they still
+            # ran: removed once nothing runs them any more (one that still
+            # runs cannot be removed and stays).
+            foreach ($aside in @(Get-ChildItem -LiteralPath $directory -Filter ".aitp.replace.*.bak" -Force -File -ErrorAction SilentlyContinue)) {
+                Remove-Item -LiteralPath $aside.FullName -Force -ErrorAction SilentlyContinue
+            }
             if (Test-Path -LiteralPath $installPath -PathType Container) { throw "Not a file: $installPath" }
             $installed = Test-Path -LiteralPath $installPath -PathType Leaf
             if ($installed -and ((Get-Item -LiteralPath $installPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -570,16 +685,39 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
                     if ($installed) {
                         $previous = Join-Path $directory (".aitp.install." + [guid]::NewGuid().ToString("N") + ".exe")
                         [IO.File]::Copy($installPath, $previous, $false)
-                        # A running proxy holds aitp.exe open: stop the ones that
-                        # run (Restore-Proxies starts them again at the end, if
-                        # `aitp init` has not).
-                        $State.Program = $installPath
-                        foreach ($product in @("claude", "codex")) {
-                            if (-not (Test-ProxyActive $installPath $product)) { continue }
-                            Write-Detail "stopping the AITP local proxy ($product) to replace the program"
-                            $null = $State.Stopped.Add($product)
-                            $code = Invoke-Program $installPath @("--environment", $product, "stop") -Quiet:(-not $Verbose)
-                            if ($code -ne 0) { Write-Setup "warning: aitp stop exited with $code" }
+                        if ($migrate) {
+                            # The new program stops everything that runs the
+                            # installed one (and records which proxies ran, for
+                            # `aitp migrate`); on failure the installed program
+                            # starts again what it stopped, and nothing is replaced.
+                            Write-Detail "stopping what runs $installPath (aitp migrate --stop-for-update)"
+                            $code = Invoke-StopForUpdate $candidate $installPath
+                            if ($code -ne 0) {
+                                Write-Setup "error: aitp migrate --stop-for-update failed (exit $code): not everything that runs $installPath could be stopped (see the reason above)."
+                                $failures = @(Restore-Proxies)
+                                foreach ($failure in $failures) { Write-Setup "error: $failure" }
+                                $outcome = if ($failures.Count) { "not every stopped local proxy could be started again (see above)" } else { "the local proxies it stopped run again" }
+                                throw "aitp migrate --stop-for-update failed (exit $code); nothing was replaced and $outcome. Fix what it reported (close the terminal of an aitp claude, aitp ui or aitp logs, or end the process it named), then run setup again."
+                            }
+                        }
+                        else {
+                            # A running proxy holds aitp.exe open: stop the ones that
+                            # run (Restore-Proxies starts them again at the end, if
+                            # `aitp init` has not).
+                            $State.Program = $installPath
+                            $State.ByDirectory = $false
+                            foreach ($product in @("claude", "codex")) {
+                                if (-not (Test-ProxyActive $installPath $product)) { continue }
+                                Write-Detail "stopping the AITP local proxy ($product) to replace the program"
+                                $null = $State.Stopped.Add($product)
+                                $code = Invoke-Program $installPath @("--environment", $product, "stop") -Quiet:(-not $Verbose)
+                                if ($code -ne 0) { Write-Setup "warning: aitp stop exited with $code" }
+                            }
+                            # Renaming a running program succeeds on Windows (the
+                            # old one goes on running unnoticed): a program still
+                            # running from aitp.exe is checked for first (the
+                            # stop above covers only the Claude and Codex proxies).
+                            Assert-NothingRuns $candidate $installPath "Not replaced: $installPath is still running" "setup again"
                         }
                     }
                     Move-Replace $staged $installPath
@@ -587,6 +725,18 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
                     if ($previous) {
                         Set-PreviousProgram $previous $backupPath
                         $previous = $null
+                    }
+                    if ($installed) {
+                        if ($migrate) {
+                            # `aitp migrate` starts again what ran: the stopped
+                            # proxies are not started with the replaced program.
+                            $State.Stopped.Clear()
+                            $State.MigratePending = $true
+                        }
+                        # Anything that started from the old program meanwhile
+                        # runs on from the renamed file.
+                        $then = if ($migrate) { "aitp migrate" } else { "setup again" }
+                        Assert-NothingRuns $candidate $installPath "The previous program still runs after the update" $then
                     }
                     $updated = $true
                     if ($installedVersion) {
@@ -617,14 +767,15 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         $after = if ($InstallOnly) { " after aitp init" } else { "" }
         $proxyHint = "Proxy: -Proxy was used for the download only; to send AITP's own traffic through a proxy${after}: $upstream$newTerminal"
         if ($InstallOnly) {
+            Assert-ProxiesRestored
             Write-Note "Done: AITP $finalVersion is installed (nothing configured)."
             if (-not $defaultDirectory -and -not $onPath) {
                 Write-Setup "$directory is not on your PATH; add it to run aitp by name"
             }
+            Write-Note "Next: aitp migrate$newTerminal"
             if ($ProxyGiven) { Write-Note $proxyHint }
             return
         }
-        $skipStart = if ($NoStart) { "1" } else { [string]$env:AITP_SKIP_START }
         Write-Detail "configuring Claude Code (aitp init)"
         $environment = @{ AITP_BINARY_UPDATED = $(if ($updated) { "1" } else { "0" }); AITP_SKIP_START = $skipStart }
         # aitp prints only warnings; the summary below says the rest.
@@ -639,18 +790,36 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         }
         $key = $null
 
-        # AITP_SKIP_START=1 skips the start as -NoStart does; a proxy this run
-        # stopped to replace the program is started again first, once (the
-        # list is cleared, so the finally of Install-Aitp does not retry), so
-        # the summary describes what really runs.
-        Restore-Proxies
-        $State.Stopped.Clear()
-        $started = ($skipStart -ne "1") -or (Test-ProxyActive $installPath "claude")
-        if ($started) { Write-Note "Done: Claude Code now goes through the AITP local proxy." }
-        else { Write-Note "Done: Claude Code is set up for the AITP local proxy; setup did not start it." }
+        if ($migrate) {
+            # Moves every environment's local proxy onto the one local service
+            # (and starts again what ran before the update) and reports each
+            # environment. Only exit code 0 counts.
+            Write-Detail "moving the local proxies onto the single local service (aitp migrate)"
+            $code = Invoke-Program $installPath @("migrate")
+            $State.MigratePending = $false
+            if ($code -ne 0) {
+                Write-Setup "error: aitp migrate failed (exit $code); setup is NOT complete."
+                Write-Setup "error: see the reason it printed above; once that is fixed, run:"
+                Write-Setup "error:   aitp migrate$newTerminal"
+                throw "aitp migrate failed (exit $code)."
+            }
+            Write-Note "Done: AITP is installed and migrated; each environment's state is in the report above."
+            $started = $true
+        }
+        else {
+            # AITP_SKIP_START=1 skips the start as -NoStart does; a proxy this
+            # run stopped to replace the program is started again first, once
+            # (a failure fails the setup), so the summary describes what really
+            # runs.
+            Assert-ProxiesRestored
+            $started = ($skipStart -ne "1") -or (Test-ProxyActive $installPath "claude")
+            if ($started) { Write-Note "Done: Claude Code now goes through the AITP local proxy." }
+            else { Write-Note "Done: Claude Code is set up for the AITP local proxy; setup did not start it." }
+        }
         if (-not $defaultDirectory -and -not $onPath) {
             Write-Setup "$directory is not on your PATH; add it to run aitp by name"
         }
+        if (-not $migrate) { Write-Note "Next: aitp migrate$newTerminal" }
         # Only what was configured: a bare `start` also refreshes a separately
         # selected Codex environment's running proxy.
         if (-not $started -and $Codex) { Write-Note "Next: aitp start, then run claude$newTerminal" }
@@ -664,15 +833,27 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
 
     # The proxies this run stopped to replace the program, started again however
     # the run ends (a hashtable: the functions change its contents, never the
-    # variable).
-    $State = @{ Stopped = New-Object Collections.ArrayList; Program = $null }
+    # variable). MigratePending: the program was replaced after
+    # `aitp migrate --stop-for-update`, and `aitp migrate` has not run yet.
+    $State = @{ Stopped = New-Object Collections.ArrayList; Program = $null; ByDirectory = $false; MigratePending = $false }
     # -Proxy given, even empty (an empty value is refused, never ignored).
     $ProxyGiven = $PSBoundParameters.ContainsKey("Proxy")
+    $completed = $false
     try {
         Invoke-AitpSetup
+        $completed = $true
     }
     finally {
-        Restore-Proxies
+        # On a failure the error that ended the setup stays the one thrown;
+        # a proxy that cannot be started again is shown as well.
+        $failures = @(Restore-Proxies)
+        foreach ($failure in $failures) { Write-Setup "error: $failure" }
+        if ($State.MigratePending) {
+            Write-Setup "error: the local proxies stopped for the update are not running; once the problem is fixed, run: aitp migrate"
+        }
+        if ($completed -and $failures.Count) {
+            throw "Not every AITP local proxy stopped to replace the program could be started again (see above)."
+        }
     }
 }
 
