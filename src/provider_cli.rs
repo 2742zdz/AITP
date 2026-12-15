@@ -611,6 +611,10 @@ pub(crate) struct InitCommitted {
 impl InitSession {
     pub(crate) fn open(base_url: &str, api_key: &str) -> Result<Self> {
         let bin = bin();
+        // Any program's local secret, before anything is opened or written.
+        if let Some(message) = crate::local_secret_key_refusal(api_key) {
+            exit_with(2, &message);
+        }
         let paths = StorePaths::current()?;
         let providers_lock = store::lock_providers(&paths)?;
         let first_secret = !matches!(
@@ -2709,6 +2713,17 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
                     format!("none selected; run `{bin} profile use <name>`"),
                 ),
                 None => {}
+            }
+            // A saved key that is a local secret (written by an earlier
+            // version): requests to that provider are refused, the others
+            // work.
+            for provider in &store.providers {
+                if crate::local_secret::issuer(provider.credential.expose().trim()).is_some() {
+                    report.error(
+                        &format!("provider {}", provider.name),
+                        provider_profiles::local_secret_key_hint(),
+                    );
+                }
             }
             if let Some(notice) = config
                 .as_ref()

@@ -217,7 +217,7 @@ fn check_settings(writer: &Writer, current: &Secret, next: &Store) -> Result<(),
             "Claude Code settings {path} do not hold {bin}'s current local secret; run `{bin} init …` to set them up again"
         ));
     }
-    match store::settings_token_migratable(next, &writer.config, &settings, TokenRule::LocalPrefix)
+    match store::settings_token_migratable(next, &writer.config, &settings, TokenRule::LocalSecret)
     {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!(

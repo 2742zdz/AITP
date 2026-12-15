@@ -247,6 +247,24 @@ struct State {
 struct UpstreamRoute {
     base_url: String,
     api_key: Zeroizing<String>,
+    /// Why this route is not used (its key is a local secret): its Gateway
+    /// enrollment and every request on it are refused with this message;
+    /// the other routes work.
+    unusable: Option<String>,
+}
+
+impl UpstreamRoute {
+    /// A refusal answer for a request on an unusable route: 503 with
+    /// `x-should-retry: false` (Claude Code honors it and shows the error at
+    /// once; Codex does not read it).
+    fn refusal_body(&self) -> Option<Vec<u8>> {
+        let reason = self.unusable.as_ref()?;
+        serde_json::to_vec(&json!({
+            "type": "error",
+            "error": {"type": "route_key_is_local_secret", "message": reason},
+        }))
+        .ok()
+    }
 }
 
 fn validate_route(name: &str, route: RouteConfig) -> Result<UpstreamRoute> {
@@ -287,9 +305,21 @@ fn validate_route_with(name: &str, route: RouteConfig, profiles: bool) -> Result
             brand_product = BRAND.product_name
         );
     }
+    // Every distribution: a local secret (any program's) only opens a
+    // loopback proxy; as a route key, Gateway enrollment and every request
+    // of the route would send it upstream. Only this route is refused (a
+    // value an earlier version saved must not stop the other routes).
+    let unusable = crate::local_secret::issuer(route.api_key.trim()).map(|issuer| {
+        format!(
+            "{name} {brand_product} API key is a local secret of {issuer}, not a provider key; requests on this route are refused. {}",
+            crate::route_key_fix(name),
+            brand_product = BRAND.product_name,
+        )
+    });
     Ok(UpstreamRoute {
         base_url: base,
         api_key: Zeroizing::new(route.api_key),
+        unusable,
     })
 }
 
@@ -533,6 +563,18 @@ impl State {
             .codex
             .map(|route| validate_route("Codex", route))
             .transpose()?;
+        for route in [
+            Some(&default_route),
+            claude_route.as_ref(),
+            codex_route.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(reason) = &route.unusable {
+                eprintln!("warning: {reason}");
+            }
+        }
 
         build_leaf_server_config(ANTHROPIC_HOST, &cfg.ca_cert_pem, &cfg.ca_key_pem).with_context(
             || {
@@ -619,6 +661,8 @@ impl State {
             self.route_for_host(OPENAI_HOST),
         ]
         .into_iter()
+        // An unusable route is never enrolled (its key is a local secret).
+        .filter(|route| route.unusable.is_none())
         .map(|route| ConfiguredRoute {
             base_url: route.base_url.clone(),
             api_key: Zeroizing::new(route.api_key.to_string()),
@@ -1702,6 +1746,19 @@ async fn serve_openai_websocket(
     let sec_key = header_value(&request.headers, "sec-websocket-key")
         .context("OpenAI WebSocket request did not include Sec-WebSocket-Key")?;
     let route = state.route_for_host(CHATGPT_HOST);
+    if let Some(body) = route.refusal_body() {
+        // Refused before any upgrade: the handshake gets a plain answer
+        // (`x-should-retry` as on HTTP; Codex does not read it).
+        return write_static_response_with_headers(
+            &mut client_stream,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            &body,
+            true,
+            &[("x-should-retry", "false")],
+        )
+        .await;
+    }
     let upstream_url = state.websocket_upstream_url(&request.target, route)?;
     let upstream_request = build_openai_websocket_request(
         &upstream_url,
@@ -2189,10 +2246,52 @@ async fn forward_to_gateway_with_preferences_path<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    // Preserve is the only exit that forwards a caller's credential as it
+    // is (Claude Code without provider profiles, or before the store is
+    // enabled). The rules every distribution shares hold here, before
+    // anything is sent; every other policy drops the caller's credentials.
+    if credentials == CredentialPolicy::Preserve
+        && let Some(refusal) =
+            crate::provider_profiles::caller_credential_refusal(&request.headers, true)
+    {
+        if state.verbose {
+            // The kind only, never a credential value.
+            eprintln!(
+                "inbound credential rejected path={} kind={} status=401",
+                request_path(&request.target).unwrap_or_else(|_| "<invalid>".to_string()),
+                refusal.kind
+            );
+        }
+        return write_static_response(
+            writer,
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            &refusal.body,
+            close_after,
+        )
+        .await;
+    }
     let route = state.route_for_host(match gateway {
         GatewayRoute::Anthropic => ANTHROPIC_HOST,
         GatewayRoute::OpenAI => OPENAI_HOST,
     });
+    if let Some(body) = route.refusal_body() {
+        if state.verbose {
+            eprintln!(
+                "request refused path={} reason=route_key_is_local_secret status=503",
+                request_path(&request.target).unwrap_or_else(|_| "<invalid>".to_string())
+            );
+        }
+        return write_static_response_with_headers(
+            writer,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            &body,
+            close_after,
+            &[("x-should-retry", "false")],
+        )
+        .await;
+    }
     let replace_authorization = credentials != CredentialPolicy::Preserve;
     let upstream_url = state.upstream_url(&request.target, route)?;
     let method = Method::from_bytes(request.method.as_bytes())
@@ -2404,6 +2503,25 @@ where
         }
     };
     let route = Arc::clone(pinned.route());
+    // A saved key that is a local secret (an earlier version could save
+    // one) is never sent; only requests to that provider are refused.
+    if crate::local_secret::issuer(route.credential.trim()).is_some() {
+        if state.verbose {
+            eprintln!(
+                "provider request refused method={} provider={} reason=key_is_local_secret",
+                request_method_text, route.provider_id
+            );
+        }
+        return write_static_response_with_headers(
+            writer,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            &crate::provider_profiles::local_secret_key_refusal(&route.name),
+            close_after,
+            &[("x-should-retry", "false")],
+        )
+        .await;
+    }
     let url = pinned.url.clone();
     let upstream_url = url
         .as_str()
@@ -5295,6 +5413,20 @@ mod tests {
             .unwrap()
             .is_none()
         );
+        // Nor any program's local secret.
+        for secret in [
+            crate::local_secret::issue(),
+            format!("other-local-{}", "A".repeat(43)),
+        ] {
+            assert!(
+                chatgpt_device_cookie(
+                    &[("Cookie".into(), format!("_devicecheck={secret}"))],
+                    test_gateway_chat().unwrap().rejected_device_proofs
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
         assert!(!is_chatgpt_device_cookie_target("/v1/responses"));
         assert!(!is_chatgpt_device_cookie_target(
             "/chatgpt/backend-api/files"
@@ -8657,6 +8789,115 @@ mod tests {
                 assert!(validate_route_with(name, route(base_url), false).is_ok());
             }
             assert!(validate_route_with(name, route("https://gateway.example/v1"), true).is_ok());
+        }
+    }
+
+    /// An unusable route (its key is a local secret) is never enrolled; the
+    /// usable route still is.
+    #[tokio::test]
+    async fn an_unusable_route_is_left_out_of_the_gateway_session() {
+        static ROUTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        struct Recording;
+        static RECORDING: Recording = Recording;
+        impl GatewayExtension for Recording {
+            fn start(&self, start: GatewayStart) -> Arc<dyn crate::gateway::GatewaySession> {
+                ROUTES
+                    .lock()
+                    .unwrap()
+                    .extend(start.routes.iter().map(|route| route.api_key.to_string()));
+                Arc::new(TestGatewaySession)
+            }
+        }
+        let route = |key: &str| {
+            validate_route(
+                "Codex",
+                RouteConfig {
+                    base_url: "http://127.0.0.1:9".into(),
+                    api_key: key.into(),
+                },
+            )
+            .unwrap()
+        };
+        let bad = format!("other-local-{}", "A".repeat(43));
+        // (default key, Claude route key, Codex route key, enrolled keys)
+        type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a [&'a str]);
+        let cases: [Case; 4] = [
+            // A bad Codex route: only the (default) Claude route.
+            (
+                "MOCK_ONLY_GATEWAY",
+                None,
+                Some(&bad),
+                &["MOCK_ONLY_GATEWAY"],
+            ),
+            // A bad default route under good explicit routes: both enrolled.
+            (
+                &bad,
+                Some("MOCK_ONLY_CLAUDE"),
+                Some("MOCK_ONLY_CODEX"),
+                &["MOCK_ONLY_CLAUDE", "MOCK_ONLY_CODEX"],
+            ),
+            // A bad default route that the Codex route falls back to.
+            (&bad, Some("MOCK_ONLY_CLAUDE"), None, &["MOCK_ONLY_CLAUDE"]),
+            // Every effective route bad: nothing enrolled.
+            (&bad, None, None, &[]),
+        ];
+        for (default, claude, codex, enrolled) in cases {
+            ROUTES.lock().unwrap().clear();
+            let (mut state, _directory) = proof_test_state("http://127.0.0.1:9");
+            state.gateway_session = std::sync::OnceLock::new();
+            state.default_route = route(default);
+            state.claude_route = claude.map(route);
+            state.codex_route = codex.map(route);
+            state.gateway = &RECORDING;
+            Arc::new(state).start_gateway_session();
+            assert_eq!(*ROUTES.lock().unwrap(), enrolled);
+        }
+    }
+
+    /// In every distribution a route key that is any program's local secret
+    /// makes only that route unusable (its enrollment and requests are
+    /// refused with the reason), naming the route, the fix and whose secret
+    /// it is, never the value; the start does not fail.
+    #[test]
+    fn a_route_key_that_is_a_local_secret_makes_only_that_route_unusable() {
+        let other = format!("other-local-{}", "A".repeat(43));
+        let own = crate::local_secret::issue();
+        for profiles in [false, true] {
+            for (key, issuer) in [(&other, "other"), (&own, BRAND.binary_name)] {
+                for name in ["default", "Claude", "Codex"] {
+                    let route = RouteConfig {
+                        base_url: "https://gateway.example".into(),
+                        api_key: format!(" {key} "),
+                    };
+                    let route = validate_route_with(name, route, profiles).unwrap();
+                    let text = route.unusable.clone().unwrap();
+                    assert!(text.starts_with(name), "{text}");
+                    assert!(
+                        text.contains(&format!("a local secret of {issuer}")),
+                        "{text}"
+                    );
+                    assert!(!text.contains(key.as_str()), "{text}");
+                    let bin = BRAND.binary_name;
+                    let (init, codex) = (format!("`{bin} init`"), format!("`{bin} init-codex`"));
+                    // The default route serves both entries: both commands.
+                    assert_eq!(text.contains(&init), name != "Codex", "{text}");
+                    assert_eq!(text.contains(&codex), name != "Claude", "{text}");
+                    let body = String::from_utf8(route.refusal_body().unwrap()).unwrap();
+                    assert!(body.contains("route_key_is_local_secret"), "{body}");
+                    assert!(!body.contains(key.as_str()), "{body}");
+                }
+            }
+            for key in [
+                "ktest-local-abc".to_string(),
+                format!("other-local-proxy-placeholder-{}", "A".repeat(25)),
+            ] {
+                let route = RouteConfig {
+                    base_url: "https://gateway.example".into(),
+                    api_key: key,
+                };
+                let route = validate_route_with("Claude", route, profiles).unwrap();
+                assert!(route.unusable.is_none() && route.refusal_body().is_none());
+            }
         }
     }
 

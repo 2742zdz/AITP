@@ -2717,6 +2717,20 @@ mod profiles {
         // The local secret is never accepted as a provider key.
         let (code, text) = sandbox.exit(&["init", "--base-url", URL_A, "--api-key", &secret]);
         assert_eq!(code, Some(2), "{text}");
+        // Nor another local proxy program's, nor any as the Codex key; the
+        // value is never repeated.
+        let other = format!("other-local-{}", "A".repeat(43));
+        let (code, text) = sandbox.exit(&["init", "--base-url", URL_A, "--api-key", &other]);
+        assert_eq!(code, Some(2), "{text}");
+        assert!(text.contains("the local secret of other"), "{text}");
+        assert!(!text.contains(&other), "{text}");
+        for key in [&secret, &other] {
+            let (code, text) = sandbox.exit(&["init-codex", URL_A, key]);
+            assert_eq!(code, Some(1), "{text}");
+            assert!(text.contains("local secret"), "{text}");
+            assert!(!text.contains(key.as_str()), "{text}");
+        }
+        assert_eq!(sandbox.token(), secret);
         sandbox.assert_only_aitp_names();
     }
 

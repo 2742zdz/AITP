@@ -49,6 +49,8 @@ pub(crate) enum TxError {
     Egress(anyhow::Error),
     KeyShape,
     LocalSecret,
+    /// Another local proxy program's local secret.
+    ForeignLocalSecret,
     NameTaken(String),
     #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
     NameInvalid,
@@ -108,6 +110,9 @@ impl TxError {
             }
             Self::LocalSecret => {
                 format!("that is {bin}'s local secret (from Claude settings), not a provider key")
+            }
+            Self::ForeignLocalSecret => {
+                "that is the local secret of another local proxy program (from Claude settings), not a provider key".to_string()
             }
             Self::NameTaken(name) => format!("a provider named {name} already exists"),
             Self::NameInvalid => "the name must be 1 to 64 characters without control characters or surrounding spaces".to_string(),
@@ -192,12 +197,25 @@ pub(crate) fn add_fields(input: &AddInput) -> Result<AddFields, TxError> {
     })
 }
 
-/// A provider key: one non-empty line without surrounding spaces.
+/// A provider key: one non-empty line without surrounding spaces, and no
+/// program's local secret.
 pub(crate) fn check_key(key: &Secret) -> Result<(), TxError> {
+    if let Some(error) = local_secret_error(key.expose()) {
+        return Err(error);
+    }
     if validate_api_key(key.expose()).is_err() || key.expose().trim() != key.expose() {
         return Err(TxError::KeyShape);
     }
     Ok(())
+}
+
+/// The refusal for a key that is a local secret: this program's or another
+/// local proxy program's.
+pub(crate) fn local_secret_error(key: &str) -> Option<TxError> {
+    match crate::local_secret::issuer(key.trim())? {
+        name if name == bin() => Some(TxError::LocalSecret),
+        _ => Some(TxError::ForeignLocalSecret),
+    }
 }
 
 /// The store after an add.

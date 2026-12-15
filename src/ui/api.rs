@@ -641,6 +641,11 @@ fn tx_error(failure: &TxError) -> Response {
             "credential_is_local_secret",
             "这是 AITP 的本机密钥，不是服务商的 Key",
         ),
+        TxError::ForeignLocalSecret => (
+            400,
+            "credential_is_local_secret",
+            "这是另一个本机代理程序的本机密钥，不是服务商的 Key",
+        ),
         TxError::NameTaken(_) => (400, "name_taken", "已有同名的服务商"),
         TxError::NameInvalid => (
             400,
@@ -1560,6 +1565,10 @@ async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response 
                 .ok()
                 .and_then(|()| std::fs::read_to_string(&config.ca_cert_path).ok())
                 .unwrap_or_default();
+            // A saved key that is a local secret is never sent.
+            if let Some(refusal) = tx::local_secret_error(provider.credential.expose()) {
+                return Err(tx_error(&refusal));
+            }
             let base_url = if provider.template == store::Template::Official {
                 store::OFFICIAL_BASE_URL.to_string()
             } else {

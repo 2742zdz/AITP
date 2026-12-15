@@ -83,7 +83,8 @@ pub struct GatewayStart {
     /// Directory for the session's persistent state (the selected
     /// environment's directory); `None` disables persistent features.
     pub state_dir: Option<PathBuf>,
-    /// Effective Gateway routes of this run (Anthropic, OpenAI), in order.
+    /// Effective Gateway routes of this run (Anthropic, OpenAI), in order;
+    /// a route whose key is a local secret is left out (never enrolled).
     pub routes: Vec<ConfiguredRoute>,
     /// HTTP clients that follow the user's upstream proxy settings.
     pub http: Arc<dyn GatewayHttp>,

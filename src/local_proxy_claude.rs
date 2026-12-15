@@ -377,6 +377,9 @@ pub(super) async fn models(state: &State, id: &Identity) -> Result<Vec<Value>> {
         bail!("{reason}");
     }
     let route = state.route_for_host(ANTHROPIC_HOST);
+    if let Some(reason) = &route.unusable {
+        bail!("{reason}");
+    }
     let mut target = "/v1/models".to_string();
     let mut result = Vec::new();
     for _ in 0..20 {

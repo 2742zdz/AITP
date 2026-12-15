@@ -1069,10 +1069,12 @@ async fn a_proxy_without_profiles_never_forwards_a_local_secret() {
         ActiveRoutes::with_status(StoreStatus::Inactive),
         None,
     );
+    let own = crate::local_secret::issue();
     for headers in [
-        vec![("Authorization", "Bearer ktest-local-abc")],
-        vec![("x-api-key", "ktest-local-abc")],
+        vec![("Authorization", bearer(&own))],
+        vec![("x-api-key", own.clone())],
     ] {
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
         let response = send(
             Arc::clone(&state),
             EntryPoint::Main,
@@ -1080,8 +1082,119 @@ async fn a_proxy_without_profiles_never_forwards_a_local_secret() {
         )
         .await;
         assert_eq!(status(&response), 503, "{response}");
+        assert!(response.contains("restart"), "{response}");
     }
     assert!(default.requests().is_empty());
+    // The exact shape decides, not the prefix: values that only share it
+    // (a legacy Codex placeholder, a Desktop session) are Preserved as
+    // before.
+    for token in [
+        "ktest-local-abc".to_string(),
+        format!("ktest-local-proxy-placeholder-{}", "A".repeat(25)),
+        format!("ktest-local-{}", "0".repeat(64)),
+    ] {
+        let response = send(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            messages(&[("Authorization", &bearer(&token))], "{}"),
+        )
+        .await;
+        assert_eq!(status(&response), 200, "{token}: {response}");
+    }
+    let forwarded: Vec<String> = default
+        .requests()
+        .iter()
+        .map(|request| header(request, "authorization").join(","))
+        .collect();
+    assert_eq!(forwarded.len(), 3);
+    assert!(forwarded[0].ends_with("ktest-local-abc"));
+}
+
+/// The rules shared with every distribution, with profiles on: another
+/// program's local secret, several or mixed credentials and a non-Bearer
+/// scheme are refused (401) whether the store is active or not enabled yet
+/// (Preserve); nothing reaches any route.
+#[tokio::test]
+async fn shared_credential_rules_hold_active_and_inactive() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let mut store = new_store();
+    let (pa, profile) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    // Even a legacy grant equal to another program's secret is refused.
+    let other = format!("other-local-{}", "A".repeat(43));
+    grant(&mut store, &pa, &other);
+    let active = profile_state(&store, &default.url);
+    let inactive = with_routes(
+        base_state(&default.url, None),
+        ActiveRoutes::with_status(StoreStatus::Inactive),
+        None,
+    );
+    let aitp = format!("aitp-local-{}", "Zz09-_".repeat(7) + "w");
+    let cases: Vec<(Vec<(&str, String)>, &str)> = vec![
+        (vec![("Authorization", bearer(&other))], "other"),
+        (
+            vec![("authorization", format!("bearer  {other} "))],
+            "other",
+        ),
+        (vec![("x-api-key", other.clone())], "other"),
+        (vec![("Authorization", bearer(&aitp))], "aitp"),
+        (
+            vec![
+                ("Authorization", "Bearer sk-test-client".into()),
+                ("Authorization", "Bearer sk-test-client".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![
+                ("Authorization", "Bearer sk-test-client".into()),
+                ("x-api-key", "sk-test-client".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![
+                ("x-api-key", "sk-test-client".into()),
+                ("X-Api-Key", "sk-test-client".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![("Authorization", "Basic c2stdGVzdA==".into())],
+            "非 Bearer",
+        ),
+        (
+            vec![("Authorization", "sk-test-client".into())],
+            "非 Bearer",
+        ),
+    ];
+    for state in [&active, &inactive] {
+        for (headers, text) in &cases {
+            let headers: Vec<(&str, &str)> =
+                headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+            let response = send(
+                Arc::clone(state),
+                EntryPoint::Main,
+                messages(&headers, "{}"),
+            )
+            .await;
+            assert_eq!(status(&response), 401, "{headers:?}: {response}");
+            assert!(response.contains(text), "{headers:?}: {response}");
+            // The refused value is never echoed.
+            assert!(
+                !response.contains(&other) && !response.contains(&aitp),
+                "{response}"
+            );
+        }
+    }
+    assert!(a.requests().is_empty() && default.requests().is_empty());
 }
 
 #[tokio::test]
@@ -2326,4 +2439,82 @@ fn capabilities_path_is_204_fallback_when_off() {
     assert!(!is_forwarded_anthropic_path(
         "/.well-known/ktest-local-proxy/capabilities"
     ));
+}
+
+/// A provider whose saved key is a local secret (an earlier version could
+/// save one) leaves the store usable: inactive, nothing changes for the
+/// others; active, or as a mapped tier, only the requests that would go to
+/// it are refused (503 with `x-should-retry: false`, naming it), and its key
+/// is never sent.
+#[tokio::test]
+async fn a_saved_local_secret_key_refuses_only_its_provider() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let bad = format!("other-local-{}", "A".repeat(43));
+    let (mut store, profile_a, profile_b) = mapping_store(&a.url, &b.url, true);
+    store.providers[1].credential = crate::provider_store::Secret::new(bad.clone());
+    // The load-time check accepts it: one bad record does not take down the
+    // store (every request would otherwise be 503 `broken`).
+    store.validate(None).unwrap();
+    let secret = secret(&store);
+    let refused = |response: &str| {
+        assert_eq!(status(response), 503, "{response}");
+        assert!(response.contains("「B」"), "{response}");
+        assert!(
+            response.contains("\r\nx-should-retry: false\r\n"),
+            "{response}"
+        );
+        assert!(!response.contains(&bad), "{response}");
+    };
+    let body = |model: &str| format!(r#"{{"model":"{model}","max_tokens":1}}"#);
+    // Active profile A: its default tier works, its haiku tier (on B) is
+    // refused.
+    let state = profile_state(&store, &default.url);
+    let response = send_bytes(
+        Arc::clone(&state),
+        mapped_request(
+            &secret,
+            "/v1/messages",
+            &[],
+            body("claude-sonnet-5-5").as_bytes(),
+        ),
+    )
+    .await;
+    assert_eq!(status(&response), 200, "{response}");
+    let response = send_bytes(
+        Arc::clone(&state),
+        mapped_request(
+            &secret,
+            "/v1/messages",
+            &[],
+            body("claude-haiku-4-5").as_bytes(),
+        ),
+    )
+    .await;
+    refused(&response);
+    // B active: every request to it is refused; switching back to A works.
+    store.active.claude = Some(profile_b);
+    let state = profile_state(&store, &default.url);
+    let response = send(
+        state,
+        EntryPoint::Main,
+        messages(&[("Authorization", &bearer(&secret))], "{}"),
+    )
+    .await;
+    refused(&response);
+    store.active.claude = Some(profile_a);
+    let state = profile_state(&store, &default.url);
+    let response = send_bytes(
+        state,
+        mapped_request(
+            &secret,
+            "/v1/messages",
+            &[],
+            body("claude-sonnet-5-5").as_bytes(),
+        ),
+    )
+    .await;
+    assert_eq!(status(&response), 200, "{response}");
+    assert!(b.requests().is_empty(), "B never received anything");
+    assert_eq!(a.requests().len(), 2);
+    assert!(default.requests().is_empty());
 }

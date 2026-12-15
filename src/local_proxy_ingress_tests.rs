@@ -230,7 +230,7 @@ async fn main_preserves_provider_and_reserved_bearers_and_does_not_inspect_email
     let tokens = ["sk-ant-MOCK_ONLY", "ktest-desktop-claude-FOREIGN"];
     for token in tokens {
         let raw = format!(
-            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {token}\r\nCookie: original-cookie\r\nx-api-key: original-key\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {token}\r\nCookie: original-cookie\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let response = tls_request(
@@ -252,11 +252,155 @@ async fn main_preserves_provider_and_reserved_bearers_and_does_not_inspect_email
             header_value(&request.headers, "cookie"),
             Some("original-cookie")
         );
-        assert_eq!(
-            header_value(&request.headers, "x-api-key"),
-            Some("original-key")
-        );
+        assert!(header_value(&request.headers, "x-api-key").is_none());
         assert_eq!(request.body, body.as_bytes());
+    }
+}
+
+/// The Preserve table without provider profiles. Refused in every
+/// distribution (401, nothing sent): several `Authorization` or `x-api-key`
+/// headers, both kinds together, a non-Bearer scheme, and any program's
+/// local secret (another's or this program's own exact shape) in either
+/// header. Unchanged: one Bearer forwarded as it is and signed with it
+/// (also look-alikes of the shape), only `x-api-key` forwarded together
+/// with the filled route Bearer, and no credential filled with the route
+/// Bearer.
+#[tokio::test]
+async fn main_preserve_refuses_ambiguous_and_foreign_credentials_and_keeps_the_rest() {
+    let other = format!("other-local-{}", "A".repeat(43));
+    let aitp = format!("aitp-local-{}", "Zz09-_".repeat(7) + "w");
+    let own = crate::local_secret::issue();
+    let placeholder = format!("ktest-local-proxy-placeholder-{}", "A".repeat(25));
+    // (extra request headers, forwarded Authorization values, forwarded
+    // x-api-key values, signed bearer)
+    type Row<'a> = (Vec<(&'a str, String)>, Vec<String>, Vec<&'a str>, String);
+    let allowed: Vec<Row> = vec![
+        (
+            vec![("Authorization", "Bearer sk-test-client".into())],
+            vec!["Bearer sk-test-client".into()],
+            vec![],
+            "sk-test-client".into(),
+        ),
+        (
+            vec![("x-api-key", "sk-test-only-key".into())],
+            vec!["Bearer MOCK_ONLY_GATEWAY".into()],
+            vec!["sk-test-only-key"],
+            "MOCK_ONLY_GATEWAY".into(),
+        ),
+        (
+            vec![],
+            vec!["Bearer MOCK_ONLY_GATEWAY".into()],
+            vec![],
+            "MOCK_ONLY_GATEWAY".into(),
+        ),
+        (
+            vec![("Authorization", format!("Bearer {placeholder}"))],
+            vec![format!("Bearer {placeholder}")],
+            vec![],
+            placeholder.clone(),
+        ),
+    ];
+    let refused: Vec<(Vec<(&str, String)>, &str)> = vec![
+        (
+            vec![
+                ("Authorization", "Bearer sk-test-client".into()),
+                ("Authorization", "Bearer sk-test-other".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![
+                ("Authorization", "Bearer sk-test-client".into()),
+                ("x-api-key", "sk-test-client".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![
+                ("x-api-key", "sk-test-a".into()),
+                ("X-API-Key", "sk-test-b".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![("Authorization", "Basic c2stdGVzdA==".into())],
+            "非 Bearer",
+        ),
+        (vec![("Authorization", format!("Bearer {other}"))], "other"),
+        (vec![("x-api-key", other.clone())], "other"),
+        (vec![("Authorization", format!("Bearer {aitp}"))], "aitp"),
+        // This program's own exact shape: no local secret is used without
+        // provider profiles.
+        (
+            vec![("Authorization", format!("Bearer {own}"))],
+            "这个版本不使用本机密钥",
+        ),
+        (vec![("x-api-key", own.clone())], "这个版本不使用本机密钥"),
+    ];
+    let (url, server) = capture_gateway_requests(allowed.len(), 0).await;
+    let (state, _root) = proof_test_state(&url);
+    let state = Arc::new(state);
+    let request = |headers: &[(&str, String)]| {
+        let mut raw = String::from("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n");
+        for (name, value) in headers {
+            raw.push_str(&format!("{name}: {value}\r\n"));
+        }
+        raw.push_str("Connection: close\r\nContent-Length: 2\r\n\r\n{}");
+        raw
+    };
+    for (headers, text) in &refused {
+        let response = tls_request(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            ANTHROPIC_HOST,
+            request(headers).as_bytes(),
+        )
+        .await;
+        let text_response = String::from_utf8_lossy(&response);
+        assert!(
+            text_response.starts_with("HTTP/1.1 401"),
+            "{headers:?}: {text_response}"
+        );
+        assert!(text_response.contains(text), "{headers:?}: {text_response}");
+        assert!(text_response.contains("authentication_error"));
+        assert!(
+            !text_response.contains(&other)
+                && !text_response.contains(&aitp)
+                && !text_response.contains(&own),
+            "the refused value is never echoed: {text_response}"
+        );
+    }
+    for (headers, ..) in &allowed {
+        let response = tls_request(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            ANTHROPIC_HOST,
+            request(headers).as_bytes(),
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 200"), "{headers:?}");
+    }
+    // Only the allowed requests arrived, in order, with the credential
+    // headers and signature the unchanged forwarder gives them (values and
+    // count per header; the forwarder itself is not changed).
+    let (captured, _) = server.await.unwrap();
+    assert_eq!(captured.len(), allowed.len());
+    for (request, (_, authorization, api_keys, signed)) in captured.iter().zip(&allowed) {
+        let values = |name: &str| -> Vec<&str> {
+            request
+                .headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .collect()
+        };
+        assert_eq!(&values("authorization"), authorization);
+        assert_eq!(&values("x-api-key"), api_keys);
+        assert_eq!(
+            values(crate::gateway_test::SIGNATURE_HEADER),
+            [super::tests::test_signature("POST", &url, "/v1/messages", signed).as_str()]
+        );
+        assert_eq!(request.body, b"{}");
     }
 }
 
@@ -1977,4 +2121,139 @@ fn trace_redactor_records_metadata_only_for_a_short_credential_value() {
     let short = redactor(&[("x-api-key", "SEVEN_7")]);
     assert_eq!(short.token("POST"), "POST");
     assert_eq!(short.token("x-SEVEN_7"), "<redacted>");
+}
+
+/// A route whose key is a local secret (an earlier version could save one)
+/// is refused on its own: its HTTP requests and WebSocket handshakes get a
+/// 503 with `x-should-retry: false` (honored by Claude Code; Codex does not
+/// read it), nothing is sent; the other routes start and
+/// forward normally.
+#[tokio::test]
+async fn a_route_key_that_is_a_local_secret_refuses_only_that_route() {
+    let secret = format!("other-local-{}", "A".repeat(43));
+    let (url, server) = capture_gateway_requests(1, 0).await;
+    let (mut state, _root) = proof_test_state(&url);
+    state.codex_route = Some(
+        validate_route(
+            "Codex",
+            RouteConfig {
+                base_url: url.clone(),
+                api_key: secret.clone(),
+            },
+        )
+        .unwrap(),
+    );
+    let state = Arc::new(state);
+    for request in [
+        "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer MOCK_ONLY_CODEX\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+        "GET /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer MOCK_ONLY_CODEX\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_string(),
+    ] {
+        let response =
+            tls_request(Arc::clone(&state), EntryPoint::Main, OPENAI_HOST, request.as_bytes())
+                .await;
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 503"), "{text}");
+        assert!(
+            text.to_ascii_lowercase()
+                .contains("\r\nx-should-retry: false\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("route_key_is_local_secret"), "{text}");
+        assert!(text.contains("init-codex"), "{text}");
+        assert!(!text.contains(&secret), "{text}");
+    }
+    // The Claude route (here the default route) is unaffected.
+    let response = tls_request(
+        Arc::clone(&state),
+        EntryPoint::Main,
+        ANTHROPIC_HOST,
+        b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    let (captured, _) = server.await.unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].target, "/v1/messages");
+    assert_eq!(
+        header_value(&captured[0].headers, "authorization"),
+        Some("Bearer MOCK_ONLY_GATEWAY")
+    );
+}
+
+/// Without provider profiles the three unchanged Preserve rows reach the
+/// Gateway as before: method, target and version, and every header (name
+/// case-insensitively, value as parsed) in order, then the body. The same
+/// expectations pass on the release before this change.
+#[tokio::test]
+async fn main_preserve_unchanged_rows_are_pinned_on_the_wire() {
+    let cases: [(&str, &str); 3] = [
+        ("Authorization: Bearer sk-test-client\r\n", "sk-test-client"),
+        ("x-api-key: sk-test-only-key\r\n", "MOCK_ONLY_GATEWAY"),
+        ("", "MOCK_ONLY_GATEWAY"),
+    ];
+    let (url, server) = capture_gateway_requests(cases.len(), 0).await;
+    let (state, _root) = proof_test_state(&url);
+    let state = Arc::new(state);
+    for (credential, _) in cases {
+        let raw = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nUser-Agent: claude-cli/test\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: oauth-2025-04-20\r\n{credential}Content-Type: application/json\r\nx-claude-code-session-id: s-1\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let response = tls_request(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            ANTHROPIC_HOST,
+            raw.as_bytes(),
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+    }
+    let (captured, _) = server.await.unwrap();
+    let authority = url.strip_prefix("http://").unwrap();
+    for (request, (credential, signed)) in captured.iter().zip(cases) {
+        let signature =
+            super::tests::test_signature("POST", &url, "/v1/messages?beta=true", signed);
+        let mut expected: Vec<(String, String)> = vec![
+            ("user-agent".into(), "claude-cli/test".into()),
+            ("anthropic-version".into(), "2023-06-01".into()),
+            ("anthropic-beta".into(), "oauth-2025-04-20".into()),
+        ];
+        match credential {
+            "" => {}
+            line => {
+                let (name, value) = line.trim_end().split_once(": ").unwrap();
+                expected.push((name.to_ascii_lowercase(), value.into()));
+            }
+        }
+        expected.extend([
+            ("content-type".into(), "application/json".into()),
+            ("x-claude-code-session-id".into(), "s-1".into()),
+        ]);
+        if !credential.starts_with("Authorization") {
+            expected.push(("authorization".into(), "Bearer MOCK_ONLY_GATEWAY".into()));
+        }
+        expected.extend([
+            (
+                crate::gateway_test::SIGNATURE_HEADER.to_ascii_lowercase(),
+                signature,
+            ),
+            ("accept".into(), "*/*".into()),
+            ("host".into(), authority.to_string()),
+            ("content-length".into(), "2".into()),
+        ]);
+        let actual: Vec<(String, String)> = request
+            .headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect();
+        assert_eq!(
+            (
+                request.method.as_str(),
+                request.target.as_str(),
+                request.http_version.as_str()
+            ),
+            ("POST", "/v1/messages?beta=true", "HTTP/1.1")
+        );
+        assert_eq!(actual, expected, "{credential:?}");
+        assert_eq!(request.body, b"{}");
+    }
 }

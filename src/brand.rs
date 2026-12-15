@@ -52,6 +52,12 @@ fn install_into(slot: &OnceLock<&'static Brand>, brand: &'static Brand) -> Resul
     Ok(())
 }
 
+/// A character a brand's `binary_name` may use. The local-secret shape
+/// (`local_secret`) recognizes any brand's name by the same rule.
+pub(crate) fn is_binary_name_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+}
+
 /// Values that are embedded in scripts, service files or environment
 /// variable positions must stay inert there.
 fn validate(brand: &Brand) -> Result<()> {
@@ -73,8 +79,7 @@ fn validate(brand: &Brand) -> Result<()> {
         (
             "binary_name",
             brand.binary_name,
-            (|byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-                as fn(u8) -> bool,
+            is_binary_name_byte as fn(u8) -> bool,
         ),
         ("product_name", brand.product_name, |byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'-' | b'.')
