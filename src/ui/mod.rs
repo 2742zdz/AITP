@@ -10,6 +10,7 @@ mod assets;
 mod auth;
 mod crypto;
 mod dto;
+mod envs;
 mod http;
 mod launch;
 mod net;
@@ -37,6 +38,8 @@ pub(crate) struct Ui {
     /// The environment this page manages (one per process).
     pub(crate) env: Arc<EnvContext>,
     pub(crate) state_dir: PathBuf,
+    /// The environment this process was started in (`/api/env/<id>/…`).
+    pub(crate) env: envs::Current,
     pub(crate) auth: Mutex<auth::AuthState>,
     pub(crate) bucket: Mutex<auth::Bucket>,
     pub(crate) last_action: Mutex<Instant>,
@@ -202,6 +205,7 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         port,
         env,
         state_dir: paths.dir.clone(),
+        env: envs::current(&paths.dir),
         auth: Mutex::new(auth::AuthState::Waiting(code)),
         bucket: Mutex::new(auth::Bucket::new(10.0, 5.0)),
         last_action: Mutex::new(Instant::now()),

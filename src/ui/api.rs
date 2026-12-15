@@ -3,13 +3,20 @@
 //! `GET /api/diagnostics`, and POST writes and network actions. Every
 //! request passes the contract in `http` before any store read, probe,
 //! network action or session check.
+//!
+//! Environments (`envs`): `GET /api/environments`, the same routes under
+//! `/api/env/<id>/…` (sealed credentials bind that full path), and
+//! `POST /api/env/<id>/service/start|stop`, `POST /api/environments` and
+//! `/api/environments/preflight`. The old layout serves only the
+//! environment this process was started in; the rest answers 409 with the
+//! `migrate` hint.
 
 use super::auth::Exchange;
 use super::crypto::{self, Sealed};
 use super::http::{self, Head, Response};
 use super::net;
 use super::state::{self, Classified, Settings, StoreView};
-use super::{Ui, dto};
+use super::{Ui, dto, envs};
 use crate::provider_cli::{self, Target, Waited};
 use crate::provider_store::{self as store, Op, Secret, SettingsStep};
 use crate::provider_tx::{self as tx, TxError};
@@ -156,6 +163,10 @@ enum Action {
     Use(String),
     /// `POST /api/profiles/<id>`: the profile's model mapping.
     Mapping(String),
+    /// `POST /api/environments` and `/api/environments/preflight`.
+    AddEnvironment,
+    /// `POST /api/env/<id>/service/start|stop`.
+    Service,
 }
 
 fn post_action(path: &str) -> Option<Action> {
@@ -175,7 +186,45 @@ fn post_action(path: &str) -> Option<Action> {
             Some(Action::Use(id.to_string()))
         }
         ["", "api", "profiles", id] if valid_id(id, "c_") => Some(Action::Mapping(id.to_string())),
+        ["", "api", "environments"] | ["", "api", "environments", "preflight"] => {
+            Some(Action::AddEnvironment)
+        }
         _ => None,
+    }
+}
+
+/// A POST under `/api/env/<id>/…`: the id and the same action as the
+/// unprefixed route (never the session routes or the global ones), or
+/// start / stop.
+fn env_post_action(path: &str) -> Option<(&str, Action)> {
+    let (id, rest) = envs::split(path)?;
+    let action = match rest {
+        "service/start" | "service/stop" => Action::Service,
+        _ => match post_action(&format!("/api/{rest}"))? {
+            Action::Hello | Action::Session | Action::AddEnvironment | Action::Service => {
+                return None;
+            }
+            action => action,
+        },
+    };
+    Some((id, action))
+}
+
+/// 409 with the hint of the layout this build serves: nothing was read,
+/// written or started.
+fn environments_refused(ui: &Ui) -> Response {
+    match envs::layout(&ui.env.service_root) {
+        envs::Layout::Legacy => error(409, "legacy_layout", &envs::legacy_hint()),
+        envs::Layout::Unsupported => error(409, "layout_unsupported", &envs::unsupported_hint()),
+    }
+}
+
+/// Another environment than the one this process serves: refused.
+fn env_gate(ui: &Ui, id: &str) -> Result<(), Response> {
+    if id == ui.env.id {
+        Ok(())
+    } else {
+        Err(environments_refused(ui))
     }
 }
 
@@ -209,9 +258,24 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             if let Err(response) = session(ui, head) {
                 return response;
             }
-            match path.as_str() {
-                "/api/snapshot" => snapshot(ui).await,
-                "/api/diagnostics" => {
+            let read = match path.as_str() {
+                "/api/environments" => return environments(ui).await,
+                "/api/snapshot" => "snapshot",
+                "/api/diagnostics" => "diagnostics",
+                // The same reads under `/api/env/<id>/`.
+                other => match envs::split(other) {
+                    Some((id, rest @ ("snapshot" | "diagnostics"))) => {
+                        if let Err(response) = env_gate(ui, id) {
+                            return response;
+                        }
+                        rest
+                    }
+                    _ => return Response::status(404),
+                },
+            };
+            match read {
+                "snapshot" => snapshot(ui).await,
+                "diagnostics" => {
                     // A user action (copying the diagnostics), unlike polling.
                     ui.touch();
                     diagnostics(ui).await
@@ -225,7 +289,13 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                 Ok(length) => length,
                 Err(status) => return Response::status(status),
             };
-            let action = post_action(&path);
+            // `/api/env/<id>/…`: the same action; the full path stays the
+            // sealing context (a credential sealed for one environment does
+            // not open under another).
+            let (scoped, action) = match env_post_action(&path) {
+                Some((id, action)) => (Some(id), Some(action)),
+                None => (None, post_action(&path)),
+            };
             let seal = match action {
                 Some(Action::Session | Action::Hello) => None,
                 _ => match session(ui, head) {
@@ -236,6 +306,16 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             let Some(action) = action else {
                 return Response::status(404);
             };
+            // Old layout: adding a directory and start / stop are refused,
+            // and so is any other environment (before the body is read).
+            if matches!(action, Action::AddEnvironment | Action::Service) {
+                return environments_refused(ui);
+            }
+            if let Some(id) = scoped
+                && let Err(response) = env_gate(ui, id)
+            {
+                return response;
+            }
             let Some(body) = http::read_body(stream, started, length).await else {
                 return Response::status(400);
             };
@@ -250,6 +330,7 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             // action only once it is valid.
             match action {
                 Action::Session | Action::Hello => unreachable!("handled above"),
+                Action::AddEnvironment | Action::Service => unreachable!("refused above"),
                 Action::AddProvider => add(ui, &path, &seal, &body).await,
                 Action::Edit(id) => edit(ui, &path, &seal, &id, &body).await,
                 Action::Delete(id) => delete(ui, &id, &body).await,
@@ -386,6 +467,36 @@ fn observe(paths: &store::StoreCtx) -> Observed {
         });
     let proxy = dto::proxy(probe.as_ref(), &classified, now_text());
     (classified, settings, env, proxy)
+}
+
+/// `GET /api/environments`. The old layout: the current environment only,
+/// with the `migrate` hint; its state and listen address come from the
+/// same observation as the snapshot.
+async fn environments(ui: &Arc<Ui>) -> Response {
+    if envs::layout(&ui.env.service_root) != envs::Layout::Legacy {
+        return environments_refused(ui);
+    }
+    let paths = ui.paths();
+    let ui = Arc::clone(ui);
+    let Some(value) = blocking(move || {
+        let (classified, _, _, proxy) = observe(&paths);
+        let listen = classified
+            .config
+            .as_ref()
+            .map(|config| config.listen.clone());
+        serde_json::to_value(envs::legacy_list(&ui.env, proxy.state, listen))
+    })
+    .await
+    else {
+        return error(500, "unknown", "读取环境列表失败");
+    };
+    match value {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            Response::json(200, &value)
+        }
+        Err(_) => error(500, "unknown", "读取环境列表失败"),
+    }
 }
 
 async fn snapshot(ui: &Arc<Ui>) -> Response {
@@ -1697,5 +1808,55 @@ mod tests {
             post_action("/api/profiles/c_0123456789ab/use"),
             Some(Action::Use(_))
         ));
+        assert!(matches!(
+            post_action("/api/environments"),
+            Some(Action::AddEnvironment)
+        ));
+        assert!(matches!(
+            post_action("/api/environments/preflight"),
+            Some(Action::AddEnvironment)
+        ));
+    }
+
+    /// `/api/env/<id>/…` takes exactly the unprefixed actions plus start /
+    /// stop; never the session or global routes, never a malformed id.
+    #[test]
+    fn environment_routes_mirror_the_unprefixed_ones() {
+        const NAME: &str = "claude-0123456789abcdef01234567";
+        let scoped =
+            |path: &str| env_post_action(path).map(|(id, action)| (id.to_string(), action));
+        assert!(matches!(
+            scoped("/api/env/default/providers"),
+            Some((id, Action::AddProvider)) if id == "default"
+        ));
+        assert!(matches!(
+            scoped(&format!("/api/env/{NAME}/providers/p_0123456789ab/edit")),
+            Some((id, Action::Edit(p))) if id == NAME && p == "p_0123456789ab"
+        ));
+        assert!(matches!(
+            scoped("/api/env/default/profiles/c_0123456789ab/use"),
+            Some((_, Action::Use(_)))
+        ));
+        assert!(matches!(
+            scoped("/api/env/default/service/start"),
+            Some((_, Action::Service))
+        ));
+        assert!(matches!(
+            scoped("/api/env/default/service/stop"),
+            Some((_, Action::Service))
+        ));
+        for refused in [
+            "/api/env/default/session",
+            "/api/env/default/hello",
+            "/api/env/default/environments",
+            "/api/env/default/environments/preflight",
+            "/api/env/default/service/restart",
+            "/api/env/default/env/default/providers",
+            "/api/env/claude-1/providers",
+            "/api/env/Default/providers",
+            "/api/env//providers",
+        ] {
+            assert!(scoped(refused).is_none(), "{refused}");
+        }
     }
 }

@@ -437,3 +437,41 @@ dialog[open] { animation: rise 220ms var(--ease); }
 #dlg-mapping .tiers td { padding: 8px 10px; }
 #dlg-mapping select.input { min-width: 0; }
 #dlg-mapping .row-gap { flex-wrap: wrap; }
+
+/* ---------- 多环境 ---------- */
+.brand .env-select { flex: 1; min-width: 0; height: 28px; margin-left: 6px; padding: 0 6px; font-size: 12.5px; font-weight: 400; text-overflow: ellipsis; }
+.env-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--raised); padding: 12px 16px; margin-bottom: 16px; }
+.env-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.env-head h2 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.env-head .spacer { flex: 1; }
+.env-grid { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 6px 14px; margin: 12px 0 0; font-size: 12.5px; }
+.env-grid dt { color: var(--dim); }
+.env-grid dd { margin: 0; color: var(--fg-2); min-width: 0; overflow-wrap: anywhere; }
+.env-grid .mono { overflow-wrap: anywhere; }
+#env-list .rail-item > span:nth-child(2) { min-width: 0; }
+.env-step { display: grid; gap: 10px; }
+.env-step:empty { display: none; }
+.env-step .diff { grid-template-columns: 64px minmax(0, 1fr); }
+.env-step .diff .mono { overflow-wrap: anywhere; }
+.add-result li[data-state="yes"] .icon { color: var(--ok); }
+.add-result li[data-state="no"] .icon { color: var(--bad); }
+.add-result li[data-state="unknown"] .icon { color: var(--warn); }
+.hint-text { margin: 0 0 6px; }
+.hint-text:last-child { margin: 6px 0 0; }
+#e-hint .cmd { margin: 0; }
+#e-hint .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.env-fields { display: grid; gap: 16px; }
+#dlg-env .env-fields[hidden] { display: none; }
+
+@media (min-width: 1180px) {
+  .env-grid { grid-template-columns: 110px minmax(0, 1fr) 110px minmax(0, 1fr); }
+}
+
+@media (max-width: 880px) {
+  .app { grid-template-rows: auto auto 1fr; }
+  .strip { flex-wrap: wrap; row-gap: 4px; padding: 6px 12px; min-height: 44px; }
+  .brand { flex: 1 1 100%; width: auto; min-width: 0; }
+  .strip .rev, .strip .strip-sep { display: none; }
+  .env-grid { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .env-grid dd { margin-bottom: 6px; }
+}
