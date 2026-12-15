@@ -197,87 +197,249 @@ pub(crate) fn create_state_dir(directory: &Path) -> std::io::Result<()> {
     create_dir_all(directory)
 }
 
+/// The owner of a file as the checks see it: a Unix uid, a Windows SID.
+#[cfg(unix)]
+pub(crate) type OwnerId = u32;
+#[cfg(not(unix))]
+pub(crate) type OwnerId = String;
+
+/// [`read_owned`]'s refusal: the file reached belongs to another account,
+/// read from the handle that was opened (not looked up again by path).
+#[derive(Debug)]
+pub(crate) struct NotOwned {
+    pub(crate) path: PathBuf,
+    pub(crate) owner: OwnerId,
+}
+
+impl std::fmt::Display for NotOwned {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} is owned by another user; refusing to use it",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for NotOwned {}
+
+/// What kind of account owns a file this user cannot use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerKind {
+    /// Root (Windows SYSTEM or Administrators), inside this user's home and
+    /// (Unix) in a directory of this user's or of root: most likely a run
+    /// with sudo or as administrator.
+    Privileged,
+    /// Another system account (root elsewhere, a Windows service account):
+    /// an administrator has to fix it.
+    System,
+    /// Another user: only that user may use it; nothing hands it over.
+    User,
+}
+
 /// Who owns a file this user cannot use, for the message that names the
 /// manual fix (nothing here changes an owner or a permission).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OtherOwner {
     /// The owning account as shown: `name (uid N)` / `uid N`; Windows
-    /// `SYSTEM`, `Administrators` or `SID …` (a SID is not looked up: that
-    /// may wait on a domain controller).
+    /// `SYSTEM`, `Administrators`, `LOCAL SERVICE`, `NETWORK SERVICE`,
+    /// `TrustedInstaller` or `SID …` (a SID is not looked up: that may wait
+    /// on a domain controller).
     pub(crate) owner: String,
-    /// The privileged account owns it (Unix root, with the directory
-    /// holding it this user's; Windows SYSTEM or Administrators): most
-    /// likely a run with sudo or as administrator, so giving it back to
-    /// this user is the fix. Any other account: only that account may use
-    /// it, and no command hands it to this user.
-    pub(crate) privileged: bool,
-    /// What belongs to that account is the directory holding the file
-    /// (Unix), not only the file.
+    pub(crate) kind: OwnerKind,
+    /// The directory holding the file belongs to that account too (Unix).
     pub(crate) directory: bool,
+    /// The file's own owner is known (Unix: unknown when the directory
+    /// cannot be searched, `owner` is then the directory's).
+    pub(crate) file_known: bool,
+    /// [`OwnerKind::Privileged`] only: the objects whose owner was
+    /// confirmed privileged (the directory first), as canonical paths
+    /// inside this user's home that can be written out exactly. `None`:
+    /// no command, only manual guidance.
+    pub(crate) fix: Option<Vec<String>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the home directory [`other_owner`] compares with.
+    pub(crate) static TEST_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// This user's home directory, canonical: Unix the account database's
+/// entry (else `HOME`), Windows `USERPROFILE`.
+fn home_directory() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = TEST_HOME.with(|home| home.borrow().clone()) {
+        return canonical(&home);
+    }
+    #[cfg(unix)]
+    let home = passwd_home(effective_uid()).or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    #[cfg(not(any(unix, windows)))]
+    let home: Option<PathBuf> = None;
+    home.filter(|home| home.is_absolute())
+        .and_then(|home| canonical(&home))
+}
+
+fn canonical(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    return dunce::canonicalize(path).ok();
+    #[cfg(not(windows))]
+    fs::canonicalize(path).ok()
+}
+
+/// `path` canonical and strictly inside this user's home.
+fn inside_home(path: &Path) -> Option<PathBuf> {
+    let home = home_directory()?;
+    canonical(path).filter(|path| path != &home && path.starts_with(&home))
+}
+
+/// A path that can be written into a copyable command exactly: Unicode,
+/// without control characters.
+fn exact_text(path: &Path) -> Option<String> {
+    path.to_str()
+        .filter(|text| !text.chars().any(char::is_control))
+        .map(str::to_string)
+}
+
+/// Privileged when `location` (the directory when it is the privileged
+/// account's too, else the file) is inside this user's home, else a
+/// system account. `objects` are the paths whose owner was confirmed
+/// privileged; the fix names them only when each one is inside the home
+/// and can be written out exactly.
+fn privileged_or_system(
+    owner: String,
+    location: &Path,
+    objects: &[&Path],
+    directory: bool,
+    file_known: bool,
+) -> OtherOwner {
+    let inside = inside_home(location).is_some();
+    let fix = (inside && !objects.is_empty())
+        .then(|| {
+            objects
+                .iter()
+                .map(|object| inside_home(object).as_deref().and_then(exact_text))
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    OtherOwner {
+        owner,
+        kind: if inside {
+            OwnerKind::Privileged
+        } else {
+            OwnerKind::System
+        },
+        directory,
+        file_known,
+        fix,
+    }
 }
 
 /// The account owning `path` (a link followed), or the directory holding
-/// it, when that is not this user. `None` when this user owns the file or
-/// the owner cannot be read.
-pub(crate) fn other_owner(path: &Path) -> Option<OtherOwner> {
+/// it, when that is not this user. `known`: the file's owner as read from
+/// a handle that was refused; otherwise it is looked up by path. `None`
+/// when this user owns the file or the owner cannot be read.
+pub(crate) fn other_owner(path: &Path, known: Option<OwnerId>) -> Option<OtherOwner> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let uid = effective_uid();
-        let owner_of = |path: Option<&Path>| {
-            path.filter(|path| !path.as_os_str().is_empty())
-                .and_then(|path| fs::metadata(path).ok())
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        let directory = parent.and_then(|parent| fs::metadata(parent).ok().map(|m| m.uid()));
+        let file = match known {
+            Some(owner) => Ok(owner),
+            None => fs::metadata(path)
                 .map(|metadata| metadata.uid())
+                .map_err(|error| error.kind() == ErrorKind::PermissionDenied),
         };
-        let parent = path.parent();
-        let directory = owner_of(parent).filter(|owner| *owner != uid);
-        // A root-owned directory inside one of this user's: created by a
-        // run with sudo (as `ui` repairs it).
-        let directory_owner = |owner: u32| OtherOwner {
+        let user = |owner: u32, directory: bool, file_known: bool| OtherOwner {
             owner: unix_account(owner),
-            privileged: owner == 0 && owner_of(parent.and_then(Path::parent)) == Some(uid),
-            directory: true,
+            kind: OwnerKind::User,
+            directory,
+            file_known,
+            fix: None,
         };
-        match fs::metadata(path) {
-            Ok(metadata) if metadata.uid() == uid => None,
-            Ok(metadata) => Some(match directory {
-                // Only when the file is root's as well: another account's
-                // file is never handed over, not even with its directory.
-                Some(0) if metadata.uid() == 0 => directory_owner(0),
-                Some(_) => OtherOwner {
-                    owner: unix_account(metadata.uid()),
-                    privileged: false,
+        match file {
+            Ok(owner) if owner == uid => None,
+            Ok(0) => Some(match (directory, parent) {
+                (Some(directory), Some(_)) if directory == uid => {
+                    privileged_or_system(unix_account(0), path, &[path], false, true)
+                }
+                (Some(0), Some(parent)) => {
+                    privileged_or_system(unix_account(0), parent, &[parent, path], true, true)
+                }
+                // Root's file in a directory that is not this user's (or
+                // root's): a system account's, not a sudo run's.
+                _ => OtherOwner {
+                    owner: unix_account(0),
+                    kind: OwnerKind::System,
                     directory: false,
-                },
-                None => OtherOwner {
-                    owner: unix_account(metadata.uid()),
-                    privileged: metadata.uid() == 0,
-                    directory: false,
+                    file_known: true,
+                    fix: None,
                 },
             }),
-            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                directory.map(directory_owner)
-            }
-            Err(_) => None,
+            Ok(owner) => Some(user(owner, false, true)),
+            // The file cannot even be inspected: its directory is the
+            // other account's; the file's owner stays unknown (no command).
+            Err(true) => match (directory, parent) {
+                (Some(0), Some(parent)) => Some(privileged_or_system(
+                    unix_account(0),
+                    parent,
+                    &[],
+                    true,
+                    false,
+                )),
+                (Some(owner), Some(_)) if owner != uid => Some(user(owner, true, false)),
+                _ => None,
+            },
+            Err(false) => None,
         }
     }
     #[cfg(windows)]
     {
-        let sid = windows::other_owner(path)?;
-        let (owner, privileged) = match sid.as_str() {
-            "S-1-5-18" => ("SYSTEM".to_string(), true),
-            "S-1-5-32-544" => ("Administrators".to_string(), true),
-            _ => (format!("SID {sid}"), false),
+        let sid = match known {
+            Some(sid) => sid,
+            None => windows::other_owner(path)?,
         };
-        Some(OtherOwner {
-            owner,
-            privileged,
-            directory: false,
+        let shown = |name: &str| name.to_string();
+        Some(match sid.as_str() {
+            "S-1-5-18" => privileged_or_system(shown("SYSTEM"), path, &[path], false, true),
+            "S-1-5-32-544" => {
+                privileged_or_system(shown("Administrators"), path, &[path], false, true)
+            }
+            // Local, domain and Microsoft Entra users.
+            user if user.starts_with("S-1-5-21-") || user.starts_with("S-1-12-1-") => OtherOwner {
+                owner: format!("SID {user}"),
+                kind: OwnerKind::User,
+                directory: false,
+                file_known: true,
+                fix: None,
+            },
+            // Service and other system accounts.
+            service => OtherOwner {
+                owner: match service {
+                    "S-1-5-19" => shown("LOCAL SERVICE"),
+                    "S-1-5-20" => shown("NETWORK SERVICE"),
+                    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" => {
+                        shown("TrustedInstaller")
+                    }
+                    _ => format!("SID {service}"),
+                },
+                kind: OwnerKind::System,
+                directory: false,
+                file_known: true,
+                fix: None,
+            },
         })
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = path;
+        let _ = (path, known);
         None
     }
 }
@@ -291,10 +453,9 @@ fn unix_account(uid: u32) -> String {
     }
 }
 
-/// The account name of `uid` (control and bidirectional formatting
-/// characters escaped, at most 64 characters before escaping), or `None`.
+/// `f` over the account database entry of `uid`, or `None`.
 #[cfg(unix)]
-pub(crate) fn account_name(uid: u32) -> Option<String> {
+fn with_passwd<T>(uid: u32, f: impl FnOnce(&libc::passwd) -> Option<T>) -> Option<T> {
     let mut buffer: Vec<libc::c_char> = vec![0; 4096];
     loop {
         // SAFETY: `entry`, `buffer` and `found` outlive the call, and the
@@ -314,10 +475,37 @@ pub(crate) fn account_name(uid: u32) -> Option<String> {
             buffer.resize(buffer.len() * 2, 0);
             continue;
         }
-        if status != 0 || found.is_null() || entry.pw_name.is_null() {
+        if status != 0 || found.is_null() {
             return None;
         }
-        // SAFETY: a NUL-terminated string inside `buffer`.
+        return f(&entry);
+    }
+}
+
+/// The home directory of `uid` in the account database.
+#[cfg(unix)]
+fn passwd_home(uid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    with_passwd(uid, |entry| {
+        if entry.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated string inside the entry's buffer.
+        let home = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+        (!home.to_bytes().is_empty())
+            .then(|| PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())))
+    })
+}
+
+/// The account name of `uid` (control and bidirectional formatting
+/// characters escaped, at most 64 characters before escaping), or `None`.
+#[cfg(unix)]
+pub(crate) fn account_name(uid: u32) -> Option<String> {
+    with_passwd(uid, |entry| {
+        if entry.pw_name.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated string inside the entry's buffer.
         let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_string_lossy();
         let name: String = name
             .chars()
@@ -332,8 +520,8 @@ pub(crate) fn account_name(uid: u32) -> Option<String> {
                 }
             })
             .collect();
-        return (!name.is_empty()).then_some(name);
-    }
+        (!name.is_empty()).then_some(name)
+    })
 }
 
 /// Unix: removes group and other access from a directory of this
@@ -762,11 +950,11 @@ pub(crate) fn read_owned(path: &Path) -> Result<Option<Vec<u8>>> {
     if !metadata.is_file() {
         bail!("{} is not a regular file", path.display());
     }
-    if !owned_by_user(&file, &metadata)? {
-        bail!(
-            "{} is owned by another user; refusing to use it",
-            path.display()
-        );
+    if let Some(owner) = other_owner_of(&file, &metadata)? {
+        return Err(anyhow::Error::new(NotOwned {
+            path: path.to_path_buf(),
+            owner,
+        }));
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
@@ -774,21 +962,22 @@ pub(crate) fn read_owned(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// The owner of an open file when it is not this user (`None` when it is).
 #[cfg(unix)]
-fn owned_by_user(_file: &fs::File, metadata: &fs::Metadata) -> Result<bool> {
+fn other_owner_of(_file: &fs::File, metadata: &fs::Metadata) -> Result<Option<OwnerId>> {
     use std::os::unix::fs::MetadataExt;
-    Ok(metadata.uid() == effective_uid())
+    Ok(Some(metadata.uid()).filter(|owner| *owner != effective_uid()))
 }
 
 #[cfg(windows)]
-fn owned_by_user(file: &fs::File, _metadata: &fs::Metadata) -> Result<bool> {
+fn other_owner_of(file: &fs::File, _metadata: &fs::Metadata) -> Result<Option<OwnerId>> {
     let owner = windows::Security::of(file)?.owner_sid()?;
-    windows::owner_is_user(&owner)
+    Ok((!windows::owner_is_user(&owner)?).then_some(owner))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn owned_by_user(_file: &fs::File, _metadata: &fs::Metadata) -> Result<bool> {
-    Ok(true)
+fn other_owner_of(_file: &fs::File, _metadata: &fs::Metadata) -> Result<Option<OwnerId>> {
+    Ok(None)
 }
 
 #[cfg(windows)]
@@ -2122,65 +2311,103 @@ mod tests {
     }
 
     #[test]
-    fn other_owner_names_the_account_and_whether_a_fix_is_safe() {
-        use std::os::unix::fs::MetadataExt;
+    fn other_owner_kinds_and_confirmed_fixes() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         fs::create_dir(&home).unwrap();
         let path = home.join("config.json");
         fs::write(&path, b"{}").unwrap();
-        assert_eq!(other_owner(&path), None);
-        assert_eq!(other_owner(&home.join("absent")), None);
-        let real = fs::metadata(&path).unwrap().uid();
-        let pretend = |uid: u32| {
-            TEST_OWNER.with(|owner| owner.set(Some(uid)));
-            let other = other_owner(&path);
+        assert_eq!(other_owner(&path, None), None);
+        assert_eq!(other_owner(&home.join("absent"), None), None);
+        let real = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&path).unwrap().uid()
+        };
+        let pretend = |at: &Path, user_home: Option<&Path>, known: Option<u32>| {
+            TEST_OWNER.with(|owner| owner.set(Some(4242)));
+            TEST_HOME.with(|home| *home.borrow_mut() = user_home.map(Path::to_path_buf));
+            let other = other_owner(at, known);
+            TEST_HOME.with(|home| *home.borrow_mut() = None);
             TEST_OWNER.with(|owner| owner.set(None));
             other
         };
-        // Everything belongs to another account (`real`, not root unless
-        // the test runs as root): no fix offered.
-        let other = pretend(4242).unwrap();
-        assert!(!other.privileged, "{other:?}");
-        assert_eq!(other.owner, unix_account(real));
+        let canonical = |path: &Path| {
+            fs::canonicalize(path)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
         assert_eq!(unix_account(0), "root (uid 0)");
         assert_eq!(unix_account(3_999_999_999), "uid 3999999999");
+        // The owner a refused handle reported is used, not a path lookup.
+        let other = pretend(&path, None, Some(4343)).unwrap();
+        assert_eq!(
+            (other.owner.as_str(), other.kind),
+            ("uid 4343", OwnerKind::User)
+        );
         if real != 0 {
+            // Another (non-root) user's file: nothing offered.
+            let other = pretend(&path, Some(dir.path()), None).unwrap();
+            assert_eq!(other.kind, OwnerKind::User, "{other:?}");
+            assert_eq!(other.fix, None);
             return;
         }
-        // As root the owners can be arranged: a root file in this user's
-        // directory (a sudo run) is given back; so is a root directory in
-        // this user's directory, as a whole.
+        // As root the owners can be arranged.
         let chown =
             |path: &Path, uid: u32| std::os::unix::fs::chown(path, Some(uid), None).unwrap();
-        chown(dir.path(), 4242);
         chown(&home, 4242);
         chown(&path, 0);
-        let expected = |privileged, directory| OtherOwner {
-            owner: "root (uid 0)".to_string(),
-            privileged,
-            directory,
-        };
-        assert_eq!(pretend(4242), Some(expected(true, false)));
+        // Root's file in this user's directory inside the home: the file,
+        // and only the file, is offered back.
+        let other = pretend(&path, Some(dir.path()), None).unwrap();
+        assert_eq!(
+            other,
+            OtherOwner {
+                owner: "root (uid 0)".to_string(),
+                kind: OwnerKind::Privileged,
+                directory: false,
+                file_known: true,
+                fix: Some(vec![canonical(&path)]),
+            }
+        );
+        // Outside the home (a brand home elsewhere): a system account's.
+        let other = pretend(&path, Some(&dir.path().join("elsewhere")), None).unwrap();
+        assert_eq!((other.kind, other.fix.clone()), (OwnerKind::System, None));
+        // Root's directory too: both named, not recursive; the directory
+        // must lie strictly inside the home.
         chown(&home, 0);
-        assert_eq!(pretend(4242), Some(expected(true, true)));
-        // Another (non-root) account's file in that root directory: the
-        // file's owner is named and nothing is offered.
+        let other = pretend(&path, Some(dir.path()), None).unwrap();
+        assert_eq!(other.kind, OwnerKind::Privileged);
+        assert!(other.directory && other.file_known);
+        assert_eq!(other.fix, Some(vec![canonical(&home), canonical(&path)]));
+        let other = pretend(&path, Some(&home), None).unwrap();
+        assert_eq!((other.kind, other.fix.clone()), (OwnerKind::System, None));
+        // Another user's file in that root directory: that user's.
         chown(&path, 4343);
-        let other = pretend(4242).unwrap();
-        assert!(!other.privileged && !other.directory, "{other:?}");
-        assert_eq!(other.owner, "uid 4343");
+        let other = pretend(&path, Some(dir.path()), None).unwrap();
+        assert_eq!(
+            (other.owner.as_str(), other.kind),
+            ("uid 4343", OwnerKind::User)
+        );
+        // Root's file in another user's directory: a system account's.
+        chown(&home, 4343);
         chown(&path, 0);
-        // A root directory not inside one of this user's: not offered.
-        chown(dir.path(), 0);
-        assert_eq!(pretend(4242), Some(expected(false, true)));
-        // Another (non-root) account's file in this user's directory: not
-        // offered either.
-        chown(&home, 4242);
-        chown(&path, 4343);
-        let other = pretend(4242).unwrap();
-        assert!(!other.privileged && !other.directory, "{other:?}");
-        assert_eq!(other.owner, "uid 4343");
+        let other = pretend(&path, Some(dir.path()), None).unwrap();
+        assert_eq!((other.kind, other.fix.clone()), (OwnerKind::System, None));
+        // A path that cannot be written out exactly: no command.
+        use std::os::unix::ffi::OsStrExt;
+        let odd = home.join(std::ffi::OsStr::from_bytes(b"\xff"));
+        fs::create_dir(&odd).unwrap();
+        chown(&odd, 4242);
+        let file = odd.join("config.json");
+        fs::write(&file, b"{}").unwrap();
+        chown(&file, 0);
+        let other = pretend(&file, Some(dir.path()), None).unwrap();
+        assert_eq!(
+            (other.kind, other.fix.clone()),
+            (OwnerKind::Privileged, None)
+        );
     }
 }
 
@@ -2661,27 +2888,73 @@ pub(crate) mod windows_tests {
         }
     }
 
-    /// The owner's SID; SYSTEM and Administrators are named and count as
-    /// privileged (a run as administrator).
+    /// The owner's SID, from the refused handle when given: SYSTEM and
+    /// Administrators inside the home are privileged (takeown offered),
+    /// service accounts are system accounts, users are only named.
     #[test]
-    fn windows_other_owner_names_the_account() {
+    fn windows_other_owner_kinds() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         fs::write(&path, b"{}").unwrap();
-        assert_eq!(other_owner(&path), None);
-        assert_eq!(other_owner(&dir.path().join("absent")), None);
-        let real = security_snapshot(&path).0;
+        assert_eq!(other_owner(&path, None), None);
+        assert_eq!(other_owner(&dir.path().join("absent"), None), None);
+        let classify = |sid: &str, home: Option<&Path>| {
+            TEST_HOME.with(|test| *test.borrow_mut() = home.map(Path::to_path_buf));
+            let other = other_owner(&path, Some(sid.to_string())).unwrap();
+            TEST_HOME.with(|test| *test.borrow_mut() = None);
+            other
+        };
+        let inside = dir.path().parent().unwrap();
+        let system = classify("S-1-5-18", Some(inside));
+        assert_eq!(
+            (system.owner.as_str(), system.kind),
+            ("SYSTEM", OwnerKind::Privileged)
+        );
+        assert_eq!(
+            system.fix,
+            Some(vec![
+                dunce::canonicalize(&path)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            ])
+        );
+        let outside = classify("S-1-5-32-544", Some(&dir.path().join("elsewhere")));
+        assert_eq!(
+            (outside.kind, outside.fix.clone()),
+            (OwnerKind::System, None)
+        );
+        for (sid, shown) in [
+            ("S-1-5-19", "LOCAL SERVICE"),
+            ("S-1-5-20", "NETWORK SERVICE"),
+            (
+                "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+                "TrustedInstaller",
+            ),
+            ("S-1-5-80-1-2-3-4-5", "SID S-1-5-80-1-2-3-4-5"),
+        ] {
+            let other = classify(sid, Some(inside));
+            assert_eq!(
+                (other.owner.as_str(), other.kind, other.fix.clone()),
+                (shown, OwnerKind::System, None)
+            );
+        }
+        for sid in ["S-1-5-21-1-2-3-1001", "S-1-12-1-1-2-3-4"] {
+            let other = classify(sid, Some(inside));
+            assert_eq!(other.owner, format!("SID {sid}"));
+            assert_eq!((other.kind, other.fix.clone()), (OwnerKind::User, None));
+        }
+        // Without a refused handle the owner is looked up by path.
         TEST_USER.with(|user| *user.borrow_mut() = Some("S-1-5-18".to_string()));
-        let other = other_owner(&path).unwrap();
+        let looked_up = other_owner(&path, None);
         TEST_USER.with(|user| *user.borrow_mut() = None);
-        assert!(!other.directory);
+        let real = security_snapshot(&path).0;
+        let looked_up = looked_up.unwrap();
         if real == "S-1-5-32-544" {
-            // Written by an elevated process.
-            assert_eq!(other.owner, "Administrators");
-            assert!(other.privileged);
+            assert_eq!(looked_up.owner, "Administrators");
         } else {
-            assert_eq!(other.owner, format!("SID {real}"));
-            assert!(!other.privileged);
+            assert_eq!(looked_up.owner, format!("SID {real}"));
         }
     }
 }

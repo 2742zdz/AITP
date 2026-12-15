@@ -1587,15 +1587,16 @@ fn initialize_codex_local_proxy_at_with(
         .as_ref()
         .and_then(|existing| existing.get("upstream_proxy")?.as_str())
         .map(str::to_string);
-    // A config.json this user may not read stops the backup: say whose
-    // it is and the fix (only when the copy was denied).
+    // A config.json this user may not read stops the backup: say whose it
+    // is and the fix, but only when reading config.json itself is denied;
+    // a backup destination that cannot be written keeps the original error
+    // (it names both paths).
     (io.backup)(&config_path, timestamp).map_err(|error| {
-        let denied = error.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-        });
-        if denied {
+        let source_denied = matches!(
+            fs::File::open(&config_path),
+            Err(denied) if denied.kind() == std::io::ErrorKind::PermissionDenied
+        );
+        if source_denied {
             explain_config_read_error(&config_path, error)
         } else {
             error
@@ -12241,14 +12242,17 @@ HTTPS_PROXY="http://127.0.0.1:1111"
         assert_eq!(changed(&with_codex), (true, true));
     }
 
-    /// `init-codex` whose config.json backup is denied: the error names
-    /// the owner when the file is another account's, and is unchanged when
-    /// it is this user's or the failure is not a denial.
+    /// `init-codex` whose config.json backup fails: the error names the
+    /// owner only when reading config.json itself is denied and it is
+    /// another account's; a backup destination that cannot be written keeps
+    /// the original error with both paths.
     #[cfg(unix)]
     #[test]
-    fn init_codex_explains_a_denied_backup_of_another_accounts_config() {
+    fn init_codex_explains_only_a_denied_read_of_another_accounts_config() {
+        use std::os::unix::fs::PermissionsExt;
         let temporary = tempfile::tempdir().unwrap();
-        fs::write(temporary.path().join(CONFIG_FILENAME.get()), b"{}").unwrap();
+        let config = temporary.path().join(CONFIG_FILENAME.get());
+        fs::write(&config, b"{}").unwrap();
         let args = InitArgs {
             base_url: "https://gateway.example.test/v1".to_string(),
             api_key: "TEST_ONLY_CODEX_PROXY_KEY".to_string(),
@@ -12257,37 +12261,59 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             trust_vscode_ca: false,
             brief: false,
         };
-        let run = |kind: std::io::ErrorKind, owner: Option<u32>| {
-            let backup = move |_: &Path, _: &str| -> Result<()> {
-                Err(anyhow::Error::new(std::io::Error::from(kind)).context("failed to back up"))
-            };
-            private_file::TEST_OWNER.with(|pretend| pretend.set(owner));
+        let run = |backup: &dyn Fn(&Path, &str) -> Result<()>| {
+            private_file::TEST_OWNER.with(|pretend| pretend.set(Some(4242)));
             let result = initialize_codex_local_proxy_at_with(
                 temporary.path(),
                 &args,
                 "test-denied",
                 &ConfigIo {
                     write: &write_app_config_at,
-                    backup: &backup,
+                    backup,
                 },
             );
             private_file::TEST_OWNER.with(|pretend| pretend.set(None));
             result.err().expect("the backup fails")
         };
-        let denied = run(std::io::ErrorKind::PermissionDenied, Some(4242));
-        assert!(denied.is::<ConfigNotOwned>(), "{denied:#}");
-        assert!(denied.to_string().contains("will not use it"), "{denied}");
-        for (kind, owner) in [
-            (std::io::ErrorKind::PermissionDenied, None),
-            (std::io::ErrorKind::StorageFull, Some(4242)),
-        ] {
-            let error = run(kind, owner);
-            assert!(!error.is::<ConfigNotOwned>(), "{error:#}");
-            assert!(
-                error.to_string().starts_with("failed to back up"),
-                "{error:#}"
-            );
+        // The destination fails (a directory in its place; a denied write
+        // too) while config.json is readable: the backup's own error.
+        let destination = temporary
+            .path()
+            .join(format!("{}.bak-test-denied", CONFIG_FILENAME.get()));
+        fs::create_dir(&destination).unwrap();
+        let error = run(&backup_if_exists);
+        assert!(!error.is::<ConfigNotOwned>(), "{error:#}");
+        let text = error.to_string();
+        assert!(
+            text.contains(&config.display().to_string())
+                && text.contains(&destination.display().to_string()),
+            "{text}"
+        );
+        let denied_destination = |source: &Path, _: &str| -> Result<()> {
+            Err(
+                anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                    .context(format!(
+                        "failed to back up {} to {}",
+                        source.display(),
+                        destination.display()
+                    )),
+            )
+        };
+        let error = run(&denied_destination);
+        assert!(!error.is::<ConfigNotOwned>(), "{error:#}");
+        assert!(
+            error.to_string().starts_with("failed to back up"),
+            "{error:#}"
+        );
+        // Reading config.json itself is denied (only without root, which
+        // reads anything): the owner and the fix.
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&config).is_err() {
+            let error = run(&backup_if_exists);
+            assert!(error.is::<ConfigNotOwned>(), "{error:#}");
+            assert!(error.to_string().contains("will not use it"), "{error}");
         }
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     #[test]
