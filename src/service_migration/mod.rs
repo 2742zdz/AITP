@@ -97,6 +97,37 @@ pub(crate) fn identity_check(home: &Path) -> impl Fn(&Path, &str) -> EnvVerdict 
     }
 }
 
+/// The judgment by directory only, for `aitp uninstall`, which removes the
+/// whole root anyway: the default environment is confirmed when
+/// `<root>/<config file>` is a file, a named one when
+/// `<root>/environments/<id>` is a real directory. `migrate` uses
+/// [`identity_check`] instead.
+pub(crate) fn directory_verdict(root: &Path, id: &str) -> EnvVerdict {
+    use std::io::ErrorKind;
+    if id == DEFAULT_ID {
+        return match std::fs::symlink_metadata(root.join(crate::CONFIG_FILENAME.get())) {
+            Ok(meta) if meta.file_type().is_file() => EnvVerdict::Confirmed,
+            Ok(_) => EnvVerdict::Unusable("the configuration is not a regular file".into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => EnvVerdict::Missing,
+            Err(error) => {
+                EnvVerdict::Unusable(format!("cannot inspect the configuration: {error}"))
+            }
+        };
+    }
+    if crate::environment_scope::environment_product(id).is_none() {
+        return EnvVerdict::Unusable(format!("{id} is not an environment name"));
+    }
+    match std::fs::symlink_metadata(root.join(ENVIRONMENTS_DIR).join(id)) {
+        Ok(meta) if meta.file_type().is_dir() => EnvVerdict::Confirmed,
+        Ok(meta) if meta.file_type().is_symlink() => {
+            EnvVerdict::Unusable("the environment directory is a symbolic link".into())
+        }
+        Ok(_) => EnvVerdict::Unusable("the environment path is not a directory".into()),
+        Err(error) if error.kind() == ErrorKind::NotFound => EnvVerdict::Missing,
+        Err(error) => EnvVerdict::Unusable(format!("cannot inspect the environment: {error}")),
+    }
+}
+
 pub(crate) const DEFAULT_ID: &str = "default";
 pub(crate) const ENVIRONMENTS_DIR: &str = "environments";
 
