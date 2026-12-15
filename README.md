@@ -49,18 +49,20 @@ SHA-256 against the manifest and installs it: `~/.local/bin/aitp`, or
 installed program that is already current is not downloaded again; a newer
 one is kept. A replaced program stays next to it as `aitp-previous`
 (`aitp-previous.exe`). Then it runs `aitp init --base-url ... --api-key ...`,
-which configures Claude Code and starts (or refreshes) the local proxy
-service. Running the installer again updates AITP and applies the given
-Gateway again.
+which configures Claude Code, and `aitp migrate`, which makes sure the one
+background service runs every environment (since 0.3.0; see "Upgrading
+from 0.2.x"). If `aitp migrate` fails, the installer says the setup is not
+complete and prints the reason. Running the installer again updates AITP
+and applies the given Gateway again.
 
 | bash | PowerShell | |
 | --- | --- | --- |
 | `--base-url URL` | `-BaseUrl URL` | the Gateway (required) |
 | `--api-key KEY` | `-ApiKey KEY` | the API key; omitted: asked for without echo |
 | `--install-dir DIR` | `-InstallDir DIR` | another install directory (also `AITP_INSTALL_DIR`) |
-| `--no-start` | `-NoStart` | configure, but do not start the local proxy (`aitp start` later) |
+| `--no-start` | `-NoStart` | configure, but do not start the local proxy and do not run `aitp migrate` (run it later) |
 | `--codex` | `-Codex` | also configure Codex (`aitp init-codex`) |
-| `--install-only` | `-InstallOnly` | only install or update the program |
+| `--install-only` | `-InstallOnly` | only install or update the program; no `aitp migrate` (run it later) |
 | `--verbose` | `-Verbose` | show every step and the full `aitp init` output (default: a short summary; warnings and errors always show) |
 | `--proxy URL` | `-Proxy URL` | download through this HTTP proxy, `http://host:port` or `http://user:password@host:port` (installers since 0.2.0) |
 
@@ -82,9 +84,16 @@ PowerShell expands `$`, which changes such a password. Prefer a proxy that
 needs no credentials here (for example one on this machine), or
 credentials you can revoke afterwards.
 
-On Windows a running `aitp.exe` cannot be replaced: the installer stops the
-local proxies that run, replaces the program and starts them again (also
-with `-NoStart`, and also when the installation fails). The replacement is
+On Windows a running `aitp.exe` cannot be replaced. Before replacing it,
+the installer has the downloaded program stop the background service (or
+the 0.2.x local proxies) of every environment; `aitp migrate` starts them
+again at the end. Other programs still running `aitp.exe` are not stopped:
+a terminal with `aitp claude` open, `aitp logs`, `aitp ui` or a foreground
+`aitp`. The installer lists their pids and fails without replacing
+anything (it starts the proxies it stopped again): **close those terminals
+first**, then run the command again. With `-NoStart` or `-InstallOnly` it
+stops the running Claude Code and Codex proxies, replaces the program and
+starts them again, and fails if one does not start. The replacement is
 two renames (the old program aside, the new one into place), not one atomic
 step: if the second rename fails, the installer moves the old program back;
 if even that fails (or the installer is killed in between), the old program
@@ -136,7 +145,7 @@ Then run the local proxy as a user service and launch a client through it:
 
 ```sh
 aitp start            # install and start the user service
-aitp status           # show the service status
+aitp status           # show the service and every environment
 aitp claude           # launch Claude Code through the local proxy
 aitp codex            # launch Codex through the local proxy
 aitp doctor           # check the proxy and the client configuration
@@ -314,6 +323,10 @@ kept. (Authentication headers follow the rules above.)
   and the current choice stays (also for the one-line `init`, which then
   keeps config.json's routes as they are).
 
+The two "Going back" procedures below replace the program in place and
+apply only while the installed program is **0.2.x**. From 0.3.0 there is no
+in-place way back: see "Going back to 0.2.x" under "Upgrading from 0.2.x".
+
 **Going back to a version without model mapping (0.2.x).** Run any write
 command or `aitp restart` with the **new** program (it finishes an
 interrupted operation), run `aitp profile edit <name> --reset` for each
@@ -382,6 +395,159 @@ with the `aitp init` command to run. These steps were run once on Linux
 x86_64 (main → v0.1.7 → main, background proxy, a mock Gateway, real
 `claude -p` of Claude Code 2.1.326): requests worked after step 5 and again
 after upgrading.
+
+## Several environments (since 0.3.0)
+
+An **environment** is one Claude Code or Codex configuration directory that
+AITP serves, with its own providers, local CA, port and Claude Code
+settings. The **default** environment serves `~/.claude` and `~/.codex`.
+Pointing `CLAUDE_CONFIG_DIR` (Claude Code) or `CODEX_HOME` (Codex) at
+another directory and running `aitp init` (or `aitp init-codex`) with it
+set creates an isolated environment; its id is `claude-<24 hex digits>`
+(`codex-…` for Codex) and its data is in `~/.aitp/environments/<id>`
+(under `AITP_HOME` if you set it). For example, to give one project its own
+Claude Code configuration with [direnv](https://direnv.net):
+
+```sh
+cd ~/work/project
+echo 'export CLAUDE_CONFIG_DIR="$HOME/.claude-project"' >> .envrc
+direnv allow
+aitp init --base-url https://gateway.example.com --api-key <api_key>
+claude            # in this directory, Claude Code now uses that environment
+```
+
+**One background service.** Since 0.3.0 a single background service
+(`aitp-service`) runs every environment; each environment keeps its own
+port, CA and settings, which the upgrade does not change. A problem in one
+environment (for example its port is taken) affects only that environment.
+Variables such as `HTTPS_PROXY`, `NO_PROXY` or `SSL_CERT_FILE` now apply to
+the whole service and are taken from where it was started (the service
+manager, or the terminal that ran `aitp start` on Windows and on Linux
+without systemd); `aitp status` lists which are set. After changing them,
+run `aitp --environment all restart`.
+
+**Commands.** `start`, `stop`, `restart`, `status`, `logs` and `doctor`
+take `--environment all|default|<id>`. Without it they act on every
+environment, unless `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is set (for example
+by direnv in a project): then on that environment. `aitp status` lists the
+ids.
+
+```sh
+aitp status                                   # the service and every environment
+aitp --environment all restart                # restart the whole service
+aitp --environment default stop               # stop only the default environment
+aitp --environment claude-<24 hex> start      # start one environment again
+aitp --environment claude-<24 hex> logs       # the log lines of one environment
+```
+
+Stopping one environment is remembered: it stays stopped, also after a
+restart of the service or of the computer, until you start it again
+(`aitp claude` and `aitp codex` start it when needed). `aitp --environment
+all stop` stops the service itself. Commands that change an environment's
+configuration (`init`, `provider`, `profile`, `upstream-proxy`,
+`rotate-secret`) still work on exactly one environment: the one
+`CLAUDE_CONFIG_DIR` / `CODEX_HOME` select, so run them in the project's
+directory.
+
+**The management page.** `aitp ui` has an environment switcher at the
+top. The Claude Code environments show their providers and profiles as
+before; a Codex environment shows only its state, with start and stop.
+"Add directory" (Claude Code only) creates a new environment from a
+directory, a Gateway base URL and a key, and starts it. Claude Code uses it
+only where `CLAUDE_CONFIG_DIR` points at that directory, so set the
+variable in the project (as above).
+
+**Open sessions.** Claude Code reads `CLAUDE_CONFIG_DIR` when it starts.
+A session that was already open in a project, from before that project's
+environment was added, keeps what it started with: close it and start it
+again.
+
+## Upgrading from 0.2.x
+
+0.2.x ran one background service per environment. `aitp migrate` replaces
+them with the one service of 0.3.0: it finds the old services of every
+environment, stops and removes them, records the environments and starts
+the new service. Environments that were running run again (each is down for
+a few seconds); environments that were stopped are recorded as stopped
+(`aitp --environment <id> start` when you want them). Ports, CAs and
+Claude Code settings stay as they are. `aitp migrate` can be run again at
+any time; it starts from what it finds.
+
+- **With the one-line command** (recommended): it runs `aitp migrate` after
+  `aitp init`. Nothing else to do. With `--no-start` / `-NoStart` or
+  `--install-only` / `-InstallOnly` it does not, and ends with `Next: aitp
+  migrate`.
+- **With `aitp update`:** the new program keeps the old services working
+  as before, and `aitp status` and `aitp ui` remind you to run `aitp
+  migrate`. Run it yourself; until then several environments cannot be
+  managed together. A 0.3.x `aitp update` refuses to install 0.4.0 or later
+  before you have.
+- **On Windows**, before the one-line command, close every terminal in
+  which `aitp claude` runs (and `aitp logs`, `aitp ui`); see "Install".
+
+**If `aitp migrate` fails** it prints the reason; fix it and run `aitp
+migrate` again. If it reports
+that a port is in use or that an old proxy cannot be stopped, end the
+process whose pid it prints (`kill <pid>`; on Windows Task Manager or
+`taskkill /PID <pid>`), then run `aitp migrate` again. An environment that
+was running before an interrupted `aitp migrate` runs again after the next
+successful one (also if you stopped it in between: stop it again
+afterwards).
+
+**After the upgrade** `aitp update` restarts the whole service: every
+environment is interrupted for a moment, and responses still streaming are
+cut off.
+
+### Going back to 0.2.x
+
+There is no in-place downgrade. 0.3.x problems are fixed by a new version
+(`aitp update`, or the one-line command again). If you have to go back, the
+only way is to remove 0.3 completely and install 0.2.1:
+
+1. Note your Gateway URLs and keys: uninstalling removes them with every
+   environment's AITP data. Close Claude Code, Codex and every terminal
+   running `aitp claude`.
+2. Run `aitp uninstall` with the **0.3** program. If it does not finish,
+   run it again; the program itself must be gone (the 0.2.1 installer
+   keeps an installed newer program).
+3. Run the 0.2.1 one-line command with its download base pinned to
+   v0.2.1. Without `--download-base` / `-DownloadBase`, even the 0.2.1
+   installer installs the latest release, and aitp.lol serves the latest
+   installer.
+
+   ```sh
+   curl -fsSL https://github.com/2742zdz/AITP/releases/download/v0.2.1/setup.sh | bash -s -- \
+       --download-base https://github.com/2742zdz/AITP/releases/download/v0.2.1 \
+       --base-url https://gateway.example.com --api-key '<api_key>'
+   ```
+
+   ```powershell
+   powershell -c "irm https://github.com/2742zdz/AITP/releases/download/v0.2.1/setup.ps1 | iex; Install-Aitp -DownloadBase 'https://github.com/2742zdz/AITP/releases/download/v0.2.1' -BaseUrl 'https://gateway.example.com' -ApiKey '<api_key>'"
+   ```
+
+4. Isolated environments: run `aitp init` again in each project (with its
+   `CLAUDE_CONFIG_DIR` / `CODEX_HOME` set).
+
+### Recovery commands
+
+| Situation | Command |
+| --- | --- |
+| not migrated yet, a migration failed or was interrupted, old service definitions left over | `aitp migrate` |
+| `aitp migrate` reports a port in use or an old proxy it cannot stop | end the printed pid (or the process holding that address), then `aitp migrate` |
+| the service belongs to another AITP directory (`AITP_HOME`) | `AITP_HOME=<that directory> aitp uninstall`, or use your original `AITP_HOME` |
+| the default environment is stopped | `aitp --environment default start` |
+| an isolated environment is stopped | `aitp --environment <id> start` |
+| not confirmed (exit code 3) | `aitp --environment <id> status`, then what it says |
+| an earlier `aitp init` of that environment did not finish | run that `aitp init` again in the project's directory |
+| `aitp uninstall` did not finish | run `aitp uninstall` again |
+| the service's files are from a newer version | `aitp update`, or the one-line command again |
+| Windows, an update started by 0.2.x reports a failure | `aitp status` in a normal terminal, then what it says |
+| back to 0.2.x | `aitp uninstall`, then the pinned 0.2.1 one-line command (above) |
+
+Exit codes of the service commands: 0 done, 1 failed, 3 not confirmed (the
+change is saved, but the service did not confirm it in time), 4 overridden
+(another command changed the same environment meanwhile; check `aitp
+status`).
 
 ## Updates and their signatures
 
