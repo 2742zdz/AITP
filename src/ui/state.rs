@@ -250,47 +250,7 @@ fn unix_owner(uid: u32) -> String {
 }
 
 #[cfg(unix)]
-fn account_name(uid: u32) -> Option<String> {
-    let mut buffer: Vec<libc::c_char> = vec![0; 4096];
-    loop {
-        // SAFETY: `entry`, `buffer` and `found` outlive the call, and the
-        // strings it sets point into `buffer`.
-        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-        let mut found = std::ptr::null_mut();
-        let status = unsafe {
-            libc::getpwuid_r(
-                uid,
-                &mut entry,
-                buffer.as_mut_ptr(),
-                buffer.len(),
-                &mut found,
-            )
-        };
-        if status == libc::ERANGE && buffer.len() < 1 << 20 {
-            buffer.resize(buffer.len() * 2, 0);
-            continue;
-        }
-        if status != 0 || found.is_null() || entry.pw_name.is_null() {
-            return None;
-        }
-        // SAFETY: a NUL-terminated string inside `buffer`.
-        let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_string_lossy();
-        let name: String = name
-            .chars()
-            .take(64)
-            .map(|ch| {
-                if ch.is_control()
-                    || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                {
-                    ch.escape_unicode().to_string()
-                } else {
-                    ch.to_string()
-                }
-            })
-            .collect();
-        return (!name.is_empty()).then_some(name);
-    }
-}
+use crate::private_file::account_name;
 
 /// A path as shown in manual steps: never interpreted by a shell; control
 /// characters escaped (the text also reaches the terminal).

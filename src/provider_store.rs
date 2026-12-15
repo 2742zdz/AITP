@@ -2096,9 +2096,10 @@ fn config_value_bytes(value: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Digest of a file this user owns (`config.json`).
+/// Digest of a file this user owns (`config.json`; another owner is
+/// refused with the manual fix).
 fn file_digest(path: &Path) -> Result<Option<String>> {
-    Ok(private_file::read_owned(path)?.map(|bytes| sha256_hex(&bytes)))
+    Ok(crate::read_owned_config(path)?.map(|bytes| sha256_hex(&bytes)))
 }
 
 /// A JSON object from a file this user owns (empty when missing).
@@ -2427,13 +2428,24 @@ pub(crate) fn write_config_journaled(
     remove_journal(paths)
 }
 
-/// `config.json`, owned by this user.
+/// `config.json`, owned by this user (another owner is refused with the
+/// manual fix).
 pub(crate) fn read_config(paths: &StorePaths) -> Result<Option<AppConfig>> {
-    match private_file::read_owned(&paths.config)? {
+    match crate::read_owned_config(&paths.config)? {
         Some(raw) => Ok(Some(serde_json::from_slice(&raw).with_context(|| {
             format!("failed to parse {}", paths.config.display())
         })?)),
         None => Ok(None),
+    }
+}
+
+/// `config.json` for init: one that cannot be read or parsed is rebuilt
+/// from init's arguments (`None`), but one of another account is refused
+/// here, before init changes anything (its commit would refuse it anyway).
+fn init_config(paths: &StorePaths) -> Result<Option<AppConfig>> {
+    match read_config(paths) {
+        Err(error) if error.is::<crate::ConfigNotOwned>() => Err(error),
+        result => Ok(result.ok().flatten()),
     }
 }
 
@@ -3355,7 +3367,7 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
         && let Some(kind) = restored_kind(paths, store, digest)
     {
         let config = match preparer {
-            Preparer::Init => read_config(paths).ok().flatten(),
+            Preparer::Init => init_config(paths)?,
             _ => read_config(paths)?,
         };
         return Ok(Prepared {
@@ -3379,7 +3391,7 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
     // init repairs from its own arguments: an unreadable config.json is
     // rebuilt by it, so it must not stop init here.
     let mut config = match preparer {
-        Preparer::Init => read_config(paths).ok().flatten(),
+        Preparer::Init => init_config(paths)?,
         _ => read_config(paths)?,
     };
     let listen = config
