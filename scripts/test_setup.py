@@ -81,6 +81,10 @@ DONE_MIGRATED = "Done: AITP is installed and migrated; each environment's state 
 # AITP_STUB_CHECK_AFTER says when <path> is a copy of the stub itself (after
 # the replacement), else as AITP_STUB_CHECK_BEFORE says. With
 # AITP_STUB_STOP_TAIL=1 it also prints an unterminated `stopped:` line last.
+# The single service of an installed 0.3 program is the file service-running
+# in AITP_STUB_STATE: `--stop-for-update` removes it after the proxies and
+# prints `stopped-service: <AITP_STUB_ROOT>`; `--environment all start`
+# writes it, holding the AITP_HOME it was started with.
 # `stop` stops, then ends as AITP_STUB_STOP_RESULT says (same values).
 STUB_SH = """#!/bin/sh
 # aitp test stub {version} {variant}
@@ -126,6 +130,10 @@ if [ "$command" = migrate ]; then
       echo "stopped: $AITP_STUB_ROOT/${{active##*/active-}}"
       limit=$((limit - 1))
     done
+    if [ -e "$state/service-running" ]; then
+      rm -f "$state/service-running"
+      echo "stopped-service: $AITP_STUB_ROOT"
+    fi
     finish "${{AITP_STUB_STOP_FOR_UPDATE:-0}}" "stop-for-update"
   fi
   finish "${{AITP_STUB_MIGRATE:-0}}" migrate >&2
@@ -133,7 +141,8 @@ fi
 if [ -n "$state" ]; then
   case "$command" in
     stop) rm -f "$state/active-$environment"; finish "${{AITP_STUB_STOP_RESULT:-0}}" stop ;;
-    start) : > "$state/active-$environment" ;;
+    start) if [ "$environment" = all ]; then printf '%s' "${{AITP_HOME-unset}}" > "$state/service-running"
+           else : > "$state/active-$environment"; fi ;;
     init|init-codex) [ "${{AITP_SKIP_START:-}}" = 1 ] || : > "$state/active-$environment" ;;
   esac
 fi
@@ -191,6 +200,12 @@ public static class Stub {{
                     byte[] bytes = new UTF8Encoding(false).GetBytes(line);
                     output.Write(bytes, 0, bytes.Length);
                 }}
+                string service = Path.Combine(state, "service-running");
+                if (File.Exists(service)) {{
+                    File.Delete(service);
+                    byte[] bytes = new UTF8Encoding(false).GetBytes("stopped-service: " + Environment.GetEnvironmentVariable("AITP_STUB_ROOT") + "\n");
+                    output.Write(bytes, 0, bytes.Length);
+                }}
                 output.Flush();
                 result = Environment.GetEnvironmentVariable("AITP_STUB_STOP_FOR_UPDATE") ?? "0";
                 if (result == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
@@ -217,6 +232,7 @@ public static class Stub {{
                 if (stopResult == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
                 if (stopResult != "0") return int.Parse(stopResult);
             }}
+            else if (command == "start" && environment == "all") File.WriteAllText(Path.Combine(state, "service-running"), Environment.GetEnvironmentVariable("AITP_HOME") ?? "unset");
             else if (command == "start") File.WriteAllText(active, "");
             else if ((command == "init" || command == "init-codex") && Environment.GetEnvironmentVariable("AITP_SKIP_START") != "1") File.WriteAllText(active, "");
         }}
@@ -1167,6 +1183,78 @@ class PowerShellSetupTests(SetupTests):
                 if outcome != "kill":
                     self.assertIn("STUB stop-for-update failed: something still holds 127.0.0.1:1", output)
                 self.assertNotIn("Done:", output)
+
+    def install_old_with_a_running_service(self):
+        """An installed 0.3 program whose single service runs (no
+        per-environment proxy)."""
+        self.old = stub(self.top, "1.2.2", "old")
+        self.install.mkdir()
+        self.installed().write_bytes(self.old)
+        self.installed().chmod(0o755)
+        (self.state / "service-running").write_text(str(self.stub_root), encoding="utf-8")
+
+    def service_restore_action(self) -> str:
+        return "1.2.2: --environment all start"
+
+    def test_a_failed_stop_for_update_starts_the_stopped_service_again(self):
+        # The 0.3 supervisor was stopped (`stopped-service: <root>`), then
+        # the stop fails (1, killed): the installed program starts it again
+        # with AITP_HOME=<root>; nothing is replaced.
+        for outcome in ("1", "kill"):
+            with self.subTest(outcome=outcome):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                self.install_old_with_a_running_service()
+                environment = self.environment()
+                environment["AITP_STUB_STOP_FOR_UPDATE"] = outcome
+                result = self.run_setup(environment=environment)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertEqual(self.installed().read_bytes(), self.old)
+                self.assertEqual(self.actions(program=True),
+                                 [self.stop_for_update_action(), self.service_restore_action()])
+                self.assertEqual(self.active(), ["service-running"])
+                self.assertEqual((self.state / "service-running").read_text(encoding="utf-8"), str(self.stub_root))
+                self.assertIn("nothing was replaced and the local proxies it reported stopped were started again", output)
+
+    def test_a_stopped_service_that_cannot_be_started_again_is_reported(self):
+        self.install_old_with_a_running_service()
+        environment = self.environment()
+        environment.update(AITP_STUB_STOP_FOR_UPDATE="1", AITP_STUB_FAIL="start")
+        result = self.run_setup(environment=environment)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertEqual(self.actions(program=True), [self.stop_for_update_action(), self.service_restore_action()])
+        self.assertEqual(output.count("aitp --environment all start exited with 3"), 1, output)
+        self.assertIn("not every local proxy it reported stopped could be started again", output)
+
+    def test_an_update_of_a_running_service_leaves_its_start_to_migrate(self):
+        # Replaced: `aitp migrate` starts the service; setup does not start
+        # it with either program, also when init fails afterwards.
+        for fail in ("", "init"):
+            with self.subTest(fail=fail):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                for leftover in self.state.iterdir():
+                    leftover.unlink()
+                self.install_old_with_a_running_service()
+                environment = self.environment()
+                if fail:
+                    environment["AITP_STUB_FAIL"] = fail
+                result = self.run_setup(environment=environment)
+                self.assertEqual(self.installed().read_bytes(), self.current)
+                self.assertNotIn(self.service_restore_action(), self.actions(program=True))
+                self.assertFalse(any("--environment all start" in action for action in self.actions()),
+                                 self.actions())
+                if fail:
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assert_ok(result)
+                    self.assertEqual(self.actions()[-1], "migrate")
 
     def test_a_stopped_proxy_that_cannot_be_started_again_is_reported(self):
         self.install_old_with_running_proxies()

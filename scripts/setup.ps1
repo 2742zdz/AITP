@@ -30,9 +30,12 @@
 # Replacing an installed aitp.exe: first the downloaded program runs
 # `aitp migrate --stop-for-update --installed-exe <installed aitp.exe>`, which
 # stops everything that runs the installed program and prints one line
-# `stopped: <environment directory>` for each local proxy it stopped. If it
-# fails, the installed program starts those again
-# (`aitp --instance-dir <directory> start`) and nothing is replaced. With
+# `stopped: <environment directory>` for each local proxy it stopped, and
+# `stopped-service: <program root>` when it stopped the single service of an
+# installed 0.3 program. If it fails (or anything fails before the
+# replacement), the installed program starts those again
+# (`aitp --instance-dir <directory> start`; `AITP_HOME=<root> aitp
+# --environment all start`) and nothing is replaced. With
 # -InstallOnly, -NoStart or AITP_SKIP_START=1 no migrate command runs: the
 # running Claude and Codex proxies are stopped, the program replaced and the
 # proxies started again (a failure to start one fails the setup), and the
@@ -333,15 +336,20 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     # not run now: after a failure, and after `aitp init` (which starts only its
     # own). Entries are environment directories (stopped by `aitp migrate
     # --stop-for-update`: `aitp --instance-dir <directory> start`) or products
-    # (stopped by `aitp --environment <product> stop`). Returns one message per
-    # proxy that could not be started again (none: nothing).
+    # (stopped by `aitp --environment <product> stop`). The single services
+    # it stopped ($State.StoppedServices, program roots from `stopped-service:`
+    # lines) are started with `AITP_HOME=<root> aitp --environment all start`.
+    # Returns one message per proxy or service that could not be started again
+    # (none: nothing).
     function Restore-Proxies {
-        if ($State.Stopped.Count -eq 0) { return }
+        if ($State.Stopped.Count -eq 0 -and $State.StoppedServices.Count -eq 0) { return }
         $stopped = @($State.Stopped)
         $State.Stopped.Clear()
+        $services = @($State.StoppedServices)
+        $State.StoppedServices.Clear()
         $path = $State.Program
         if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
-            "the stopped AITP local proxies ($($stopped -join ', ')) cannot be started again: $path is missing"
+            "the stopped AITP local proxies ($(@($stopped + $services) -join ', ')) cannot be started again: $path is missing"
             return
         }
         foreach ($entry in $stopped) {
@@ -365,6 +373,17 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
                 "could not start the AITP local proxy ($entry): $($_.Exception.Message)"
             }
         }
+        foreach ($root in $services) {
+            $shown = "AITP_HOME=`"$root`" aitp --environment all start"
+            Write-Detail "starting the AITP service of $root again"
+            try {
+                $code = Invoke-Program $path @("--environment", "all", "start") -Environment @{ AITP_HOME = $root }
+                if ($code -ne 0) { "$shown exited with $code" }
+            }
+            catch {
+                "could not start the AITP service of ${root}: $($_.Exception.Message)"
+            }
+        }
     }
 
     # Restore-Proxies on the way to success: a proxy that cannot be started
@@ -379,8 +398,10 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     # `aitp migrate --stop-for-update --installed-exe <installed>`, run by the
     # downloaded program before the installed one is replaced. It starts no
     # proxy, so its standard output (UTF-8) is read: every line
-    # `stopped: <environment directory>` goes to $State.Stopped (started again
-    # with the installed program if anything fails before the replacement);
+    # `stopped: <environment directory>` goes to $State.Stopped and every line
+    # `stopped-service: <program root>` to $State.StoppedServices (started
+    # again with the installed program if anything fails before the
+    # replacement);
     # the rest is shown on failure or with -Verbose. Returns its exit code.
     function Invoke-StopForUpdate {
         param([string]$Program, [string]$Installed)
@@ -412,7 +433,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         $lines = @($output -split "\n")
         $tail = $lines[$lines.Count - 1].TrimEnd("`r")
         if ($tail.Length -gt 0) {
-            if ($tail.StartsWith("stopped:", [StringComparison]::Ordinal)) {
+            if ($tail.StartsWith("stopped", [StringComparison]::Ordinal)) {
                 Write-Setup "warning: aitp migrate --stop-for-update ended in an incomplete line '$tail'; that local proxy is not started again by setup (check it with aitp status)"
             }
             else { $null = $other.Add($tail) }
@@ -423,6 +444,11 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
                 $stoppedDirectory = $line.Substring(9)
                 if (-not $State.Stopped.Contains($stoppedDirectory)) { $null = $State.Stopped.Add($stoppedDirectory) }
                 Write-Detail "stopped the AITP local proxy in $stoppedDirectory to replace the program"
+            }
+            elseif ($line.StartsWith("stopped-service: ", [StringComparison]::Ordinal) -and $line.Length -gt 17) {
+                $stoppedRoot = $line.Substring(17)
+                if (-not $State.StoppedServices.Contains($stoppedRoot)) { $null = $State.StoppedServices.Add($stoppedRoot) }
+                Write-Detail "stopped the AITP service of $stoppedRoot to replace the program"
             }
             elseif ($line.Length -gt 0) { $null = $other.Add($line) }
         }
@@ -756,6 +782,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
                             # `aitp migrate` starts again what ran: the stopped
                             # proxies are not started with the replaced program.
                             $State.Stopped.Clear()
+                            $State.StoppedServices.Clear()
                             $State.MigratePending = $true
                         }
                         # Anything that started from the old program meanwhile
@@ -860,7 +887,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     # the run ends (a hashtable: the functions change its contents, never the
     # variable). MigratePending: the program was replaced after
     # `aitp migrate --stop-for-update`, and `aitp migrate` has not run yet.
-    $State = @{ Stopped = New-Object Collections.ArrayList; Program = $null; ByDirectory = $false; MigratePending = $false }
+    $State = @{ Stopped = New-Object Collections.ArrayList; StoppedServices = New-Object Collections.ArrayList; Program = $null; ByDirectory = $false; MigratePending = $false }
     # -Proxy given, even empty (an empty value is refused, never ignored).
     $ProxyGiven = $PSBoundParameters.ContainsKey("Proxy")
     $completed = $false
