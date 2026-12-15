@@ -124,9 +124,10 @@ fn show_text(unit: &FakeUnit) -> String {
     )
 }
 
-/// systemd's quoting of a word with special characters.
+/// systemd's quoting of a word with special characters (spaces, quotes,
+/// backslashes; the Windows test run has backslashes in its paths).
 fn quote_word(word: &str) -> String {
-    if word.contains(' ') {
+    if word.contains([' ', '"', '\\']) {
         format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
         word.to_string()
