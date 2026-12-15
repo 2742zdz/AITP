@@ -1167,7 +1167,6 @@ const ASSETS = path.join(__dirname, '..', 'src', 'ui', 'assets');
 const PREVIEW = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-haiku-4-5-20251001', 'claude-fable-5-2', 'other-model-name'];
 const MOCK_CLAUDE = 'claude-aaaaaaaaaaaaaaaaaaaaaaaa';
 const MOCK_CODEX = 'codex-bbbbbbbbbbbbbbbbbbbbbbbb';
-const MOCK_NEW = 'claude-cccccccccccccccccccccccc';
 
 function mockSnapshot(providerName, listen, alternative) {
     const provider = 'p_000000000001';
@@ -1226,16 +1225,20 @@ class MockBackend {
         this.snapshots = {default: mockSnapshot('prov-default', '127.0.0.1:41001'), [MOCK_CLAUDE]: mockSnapshot('prov-project-a', '127.0.0.1:41003')};
         this.requests = [];
         this.holds = [];
-        // The preflight answer without its op: the route issues a fresh op
-        // per preflight and an add consumes it once (like the back end).
-        this.preflight = (body) => [200, {ok: true, dir: body.dir.replace('/./', '/'), id: MOCK_NEW}];
+        // The preflight answer without its op and id: the route issues a
+        // fresh op per preflight (an add consumes it once) and one
+        // environment id per directory, so every scenario adds its own
+        // environment (like the back end).
+        this.preflight = (body) => [200, {ok: true, dir: body.dir.replace('/./', '/')}];
+        this.ids = new Map();
+        this.lastId = null;
         this.ops = new Set();
         this.opCount = 0;
         this.lastOp = null;
         // Called with the environment on a profile write (a test changes what
         // the next list read shows).
         this.onWrite = null;
-        this.add = () => [200, {ok: true, outcome: 'done', id: MOCK_NEW, dir: '/work/new/.claude', created: true, registered: true, running: true, message: null}];
+        this.add = (body) => [200, {ok: true, outcome: 'done', id: body.id, dir: body.dir, created: true, registered: true, running: true, message: null}];
         this.added = [];
     }
 
@@ -1285,6 +1288,9 @@ class MockBackend {
                 data.op = `op_${String(++this.opCount).padStart(6, '0')}`;
                 this.ops.add(data.op);
                 this.lastOp = data.op;
+                if (!this.ids.has(data.dir)) this.ids.set(data.dir, `claude-${(0xc00000 + this.ids.size).toString(16).padStart(24, '0')}`);
+                data.id = this.ids.get(data.dir);
+                this.lastId = data.id;
             }
             return [status, data];
         }
@@ -1298,11 +1304,12 @@ class MockBackend {
             }
             this.added.push({body, key});
             const [status, data] = this.add(body);
-            if (status === 200 && data.created && !this.environments.some((item) => item.id === MOCK_NEW)) {
-                this.environments.push({id: MOCK_NEW, kind: 'claude', dir: `/home/u/.aitp/environments/${MOCK_NEW}`, products: [{family: 'claude', dir: body.dir, present: true}],
+            if (this.environments.some((item) => item.id === body.id)) return [409, {ok: false, error: 'exists', message: '未添加：这个目录已经初始化过'}];
+            if (status === 200 && data.created) {
+                this.environments.push({id: body.id, kind: 'claude', dir: `/home/u/.aitp/environments/${body.id}`, products: [{family: 'claude', dir: body.dir, present: true}],
                     identity: 'confirmed', enabled: data.registered === true, state: data.running ? 'running' : 'stopped', reason: null, listen: '127.0.0.1:41007',
                     probe: data.running ? 'running' : 'not_running', providers: true, service: true});
-                this.snapshots[MOCK_NEW] = mockSnapshot('prov-new', '127.0.0.1:41007');
+                this.snapshots[body.id] = mockSnapshot('prov-new', '127.0.0.1:41007');
             }
             return [status, data];
         }
@@ -1597,7 +1604,8 @@ async function mockSession(page, ws, results) {
         await fill('/work/new/./.claude', 'https://gw.example/api', key);
         await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
         const confirmText = await page.evaluate('document.getElementById("e-confirm").innerText');
-        assert.ok(confirmText.includes('/work/new/.claude') && confirmText.includes(MOCK_NEW), confirmText);
+        const added = mock.lastId;
+        assert.ok(confirmText.includes('/work/new/.claude') && confirmText.includes(added), confirmText);
         assert.ok(await page.evaluate('document.getElementById("e-url").disabled && document.getElementById("e-key").disabled'));
         // Changed behind the form's back after the preflight: not what is sent.
         await page.evaluate(`(() => { document.getElementById('e-url').value = 'https://other.example'; document.getElementById('e-key').value = 'sk-other-value-000'; return true; })()`);
@@ -1615,10 +1623,10 @@ async function mockSession(page, ws, results) {
         for (const word of ['已添加', '已登记到后台服务', '代理运行中', 'export CLAUDE_CONFIG_DIR=/work/new/.claude', '需要重开']) assert.ok(text.includes(word), `${word}: ${text}`);
         assert.ok(await page.evaluate('[...document.querySelectorAll("#dlg-env input")].every((i) => i.type !== "password" || i.value === "")'), 'key cleared');
         // The list read after the add shows the new environment (write, then read).
-        await waitFor('the new environment listed', () => page.evaluate(`[...document.getElementById('env-switch').options].some((o) => o.value === ${JSON.stringify(MOCK_NEW)})`));
+        await waitFor('the new environment listed', () => page.evaluate(`[...document.getElementById('env-switch').options].some((o) => o.value === ${JSON.stringify(added)})`));
         const shot = await shotAll('add-result');
         await page.evaluate(click('document.getElementById("e-goto")'));
-        await waitFor('switched to the new environment', () => page.evaluate(`document.getElementById('env-switch').value === ${JSON.stringify(MOCK_NEW)} && document.body.innerText.includes('prov-new')`));
+        await waitFor('switched to the new environment', () => page.evaluate(`document.getElementById('env-switch').value === ${JSON.stringify(added)} && document.body.innerText.includes('prov-new')`));
         return shot;
     });
     await check(results, 'chrome', 'multi-env add: refusals keep the form; nothing reported as added', async () => {
@@ -1628,7 +1636,7 @@ async function mockSession(page, ws, results) {
         await waitFor('the preflight refusal', () => page.evaluate(`document.getElementById('e-error').innerText.includes('不能使用默认的')`));
         assert.equal(await page.evaluate('Boolean(document.getElementById("e-confirm")) || Boolean(document.getElementById("e-result"))'), false);
         assert.equal(await page.evaluate('document.getElementById("e-dir").disabled'), false);
-        mock.preflight = (body) => [200, {ok: true, dir: body.dir, id: MOCK_NEW}];
+        mock.preflight = (body) => [200, {ok: true, dir: body.dir}];
         mock.add = () => [409, {ok: false, error: 'exists', message: '未添加：这个目录已经初始化过'}];
         await fill('/work/again/.claude', 'https://gw.example/api', 'sk-refused-000000002');
         await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
@@ -1639,7 +1647,7 @@ async function mockSession(page, ws, results) {
         await closeAdd();
     });
     await check(results, 'chrome', 'multi-env add: a timeout reports the partial result; a response missing keys is unknown, never "no"', async () => {
-        mock.add = (body) => [200, {ok: false, outcome: 'timed_out', id: MOCK_NEW, dir: body.dir, created: true, registered: false, running: null, message: '初始化超过 120 秒'}];
+        mock.add = (body) => [200, {ok: false, outcome: 'timed_out', id: body.id, dir: body.dir, created: true, registered: false, running: null, message: '初始化超过 120 秒'}];
         await openAdd();
         await fill('/work/slow/.claude', 'https://gw.example/api', 'sk-timeout-0000000001');
         await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
@@ -1649,7 +1657,7 @@ async function mockSession(page, ws, results) {
         assert.deepEqual(states.map((line) => line.split(':')[0]), ['yes', 'no', 'unknown'], states.join(' | '));
         assert.ok((await page.evaluate('document.getElementById("dlg-env").innerText')).includes('120 秒'));
         await closeAdd();
-        mock.add = (body) => [200, {ok: true, outcome: 'done', id: MOCK_NEW, dir: body.dir, created: true}];
+        mock.add = (body) => [200, {ok: true, outcome: 'done', id: body.id, dir: body.dir, created: true}];
         await openAdd();
         await fill('/work/partial/.claude', 'https://gw.example/api', 'sk-partial-0000000001');
         await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
@@ -1662,7 +1670,7 @@ async function mockSession(page, ws, results) {
     });
     await check(results, 'chrome', 'multi-env add: busy until the result is shown; resubmit, back, cancel, Esc and switching do nothing meanwhile; exactly one add', async () => {
         mock.releaseAll();
-        mock.add = (body) => [200, {ok: true, outcome: 'done', id: MOCK_NEW, dir: body.dir, created: true, registered: true, running: true, message: null}];
+        mock.add = (body) => [200, {ok: true, outcome: 'done', id: body.id, dir: body.dir, created: true, registered: true, running: true, message: null}];
         const adds = () => mock.requests.filter((r) => r.method === 'POST' && r.url === '/api/environments').length;
         const env = await page.evaluate('document.getElementById("env-switch").value');
         await openAdd();

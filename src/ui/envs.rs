@@ -36,7 +36,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 /// The id of `dir` under `root` and the root its layout is read from:
-/// `<R>/environments/<valid id>` is that environment of `R`, whether it was
+/// `<R>/environments/claude-<24 hex>` is that environment of `R`, whether it was
 /// reached from `R` or named directly as the program home (then `root` is
 /// the directory itself); any other directory is the default environment
 /// of itself (rev 6 §2: a directory that is not a recognised environment
@@ -47,7 +47,10 @@ pub(crate) fn id_for(root: &Path, dir: &Path) -> (String, PathBuf) {
         && let Some(service_root) = parent.parent()
         && (root == dir || root == service_root)
         && let Some(name) = dir.file_name().and_then(|name| name.to_str())
-        && environment_scope::environment_product(name).is_some()
+        // `ui` is a Claude command: only a `claude-…` directory is a named
+        // environment here; any other one (`codex-…` included) stays its
+        // own default environment.
+        && environment_scope::environment_product(name) == Some("claude")
     {
         return (name.to_string(), service_root.to_path_buf());
     }
@@ -313,6 +316,13 @@ mod tests {
         // (`AITP_HOME=<R>/environments/claude-…`): still that environment
         // of `R`, never a default environment of its own.
         assert_eq!(id_for(&named, &named), (NAME.into(), root.to_path_buf()));
+        // A Codex environment directory is not a Claude environment: its own
+        // default environment, whether reached from `R` or named directly.
+        let codex = root
+            .join("environments")
+            .join("codex-0123456789abcdef01234567");
+        assert_eq!(id_for(root, &codex), ("default".into(), codex.clone()));
+        assert_eq!(id_for(&codex, &codex), ("default".into(), codex.clone()));
         // A directory merely called `environments` elsewhere, under an
         // unrelated root, is not one.
         let unrelated = Path::new("/srv/x/environments").join(NAME);
