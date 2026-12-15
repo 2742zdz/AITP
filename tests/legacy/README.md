@@ -81,12 +81,9 @@ Evidence (`--evidence-dir`, must not exist):
 | `migrate-killed` | 4 | **implemented**: same layout; `aitp migrate` paused and killed at `before-remove#1` (first old service stopped, its definition not yet deleted), then at `registry` (switch point written, intent not deleted), then run to the end: the environments that ran before the first attempt are enabled, Codex is not, nothing old left, one supervisor serving both |
 | `m1-update-migrate` ... `m13-probe-errors` (except 6) | 1-13 | pending (PR3b); `m8`, `m9`, `m11` real machine only |
 
-Until the service commands (the operation layer that installs and starts
-the supervisor) are part of the candidate, `aitp migrate` switches the
-layout and then exits 1 with "this build cannot start the AITP service";
-`migrate` and `migrate-killed` accept exactly that and start
-`aitp __service --detached` themselves, which step 6 will do. Once the
-candidate starts the supervisor, the same scenarios expect exit 0.
+`aitp migrate` starts the supervisor itself (step 6, the operation layer's
+whole-service start): both scenarios expect exit 0 and a supervisor under
+`aitp-service.service` (systemd) or detached with `service.pid` (plain).
 
 Pause points: `AITP_TEST_MIGRATE_PAUSE=<point>` (or `<point>#<n>` for the
 n-th occurrence) makes `aitp migrate` print `paused at <point>` and wait

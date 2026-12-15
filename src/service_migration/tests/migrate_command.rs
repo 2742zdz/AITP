@@ -20,7 +20,9 @@ struct FakeService {
     stops: Cell<u32>,
     start_fails: Cell<bool>,
     stop_fails: Cell<bool>,
-    owner_fails: Cell<bool>,
+    /// The single service's definition file `check_owner` reads (none:
+    /// not installed).
+    definition: RefCell<Option<PathBuf>>,
 }
 
 impl FakeService {
@@ -40,11 +42,11 @@ impl Service for FakeService {
             instance: self.instance.borrow().clone(),
         })
     }
-    fn check_owner(&self, _root: &Path) -> anyhow::Result<()> {
-        if self.owner_fails.get() {
-            anyhow::bail!("the service definition belongs to another root");
+    fn check_owner(&self, root: &Path) -> anyhow::Result<()> {
+        match self.definition.borrow().as_deref() {
+            Some(path) => crate::service_platform::check_owner_at(path, root),
+            None => Ok(()),
         }
-        Ok(())
     }
     fn start(&self, root: &Path) -> anyhow::Result<Vec<String>> {
         if self.start_fails.get() {
@@ -968,17 +970,82 @@ fn stop_for_update_without_a_root_only_checks_the_program() {
 
 // ------------------------------------------------------------ review round 1
 
+/// The supervisor definition this program writes, serving `root`.
+fn definition_text(root: &Path) -> String {
+    let root = root.display().to_string();
+    if cfg!(target_os = "macos") {
+        crate::service_platform::render_launchd_plist("/usr/bin/prog", &root, "/", "/tmp/prog.log")
+    } else {
+        crate::service_platform::render_systemd_unit("/usr/bin/prog", &root, "/")
+    }
+    .unwrap()
+}
+
 #[test]
-fn an_owner_check_that_fails_changes_nothing() {
-    let legacy = Legacy::new(Platform::Linux);
-    legacy.service.owner_fails.set(true);
-    let error = format!("{:#}", legacy.run().0.unwrap_err());
-    assert!(error.contains("another root"), "{error}");
-    assert!(error.contains("nothing was changed"), "{error}");
-    assert!(legacy.host.signals.borrow().is_empty());
-    assert_eq!(legacy.pid_files().len(), 3);
-    assert!(!legacy.intent_path().exists());
-    assert!(legacy.registry().is_none());
+fn a_service_definition_of_another_root_changes_nothing() {
+    let other = Fixture::new();
+    for text in [
+        // Another root's single service.
+        definition_text(&other.root),
+        // One whose root cannot be read.
+        "[Service]\nExecStart=/usr/bin/prog __service\n".to_string(),
+    ] {
+        let legacy = Legacy::new(Platform::Linux);
+        let path = legacy.fixture.home.join("definition");
+        fs::write(&path, &text).unwrap();
+        *legacy.service.definition.borrow_mut() = Some(path);
+        let error = format!("{:#}", legacy.run().0.unwrap_err());
+        assert!(error.contains("nothing was changed"), "{error}");
+        assert!(legacy.host.signals.borrow().is_empty());
+        assert_eq!(legacy.pid_files().len(), 3);
+        assert!(!legacy.intent_path().exists());
+        assert!(legacy.registry().is_none());
+        assert_eq!(legacy.service.starts.get(), 0);
+    }
+    // This root's own definition, or none installed: passes.
+    for own in [true, false] {
+        let legacy = Legacy::new(Platform::Linux);
+        let path = legacy.fixture.home.join("definition");
+        if own {
+            fs::write(&path, definition_text(legacy.root())).unwrap();
+        }
+        *legacy.service.definition.borrow_mut() = Some(path);
+        let (result, lines) = legacy.run();
+        ok(&result, &lines);
+        assert_eq!(legacy.enabled(), legacy.was_running());
+    }
+}
+
+#[test]
+fn step_6_needs_every_result_and_a_running_supervisor() {
+    use crate::service_migration::migrate::{Report, started, stopped};
+    use crate::service_platform::{State, StopOutcome};
+    let applied = || Report::Applied(Vec::new());
+    assert_eq!(
+        started(0, "", State::Running(9), applied()).unwrap(),
+        vec!["service: running (pid 9)".to_string()]
+    );
+    assert!(started(0, "", State::Running(9), Report::Behind(9)).is_ok());
+    // An environment not confirmed (1, 3 or 4), or the supervisor not
+    // running, unknown, or serving another registry: exit 1.
+    for code in [1, 3, 4] {
+        assert!(started(code, "x", State::Running(9), applied()).is_err());
+    }
+    assert!(started(0, "", State::Stopped, applied()).is_err());
+    assert!(started(0, "", State::Unknown("q".into()), applied()).is_err());
+    assert!(
+        started(
+            0,
+            "",
+            State::Running(9),
+            Report::Unconfirmed("other".into())
+        )
+        .is_err()
+    );
+    // The stop: unknown never counts as stopped.
+    assert!(stopped(StopOutcome::Stopped).unwrap());
+    assert!(!stopped(StopOutcome::NotRunning).unwrap());
+    assert!(stopped(StopOutcome::Unknown("q".into())).is_err());
 }
 
 /// With the real identity check: an environment that ran is dropped as

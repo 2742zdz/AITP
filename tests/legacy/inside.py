@@ -1022,21 +1022,24 @@ def old_services(snapshot: dict) -> list[dict]:
             if "__run-background-proxy" in p["argv"] or "--instance-dir" in p["argv"]]
 
 
-def run_migrate(ctx: Ctx, label: str) -> tuple[subprocess.CompletedProcess, bool]:
-    """`aitp migrate`; until the service commands are in the candidate it
-    switches the layout and reports that it cannot start the supervisor
-    (exit 1): the harness then starts `__service --detached` itself, which
-    is what step 6 will do through the service operation layer. Returns the
-    result and whether the harness started the supervisor."""
+def run_migrate(ctx: Ctx, label: str) -> subprocess.CompletedProcess:
+    """`aitp migrate`, which switches the layout and starts the supervisor
+    itself (step 6)."""
     result = ctx.aitp(None, "migrate", timeout=180)
     ctx.info(f"{label}: aitp migrate exit {result.returncode}", ctx.redact(result.stdout.strip())[-1500:])
     if result.returncode != 0:
         ctx.info(f"{label}: aitp migrate stderr", ctx.redact(result.stderr.strip())[-1500:])
-    if result.returncode == 1 and "this build cannot start the" in result.stderr:
-        ctx.info(f"{label}: step 6", "the candidate has no service commands yet; starting `__service --detached` by hand")
-        ctx.aitp_background(None, "__service", "--detached")
-        return result, True
-    return result, False
+    return result
+
+
+def check_started_by_migrate(ctx: Ctx, label: str, snapshot: dict) -> None:
+    """The supervisor runs the way `aitp migrate` starts it: under the user
+    manager's single unit (systemd) or detached with `service.pid`."""
+    if ctx.mode == "systemd":
+        unit = snapshot["services"]["units"].get(SUPERVISOR_UNIT, {})
+        ctx.check(f"{label}: {SUPERVISOR_UNIT} is active", unit.get("ActiveState") == "active", str(unit))
+    else:
+        ctx.check(f"{label}: service.pid records the detached supervisor", (ctx.root / "service.pid").exists())
 
 
 def scenario_migrate(ctx: Ctx) -> None:
@@ -1056,9 +1059,8 @@ def scenario_migrate(ctx: Ctx) -> None:
     cas = ca_hashes(ctx, names)
     protected = before["protected_sha256"]
 
-    result, by_hand = run_migrate(ctx, "first run")
-    ctx.check("aitp migrate: exit 0 (or 1 only for the missing service start)",
-              result.returncode == 0 or by_hand, f"exit={result.returncode}")
+    result = run_migrate(ctx, "first run")
+    ctx.check("aitp migrate: exit 0", result.returncode == 0, f"exit={result.returncode}")
     stopped = sorted(line[len("stopped: "):] for line in result.stdout.splitlines() if line.startswith("stopped: "))
     ctx.check("aitp migrate: `stopped:` names each environment that ran",
               stopped == sorted(str(ctx.env_dir(n)) for n in running), f"stopped={stopped}")
@@ -1087,6 +1089,7 @@ def scenario_migrate(ctx: Ctx) -> None:
                   all(s in (None, "not-found") for s in states.values()), str(states))
     sups = supervisors(after)
     ctx.check("exactly one supervisor runs", len(sups) == 1, str([(p["pid"], p["argv"]) for p in sups]))
+    check_started_by_migrate(ctx, "after migrate", after)
     sup = sups[0]["pid"] if len(sups) == 1 else None
     if sup is not None:
         ctx.check("the supervisor runs the candidate", sups[0]["image_sha256"] == candidate,
@@ -1172,9 +1175,8 @@ def scenario_migrate_killed(ctx: Ctx) -> None:
     ctx.check("killed run 2: no old service process left", not old_services(second),
               str([p["argv"] for p in old_services(second)]))
 
-    result, _ = run_migrate(ctx, "third run")
-    ctx.check("third run: exit 0 (or 1 only for the missing service start)",
-              result.returncode == 0 or "this build cannot start the" in result.stderr, f"exit={result.returncode}")
+    result = run_migrate(ctx, "third run")
+    ctx.check("third run: exit 0", result.returncode == 0, f"exit={result.returncode}")
     ctx.wait_listening(running)
     after = ctx.observe("after the third run")
     entries = json.loads((ctx.root / "services.json").read_text()).get("environments", {})
@@ -1190,6 +1192,7 @@ def scenario_migrate_killed(ctx: Ctx) -> None:
               not old_units and not after["services"]["pid_files"] and not old_services(after),
               f"units={old_units} pids={list(after['services']['pid_files'])}")
     ctx.check("exactly one supervisor runs", len(supervisors(after)) == 1)
+    check_started_by_migrate(ctx, "after the third run", after)
     for name in running:
         ok, detail = ctx.roundtrip(name, "after the third run")
         ctx.check(f"{name}: forwards through its own listener", ok, detail)

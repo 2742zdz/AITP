@@ -100,12 +100,9 @@ pub(crate) trait Service {
     fn stop(&self, root: &Path) -> Result<bool>;
 }
 
-/// The operation layer as this build has it: the supervisor's own receipt
-/// (`service_registry`). Installing the supervisor's definition and
-/// starting or stopping it belong to the service commands; until they are
-/// part of the build, a supervisor that does not run already is reported
-/// as not started, a running one as not stoppable, and no definition of
-/// the single service is installed for another root to own.
+/// The service operation layer (`service_ops` / `service_platform`): the
+/// same whole-service start as `--environment all start`, the platform
+/// stop for a caller that holds L4, and the supervisor definition's owner.
 pub(crate) struct ServiceLayer;
 
 impl Service for ServiceLayer {
@@ -117,32 +114,70 @@ impl Service for ServiceLayer {
         })
     }
 
-    fn check_owner(&self, _root: &Path) -> Result<()> {
-        Ok(())
+    fn check_owner(&self, root: &Path) -> Result<()> {
+        crate::service_platform::check_owner(root)
     }
 
     fn start(&self, root: &Path) -> Result<Vec<String>> {
-        if self.running(root).is_none() {
-            bail!(
-                "{} is written, but this build cannot start the {} service; start it with the service commands, then run `{} {COMMAND}` again",
-                registry::registry_path(root).display(),
-                BRAND.product_name,
-                BRAND.binary_name
-            );
-        }
-        receipt_report(root, Duration::from_secs(15))
+        // Takes L4 itself; the caller holds no lock.
+        let report = crate::service_ops::start_whole_service(root)?;
+        report.print();
+        started(
+            report.code(),
+            &report.summary(),
+            crate::service_platform::state(root),
+            judge_receipt(registry::read_registry(root), registry::valid_receipt(root)),
+        )
     }
 
     fn stop(&self, root: &Path) -> Result<bool> {
-        match self.running(root) {
-            None => Ok(false),
-            Some(supervisor) => bail!(
-                "the {} service of {} runs (pid {}) and this build cannot stop it; end it, then retry",
-                BRAND.product_name,
-                root.display(),
-                supervisor.pid
-            ),
-        }
+        // The caller holds L4: the platform stop, which does not take it.
+        stopped(crate::service_platform::stop(root)?)
+    }
+}
+
+/// Step 6's verdict: every environment's result was confirmed (`code`
+/// 0), the supervisor runs by its OS identity now (never `Unknown`), and
+/// its valid receipt serves this registry. Anything else is exit 1.
+pub(crate) fn started(
+    code: i32,
+    summary: &str,
+    state: crate::service_platform::State,
+    receipt: Report,
+) -> Result<Vec<String>> {
+    if code != 0 {
+        bail!(
+            "the {} service did not confirm every environment: {summary}",
+            BRAND.product_name
+        );
+    }
+    let pid = match state {
+        crate::service_platform::State::Running(pid) => pid,
+        crate::service_platform::State::Stopped => bail!(
+            "the {} service is not running after the start",
+            BRAND.product_name
+        ),
+        crate::service_platform::State::Unknown(reason) => bail!(
+            "cannot tell whether the {} service runs: {reason}",
+            BRAND.product_name
+        ),
+    };
+    if let Report::Unconfirmed(reason) = receipt {
+        bail!("{reason}");
+    }
+    Ok(vec![format!("service: running (pid {pid})")])
+}
+
+/// `--stop-for-update`: a stop is a stop only when confirmed; an unknown
+/// state refuses and never counts as stopped.
+pub(crate) fn stopped(outcome: crate::service_platform::StopOutcome) -> Result<bool> {
+    match outcome {
+        crate::service_platform::StopOutcome::Stopped => Ok(true),
+        crate::service_platform::StopOutcome::NotRunning => Ok(false),
+        crate::service_platform::StopOutcome::Unknown(reason) => bail!(
+            "cannot tell whether the {} service stopped: {reason}",
+            BRAND.product_name
+        ),
     }
 }
 
@@ -211,32 +246,6 @@ pub(crate) fn judge_receipt(
     Report::Applied(lines)
 }
 
-/// Waits up to `wait` until the running supervisor reports the registry
-/// as it is now, then one line per environment from its receipt. Success
-/// only while the registry exists and a valid receipt of its instance
-/// names a running supervisor (its pid as of now).
-fn receipt_report(root: &Path, wait: Duration) -> Result<Vec<String>> {
-    let deadline = Instant::now() + wait;
-    loop {
-        let report = judge_receipt(registry::read_registry(root), registry::valid_receipt(root));
-        match report {
-            Report::Applied(lines) => return Ok(lines),
-            _ if Instant::now() < deadline => {}
-            Report::Behind(pid) => {
-                return Ok(vec![format!(
-                    "service: running (pid {pid}); it has not reported the new registry yet, see `{} status`",
-                    BRAND.binary_name
-                )]);
-            }
-            Report::Unconfirmed(reason) => bail!(
-                "{reason}; start it with the service commands, then run `{} {COMMAND}` again",
-                BRAND.binary_name
-            ),
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 // ------------------------------------------------------------------ the run
 
 /// Everything a run talks to; tests use fakes.
@@ -263,7 +272,9 @@ pub(crate) enum Mode {
 /// `aitp migrate` and `--stop-for-update` in this process.
 pub(crate) fn run(args: Args) -> Result<()> {
     let migrating = !args.stop_for_update;
-    run_mode(args).map_err(|error| rerun_hint(error, migrating))
+    // Exit 0 or 1 only: an "unconfirmed" error of the operation layer
+    // (exit 3 elsewhere) is flattened into a plain one.
+    run_mode(args).map_err(|error| anyhow::anyhow!("{:#}", rerun_hint(error, migrating)))
 }
 
 fn run_mode(args: Args) -> Result<()> {
