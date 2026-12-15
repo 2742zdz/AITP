@@ -545,6 +545,10 @@ fn the_new_layout_lists_serves_and_starts_environments() {
             .starts_with("127.0.0.1:")
     );
 
+    // The unprefixed routes reach this process's environment through the
+    // same checks.
+    let plain = ui.get("/api/snapshot");
+    assert_eq!(plain.status, 200, "{}", plain.text());
     // The default environment's stores through its registered context: a
     // snapshot, and a write sealed for the environment's path.
     let snapshot = ui.get("/api/env/default/snapshot");
@@ -601,7 +605,9 @@ fn the_new_layout_lists_serves_and_starts_environments() {
     let entry = ui.env(&codex);
     assert_eq!(entry["enabled"], false);
     assert_eq!(entry["state"], "stopped");
-    assert_eq!(entry["probe"], "not_running");
+    // A stopped slot has no listener: nothing to probe.
+    assert!(entry["listen"].is_null(), "{entry}");
+    assert_eq!(entry["probe"], "unknown");
     assert_eq!(sandbox.registry()["environments"][&codex]["enabled"], false);
     let started = ui.post(&format!("/api/env/{codex}/service/start"), &json!({}));
     assert_eq!(started.status, 200, "{}", started.text());
@@ -620,6 +626,10 @@ fn the_new_layout_lists_serves_and_starts_environments() {
     assert!(reply.json().get("environments").is_none());
     for reply in [
         ui.get("/api/env/default/snapshot"),
+        // The unprefixed routes too (the same registry check).
+        ui.get("/api/snapshot"),
+        ui.get("/api/diagnostics"),
+        ui.post("/api/providers", &json!({})),
         ui.post("/api/env/default/service/stop", &json!({})),
         ui.preflight(&sandbox.base.join("p").join(".claude").display().to_string()),
     ] {
@@ -698,9 +708,11 @@ fn adding_a_directory_creates_registers_and_starts_it() {
     );
     assert!(sandbox.environment("claude").is_empty());
 
-    // The add: created, registered and running, reported one by one.
+    // The add: created, registered and running, reported one by one. The
+    // key is the largest accepted (4 KiB): it reaches the child whole.
+    let long_key = format!("{NEW_KEY}{}", "k".repeat(4096 - NEW_KEY.len()));
     let pre = ui.preflight(&dir_text).json();
-    let added = ui.add(&pre, &sandbox.gateway, NEW_KEY);
+    let added = ui.add(&pre, &sandbox.gateway, &long_key);
     assert_eq!(added.status, 200, "{}", added.text());
     let value = added.json();
     assert_eq!(value["outcome"], "done", "{value}");
@@ -734,6 +746,81 @@ fn adding_a_directory_creates_registers_and_starts_it() {
     // Inside the new environment's directory: nested.
     let inside = ui.preflight(&dir.join("x").display().to_string());
     assert_eq!(inside.json()["error"], "nested", "{}", inside.text());
+
+    // The last network failure is kept per environment: a failed test of
+    // a default-environment provider is not shown for the new one.
+    let baseline = ui.get("/api/env/default/snapshot").json()["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = "/api/env/default/providers";
+    let reply = ui.post(
+        path,
+        &json!({
+            "baseline": baseline,
+            "template": "custom",
+            "name": "refused",
+            "base_url": "http://127.0.0.1:1",
+            "auth": "bearer",
+            "credential": ui.seal(path, &baseline, "sk-refused-provider"),
+            "egress": {"mode": "inherit"},
+        }),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let snapshot = ui.get("/api/env/default/snapshot").json();
+    let refused = snapshot["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["name"] == "refused")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reply = ui.post(
+        &format!("/api/env/default/providers/{refused}/test"),
+        &json!({"baseline": snapshot["baseline"]}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["ok"], false, "{}", reply.text());
+    let diagnostics = |env: &str| ui.get(&format!("/api/env/{env}/diagnostics")).text();
+    assert!(
+        diagnostics("default").contains("test 阶段="),
+        "{}",
+        diagnostics("default")
+    );
+    assert!(
+        diagnostics(&id).contains("网络操作失败: 无"),
+        "{}",
+        diagnostics(&id)
+    );
+
+    // An environment whose identity cannot be confirmed: only the
+    // registry's facts and the identity error; start refused, stop still
+    // goes to the service layer.
+    std::fs::remove_file(
+        sandbox
+            .root()
+            .join("environments")
+            .join(&id)
+            .join("product-dir"),
+    )
+    .unwrap();
+    let entry = ui.env(&id);
+    assert_ne!(entry["identity"], "confirmed", "{entry}");
+    assert!(entry["products"][0]["dir"].is_null(), "{entry}");
+    assert_eq!(entry["probe"], "unknown", "{entry}");
+    assert_eq!(entry["enabled"], true, "{entry}");
+    let reply = ui.post(&format!("/api/env/{id}/service/start"), &json!({}));
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert_eq!(reply.json()["error"], "identity_unconfirmed");
+    let reply = ui.post(&format!("/api/env/{id}/service/stop"), &json!({}));
+    assert!(
+        ![404, 409].contains(&reply.status),
+        "{} {}",
+        reply.status,
+        reply.text()
+    );
 }
 
 /// `init --create-only` itself: anything but exactly the expected new
@@ -799,8 +886,26 @@ fn create_only_refuses_anything_but_the_expected_environment() {
     assert_eq!(code, 6, "{text}");
     let (code, text) = run(&id, &dir, &sandbox.base.join("elsewhere"));
     assert_eq!(code, 6, "{text}");
+    // The expected root is compared as given (the page's normalized one),
+    // not normalized again: another spelling is another root.
+    let spelled = root.join("..").join(root.file_name().unwrap());
+    let (code, text) = run(&id, &dir, &spelled);
+    assert_eq!(code, 6, "{text}");
     assert!(sandbox.environment("claude").is_empty());
     assert!(!dir.exists());
+    // The environment exists in any form (here an empty directory, an
+    // unfinished init): exists, the hint to finish it, nothing written.
+    let env_dir = root.join("environments").join(&id);
+    std::fs::create_dir_all(&env_dir).unwrap();
+    let (code, text) = run(&id, &dir, &root);
+    assert_eq!(code, 5, "{text}");
+    assert!(
+        text.contains("CLAUDE_CONFIG_DIR=") && text.contains("init"),
+        "{text}"
+    );
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read_dir(&env_dir).unwrap().count(), 0);
+    std::fs::remove_dir(&env_dir).unwrap();
     // Exactly the expected one: created (start skipped), then exists.
     let (code, text) = run(&id, &dir, &root);
     assert_eq!(code, 0, "{text}");
@@ -837,4 +942,48 @@ fn an_add_past_its_time_limit_is_reported_as_timed_out() {
         );
     }
     assert!(value["message"].as_str().unwrap().contains("120"));
+}
+
+/// `aitp ui` whose environment cannot be resolved (a home variable naming
+/// an environment that is not confirmed) stops before it creates a launch
+/// file, opens a browser or prints a login code.
+#[test]
+fn a_ui_whose_service_root_cannot_be_resolved_stops_first() {
+    let sandbox = Sandbox::new();
+    sandbox.ok(
+        &["init", "--base-url", &sandbox.gateway, "--api-key", KEY],
+        &[("AITP_SKIP_START", Path::new("1"))],
+    );
+    let opened = sandbox.base.join("opened.log");
+    let _ = std::fs::remove_file(&opened);
+    let named = sandbox.root().join("environments").join(UNKNOWN);
+    let mut child = retry_busy(|| {
+        sandbox
+            .command(&["ui"])
+            .env("AITP_HOME", &named)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("aitp ui kept running");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let output = child.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!status.success(), "{text}");
+    assert!(text.contains("not confirmed"), "{text}");
+    assert!(!text.contains("http://127.0.0.1:"), "{text}");
+    assert!(!opened.exists(), "a launch file was opened");
 }

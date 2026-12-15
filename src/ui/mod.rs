@@ -49,8 +49,10 @@ pub(crate) struct Ui {
     /// (the watcher retries a removal that failed); never before, so a
     /// slow browser or opener still finds it.
     pub(crate) launch_doomed: std::sync::atomic::AtomicBool,
-    /// The last network-action failure of this session (diagnostics).
-    pub(crate) last_failure: Mutex<Option<(&'static str, net::Failure)>>,
+    /// The last network-action failure of this session (diagnostics), per
+    /// environment (its state directory).
+    pub(crate) last_failure:
+        Mutex<std::collections::HashMap<PathBuf, (&'static str, net::Failure)>>,
     /// The launch code as shown (scrubbed from diagnostics).
     pub(crate) code: Zeroizing<String>,
     /// This process's signing key (its public half is in every page).
@@ -163,6 +165,18 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
     // Classified first, with inspect semantics (nothing repaired or
     // replayed); the page re-reads it for every request.
     let repair = state::classify(&paths).repair;
+    // The new layout: the service root and environment as every service
+    // command resolves them; the old layout (`Ok(None)`) as before. One
+    // that cannot be resolved stops here, before anything is created,
+    // opened or printed.
+    let current = match crate::service_ops::active_single()? {
+        Some((service_root, id)) => envs::Current {
+            id: id.to_string(),
+            service_root,
+            dir: paths.dir.clone(),
+        },
+        None => envs::current(&env, &paths.dir),
+    };
     // The port comes from the listener this process holds, before anything
     // is printed or opened.
     let listener = bind().context("failed to listen on 127.0.0.1")?;
@@ -223,17 +237,6 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
     }
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    // The new layout: the service root and environment as every service
-    // command resolves them; otherwise (the old layout, or a layout that
-    // cannot be confirmed) as before.
-    let current = match crate::service_ops::active_single() {
-        Ok(Some((service_root, id))) => envs::Current {
-            id: id.to_string(),
-            service_root,
-            dir: paths.dir.clone(),
-        },
-        _ => envs::current(&env, &paths.dir),
-    };
     let ui = Arc::new(Ui {
         port,
         env,
@@ -244,7 +247,7 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         last_action: Mutex::new(Instant::now()),
         launch: Mutex::new(launch_file),
         launch_doomed: std::sync::atomic::AtomicBool::new(false),
-        last_failure: Mutex::new(None),
+        last_failure: Mutex::new(std::collections::HashMap::new()),
         code: shown,
         server_key: auth::ServerKey::new(),
         challenges: auth::Challenges::new(),

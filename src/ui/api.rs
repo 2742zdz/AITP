@@ -242,6 +242,16 @@ async fn env_gate(ui: &Arc<Ui>, id: &str) -> Result<Scoped, Response> {
     }
 }
 
+/// The environment of an unprefixed route (`/api/snapshot`, `/api/…`):
+/// in the new layout this process's environment through the same checks
+/// as `/api/env/<its id>/…` (registry, identity); otherwise as before.
+async fn process_gate(ui: &Arc<Ui>) -> Result<Scoped, Response> {
+    match envs::layout(&ui.current.service_root) {
+        envs::Layout::Ready => env_gate(ui, &ui.current.id.clone()).await,
+        _ => Ok(ui.process_scope()),
+    }
+}
+
 async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u8>) -> Response {
     let path = match http::check_host(head, ui.port) {
         Ok(path) => path,
@@ -274,8 +284,11 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             }
             let (scope, read) = match path.as_str() {
                 "/api/environments" => return environments(ui).await,
-                "/api/snapshot" => (ui.process_scope(), "snapshot"),
-                "/api/diagnostics" => (ui.process_scope(), "diagnostics"),
+                unprefixed @ ("/api/snapshot" | "/api/diagnostics") => match process_gate(ui).await
+                {
+                    Ok(scope) => (scope, &unprefixed["/api/".len()..]),
+                    Err(response) => return response,
+                },
                 // The same reads under `/api/env/<id>/`.
                 other => match envs::split(other) {
                     Some((id, rest @ ("snapshot" | "diagnostics"))) => {
@@ -351,7 +364,12 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                     Ok(scope) => scope,
                     Err(response) => return response,
                 },
-                None => ui.process_scope(),
+                // The session exchange touches no environment.
+                None if seal.is_none() => ui.process_scope(),
+                None => match process_gate(ui).await {
+                    Ok(scope) => scope,
+                    Err(response) => return response,
+                },
             };
             let Some(body) = http::read_body(stream, started, length).await else {
                 return Response::status(400);
@@ -563,7 +581,7 @@ async fn diagnostics(ui: &Arc<Ui>, scope: Scoped) -> Response {
         .last_failure
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
+        .get(&scope.dir)
         .map(|(action, failure)| (*action, failure.stage.code(), failure.status));
     let code = ui.code.to_string();
     let session = ui
@@ -1681,6 +1699,8 @@ async fn network(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8], models: boo
     };
     ui.touch();
     let action = if models { "models" } else { "test" };
+    // The last failure is kept per environment (its state directory).
+    let failure_key = scope.dir.clone();
     // One budget for the whole action, preparation included.
     let deadline = Instant::now() + net::BUDGET_TIME;
     let over_budget = |ui: &Arc<Ui>| {
@@ -1689,7 +1709,10 @@ async fn network(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8], models: boo
             status: None,
         };
         let response = failure_response(&failure);
-        *ui.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some((action, failure));
+        ui.last_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(failure_key.clone(), (action, failure));
         response
     };
     let paths = scope.paths();
@@ -1819,7 +1842,10 @@ async fn network(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8], models: boo
         Ok(value) => Response::json(200, &value),
         Err(failure) => {
             let response = failure_response(&failure);
-            *ui.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some((action, failure));
+            ui.last_failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(failure_key, (action, failure));
             response
         }
     }

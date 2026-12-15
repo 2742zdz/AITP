@@ -35,7 +35,7 @@ use crate::provider_tx as tx;
 use crate::service_ops::{self, Ctx, Target};
 use crate::service_platform as platform;
 use crate::service_registry::{
-    self as registry, Registry, RegistryRead, ServiceReceipt, SlotState,
+    self as registry, EnvReceipt, Registry, RegistryRead, ServiceReceipt, SlotState,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -58,6 +58,12 @@ const OUTPUT_CAP: usize = 64 * 1024;
 // ------------------------------------------------------------------ Registry and receipt
 
 /// The registry, the receipt and the supervisor, read once per request.
+///
+/// A receipt slot is evidence only through [`View::trusted_slot`]: the
+/// receipt of the running supervisor ([`registry::valid_receipt`]) whose
+/// registry view is healthy, of this registry instance, and at least as new
+/// as the registry's revision. Anything else is "not known" (never
+/// "running"), whatever the slot says.
 struct View {
     registry: Registry,
     receipt: Option<ServiceReceipt>,
@@ -65,6 +71,21 @@ struct View {
     current: bool,
     /// Proven: no supervisor runs for this root.
     stopped: bool,
+}
+
+/// The receipt (already valid: its run is the running supervisor) shows a
+/// healthy view of `registry` as it is now (the same checks as `judge`).
+fn receipt_current(registry: &Registry, receipt: Option<&ServiceReceipt>) -> bool {
+    receipt.is_some_and(|receipt| {
+        receipt.run.is_some()
+            && receipt.registry.status == "ok"
+            && receipt.registry.reason.is_none()
+            && receipt.registry.instance.as_deref() == Some(registry.instance.as_str())
+            && receipt
+                .registry
+                .observed_revision
+                .is_some_and(|seen| seen >= registry.revision)
+    })
 }
 
 /// 409: the registry cannot be used (nothing read or written beyond it).
@@ -95,19 +116,32 @@ impl View {
             other => return Err(registry_error(root, &other)),
         };
         let receipt = registry::valid_receipt(root);
-        let current = receipt.as_ref().is_some_and(|receipt| {
-            receipt.registry.status == "ok"
-                && receipt.registry.reason.is_none()
-                && receipt.registry.instance.as_deref() == Some(registry.instance.as_str())
-                && receipt.registry.observed_revision >= Some(registry.revision)
-        });
         let stopped = receipt.is_none() && platform::state(root) == platform::State::Stopped;
-        Ok(Self {
+        Ok(Self::from_parts(registry, receipt, stopped))
+    }
+
+    /// `receipt` must already be valid (or `None`).
+    fn from_parts(registry: Registry, receipt: Option<ServiceReceipt>, stopped: bool) -> Self {
+        let current = receipt_current(&registry, receipt.as_ref());
+        Self {
             registry,
             receipt,
             current,
             stopped,
-        })
+        }
+    }
+
+    /// The one source of an environment's state, reason and listener.
+    fn trusted_slot(&self, id: EnvId) -> Option<&EnvReceipt> {
+        if !self.current {
+            return None;
+        }
+        self.receipt.as_ref()?.environments.get(&id.to_string())
+    }
+
+    /// The listener, only from a trusted slot.
+    fn listen(&self, id: EnvId) -> Option<String> {
+        self.trusted_slot(id).and_then(|slot| slot.listen.clone())
     }
 
     fn registered(&self, id: EnvId) -> bool {
@@ -126,17 +160,20 @@ impl View {
         if self.stopped {
             return (Some("stopped"), None);
         }
-        let Some(receipt) = &self.receipt else {
-            return (None, None);
-        };
-        match receipt.environments.get(&key) {
-            // The receipt of the current registry, or of an older one that
-            // already had the same desired state.
-            Some(slot) if self.current || slot.enabled_seen == entry.enabled => {
-                (Some(slot_state(slot.state)), slot.reason.clone())
-            }
-            None if self.current && !entry.enabled => (Some("stopped"), None),
-            _ => (None, receipt.registry.reason.clone()),
+        if !self.current {
+            // No trusted receipt: not known (the receipt's own registry
+            // error, when it reports one, is the reason).
+            let reason = self
+                .receipt
+                .as_ref()
+                .and_then(|receipt| receipt.registry.reason.clone());
+            return (None, reason);
+        }
+        match self.trusted_slot(id) {
+            Some(slot) => (Some(slot_state(slot.state)), slot.reason.clone()),
+            // The current view has no slot for a disabled environment.
+            None if !entry.enabled => (Some("stopped"), None),
+            None => (None, None),
         }
     }
 }
@@ -241,20 +278,46 @@ fn products(root: &Path, home: &Path, id: EnvId) -> Vec<envs::ProductDto> {
     }
 }
 
-fn list(current: &Current) -> Result<EnvironmentsDto, Response> {
+/// The products of an environment whose directory is not read (its
+/// identity is not confirmed): the families, no directory.
+fn unread_products(id: EnvId) -> Vec<envs::ProductDto> {
+    match id {
+        EnvId::Default => ["claude", "codex"]
+            .into_iter()
+            .map(|family| envs::product(family, None))
+            .collect(),
+        EnvId::Named { family, .. } => vec![envs::product(family.name(), None)],
+    }
+}
+
+/// The environments listed: every registered one the page shows, and this
+/// process's own when it is not registered (yet) but exists (a default
+/// environment without its `config.json` does not).
+fn listed_ids(view: &View, current: &Current) -> Vec<EnvId> {
     let root = &current.service_root;
-    let home = home()?;
-    let view = View::read(root)?;
+    let unregistered_current = EnvId::parse(&current.id).filter(|id| {
+        view.registered(*id)
+            || *id != EnvId::Default
+            || std::fs::symlink_metadata(id.dir(root).join(crate::CONFIG_FILENAME.get())).is_ok()
+    });
     let mut ids: Vec<EnvId> = view
         .registry
         .environments
         .keys()
         .filter_map(|key| EnvId::parse(key))
-        .chain(EnvId::parse(&current.id))
+        .chain(unregistered_current)
         .filter(|id| kind(*id).is_some())
         .collect();
     ids.sort();
     ids.dedup();
+    ids
+}
+
+fn list(current: &Current) -> Result<EnvironmentsDto, Response> {
+    let root = &current.service_root;
+    let home = home()?;
+    let view = View::read(root)?;
+    let ids = listed_ids(&view, current);
     let until = Instant::now() + Duration::from_secs(3);
     let environments = std::thread::scope(|threads| {
         let handles: Vec<_> = ids
@@ -263,25 +326,32 @@ fn list(current: &Current) -> Result<EnvironmentsDto, Response> {
                 let (view, home) = (&view, &home);
                 threads.spawn(move || {
                     let identity = EnvIdentity::verify(root, home, id);
-                    let config = crate::read_app_config_at_if_present(
-                        &id.dir(root).join(crate::CONFIG_FILENAME.get()),
-                    )
-                    .ok()
-                    .flatten();
-                    let slot = view
-                        .receipt
-                        .as_ref()
-                        .and_then(|receipt| receipt.environments.get(&id.to_string()));
-                    let listen = slot
-                        .and_then(|slot| slot.listen.clone())
-                        .or_else(|| config.as_ref().map(|config| config.listen.clone()));
+                    // Unconfirmed: only the registry's and the receipt's
+                    // facts and the identity error; nothing of its own
+                    // directory is read and its listener is not probed.
+                    let confirmed = identity.verified == Verified::Confirmed;
+                    let config = confirmed
+                        .then(|| {
+                            crate::read_app_config_at_if_present(
+                                &id.dir(root).join(crate::CONFIG_FILENAME.get()),
+                            )
+                            .ok()
+                            .flatten()
+                        })
+                        .flatten();
+                    let listen = view.listen(id);
                     let (state, reason) = view.state(id);
                     let kind = kind(id).unwrap_or("claude");
+                    let products = if confirmed {
+                        products(root, home, id)
+                    } else {
+                        unread_products(id)
+                    };
                     EnvironmentDto {
                         id: id.to_string(),
                         kind,
                         dir: id.dir(root).display().to_string(),
-                        products: products(root, home, id),
+                        products,
                         identity: identity_word(&identity.verified),
                         enabled: view
                             .registry
@@ -541,7 +611,15 @@ fn refusal_response(status: u16, refusal: &Refusal) -> Response {
         Refusal::NotOwned(reason) => {
             format!("目录（或最近的已存在上级目录）需要属于本用户、其他用户不可写：{reason}")
         }
-        Refusal::Exists(id) => format!("这个目录已经初始化过（环境 {id}）"),
+        Refusal::Exists { id, dir } => format!(
+            "这个目录已经有 {} 环境 {id}（可能未完成）；在终端运行 {} 完成它",
+            BRAND.product_name,
+            env_create::finish_command(dir)
+        ),
+        Refusal::UnsafeRoot(reason) => format!(
+            "{} 的数据目录需要属于本用户、不是链接、其他用户不可写：{reason}",
+            BRAND.product_name
+        ),
         Refusal::Unreadable(reason) => format!("无法确认：{reason}"),
     };
     error(status, refusal.code(), &format!("未添加：{text}"))
@@ -567,7 +645,8 @@ pub(super) async fn preflight(ui: &Arc<Ui>, body: &[u8]) -> Response {
     let root = ui.current.service_root.clone();
     let Some(checked) = blocking(move || -> Result<Candidate, Response> {
         let home = home()?;
-        env_create::check(&root, &home, &dir).map_err(|refusal| refusal_response(409, &refusal))
+        env_create::check(&root, &home, &dir, true)
+            .map_err(|refusal| refusal_response(409, &refusal))
     })
     .await
     else {
@@ -616,12 +695,20 @@ struct Observed {
     running: Option<bool>,
 }
 
-fn observe(root: &Path, home: &Path, id: EnvId) -> Observed {
-    let config = id.dir(root).join(crate::CONFIG_FILENAME.get());
-    let created = match std::fs::symlink_metadata(&config) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
-        Ok(_) if EnvIdentity::verify(root, home, id).verified == Verified::Confirmed => Some(true),
-        _ => None,
+/// What the disk shows after the child ended. `created` is `true` only
+/// when the child exited 0 (it confirmed the environment itself); after any
+/// other end it is `false` only when the environment directory is
+/// confirmed absent, otherwise not known. `running` comes only from a
+/// trusted receipt slot, and is not known for an environment that is not
+/// registered.
+fn observe(root: &Path, id: EnvId, ended: Ended) -> Observed {
+    let created = if ended == Ended::Exited(Some(0)) {
+        Some(true)
+    } else {
+        match std::fs::symlink_metadata(id.dir(root)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+            _ => None,
+        }
     };
     let Ok(view) = View::read(root) else {
         return Observed {
@@ -631,14 +718,14 @@ fn observe(root: &Path, home: &Path, id: EnvId) -> Observed {
         };
     };
     let registered = view.registered(id);
-    let running = if !registered {
-        Some(false)
-    } else {
+    let running = if registered {
         match view.state(id).0 {
             Some("running") => Some(true),
             Some("stopped" | "failed" | "held") => Some(false),
             _ => None,
         }
+    } else {
+        None
     };
     Observed {
         created,
@@ -654,21 +741,26 @@ fn add_response(
     observed: Observed,
     detail: Option<String>,
 ) -> Response {
-    let nothing = observed.created == Some(false) && observed.registered == Some(false);
     let detail_suffix = detail
         .as_deref()
         .map(|detail| format!("（{detail}）"))
         .unwrap_or_default();
-    // Refused under L2 before anything was written.
     match ended {
-        Ended::Exited(Some(crate::EXIT_CREATE_EXISTS)) if nothing => {
+        // Refused under L2 before this run wrote anything: whatever is
+        // there now was made by another initialization, never this add.
+        Ended::Exited(Some(crate::EXIT_CREATE_EXISTS)) => {
             return error(
                 409,
                 "exists",
-                &format!("未添加：这个目录已经初始化过{detail_suffix}"),
+                &format!(
+                    "未添加：目录已由其他初始化创建（可能未完成）；在终端运行 {} 完成它{detail_suffix}",
+                    env_create::finish_command(&candidate.dir)
+                ),
             );
         }
-        Ended::Exited(Some(crate::EXIT_CREATE_CHANGED)) if nothing => {
+        Ended::Exited(Some(crate::EXIT_CREATE_CHANGED))
+            if observed.created == Some(false) && observed.registered == Some(false) =>
+        {
             return error(
                 409,
                 "changed",
@@ -677,35 +769,45 @@ fn add_response(
         }
         _ => {}
     }
+    let status_hint = format!(
+        "运行 {} --environment {} status 查看",
+        BRAND.binary_name, candidate.id
+    );
     let (outcome, message) = match ended {
         Ended::TimedOut => (
             "timed_out",
             Some(format!(
-                "初始化超过 {} 秒，已终止；各项以重新观察到的状态为准",
+                "初始化超过 {} 秒，已终止；结果未知，各项以重新观察到的状态为准；{status_hint}",
                 ADD_TIMEOUT.as_secs()
             )),
         ),
         Ended::Exited(Some(0)) => ("done", None),
-        Ended::Exited(Some(code))
-            if code == service_ops::EXIT_UNCONFIRMED || code == service_ops::EXIT_SUPERSEDED =>
-        {
-            (
-                "done",
-                Some(format!(
-                    "已初始化，但代理的启动没有确认{detail_suffix}；运行 {} --environment {} status 查看",
-                    BRAND.binary_name, candidate.id
-                )),
-            )
-        }
+        Ended::Exited(Some(service_ops::EXIT_UNCONFIRMED)) => (
+            "unconfirmed",
+            Some(format!(
+                "初始化没有确认完成（代理的启动未确认）{detail_suffix}；{status_hint}"
+            )),
+        ),
+        Ended::Exited(Some(service_ops::EXIT_SUPERSEDED)) => (
+            "overridden",
+            Some(format!(
+                "这个环境的启停已被之后的操作改变{detail_suffix}；{status_hint}"
+            )),
+        ),
         Ended::Exited(_) => (
             "failed",
-            Some(detail.unwrap_or_else(|| "初始化失败".to_string())),
+            Some(format!("初始化失败{detail_suffix}；{status_hint}")),
         ),
     };
     let ok = outcome == "done"
         && observed.created == Some(true)
         && observed.registered == Some(true)
-        && ended == Ended::Exited(Some(0));
+        && observed.running == Some(true);
+    let message = if outcome == "done" && !ok {
+        Some(format!("已初始化，但代理没有确认在运行；{status_hint}"))
+    } else {
+        message
+    };
     Response::json(
         200,
         &json!({
@@ -770,10 +872,6 @@ fn last_line(output: &[u8], key: &Secret) -> Option<String> {
 /// Runs `init --create-only` for `candidate` (key on standard input) and
 /// reports what it did.
 fn run_add(root: &Path, candidate: &Candidate, base_url: &str, key: &Secret) -> Response {
-    let home = match home() {
-        Ok(home) => home,
-        Err(response) => return response,
-    };
     let not_started = |what: String| {
         error(
             409,
@@ -827,10 +925,11 @@ fn run_add(root: &Path, candidate: &Candidate, base_url: &str, key: &Secret) -> 
         Err(failure) => return not_started(failure.to_string()),
     };
     if let Some(mut stdin) = child.stdin.take() {
-        // A child that stopped early does not read it: its exit says why.
-        let mut line = zeroize::Zeroizing::new(key.expose().as_bytes().to_vec());
-        line.push(b'\n');
-        let _ = stdin.write_all(&line);
+        // The key alone (no newline: a key of the full 4 KiB fits), then
+        // end of input. A child that stopped early does not read it: its
+        // exit says why.
+        let _ = stdin.write_all(key.expose().as_bytes());
+        drop(stdin);
     }
     let out = collect(child.stdout.take());
     let err = collect(child.stderr.take());
@@ -850,7 +949,7 @@ fn run_add(root: &Path, candidate: &Candidate, base_url: &str, key: &Secret) -> 
     };
     let mut output = out.join().unwrap_or_default();
     output.extend(err.join().unwrap_or_default());
-    let observed = observe(root, &home, candidate.id);
+    let observed = observe(root, candidate.id, ended);
     add_response(candidate, ended, observed, last_line(&output, key))
 }
 
@@ -983,53 +1082,85 @@ mod tests {
         let nothing = Observed {
             created: Some(false),
             registered: Some(false),
-            running: Some(false),
+            running: None,
         };
-        // Refused under L2 with nothing written: a refusal, not a result.
-        for (code, error) in [
-            (crate::EXIT_CREATE_EXISTS, "exists"),
-            (crate::EXIT_CREATE_CHANGED, "changed"),
-        ] {
-            let response = add_response(&candidate(), Ended::Exited(Some(code)), nothing, None);
-            assert_eq!(response.status, 409);
-            assert_eq!(json(&response)["error"], error);
-        }
-        // The same exit with something on disk: reported as found.
-        let created = Observed {
-            created: Some(true),
+        let unknown = Observed {
+            created: None,
             registered: Some(false),
-            running: Some(false),
+            running: None,
         };
+        // Exit 5: always "exists" (another initialization made it), even
+        // with something on disk; never this add's result.
+        for observed in [nothing, unknown] {
+            let response = add_response(
+                &candidate(),
+                Ended::Exited(Some(crate::EXIT_CREATE_EXISTS)),
+                observed,
+                None,
+            );
+            assert_eq!(response.status, 409);
+            let value = json(&response);
+            assert_eq!(value["error"], "exists");
+            assert!(value["message"].as_str().unwrap().contains("init"));
+        }
+        // Exit 6 with nothing written: a refusal.
         let response = add_response(
             &candidate(),
             Ended::Exited(Some(crate::EXIT_CREATE_CHANGED)),
-            created,
-            Some("detail".into()),
+            nothing,
+            None,
         );
-        let value = json(&response);
-        assert_eq!(response.status, 200);
+        assert_eq!(response.status, 409);
+        assert_eq!(json(&response)["error"], "changed");
+        // The same exit with something there: reported, not known.
+        let value = json(&add_response(
+            &candidate(),
+            Ended::Exited(Some(crate::EXIT_CREATE_CHANGED)),
+            unknown,
+            Some("detail".into()),
+        ));
         assert_eq!(
             (value["outcome"].as_str(), value["ok"].as_bool()),
             (Some("failed"), Some(false))
         );
-        assert_eq!(value["created"], true);
-        assert_eq!(value["registered"], false);
-        // Initialized and registered, the start not confirmed: done, not ok.
-        let unconfirmed = Observed {
-            created: Some(true),
-            registered: Some(true),
-            running: None,
-        };
+        assert!(value["created"].is_null());
+        assert!(value["message"].as_str().unwrap().contains("detail"));
+        // Exit 3 and 4: their own outcomes, never "done", and the message
+        // never says it was initialized.
+        for (code, outcome) in [
+            (service_ops::EXIT_UNCONFIRMED, "unconfirmed"),
+            (service_ops::EXIT_SUPERSEDED, "overridden"),
+        ] {
+            let value = json(&add_response(
+                &candidate(),
+                Ended::Exited(Some(code)),
+                Observed {
+                    created: None,
+                    registered: Some(true),
+                    running: None,
+                },
+                None,
+            ));
+            assert_eq!(value["outcome"], outcome);
+            assert_eq!(value["ok"], false);
+            let message = value["message"].as_str().unwrap();
+            assert!(!message.contains("已初始化"), "{message}");
+            assert!(message.contains("status"), "{message}");
+        }
+        // Exit 0 without a confirmed running proxy: done, not ok, a message.
         let value = json(&add_response(
             &candidate(),
-            Ended::Exited(Some(service_ops::EXIT_UNCONFIRMED)),
-            unconfirmed,
+            Ended::Exited(Some(0)),
+            Observed {
+                created: Some(true),
+                registered: Some(true),
+                running: None,
+            },
             None,
         ));
         assert_eq!(value["outcome"], "done");
         assert_eq!(value["ok"], false);
-        assert!(value["running"].is_null());
-        assert!(value["message"].as_str().unwrap().contains("status"));
+        assert!(value["message"].as_str().unwrap().contains("已初始化"));
         let done = Observed {
             created: Some(true),
             registered: Some(true),
@@ -1046,6 +1177,163 @@ mod tests {
             (Some("done"), Some(true))
         );
         assert!(value["message"].is_null());
+    }
+
+    const NAMED: &str = "claude-0123456789abcdef01234567";
+
+    fn registry_with(enabled: bool) -> Registry {
+        let mut registry = Registry::new();
+        registry.instance = "instance-1".to_string();
+        registry.revision = 5;
+        registry.environments.insert(
+            NAMED.to_string(),
+            registry::Entry {
+                enabled,
+                restart: 0,
+                origin: None,
+                hold: None,
+            },
+        );
+        registry
+    }
+
+    fn receipt_of(instance: &str, revision: u64, state: SlotState) -> ServiceReceipt {
+        ServiceReceipt {
+            schema: 1,
+            run: Some(registry::RunInfo {
+                id: "run-1".to_string(),
+                pid: 1,
+                started: String::new(),
+                program: String::new(),
+                version: String::new(),
+                inputs: Vec::new(),
+            }),
+            registry: registry::RegistryState {
+                instance: Some(instance.to_string()),
+                observed_revision: Some(revision),
+                status: "ok".to_string(),
+                reason: None,
+            },
+            environments: std::collections::BTreeMap::from([(
+                NAMED.to_string(),
+                EnvReceipt {
+                    generation: 1,
+                    profile_run_id: Some("profile-1".to_string()),
+                    enabled_seen: true,
+                    applied_restart: 0,
+                    state,
+                    reason: None,
+                    listen: Some("127.0.0.1:41001".to_string()),
+                    desktop: registry::DesktopState::None,
+                    desktop_listen: None,
+                    since: String::new(),
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn only_a_receipt_of_this_registry_as_it_is_now_says_running() {
+        let id = EnvId::parse(NAMED).unwrap();
+        // The same `enabled` as the slot saw, but another registry instance
+        // or an older revision: not known, no listener.
+        for receipt in [
+            receipt_of("instance-2", 5, SlotState::Running),
+            receipt_of("instance-1", 4, SlotState::Running),
+        ] {
+            let view = View::from_parts(registry_with(true), Some(receipt), false);
+            assert_eq!(view.state(id), (None, None));
+            assert_eq!(view.listen(id), None);
+        }
+        // An unhealthy registry view of the right instance and revision.
+        let mut receipt = receipt_of("instance-1", 5, SlotState::Running);
+        receipt.registry.status = "error".to_string();
+        receipt.registry.reason = Some("registry_unreadable".to_string());
+        let view = View::from_parts(registry_with(true), Some(receipt), false);
+        assert_eq!(view.state(id).0, None);
+        assert_eq!(view.listen(id), None);
+        // No receipt, the supervisor not proven gone: not known.
+        let view = View::from_parts(registry_with(true), None, false);
+        assert_eq!(view.state(id), (None, None));
+        // The current receipt: its slot.
+        let view = View::from_parts(
+            registry_with(true),
+            Some(receipt_of("instance-1", 6, SlotState::Running)),
+            false,
+        );
+        assert_eq!(view.state(id).0, Some("running"));
+        assert_eq!(view.listen(id).as_deref(), Some("127.0.0.1:41001"));
+        // Proven: no supervisor.
+        let view = View::from_parts(registry_with(true), None, true);
+        assert_eq!(view.state(id).0, Some("stopped"));
+    }
+
+    #[test]
+    fn a_default_environment_without_its_config_is_not_listed_unless_registered() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().to_path_buf();
+        let current = Current {
+            id: "default".to_string(),
+            service_root: root.clone(),
+            dir: root.clone(),
+        };
+        let view = View::from_parts(registry_with(true), None, false);
+        assert_eq!(
+            listed_ids(&view, &current),
+            vec![EnvId::parse(NAMED).unwrap()]
+        );
+        std::fs::write(root.join(crate::CONFIG_FILENAME.get()), b"{}").unwrap();
+        assert_eq!(listed_ids(&view, &current).len(), 2);
+        std::fs::remove_file(root.join(crate::CONFIG_FILENAME.get())).unwrap();
+        let mut registry = registry_with(true);
+        registry.environments.insert(
+            "default".to_string(),
+            registry::Entry {
+                enabled: true,
+                restart: 0,
+                origin: None,
+                hold: None,
+            },
+        );
+        let view = View::from_parts(registry, None, false);
+        assert_eq!(listed_ids(&view, &current).len(), 2);
+    }
+
+    #[test]
+    fn created_is_only_true_after_a_clean_exit_and_only_false_when_absent() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().to_path_buf();
+        let id = candidate().id;
+        // No registry here: registered and running are not known.
+        let observed = observe(&root, id, Ended::Exited(Some(1)));
+        assert_eq!(
+            observed,
+            Observed {
+                created: Some(false),
+                registered: None,
+                running: None
+            }
+        );
+        std::fs::create_dir_all(id.dir(&root)).unwrap();
+        // Something is there after a failed, killed or timed-out child:
+        // not known (never taken from what happens to exist).
+        for ended in [
+            Ended::Exited(Some(1)),
+            Ended::Exited(None),
+            Ended::TimedOut,
+            Ended::Exited(Some(service_ops::EXIT_UNCONFIRMED)),
+        ] {
+            assert_eq!(observe(&root, id, ended).created, None, "{ended:?}");
+        }
+        assert_eq!(
+            observe(&root, id, Ended::Exited(Some(0))).created,
+            Some(true)
+        );
+        // Not registered: running is not known, never "not running".
+        registry::write_registry(&root, &Registry::new()).unwrap();
+        let observed = observe(&root, id, Ended::Exited(Some(1)));
+        assert_eq!(observed.registered, Some(false));
+        assert_eq!(observed.running, None);
     }
 
     #[test]

@@ -1379,12 +1379,83 @@ fn open_initialization_lock_in(directory: &Path) -> Result<fs::File> {
 }
 
 /// `init --create-only` with L2 held: the root, the environment and the
-/// product directory this process would create, checked again.
+/// product directory this process would create, checked again, and what
+/// this run has created so far.
 struct CreateOnlyChecked {
     root: PathBuf,
     candidate: env_create::Candidate,
     /// The product directory existed before this init.
     product_existed: bool,
+    /// `<root>/environments` existed before this init.
+    environments_existed: bool,
+    /// What this run created, as the object it created (removed only
+    /// while it is still that object), in creation order.
+    created: Vec<CreatedItem>,
+}
+
+/// A file or directory `init --create-only` created.
+struct CreatedItem {
+    path: PathBuf,
+    /// Device and inode (`None` where not available: never removed).
+    key: Option<(u64, u64)>,
+    dir: bool,
+}
+
+#[cfg(unix)]
+fn object_key(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn object_key(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+impl CreateOnlyChecked {
+    /// Notes `path` as created by this run (when it exists now and is
+    /// not noted yet).
+    fn note(&mut self, path: PathBuf, dir: bool) {
+        if self.created.iter().any(|item| item.path == path) {
+            return;
+        }
+        if let Some(key) = object_key(&path) {
+            self.created.push(CreatedItem {
+                path,
+                key: Some(key),
+                dir,
+            });
+        }
+    }
+
+    /// The environment directory, its record and (when this run made it)
+    /// `<root>/environments`, after `SingleInit::begin` recorded the
+    /// product directory.
+    fn note_environment(&mut self) {
+        if !self.environments_existed {
+            self.note(self.root.join("environments"), true);
+        }
+        let env_dir = self.candidate.id.dir(&self.root);
+        self.note(env_dir.clone(), true);
+        self.note(env_dir.join(environment_scope::PRODUCT_DIR_FILENAME), false);
+    }
+
+    /// Removes what this run created, newest first, each only while it is
+    /// still the same object (directories only when empty).
+    fn remove_created(&self) {
+        for item in self.created.iter().rev() {
+            if item.key.is_none() || object_key(&item.path) != item.key {
+                continue;
+            }
+            let _ = if item.dir {
+                fs::remove_dir(&item.path)
+            } else {
+                fs::remove_file(&item.path)
+            };
+        }
+    }
 }
 
 /// Ends `init --create-only` without writing anything (more).
@@ -1408,13 +1479,14 @@ fn create_only_check(expected: &CreateOnly) -> CreateOnlyChecked {
         Ok(None) => changed("this program root does not use the single background service".into()),
         Err(error) => changed(format!("{error:#}")),
     };
-    match environment_scope::normalize(&expected.root) {
-        Ok(expected_root) if expected_root == root => {}
-        _ => changed(format!(
+    // The page passes the root it resolved itself (already normalized):
+    // compared as it is.
+    if expected.root != root {
+        changed(format!(
             "the program root is {}, not the expected {}",
             root.display(),
             expected.root.display()
-        )),
+        ));
     }
     let dir = match environment_scope::product_override("claude") {
         Ok(Some(dir)) => dir,
@@ -1438,21 +1510,49 @@ fn create_only_check(expected: &CreateOnly) -> CreateOnlyChecked {
         Ok((home, _)) => home,
         Err(error) => changed(format!("{error:#}")),
     };
-    match env_create::check(&root, &home, &dir) {
-        Ok(candidate) if candidate.id == env && candidate.dir == dir => CreateOnlyChecked {
-            product_existed: dir.is_dir(),
-            root,
-            candidate,
-        },
+    // A brand-new environment only: nothing of it may exist in any form.
+    match env_create::check(&root, &home, &dir, true) {
+        Ok(candidate) if candidate.id == env && candidate.dir == dir => {
+            let exists = |path: &Path| match fs::symlink_metadata(path) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => changed(format!("cannot inspect {}: {error}", path.display())),
+            };
+            CreateOnlyChecked {
+                product_existed: exists(&dir),
+                environments_existed: exists(&root.join("environments")),
+                root,
+                candidate,
+                created: Vec::new(),
+            }
+        }
         Ok(candidate) => changed(format!(
             "the directory is environment {} now, not {env}",
             candidate.id
         )),
-        Err(env_create::Refusal::Exists(id)) => create_only_exit(
-            EXIT_CREATE_EXISTS,
-            &format!("environment {id} is already set up"),
-        ),
+        Err(refusal @ env_create::Refusal::Exists { .. }) => {
+            create_only_exit(EXIT_CREATE_EXISTS, &refusal.to_string())
+        }
         Err(refusal) => changed(refusal.to_string()),
+    }
+}
+
+/// `init --create-only` after `SingleInit::begin`: what it created is
+/// noted, and the new environment holds no provider journal (it cannot,
+/// it did not exist: checked anyway before the store is opened).
+fn create_only_begun(checked: &mut CreateOnlyChecked) {
+    checked.note_environment();
+    let env_dir = checked.candidate.id.dir(&checked.root);
+    for name in [provider_store::JOURNAL_FILE, provider_store::RECONCILE_FILE] {
+        let path = env_dir.join(name);
+        if !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            checked.remove_created();
+            create_only_exit(
+                EXIT_CREATE_CHANGED,
+                &format!("{} exists in the new environment", path.display()),
+            );
+        }
     }
 }
 
@@ -1460,11 +1560,14 @@ fn create_only_check(expected: &CreateOnly) -> CreateOnlyChecked {
 /// record exist (RS3): the same checks again and a confirmed identity.
 /// Otherwise what this init created is removed (empty directories and the
 /// record only) and it exits [`EXIT_CREATE_CHANGED`].
-fn create_only_recheck(checked: &CreateOnlyChecked) {
+fn create_only_recheck(checked: &mut CreateOnlyChecked) {
+    if !checked.product_existed {
+        checked.note(checked.candidate.dir.clone(), true);
+    }
     let candidate = &checked.candidate;
     let failure = (|| -> std::result::Result<(), String> {
         let (home, _) = environment_scope::layout().map_err(|error| format!("{error:#}"))?;
-        match env_create::check(&checked.root, &home, &candidate.dir) {
+        match env_create::check(&checked.root, &home, &candidate.dir, false) {
             Ok(again) if again == *candidate => {}
             Ok(again) => return Err(format!("the directory is environment {} now", again.id)),
             Err(refusal) => return Err(refusal.to_string()),
@@ -1481,12 +1584,7 @@ fn create_only_recheck(checked: &CreateOnlyChecked) {
     let Err(message) = failure else {
         return;
     };
-    let env_dir = candidate.id.dir(&checked.root);
-    let _ = fs::remove_file(env_dir.join(environment_scope::PRODUCT_DIR_FILENAME));
-    let _ = fs::remove_dir(&env_dir);
-    if !checked.product_existed {
-        let _ = fs::remove_dir(&candidate.dir);
-    }
+    checked.remove_created();
     create_only_exit(EXIT_CREATE_CHANGED, &message)
 }
 
@@ -1504,12 +1602,15 @@ fn init_claude(mut args: InitArgs) -> Result<()> {
     let _initialization_lock = lock_initialization()?;
     // The management page adding a directory: checked again under L2,
     // before anything is written.
-    let create_only = args.create_only.as_ref().map(create_only_check);
+    let mut create_only = args.create_only.as_ref().map(create_only_check);
     // The single service (a root that switched to it, or a fresh
     // installation that does now): its registry entry, and a hold left by
     // a crashed initialization taken over, before anything is written.
     // `--create-only` never creates the registry.
     let mut single = service_ops::SingleInit::begin(create_only.is_none())?;
+    if let Some(checked) = create_only.as_mut() {
+        create_only_begun(checked);
+    }
     // Provider profiles: recovery, store classification and the one-click
     // slot, before anything is written.
     let profiles = if policy().claude_routing == ClaudeRouting::Store {
@@ -1544,7 +1645,7 @@ fn init_claude(mut args: InitArgs) -> Result<()> {
             brand_product = BRAND.product_name
         )
     })?;
-    if let Some(checked) = &create_only {
+    if let Some(checked) = create_only.as_mut() {
         create_only_recheck(checked);
     }
 
@@ -12632,6 +12733,56 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             read_api_key_stdin(&vec![b'k'; 4096][..]).unwrap().len(),
             4096
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_only_removes_only_what_it_created_while_it_is_the_same_object() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let dir = temporary.path().join("p").join(".claude");
+        let candidate = env_create::Candidate {
+            dir: dir.clone(),
+            id: env_identity::EnvId::parse("claude-0123456789abcdef01234567").unwrap(),
+        };
+        let mut checked = CreateOnlyChecked {
+            root: root.clone(),
+            candidate: candidate.clone(),
+            product_existed: false,
+            environments_existed: false,
+            created: Vec::new(),
+        };
+        let env_dir = candidate.id.dir(&root);
+        fs::create_dir_all(&env_dir).unwrap();
+        fs::write(env_dir.join(environment_scope::PRODUCT_DIR_FILENAME), b"x").unwrap();
+        checked.note_environment();
+        fs::create_dir_all(&dir).unwrap();
+        checked.note(dir.clone(), true);
+        // The product directory was replaced by another object meanwhile:
+        // kept; everything else this run made is removed.
+        // (made while the old one still exists: another inode).
+        let replacement = temporary.path().join("replacement");
+        fs::create_dir(&replacement).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::rename(&replacement, &dir).unwrap();
+        checked.remove_created();
+        assert!(dir.is_dir(), "a replaced directory is not this run's");
+        assert!(!env_dir.exists());
+        assert!(!root.join("environments").exists());
+        assert!(root.is_dir());
+        // Something it did not create inside: the directory stays.
+        let mut checked = CreateOnlyChecked {
+            created: Vec::new(),
+            environments_existed: true,
+            ..checked
+        };
+        fs::create_dir_all(&env_dir).unwrap();
+        checked.note_environment();
+        fs::write(env_dir.join("other"), b"").unwrap();
+        checked.remove_created();
+        assert!(env_dir.join("other").exists());
+        assert!(root.join("environments").exists());
     }
 
     #[test]

@@ -2662,9 +2662,10 @@ fn a_page_mapping_edit_is_applied_by_the_running_proxy() {
 
 /// Multi-environment routes in the old layout: `/api/env/<current id>/…`
 /// is served only while `<root>/services.json` is exactly absent. Once it
-/// appears after the page started (a migration), or cannot be examined,
-/// current-environment reads and writes answer 409 like
-/// `/api/environments`; the unprefixed routes keep their behaviour.
+/// appears after the page started (a migration) and cannot be read, or
+/// cannot be examined, current-environment reads and writes answer 409
+/// like `/api/environments` (in the new layout the unprefixed routes too;
+/// in the old layout they keep their behaviour).
 #[test]
 fn environment_routes_follow_the_layout_after_start() {
     let sandbox = Sandbox::new();
@@ -2677,6 +2678,7 @@ fn environment_routes_follow_the_layout_after_start() {
         assert_eq!(ui.get("/api/environments").status, 200);
         assert_eq!(ui.get("/api/env/default/snapshot").status, 200);
         assert_eq!(ui.get("/api/env/default/diagnostics").status, 200);
+        assert_eq!(ui.get("/api/snapshot").status, 200);
         // Reaches the handler (strict body: refused there, not by the gate).
         let reply = ui.post(write, &json!({}));
         assert_ne!(reply.status, 409, "{}", reply.text());
@@ -2694,8 +2696,11 @@ fn environment_routes_follow_the_layout_after_start() {
         let reply = ui.post(write, &json!({}));
         assert_eq!(reply.status, 409, "{why}: {}", reply.text());
         assert_eq!(reply.json()["error"], code, "{why}");
-        // The unprefixed route is unchanged.
-        assert_eq!(ui.get("/api/snapshot").status, 200, "{why}");
+        // The unprefixed routes of the new layout go through the same
+        // registry check.
+        let reply = ui.get("/api/snapshot");
+        assert_eq!(reply.status, 409, "{why}: {}", reply.text());
+        assert_eq!(reply.json()["error"], code, "{why}");
     };
     assert_served(&ui);
     let services = sandbox.aitp_dir().join("services.json");

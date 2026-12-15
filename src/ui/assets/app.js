@@ -2920,7 +2920,7 @@
 
 
   // ---------------------------------------------------------------- 添加目录
-  const ADD_OUTCOMES = ["done", "timed_out", "failed"];
+  const ADD_OUTCOMES = ["done", "unconfirmed", "overridden", "timed_out", "failed"];
   const OP_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
   function validPreflight(data) {
@@ -2936,7 +2936,7 @@
     const fields = { created: tri("created"), registered: tri("registered"), running: tri("running") };
     const complete = Boolean(data) && isBool(data.ok) && ADD_OUTCOMES.includes(data.outcome) && Object.values(fields).every((v) => v !== undefined) && strOrNull(data.message);
     for (const key of Object.keys(fields)) if (fields[key] === undefined) fields[key] = null;
-    return Object.assign(fields, { complete, outcome: complete ? data.outcome : null, message: data && isStr(data.message) ? data.message : null });
+    return Object.assign(fields, { complete, ok: complete ? data.ok : null, outcome: complete ? data.outcome : null, message: data && isStr(data.message) ? data.message : null });
   }
 
   /** 单引号包起来（含特殊字符时），可直接粘贴到 sh / zsh / bash。 */
@@ -3066,6 +3066,9 @@
       else if (!r.complete) step.append(banner("bad", "alert", "结果未知（响应不完整）；缺少的项显示为“未知”，以环境列表为准。"));
       else if (r.outcome === "timed_out") step.append(banner("warn", "alert", "初始化超过 120 秒，已终止；下面是重新观察到的落盘状态。"));
       else if (r.outcome === "failed") step.append(banner("bad", "alert", `初始化没有完成${r.message ? `：${r.message}` : ""}。`));
+      else if (r.outcome === "unconfirmed") step.append(banner("warn", "alert", `初始化没有确认完成${r.message ? `：${r.message}` : ""}`));
+      else if (r.outcome === "overridden") step.append(banner("warn", "alert", `启停被随后的操作改变${r.message ? `：${r.message}` : ""}`));
+      else if (r.ok === false && r.message) step.append(banner("warn", "alert", r.message));
       step.append(
         el(
           "ul",

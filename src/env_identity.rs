@@ -383,6 +383,16 @@ fn owned_dir(path: &Path) -> Result<(), DirProblem> {
     Ok(())
 }
 
+/// `Ok(true)`: `path` is a directory of this user that others cannot
+/// write (not a link); `Ok(false)`: it does not exist; otherwise why not.
+pub(crate) fn owned_if_present(path: &Path) -> Result<bool, String> {
+    match owned_dir(path) {
+        Ok(()) => Ok(true),
+        Err(DirProblem::Missing) => Ok(false),
+        Err(DirProblem::Unusable(reason)) => Err(reason),
+    }
+}
+
 /// Whether `path` may become a new environment's product directory
 /// (§2.1 checks before creation, §3.10 add): an existing one is a real
 /// directory of this user that others cannot write (`Ok(true)`); a missing
