@@ -244,7 +244,7 @@ pub(crate) struct Listens(migration::Discovery);
 /// alone. Then every configured listen must be free.
 pub(super) fn plan_old_services(root: &Path, plan: &mut Plan) -> Result<()> {
     let host = migration_host();
-    let found = migration::discover(root, &host, &migration::provisional_verdict);
+    let found = migration::discover(root, &host, &migration::directory_verdict);
     let blockers = found.blockers();
     if !blockers.is_empty() {
         bail!(
@@ -572,8 +572,10 @@ pub(super) fn stop_old_services(
         &services.dir,
         &services.definitions,
         &host,
-        &migration::provisional_verdict,
+        &migration::directory_verdict,
         deadline,
+        &mut || Ok(()),
+        None,
     );
     for note in &report.notes {
         println!("NOTE {note}");

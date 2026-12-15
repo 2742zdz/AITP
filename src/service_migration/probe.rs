@@ -1,6 +1,6 @@
 //! `__migrate-probe`: a hidden internal command that runs the migration's
 //! discovery, stop and port steps on their own, for tests and the 0.2.1
-//! harness. Not a user command (`aitp migrate` comes later); prints one
+//! harness (`aitp migrate` puts the same steps together); prints one
 //! JSON document on stdout and fails when any step would refuse.
 //!
 //! ```text
@@ -14,8 +14,8 @@
 //! ```
 
 use super::{
-    Discovery, Host, Kind, Listens, PortCheck, RealHost, check_listens, discover, finish_removals,
-    provisional_verdict, record_intent, scan_installed, stop_environment,
+    Discovery, Host, IdentityCheck, Kind, Listens, PortCheck, RealHost, check_listens, discover,
+    finish_removals, identity_check, record_intent, scan_installed, stop_environment,
 };
 use anyhow::{Result, bail};
 use serde_json::json;
@@ -74,13 +74,14 @@ pub(crate) fn parse(args: &[String]) -> Result<Args> {
 }
 
 pub(crate) fn run(args: Args) -> Result<()> {
-    let (_, root) = crate::environment_scope::layout()?;
+    let (home, root) = crate::environment_scope::layout()?;
+    let verify = identity_check(&home);
     let host = RealHost {
         service_manager: args.service_manager,
     };
     let (report, failures) = match args.action {
         Action::Discover => {
-            let discovery = discover(&root, &host, &provisional_verdict);
+            let discovery = discover(&root, &host, &verify);
             let blockers = discovery.blockers();
             (
                 json!({ "discovery": discovery, "running": discovery.running_ids(), "blockers": blockers }),
@@ -88,7 +89,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
             )
         }
         Action::Ports => {
-            let discovery = discover(&root, &host, &provisional_verdict);
+            let discovery = discover(&root, &host, &verify);
             let ports = check_listens(&discovery);
             // Listing and parsing failures are failures here too (S4): an
             // environment whose address cannot be read was not checked.
@@ -101,7 +102,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
             failures.extend(port_failures(&ports));
             (json!({ "ports": ports, "errors": failures }), failures)
         }
-        Action::Stop => stop_all(&root, &host),
+        Action::Stop => stop_all(&root, &host, &verify),
         Action::Scan => {
             let installed = args.installed_exe.unwrap_or_default();
             let scan = scan_installed(&host, &installed)?;
@@ -151,9 +152,13 @@ fn port_failures(ports: &[PortCheck]) -> Vec<String> {
 /// refuse on any blocker; record the running set; per environment, under
 /// its L4′, stop and delete every definition; reload systemd; probe every
 /// listen.
-fn stop_all(root: &std::path::Path, host: &dyn Host) -> (serde_json::Value, Vec<String>) {
+fn stop_all(
+    root: &std::path::Path,
+    host: &dyn Host,
+    verify: IdentityCheck,
+) -> (serde_json::Value, Vec<String>) {
     let deadline = host.now() + super::stop::LOCK_WAIT;
-    let discovery: Discovery = discover(root, host, &provisional_verdict);
+    let discovery: Discovery = discover(root, host, verify);
     let blockers = discovery.blockers();
     if !blockers.is_empty() {
         return (
@@ -180,8 +185,10 @@ fn stop_all(root: &std::path::Path, host: &dyn Host) -> (serde_json::Value, Vec<
             &dir,
             &definitions,
             host,
-            &provisional_verdict,
+            verify,
             deadline,
+            &mut || Ok(()),
+            None,
         );
         units_changed |= definitions
             .iter()

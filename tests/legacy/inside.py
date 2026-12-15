@@ -998,6 +998,207 @@ def scenario_m6_leftover_intent(ctx: Ctx) -> None:
     back_to_legacy(ctx, "leftover intent")
 
 
+OLD_UNIT = re.compile(r"^aitp(-[0-9a-f]{24})?\.service$")
+
+
+def ca_hashes(ctx: Ctx, names: list[str]) -> dict:
+    """sha256 of every CA file each environment's config.json names (the
+    default environment's lives in ~/.claude, rev 6.2 field facts)."""
+    hashes = {}
+    for name in names:
+        cfg = ctx.config(name)
+        for key in ("ca_cert_path", "ca_key_path"):
+            if cfg.get(key):
+                hashes[cfg[key]] = sha256_file(Path(cfg[key]))
+    return hashes
+
+
+def supervisors(snapshot: dict) -> list[dict]:
+    return [p for p in snapshot["probe"]["processes"] if "__service" in p["argv"]]
+
+
+def old_services(snapshot: dict) -> list[dict]:
+    return [p for p in snapshot["probe"]["processes"]
+            if "__run-background-proxy" in p["argv"] or "--instance-dir" in p["argv"]]
+
+
+def run_migrate(ctx: Ctx, label: str) -> subprocess.CompletedProcess:
+    """`aitp migrate`, which switches the layout and starts the supervisor
+    itself (step 6)."""
+    result = ctx.aitp(None, "migrate", timeout=180)
+    ctx.info(f"{label}: aitp migrate exit {result.returncode}", ctx.redact(result.stdout.strip())[-1500:])
+    if result.returncode != 0:
+        ctx.info(f"{label}: aitp migrate stderr", ctx.redact(result.stderr.strip())[-1500:])
+    return result
+
+
+def check_started_by_migrate(ctx: Ctx, label: str, snapshot: dict) -> None:
+    """The supervisor runs the way `aitp migrate` starts it: under the user
+    manager's single unit (systemd) or detached with `service.pid`."""
+    if ctx.mode == "systemd":
+        unit = snapshot["services"]["units"].get(SUPERVISOR_UNIT, {})
+        ctx.check(f"{label}: {SUPERVISOR_UNIT} is active", unit.get("ActiveState") == "active", str(unit))
+    else:
+        ctx.check(f"{label}: service.pid records the detached supervisor", (ctx.root / "service.pid").exists())
+
+
+def scenario_migrate(ctx: Ctx) -> None:
+    """`aitp migrate` from real 0.2.1 services (rev 6.1 §9 #1 and #3):
+    default + two isolated environments, codex stopped. After it: the
+    registry enables exactly the ones that ran (codex `migrated-unknown`),
+    no old unit, pid file or worker is left, one supervisor serves the same
+    listen addresses with the same CA, settings and product files are
+    byte-identical, and a second `aitp migrate` changes nothing."""
+    names = ["default", "claude", "codex"]
+    _, before = legacy_layout(ctx, names)
+    ctx.stop_env("codex")
+    candidate = ctx.install("candidate")
+    ids = {name: ("default" if name == "default" else ctx.env_dir(name).name) for name in names}
+    running = ["default", "claude"]
+    listens = {name: ctx.config(name)["listen"] for name in names}
+    cas = ca_hashes(ctx, names)
+    protected = before["protected_sha256"]
+
+    result = run_migrate(ctx, "first run")
+    ctx.check("aitp migrate: exit 0", result.returncode == 0, f"exit={result.returncode}")
+    stopped = sorted(line[len("stopped: "):] for line in result.stdout.splitlines() if line.startswith("stopped: "))
+    ctx.check("aitp migrate: `stopped:` names each environment that ran",
+              stopped == sorted(str(ctx.env_dir(n)) for n in running), f"stopped={stopped}")
+    ctx.wait_listening(running)
+    after = ctx.observe("after migrate")
+
+    registry = json.loads((ctx.root / "services.json").read_text()) if (ctx.root / "services.json").exists() else {}
+    entries = registry.get("environments", {})
+    enabled = sorted(n for n in names if entries.get(ids[n], {}).get("enabled") is True)
+    ctx.check("services.json: the environments that ran are enabled", enabled == sorted(running),
+              f"enabled={enabled}")
+    codex = entries.get(ids["codex"], {})
+    ctx.check("services.json: the stopped environment is registered, not enabled, migrated-unknown",
+              codex.get("enabled") is False and codex.get("origin") == "migrated-unknown", f"codex={codex}")
+    ctx.check("migrate-intent.json is gone", not (ctx.root / "migrate-intent.json").exists())
+    ctx.check("no old service process left", not old_services(after),
+              str([p["argv"] for p in old_services(after)]))
+    old_units = [u for u in after["services"]["unit_files"] if OLD_UNIT.match(u)]
+    old_wants = [u for u in after["services"]["wants"] if OLD_UNIT.match(u)]
+    ctx.check("no old unit file, wants link or pid file left",
+              not old_units and not old_wants and not after["services"]["pid_files"],
+              f"units={old_units} wants={old_wants} pids={list(after['services']['pid_files'])}")
+    if ctx.mode == "systemd":
+        states = {n: after["services"]["units"].get(ctx.unit_name(n), {}).get("LoadState") for n in names}
+        ctx.check("the user manager no longer knows the old units",
+                  all(s in (None, "not-found") for s in states.values()), str(states))
+    sups = supervisors(after)
+    ctx.check("exactly one supervisor runs", len(sups) == 1, str([(p["pid"], p["argv"]) for p in sups]))
+    check_started_by_migrate(ctx, "after migrate", after)
+    sup = sups[0]["pid"] if len(sups) == 1 else None
+    if sup is not None:
+        ctx.check("the supervisor runs the candidate", sups[0]["image_sha256"] == candidate,
+                  f"exe={sups[0]['exe']}")
+    for name in names:
+        ctx.check(f"{name}: listen address unchanged", ctx.config(name)["listen"] == listens[name],
+                  f"{listens[name]} -> {ctx.config(name)['listen']}")
+    for name in running:
+        port = int(listens[name].rsplit(":", 1)[1])
+        owners = {l["pid"] for l in after["probe"]["listeners"] if l["port"] == port}
+        ctx.check(f"{name}: listener {listens[name]} held by the supervisor", sup is not None and owners == {sup},
+                  f"owners={sorted(o for o in owners if o)} supervisor={sup}")
+        ok, detail = ctx.roundtrip(name, "after migrate")
+        ctx.check(f"{name}: forwards through its own listener with its own CA and key", ok, detail)
+    codex_port = int(listens["codex"].rsplit(":", 1)[1])
+    ctx.check("codex (not enabled): its address is free",
+              not [l for l in after["probe"]["listeners"] if l["port"] == codex_port])
+    ctx.check("CA files unchanged", ca_hashes(ctx, names) == cas,
+              ", ".join(p for p, h in ca_hashes(ctx, names).items() if cas.get(p) != h))
+    changed = [p for p, h in after["protected_sha256"].items() if protected.get(p) != h]
+    ctx.check("settings and product files unchanged", not changed, ", ".join(changed))
+
+    registry_bytes = (ctx.root / "services.json").read_bytes() if (ctx.root / "services.json").exists() else b""
+    again = ctx.aitp(None, "migrate", timeout=180)
+    ctx.info("second run: aitp migrate", ctx.redact(again.stdout.strip())[-800:] + ctx.redact(again.stderr.strip())[-800:])
+    ctx.check("second aitp migrate: exit 0", again.returncode == 0, f"exit={again.returncode}")
+    ctx.check("second aitp migrate: nothing stopped", "stopped: " not in again.stdout)
+    final = ctx.observe("after second migrate")
+    ctx.check("second aitp migrate: services.json byte-identical",
+              (ctx.root / "services.json").read_bytes() == registry_bytes)
+    ctx.check("second aitp migrate: the same supervisor runs",
+              [p["pid"] for p in supervisors(final)] == ([sup] if sup is not None else []),
+              str([p["pid"] for p in supervisors(final)]))
+    ctx.check("second aitp migrate: no intent file", not (ctx.root / "migrate-intent.json").exists())
+    changed = [p for p, h in final["protected_sha256"].items() if protected.get(p) != h]
+    ctx.check("second aitp migrate: settings and product files unchanged", not changed, ", ".join(changed))
+    ctx.check("second aitp migrate: CA files unchanged", ca_hashes(ctx, names) == cas)
+
+
+def migrate_killed_at(ctx: Ctx, point: str) -> str:
+    """Starts `aitp migrate` with the test pause point `point` (see
+    src/service_migration/pause.rs), waits until it pauses there, kills
+    it. Returns what it printed."""
+    process = ctx.aitp_background(None, "migrate", extra={"AITP_TEST_MIGRATE_PAUSE": point})
+    seen = []
+    assert process.stdout is not None
+    for line in process.stdout:
+        seen.append(line.rstrip("\n"))
+        if line.startswith("paused at "):
+            break
+    paused = bool(seen) and seen[-1] == f"paused at {point}"
+    Ctx.kill_tree(process)
+    ctx.check(f"migrate paused at {point}, then killed", paused, ctx.redact(" | ".join(seen))[-600:])
+    return "\n".join(seen)
+
+
+def scenario_migrate_killed(ctx: Ctx) -> None:
+    """Matrix #4: `aitp migrate` killed between two side effects of step 3
+    (after the first old service was stopped, before its definition was
+    deleted), run again and killed right after the switch point (registry
+    written, intent not yet deleted), then run to the end: the environments
+    that ran before the first attempt are enabled, the stopped one is not,
+    nothing old is left."""
+    names = ["default", "claude", "codex"]
+    _, before = legacy_layout(ctx, names)
+    ctx.stop_env("codex")
+    ctx.install("candidate")
+    ids = {name: ("default" if name == "default" else ctx.env_dir(name).name) for name in names}
+    running = ["default", "claude"]
+
+    migrate_killed_at(ctx, "before-remove#1")
+    first = ctx.observe("killed before the first removal")
+    intent = ctx.root / "migrate-intent.json"
+    recorded = json.loads(intent.read_text()).get("running") if intent.exists() else None
+    ctx.check("killed run 1: the intent holds what ran", recorded == sorted(ids[n] for n in running),
+              f"intent={recorded}")
+    ctx.check("killed run 1: still the old layout", "services.json" not in first["services"])
+
+    migrate_killed_at(ctx, "registry")
+    second = ctx.observe("killed after the switch point")
+    ctx.check("killed run 2: services.json written, intent still there",
+              "services.json" in second["services"] and intent.exists())
+    ctx.check("killed run 2: no old service process left", not old_services(second),
+              str([p["argv"] for p in old_services(second)]))
+
+    result = run_migrate(ctx, "third run")
+    ctx.check("third run: exit 0", result.returncode == 0, f"exit={result.returncode}")
+    ctx.wait_listening(running)
+    after = ctx.observe("after the third run")
+    entries = json.loads((ctx.root / "services.json").read_text()).get("environments", {})
+    enabled = sorted(n for n in names if entries.get(ids[n], {}).get("enabled") is True)
+    ctx.check("the environments that ran before the first attempt are enabled", enabled == sorted(running),
+              f"enabled={enabled}")
+    ctx.check("the stopped one is not, migrated-unknown",
+              entries.get(ids["codex"], {}).get("origin") == "migrated-unknown"
+              and entries.get(ids["codex"], {}).get("enabled") is False, str(entries.get(ids["codex"])))
+    ctx.check("no intent file", not intent.exists())
+    old_units = [u for u in after["services"]["unit_files"] if OLD_UNIT.match(u)]
+    ctx.check("no old unit, pid file or process left",
+              not old_units and not after["services"]["pid_files"] and not old_services(after),
+              f"units={old_units} pids={list(after['services']['pid_files'])}")
+    ctx.check("exactly one supervisor runs", len(supervisors(after)) == 1)
+    check_started_by_migrate(ctx, "after the third run", after)
+    for name in running:
+        ok, detail = ctx.roundtrip(name, "after the third run")
+        ctx.check(f"{name}: forwards through its own listener", ok, detail)
+    changed = [p for p, h in after["protected_sha256"].items() if before["protected_sha256"].get(p) != h]
+    ctx.check("settings and product files unchanged", not changed, ", ".join(changed))
+
 def pending(text: str) -> Callable[[Ctx], None]:
     def run(ctx: Ctx) -> None:
         raise Pending(text)
@@ -1023,6 +1224,8 @@ SCENARIOS: dict[str, Scenario] = {
                                 "pinned 0.2.1 one-liner reinstalls 0.2.1; keeps a newer program"),
     "migrate-probe": Scenario(scenario_migrate_probe, "10", LINUX,
                               "PR3b steps 1-4 (discover / intent / stop / port check) via __migrate-probe"),
+    "migrate": Scenario(scenario_migrate, "1, 3", LINUX,
+                        "`aitp migrate` from 0.2.1 (default + 2 isolated, one stopped); rerun is a no-op"),
     "m1-update-migrate": Scenario(pending(
         "default + claude + codex with 0.2.1; install candidate (update emulation); old layout keeps serving; "
         "`aitp migrate` -> 0, only the supervisor runs, same listens, protected files unchanged"),
@@ -1033,6 +1236,8 @@ SCENARIOS: dict[str, Scenario] = {
     "m3-partly-running": Scenario(pending(
         "three environments, `aitp stop` one; migrate -> running ones enabled, the stopped one "
         "enabled=false origin=migrated-unknown"), "3", LINUX, "some running, some stopped"),
+    "migrate-killed": Scenario(scenario_migrate_killed, "4", LINUX,
+                               "`aitp migrate` killed inside step 3 and after the switch point, then run again"),
     "m4-kill-and-rerun": Scenario(pending(
         "kill `aitp migrate` before/after each step-3 side effect and after step 5 (test-only pause points); "
         "rerun -> 0; the running set is not lost"), "4", LINUX, "interrupted migrate converges"),

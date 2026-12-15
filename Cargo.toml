@@ -33,6 +33,10 @@ ui = []
 # Test entry points for a distribution's contract tests (see `contract`);
 # never enabled for a release build.
 contract = []
+# `aitp migrate` pauses at a named point when `AITP_TEST_MIGRATE_PAUSE`
+# asks (tests/legacy, the migrate-killed scenario); never enabled for a
+# release build.
+migrate-test-hooks = []
 
 [dependencies]
 anyhow = "1"

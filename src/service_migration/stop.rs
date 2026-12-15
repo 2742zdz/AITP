@@ -15,6 +15,7 @@ use super::{
 };
 use anyhow::{Context as _, Result, bail};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -171,6 +172,13 @@ pub(crate) struct EnvironmentStop {
 /// L4′, taken by `deadline` (the time left of the whole run). An
 /// environment whose service did not run at discovery but runs now is
 /// added to the intent first (rev 6.1 B1: never lose a running one).
+/// `on_stopped` runs once, as soon as a stop of this environment's service
+/// is confirmed and before its definition is deleted; when it fails,
+/// nothing more is stopped or deleted. `windows_checked`
+/// (`--stop-for-update`): the Windows workers (pid, creation time) whose
+/// image was checked; a record naming any other process now is refused,
+/// never stopped.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stop_environment(
     root: &Path,
     dir: &Path,
@@ -178,6 +186,8 @@ pub(crate) fn stop_environment(
     host: &dyn Host,
     verify: IdentityCheck,
     deadline: Instant,
+    on_stopped: &mut dyn FnMut() -> Result<()>,
+    windows_checked: Option<&BTreeSet<(u32, u64)>>,
 ) -> EnvironmentStop {
     let cx = Context { root, host, verify };
     let mut report = EnvironmentStop {
@@ -197,6 +207,7 @@ pub(crate) fn stop_environment(
     };
     let mut in_intent: Vec<String> = Vec::new();
     for definition in definitions {
+        super::pause::point("before-stop");
         // One judgment decides both the intent and the stop; one that
         // cannot be made refuses this definition.
         let stop = match current(cx, definition) {
@@ -219,13 +230,25 @@ pub(crate) fn stop_environment(
                         report.intent_added.push(id.clone());
                     }
                 }
-                stop_judged(cx, definition, fresh, &mut report.notes)
+                stop_judged(cx, definition, fresh, &mut report.notes, windows_checked)
             }
         };
-        if matches!(stop, Ok(StepOutcome::Done)) {
+        if matches!(stop, Ok(StepOutcome::Done)) && !report.stopped {
             report.stopped = true;
+            if let Err(error) = on_stopped() {
+                report.errors.push(format!(
+                    "{}: {error:#}; nothing more was stopped",
+                    definition.describe()
+                ));
+                return report;
+            }
         }
-        let remove = stop.is_ok().then(|| remove_locked(cx, definition));
+        let remove = stop.is_ok().then(|| {
+            super::pause::point("before-remove");
+            let removed = remove_locked(cx, definition);
+            super::pause::point("after-remove");
+            removed
+        });
         let step = StepReport {
             definition: definition.describe(),
             stop: stop.map_err(|error| format!("{error:#}")),
@@ -257,7 +280,7 @@ fn stop_locked(
     notes: &mut Vec<String>,
 ) -> Result<StepOutcome> {
     let fresh = current(cx, definition)?;
-    stop_judged(cx, definition, fresh, notes)
+    stop_judged(cx, definition, fresh, notes, None)
 }
 
 /// Stops `definition` as `fresh` (its judgment under the lock) shows it.
@@ -266,6 +289,7 @@ fn stop_judged(
     definition: &Definition,
     fresh: Option<Definition>,
     notes: &mut Vec<String>,
+    windows_checked: Option<&BTreeSet<(u32, u64)>>,
 ) -> Result<StepOutcome> {
     let Some(fresh) = fresh else {
         return Ok(StepOutcome::AlreadyDone);
@@ -323,6 +347,14 @@ fn stop_judged(
                 pid: Some(pid),
                 started: Some(created),
             } => {
+                if let Some(checked) = windows_checked
+                    && !checked.contains(&(pid, created))
+                {
+                    bail!(
+                        "{}: names pid {pid} now, whose program was not checked before the stop; not stopped",
+                        definition.describe()
+                    );
+                }
                 cx.host.windows_stop(pid, created)?;
                 // Confirmed by the process itself: a later failure to judge
                 // the definition again does not undo this stop.

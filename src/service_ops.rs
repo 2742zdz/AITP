@@ -543,7 +543,6 @@ pub(crate) fn write_registry_for_migration(
 /// For `aitp migrate` step 6 (no lock held): `start` of the whole
 /// service through the operation layer (L4, definition and start as
 /// needed, the receipt judged for every enabled environment).
-#[allow(dead_code)] // the migration (a separate change) calls it
 pub(crate) fn start_whole_service(root: &Path) -> Result<Report> {
     let ctx = Ctx {
         root: root.to_path_buf(),

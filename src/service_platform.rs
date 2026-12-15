@@ -274,7 +274,12 @@ pub(crate) fn check_owner(root: &Path) -> Result<()> {
     let Some(path) = definition_path()? else {
         return Ok(());
     };
-    let text = match fs::read_to_string(&path) {
+    check_owner_at(&path, root)
+}
+
+/// [`check_owner`] of the definition file at `path` (missing: none).
+pub(crate) fn check_owner_at(path: &Path, root: &Path) -> Result<()> {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {

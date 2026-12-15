@@ -44,7 +44,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the candidate
-        run: cargo build --locked --release --bin aitp
+        run: cargo build --locked --release --features migrate-test-hooks --bin aitp
 
       - name: Fetch 0.2.1 and build the image
         run: |
@@ -55,7 +55,7 @@ jobs:
         run: |
           failed=0
           for mode in systemd plain; do
-            for scenario in baseline legacy-oneliner migrate-probe m6-old-layout m6-new-layout m6-mid-migration m6-leftover-intent; do
+            for scenario in baseline legacy-oneliner migrate-probe m6-old-layout m6-new-layout m6-mid-migration m6-leftover-intent migrate migrate-killed; do
               echo "::group::$scenario ($mode)"
               set +e
               python3 tests/legacy/harness.py run --scenario "$scenario" --mode "$mode" \

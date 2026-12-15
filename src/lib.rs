@@ -462,6 +462,23 @@ fn run_with_args(
     // Before the environment is resolved or anything is written.
     #[cfg(target_os = "macos")]
     refuse_macos_root(&command, unsafe { libc::geteuid() })?;
+    if matches!(command, Command::CheckReplaced(_)) && selector.is_some() {
+        // Its contract: 0 nothing runs, 1 something does, any other code
+        // the check was not made.
+        eprintln!(
+            "Error: {} takes no environment selector",
+            service_migration::migrate::CHECK_REPLACED
+        );
+        std::process::exit(2);
+    }
+    if matches!(command, Command::Migrate(_)) && selector.is_some() {
+        bail!(
+            "`{brand_binary} migrate` covers every {brand_product} environment of the program root; remove the environment selector (set {brand_home} to choose another root)",
+            brand_binary = BRAND.binary_name,
+            brand_product = BRAND.product_name,
+            brand_home = BRAND.env.home,
+        );
+    }
     if matches!(command, Command::Uninstall(_)) && selector.is_some() {
         bail!(
             "`{brand_binary} uninstall` covers every {brand_product} environment; remove the environment selector\n\n{USAGE}",
@@ -543,6 +560,8 @@ fn run_with_args(
         Command::Desktop { product, args } => run_desktop(product, &args),
         Command::Uninstall(args) => uninstall::run(args),
         Command::MigrateProbe(args) => service_migration::probe::run(args),
+        Command::Migrate(args) => service_migration::migrate::run(args),
+        Command::CheckReplaced(args) => service_migration::migrate::run_check_replaced(&args),
         Command::UpstreamProxy(value) => run_upstream_proxy_command(value),
         #[cfg(target_os = "linux")]
         Command::RunLinuxBackgroundProxy => run_linux_background_proxy_worker(),
@@ -641,6 +660,13 @@ enum Command {
     /// Hidden: the migration's discovery / stop / port steps on their own
     /// (tests and the 0.2.1 harness; not a user command).
     MigrateProbe(service_migration::probe::Args),
+    /// `migrate [--stop-for-update --installed-exe <program>]` (single
+    /// service only): move every environment of the root onto the
+    /// supervisor.
+    Migrate(service_migration::migrate::Args),
+    /// Hidden (single service only): whether anything still runs the
+    /// installed program (the setup script's check after a replacement).
+    CheckReplaced(Vec<String>),
     UpstreamProxy(Option<String>),
     /// `provider …` / `profile …` (provider profiles only).
     Profiles(provider_cli::ProfileCommand),
@@ -764,6 +790,18 @@ fn parse_command(args: &[String]) -> Result<Command> {
             );
         }
         "uninstall" => return Ok(Command::Uninstall(uninstall::parse_args(&args[1..])?)),
+        service_migration::migrate::COMMAND
+            if policy().service_topology == ServiceTopology::Single =>
+        {
+            return Ok(Command::Migrate(service_migration::migrate::parse(
+                &args[1..],
+            )?));
+        }
+        service_migration::migrate::CHECK_REPLACED
+            if policy().service_topology == ServiceTopology::Single =>
+        {
+            return Ok(Command::CheckReplaced(args[1..].to_vec()));
+        }
         service_migration::probe::COMMAND => {
             return Ok(Command::MigrateProbe(service_migration::probe::parse(
                 &args[1..],
@@ -847,6 +885,7 @@ fn private_state_gate(
             | Command::Profiles(_)
             | Command::UpstreamProxy(Some(_))
             | Command::Restart
+            | Command::Migrate(_)
     );
     match windows_build {
         Some(build) if strict_private_files && writes_private_state => {
