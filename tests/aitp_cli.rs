@@ -5775,7 +5775,10 @@ mod profiles {
         let (success, text) = sandbox.output(&mut command);
         assert!(success, "{text}");
         assert!(text.contains("(pending)"), "{text}");
-        assert!(text.contains("`aitp --environment default start`"), "{text}");
+        assert!(
+            text.contains("`aitp --environment default start`"),
+            "{text}"
+        );
         assert!(!sandbox.aitp_dir().join("providers.json").exists());
         assert_eq!(dir_files(&sandbox.aitp_dir()), files);
         assert_eq!(snapshot(&settings_path), settings);
