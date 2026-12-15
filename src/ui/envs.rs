@@ -36,16 +36,20 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 /// The id of `dir` under `root` and the root its layout is read from:
-/// `<root>/environments/<valid id>` is that environment of `root`; any
-/// other directory is the default environment of itself (rev 6 §2: a
-/// directory that is not a recognised environment is its own root).
+/// `<R>/environments/<valid id>` is that environment of `R`, whether it was
+/// reached from `R` or named directly as the program home (then `root` is
+/// the directory itself); any other directory is the default environment
+/// of itself (rev 6 §2: a directory that is not a recognised environment
+/// is its own root).
 pub(crate) fn id_for(root: &Path, dir: &Path) -> (String, PathBuf) {
-    if dir != root
-        && dir.parent() == Some(root.join("environments").as_path())
+    if let Some(parent) = dir.parent()
+        && parent.file_name().and_then(|name| name.to_str()) == Some("environments")
+        && let Some(service_root) = parent.parent()
+        && (root == dir || root == service_root)
         && let Some(name) = dir.file_name().and_then(|name| name.to_str())
         && environment_scope::environment_product(name).is_some()
     {
-        return (name.to_string(), root.to_path_buf());
+        return (name.to_string(), service_root.to_path_buf());
     }
     ("default".to_string(), dir.to_path_buf())
 }
@@ -75,6 +79,11 @@ pub(crate) enum Layout {
 }
 
 pub(crate) fn layout(service_root: &Path) -> Layout {
+    // The root must be a directory: below a regular file Windows reports
+    // the missing `services.json` as NotFound too.
+    if !std::fs::metadata(service_root).is_ok_and(|metadata| metadata.is_dir()) {
+        return Layout::Unsupported;
+    }
     match std::fs::symlink_metadata(service_root.join("services.json")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Layout::Legacy,
         _ => Layout::Unsupported,
@@ -106,7 +115,8 @@ pub(crate) struct ProductDto {
     pub(crate) family: &'static str,
     /// The product directory (`null`: no readable record).
     pub(crate) dir: Option<String>,
-    /// It exists as a directory (`null` when `dir` is `null`).
+    /// It exists as a directory (`null` when `dir` is `null` or it could
+    /// not be examined).
     pub(crate) present: Option<bool>,
 }
 
@@ -146,10 +156,19 @@ pub(crate) struct EnvironmentsDto {
     pub(crate) environments: Vec<EnvironmentDto>,
 }
 
-/// One line, ≤ 4 KiB, one trailing newline removed, absolute.
+/// One line, ≤ 4 KiB, one trailing newline removed, absolute; read as a
+/// private file without repairing anything (the page only looks).
 fn read_product_dir(dir: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read(dir.join(environment_scope::PRODUCT_DIR_FILENAME)).ok()?;
-    if raw.len() > 4096 {
+    const CAP: usize = 4096;
+    let raw = match crate::private_file::read_with(
+        &dir.join(environment_scope::PRODUCT_DIR_FILENAME),
+        CAP,
+        crate::private_file::Repair::Inspect,
+    ) {
+        crate::private_file::PrivateRead::Bytes { bytes, .. } => bytes,
+        _ => return None,
+    };
+    if raw.len() > CAP {
         return None;
     }
     let text = String::from_utf8(raw).ok()?;
@@ -161,10 +180,20 @@ fn read_product_dir(dir: &Path) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+/// `Some(false)` only when nothing is there; `None` when it could not be
+/// examined.
+fn is_dir(path: &Path) -> Option<bool> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Some(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
 fn product(family: &'static str, dir: Option<PathBuf>) -> ProductDto {
     ProductDto {
         family,
-        present: dir.as_ref().map(|dir| dir.is_dir()),
+        present: dir.as_ref().and_then(|dir| is_dir(dir)),
         dir: dir.map(|dir| dir.display().to_string()),
     }
 }
@@ -280,6 +309,53 @@ mod tests {
             id_for(root, elsewhere),
             ("default".into(), elsewhere.to_path_buf())
         );
+        // The environment named directly as the program home
+        // (`AITP_HOME=<R>/environments/claude-…`): still that environment
+        // of `R`, never a default environment of its own.
+        assert_eq!(id_for(&named, &named), (NAME.into(), root.to_path_buf()));
+        // A directory merely called `environments` elsewhere, under an
+        // unrelated root, is not one.
+        let unrelated = Path::new("/srv/x/environments").join(NAME);
+        assert_eq!(
+            id_for(root, &unrelated),
+            ("default".into(), unrelated.clone())
+        );
+    }
+
+    #[test]
+    fn a_product_that_cannot_be_examined_is_unknown_not_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(is_dir(temp.path()), Some(true));
+        assert_eq!(is_dir(&temp.path().join("missing")), Some(false));
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(is_dir(&file), Some(false));
+        // Below a regular file: not NotFound (ENOTDIR), so not "absent".
+        #[cfg(unix)]
+        assert_eq!(is_dir(&file.join("below")), None);
+    }
+
+    #[test]
+    fn the_product_record_is_read_bounded_and_without_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let record = temp.path().join(environment_scope::PRODUCT_DIR_FILENAME);
+        assert_eq!(read_product_dir(temp.path()), None);
+        let product = temp.path().join("claude");
+        let line = format!("{}\n", product.display());
+        crate::private_file::write(&record, line.as_bytes()).unwrap();
+        assert_eq!(read_product_dir(temp.path()), Some(product.clone()));
+        crate::private_file::write(&record, &vec![b'/'; 5000]).unwrap();
+        assert_eq!(read_product_dir(temp.path()), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            crate::private_file::write(&record, product.display().to_string().as_bytes()).unwrap();
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_product_dir(temp.path()).is_some());
+            // Inspect: the mode is left as it was.
+            let mode = std::fs::metadata(&record).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
     }
 
     #[test]

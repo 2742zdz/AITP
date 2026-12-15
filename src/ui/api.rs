@@ -219,9 +219,11 @@ fn environments_refused(ui: &Ui) -> Response {
     }
 }
 
-/// Another environment than the one this process serves: refused.
+/// Another environment than the one this process serves, or any id once
+/// the layout is no longer exactly the old one (`services.json` exists or
+/// cannot be examined): refused, like `/api/environments`.
 fn env_gate(ui: &Ui, id: &str) -> Result<(), Response> {
-    if id == ui.current.id {
+    if id == ui.current.id && envs::layout(&ui.current.service_root) == envs::Layout::Legacy {
         Ok(())
     } else {
         Err(environments_refused(ui))

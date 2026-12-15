@@ -48,7 +48,11 @@
   darkQuery.addEventListener("change", () => {
     if (savedTheme()) return;
     applyTheme();
-    if (S.envs && !S.dead) renderStrip();
+    if (S.envs && !S.dead) {
+      renderStrip();
+      // 重建的切换器等按钮要按写令牌重新停用。
+      syncControls();
+    }
   });
 
   // 页面内嵌的服务端证明密钥：读出后立即从文档里移除。
@@ -133,6 +137,9 @@
     unconfirmed: false,
     // POST 返回时的请求序号；之后发出的快照才能确认这次写入（null = 无待确认）。
     writeReturnedSeq: null,
+    // 读取下限：最近一次写 POST 返回时已发出的最大序号。不大于它的快照与环境列表读取
+    // 都在写入结果出来之前发出，到达时一律丢弃（不论写入成功、失败还是结果未知）。
+    readFloor: 0,
     poll: null,
     // 登录：每次尝试一个编号；会话一旦被接受，之后的尝试和迟到的回调都不再生效。
     loginGen: 0,
@@ -153,6 +160,8 @@
   };
 
   class Dead extends Error {}
+  /** 旧代次的环境请求出错：只丢弃，不让页面失效（调用者按 Dead 一样静默返回）。 */
+  class Stale extends Dead {}
 
   const writeHeld = () => S.writeHeld !== 0;
 
@@ -234,7 +243,10 @@
     veil.hidden = false;
   }
 
-  /** 发送请求；网络错误一律让页面失效。 */
+  /**
+   * 发送请求；网络错误让页面失效。例外：/api/env/<id>/… 的请求出错时页面已切换到
+   * 新代次，这个错误属于旧环境，只丢弃（抛 Stale），不影响当前页面。
+   */
   async function call(method, path, body, options) {
     const write = Boolean(options && options.write);
     if (S.dead) throw new Dead();
@@ -267,9 +279,14 @@
         }
       }
     } catch (_) {
+      if (write) S.readFloor = Math.max(S.readFloor, S.seq);
+      if (S.dead) throw new Dead();
+      if (path.startsWith("/api/env/") && gen !== S.envGen) throw new Stale();
       goDead();
       throw new Dead();
     }
+    // 写入的结果出来了：在此之前发出的读取都可能早于它，之后到达时丢弃。
+    if (write) S.readFloor = Math.max(S.readFloor, S.seq);
     if (S.dead) throw new Dead();
     if (response.status === 401 && path !== "/api/session") {
       goDead("会话已失效（aitp ui 可能已退出或重启）；重新运行 aitp ui。");
@@ -541,7 +558,7 @@
     // 切换环境之前发出的读取：属于另一个环境（或另一代），丢弃。
     if (result.gen !== S.envGen) return false;
     // 比最近一次写操作（或已采用的快照）更早发出的读取：丢弃。
-    if (result.seq < S.lastWriteSeq || result.seq < S.appliedSeq) return false;
+    if (result.seq < S.lastWriteSeq || result.seq <= S.readFloor || result.seq < S.appliedSeq) return false;
     if (result.status !== 200 || !validSnapshot(result.data)) {
       toast("读取状态失败（快照不完整）", "bad");
       if (!S.snap) {
@@ -690,11 +707,13 @@
       if (error instanceof Dead) return false;
       throw error;
     }
-    // 比最近一次写操作（或已采用的列表）更早发出的读取：丢弃（启停、添加之后不被旧列表覆盖）。
-    if (result.seq < S.lastWriteSeq || result.seq < S.envsSeq) return false;
+    // 比最近一次写操作的结果（或已采用的列表）更早发出的读取：丢弃（启停、添加、
+    // 配置写入之后不被旧列表覆盖）。
+    if (result.seq < S.lastWriteSeq || result.seq <= S.readFloor || result.seq < S.envsSeq) return false;
     if (result.status !== 200 || !validEnvs(result.data)) {
       S.envsError = result.status === 200 ? "列表不完整" : errorText(result, "未读取");
-      if (S.envs) toast(`读取环境列表失败：${S.envsError}`, "bad");
+      // 列表是全局的，但读取期间切换过环境时，失败提示不打扰新环境的页面。
+      if (S.envs && result.gen === S.envGen) toast(`读取环境列表失败：${S.envsError}`, "bad");
       return false;
     }
     S.envsSeq = result.seq;
@@ -707,7 +726,8 @@
     // 第一次：选中 aitp ui 启动时所在的环境。之后所选环境不在列表里也不自动换（页面标出来）。
     if (S.envId === null) S.envId = S.envs.current;
     if (first || changed) render();
-    for (const dialog of S.dialogs) if (dialog.onEnvs) dialog.onEnvs();
+    // 只通知发出读取时就已打开、仍属于当前代次的对话框（切换后本环境的对话框已关闭）。
+    for (const dialog of S.dialogs) if (dialog.onEnvs && (dialog.global || result.gen === S.envGen)) dialog.onEnvs();
     return true;
   }
 
@@ -732,6 +752,7 @@
     S.switching = null;
     S.selected = null;
     S.view = "profiles";
+    clearToast();
     render();
     refresh().catch(() => {});
     return true;
@@ -935,7 +956,10 @@
     return { kind: "bad", text: `${label}：${errorText(result, "未执行")}` };
   }
 
-  /** 启动 / 停止：写操作（持写令牌）；结束后（不论结果）重新读取环境列表和本环境快照。 */
+  /**
+   * 启动 / 停止：写操作。写令牌一直持有到写后读（环境列表与本环境快照）和结论都已
+   * 放到页面上，期间不能切换环境、不能再发起写入。
+   */
   async function serviceAction(id, action) {
     if (S.dead || id !== S.envId) return;
     const gen = S.envGen;
@@ -944,24 +968,23 @@
     S.serviceBusy = { env: id, gen, action };
     S.envNotice = null;
     render();
-    let result;
     try {
-      result = await call("POST", `/api/env/${id}/service/${action}`, {}, { write: true });
-    } catch (error) {
+      let result;
+      try {
+        result = await call("POST", `/api/env/${id}/service/${action}`, {}, { write: true });
+      } catch (error) {
+        if (error instanceof Dead) return;
+        throw error;
+      }
+      // 写后读：列表（各环境状态）与本环境快照（代理状态）都在这次写入返回之后重新读取。
+      await Promise.all([refreshEnvs(), refresh()]);
+      if (S.dead || gen !== S.envGen) return;
+      S.envNotice = Object.assign({ env: id, gen }, serviceNotice(id, action, result));
+    } finally {
       S.serviceBusy = null;
       releaseWrite(token);
-      if (error instanceof Dead) return;
-      throw error;
+      if (!S.dead) render();
     }
-    S.serviceBusy = null;
-    releaseWrite(token);
-    // 写后读：列表（各环境状态）与本环境快照（代理状态）都在这次写入之后重新读取。
-    await refreshEnvs();
-    if (S.dead || gen !== S.envGen) return;
-    await refresh();
-    if (S.dead || gen !== S.envGen) return;
-    S.envNotice = Object.assign({ env: id, gen }, serviceNotice(id, action, result));
-    render();
   }
 
   // ---------------------------------------------------------------- 文案
@@ -1676,8 +1699,9 @@
     if (result.gen !== S.envGen) return null;
     // 从现在起发出的快照才能确认这次写入。
     S.writeReturnedSeq = S.seq;
-    await refresh();
-    if (S.dead) return null;
+    // 写后读：快照和环境列表（环境卡片、切换器上的探测与状态）都在写入之后重新读取。
+    await Promise.all([refresh(), refreshEnvs()]);
+    if (S.dead || result.gen !== S.envGen) return null;
     if (outcome && S.snap.mode === "repair") {
       S.notice = outcome(result);
       render();
@@ -1848,7 +1872,9 @@
    * 拿不到写令牌）或 {cancelled: true}（未确认）。onToken(token) 让调用者标记“保存中”。
    */
   async function writeConfirmed(path, payload, title, onToken, alive, outcome) {
-    const live = () => !S.dead && (!alive || alive());
+    // 绑定发起时的页面代次：切换环境之后不再弹出确认，也不再提交。
+    const gen = S.envGen;
+    const live = () => !S.dead && gen === S.envGen && (!alive || alive());
     let body = payload;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!live()) return null;
@@ -1967,18 +1993,23 @@
   async function doSwitch(profile, baseline) {
     if (S.snap.mode === "repair" || writeHeld()) return;
     const label = `切换到「${profile.name}」`;
+    const gen = S.envGen;
+    const alive = () => gen === S.envGen;
     S.notice = null;
     const done = await writeConfirmed(
       envPath(`profiles/${profile.id}/use`),
       { baseline },
       label,
       (token) => {
+        if (!alive()) return;
         S.switching = token ? profile.id : null;
         render();
       },
-      null,
+      alive,
       (result) => noticeFor(label, result),
     );
+    // 期间切换了环境：结论属于旧环境，不放到新页面上（switchEnv 已清掉 switching）。
+    if (!alive()) return;
     S.switching = null;
     if (!done) {
       render();
@@ -3024,12 +3055,13 @@
     const line = (value, yes, no, unsure) =>
       el("li", { "data-state": value === true ? "yes" : value === false ? "no" : "unknown" }, icon(value === true ? "check" : value === false ? "x" : "alert", "sm"), el("span", { text: value === true ? yes : value === false ? no : unsure }));
 
-    const showResult = (r, status) => {
+    /** 结果只按提交时的快照 sent（目录、环境 id）显示。 */
+    const showResult = (r, status, sent) => {
       const summary = node.querySelector("#e-confirm");
       clear(step);
       if (summary) step.append(summary);
-      const id = pre ? pre.id : null;
-      const dirText = pre ? pre.dir : frozen ? frozen.dir : "";
+      const id = sent.id;
+      const dirText = sent.dir;
       if (status !== 200) step.append(banner("bad", "alert", `结果未知（HTTP ${status}）；下面以重新读取的环境列表为准。`));
       else if (!r.complete) step.append(banner("bad", "alert", "结果未知（响应不完整）；缺少的项显示为“未知”，以环境列表为准。"));
       else if (r.outcome === "timed_out") step.append(banner("warn", "alert", "初始化超过 120 秒，已终止；下面是重新观察到的落盘状态。"));
@@ -3098,50 +3130,54 @@
         return;
       }
       // 第 2 步：用冻结的值和预检结果提交；当前输入框的内容不参与。
+      // 写令牌和 busy 一直持有到结果（或退回表单）已经显示：这期间不能再次提交、
+      // 返回或取消。预检结果在这里被消耗成不可变的快照，结果只按这份快照显示。
       const token = takeWrite();
       if (!token) return;
       busy = true;
+      const sent = Object.freeze({ dir: pre.dir, id: pre.id, op: pre.op, base_url: frozen.base_url });
+      const secret = frozen.key;
+      frozen.key = "";
+      // 操作 id 只用一次：之后再提交必须重新预检。
+      pre = null;
       dialog.sync();
       const path = "/api/environments";
-      const snapshot = { pre, base_url: frozen.base_url };
-      let credential;
       try {
-        credential = await seal(path, `${snapshot.pre.dir}\n${snapshot.base_url}\n${snapshot.pre.op}`, frozen.key);
-      } catch (_) {
-        busy = false;
-        releaseWrite(token);
-        toForm("加密凭证失败；请重新运行 aitp ui");
-        return;
+        let credential;
+        try {
+          credential = await seal(path, `${sent.dir}\n${sent.base_url}\n${sent.op}`, secret);
+        } catch (_) {
+          if (my === instance) toForm("加密凭证失败；请重新运行 aitp ui");
+          return;
+        }
+        let result;
+        try {
+          result = await call("POST", path, { op: sent.op, id: sent.id, dir: sent.dir, base_url: sent.base_url, credential }, { write: true });
+        } catch (error) {
+          if (error instanceof Dead) return;
+          throw error;
+        }
+        // 写后读：不论结果，都重新读取环境列表（POST 返回之前发出的列表读取已被丢弃）。
+        await refreshEnvs();
+        if (my !== instance || S.dead) return;
+        clearSecrets([key]);
+        if (result.status === 200) {
+          added = readAddResult(result.data);
+          showResult(added, 200, sent);
+          return;
+        }
+        if (result.status >= 500) {
+          added = readAddResult(null);
+          showResult(added, result.status, sent);
+          return;
+        }
+        // 明确拒绝（什么都没写）：回到第 1 步，预检结果作废，要重新检查。
+        toForm(errorText(result, "未添加"));
       } finally {
-        if (frozen) frozen.key = "";
-      }
-      let result;
-      try {
-        result = await call("POST", path, { op: snapshot.pre.op, id: snapshot.pre.id, dir: snapshot.pre.dir, base_url: snapshot.base_url, credential }, { write: true });
-      } catch (error) {
         busy = false;
         releaseWrite(token);
-        if (error instanceof Dead) return;
-        throw error;
+        if (my === instance && !S.dead) dialog.sync();
       }
-      busy = false;
-      releaseWrite(token);
-      // 写后读：不论结果，都重新读取环境列表（之前发出的列表读取已被丢弃）。
-      await refreshEnvs();
-      if (my !== instance || S.dead) return;
-      clearSecrets([key]);
-      if (result.status === 200) {
-        added = readAddResult(result.data);
-        showResult(added, 200);
-        return;
-      }
-      if (result.status >= 500) {
-        added = readAddResult(null);
-        showResult(added, result.status);
-        return;
-      }
-      // 明确拒绝（什么都没写）：回到第 1 步，预检结果作废，要重新检查。
-      toForm(errorText(result, "未添加"));
     }
 
     node.append(
@@ -3180,11 +3216,12 @@
       toast("读取诊断信息失败", "bad");
       return;
     }
-    if (await copyText(result.data)) {
-      if (!S.dead) toast("已复制诊断信息（已脱敏）", "ok");
+    const copied = await copyText(result.data);
+    if (S.dead || result.gen !== S.envGen) return;
+    if (copied) {
+      toast("已复制诊断信息（已脱敏）", "ok");
       return;
     }
-    if (S.dead) return;
     const node = clear($("dlg-text"));
     node.append(
       el(
@@ -3209,6 +3246,16 @@
 
   // ---------------------------------------------------------------- 吐司
   let toastTimer = null;
+  /** 切换环境时清掉旧环境的提示和它的计时器。 */
+  function clearToast() {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    const node = $("toast");
+    if (node) {
+      clear(node);
+      node.className = "toast";
+    }
+  }
   function toast(text, kind) {
     if (S.dead) return;
     const node = clear($("toast"));

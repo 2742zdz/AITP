@@ -1169,9 +1169,12 @@ const MOCK_CLAUDE = 'claude-aaaaaaaaaaaaaaaaaaaaaaaa';
 const MOCK_CODEX = 'codex-bbbbbbbbbbbbbbbbbbbbbbbb';
 const MOCK_NEW = 'claude-cccccccccccccccccccccccc';
 
-function mockSnapshot(providerName, listen) {
+function mockSnapshot(providerName, listen, alternative) {
     const provider = 'p_000000000001';
     const profile = 'c_000000000001';
+    const tiers = () => ['opus', 'sonnet', 'haiku', 'fable', 'default'].map((tier) => ({tier, state: tier === 'default' ? 'keep' : 'inherit', provider_id: provider, model: null, forwards: true}));
+    const preview = () => PREVIEW.map((name) => ({name, tier: name.includes('opus') ? 'opus' : name.includes('sonnet') ? 'sonnet' : name.includes('haiku') ? 'haiku' : name.includes('fable') ? 'fable' : 'default', provider_id: provider, sent: name, rule: 'passthrough', refused: null}));
+    const extra = alternative ? [{id: 'c_000000000002', name: alternative, provider_id: provider, model: null, active: false, source: 'manual', passthrough: true, cross_provider: false, tiers: tiers(), preview: preview()}] : [];
     return {
         ok: true, mode: 'ok', repair: null, baseline: 'a'.repeat(32), revision: 3, saved_active: profile,
         providers: [{
@@ -1184,8 +1187,8 @@ function mockSnapshot(providerName, listen) {
             id: profile, name: providerName, provider_id: provider, model: null, active: true, source: 'manual', passthrough: true, cross_provider: false,
             tiers: ['opus', 'sonnet', 'haiku', 'fable', 'default'].map((tier) => ({tier, state: tier === 'default' ? 'keep' : 'inherit', provider_id: provider, model: null, forwards: true})),
             preview: PREVIEW.map((name) => ({name, tier: name.includes('opus') ? 'opus' : name.includes('sonnet') ? 'sonnet' : name.includes('haiku') ? 'haiku' : name.includes('fable') ? 'fable' : 'default', provider_id: provider, sent: name, rule: 'passthrough', refused: null})),
-        }],
-        settings: 'this_instance', receipt: {status: 'applied', applied_active: profile, applied_revision: 3},
+        }, ...extra],
+        settings: 'this_instance', receipt: {status: 'present', applied_active: profile, applied_revision: 3},
         proxy: {state: 'applied', observed_at: '2026-12-15T00:00:00Z', applied_revision: 3, applied_profile: profile},
         listen, notice: null, version: '0.3.0', store_schema: 2, saved_status: 'applied', model_hints: [],
     };
@@ -1223,7 +1226,15 @@ class MockBackend {
         this.snapshots = {default: mockSnapshot('prov-default', '127.0.0.1:41001'), [MOCK_CLAUDE]: mockSnapshot('prov-project-a', '127.0.0.1:41003')};
         this.requests = [];
         this.holds = [];
-        this.preflight = (body) => [200, {ok: true, dir: body.dir.replace('/./', '/'), id: MOCK_NEW, op: 'op_0123456789'}];
+        // The preflight answer without its op: the route issues a fresh op
+        // per preflight and an add consumes it once (like the back end).
+        this.preflight = (body) => [200, {ok: true, dir: body.dir.replace('/./', '/'), id: MOCK_NEW}];
+        this.ops = new Set();
+        this.opCount = 0;
+        this.lastOp = null;
+        // Called with the environment on a profile write (a test changes what
+        // the next list read shows).
+        this.onWrite = null;
         this.add = () => [200, {ok: true, outcome: 'done', id: MOCK_NEW, dir: '/work/new/.claude', created: true, registered: true, running: true, message: null}];
         this.added = [];
     }
@@ -1241,6 +1252,12 @@ class MockBackend {
         return Buffer.concat([decipher.update(data.subarray(0, data.length - 16)), decipher.final()]).toString('utf8');
     }
 
+    /** Drops every hold and sends what is held (a failed check leaves none behind). */
+    releaseAll() {
+        for (const entry of this.holds.splice(0)) for (const send of entry.held.splice(0)) send();
+        this.onWrite = null;
+    }
+
     /** Holds the next responses matching `predicate(method, path)` until released. */
     hold(predicate) {
         const entry = {predicate, held: []};
@@ -1248,6 +1265,9 @@ class MockBackend {
         return {
             held: entry.held,
             release: (index) => entry.held.splice(index, 1)[0](),
+            fail: (index) => entry.held.splice(index, 1)[0].fail(),
+            // Stops holding new responses; the held ones stay until released.
+            unhook: () => this.holds.splice(this.holds.indexOf(entry), 1),
             stop: () => {
                 this.holds.splice(this.holds.indexOf(entry), 1);
                 for (const send of entry.held.splice(0)) send();
@@ -1259,8 +1279,17 @@ class MockBackend {
         const index = /^\/api\/env\/([^/]+)\/(.*)$/.exec(url);
         if (method === 'GET' && url === '/api/environments')
             return [200, {ok: true, layout: 'ready', notice: null, can_add: true, current: 'default', environments: JSON.parse(JSON.stringify(this.environments))}];
-        if (method === 'POST' && url === '/api/environments/preflight') return this.preflight(body);
+        if (method === 'POST' && url === '/api/environments/preflight') {
+            const [status, data] = this.preflight(body);
+            if (status === 200) {
+                data.op = `op_${String(++this.opCount).padStart(6, '0')}`;
+                this.ops.add(data.op);
+                this.lastOp = data.op;
+            }
+            return [status, data];
+        }
         if (method === 'POST' && url === '/api/environments') {
+            if (!this.ops.delete(body.op)) return [409, {ok: false, error: 'op_unknown', message: '检查结果已过期，请重新检查目录'}];
             let key;
             try {
                 key = this.open(body.credential, `POST\n/api/environments\n${body.dir}\n${body.base_url}\n${body.op}`);
@@ -1281,13 +1310,35 @@ class MockBackend {
         const [, id, rest] = index;
         const env = this.environments.find((item) => item.id === id);
         if (!env) return [404, {ok: false, error: 'unknown_environment', message: '环境不存在'}];
-        if (method === 'GET' && rest === 'snapshot') return env.providers ? [200, this.snapshots[id]] : [404, null];
+        if (method === 'GET' && rest === 'snapshot') {
+            if (!env.providers) return [404, null];
+            // The proxy part of the snapshot and the list come from the same
+            // state (the environment's probe and listen address).
+            const snap = JSON.parse(JSON.stringify(this.snapshots[id]));
+            snap.listen = env.listen;
+            snap.proxy.state = env.probe;
+            return [200, snap];
+        }
         if (method === 'POST' && /^service\/(start|stop)$/.test(rest)) {
             const start = rest.endsWith('start');
-            env.state = start ? 'running' : 'stopped';
-            env.probe = start ? 'running' : 'not_running';
-            env.enabled = start;
-            return [200, {ok: true, outcome: 'ok', state: env.state, reason: null, message: null}];
+            const state = start ? 'running' : 'stopped';
+            // Takes effect when the answer is sent (a held start / stop has
+            // not happened yet for reads issued meanwhile).
+            const effect = () => {
+                env.state = state;
+                env.probe = start ? 'running' : 'not_running';
+                env.enabled = start;
+                env.reason = null;
+            };
+            return [200, {ok: true, outcome: 'ok', state, reason: null, message: null}, effect];
+        }
+        const use = /^profiles\/(c_[0-9a-f]{12})\/use$/.exec(rest);
+        if (method === 'POST' && use && env.providers) {
+            const snap = this.snapshots[id];
+            for (const profile of snap.profiles) profile.active = profile.id === use[1];
+            snap.saved_active = use[1];
+            if (this.onWrite) this.onWrite(env);
+            return [200, {ok: true, disk: 'committed', target: {store_id: 's_mock', revision: 4}, proxy: 'applied', observed_revision: 4}];
         }
         return [404, null];
     }
@@ -1343,8 +1394,17 @@ class MockBackend {
                 }
                 this.requests.push({method: request.method, url, body});
                 // Computed now (the state at the time of the request), sent when released.
-                const [status, data] = this.route(request.method, url, body);
-                const send = () => json(status, data);
+                const [status, data, effect] = this.route(request.method, url, body);
+                const send = () => {
+                    if (effect) effect();
+                    json(status, data);
+                };
+                // A body that cannot be read: the headers promise more than is sent.
+                send.fail = () => {
+                    response.writeHead(200, {'content-type': 'application/json', 'content-length': '4096'});
+                    response.write('{');
+                    response.destroy();
+                };
                 const hold = this.holds.find((entry) => entry.predicate(request.method, url));
                 if (hold) hold.held.push(send);
                 else send();
@@ -1452,6 +1512,73 @@ async function mockSession(page, ws, results) {
         assert.equal(await page.evaluate('document.querySelector("[data-key=service-start]").disabled'), true);
         return shotAll('codex');
     });
+    await check(results, 'chrome', 'multi-env: a list read issued while a stop is in flight is dropped even when answered first; the write token is held until the conclusion', async () => {
+        mock.releaseAll();
+        const post = mock.hold((method, url) => method === 'POST' && url === `/api/env/${MOCK_CODEX}/service/stop`);
+        await page.evaluate(click('document.querySelector("[data-key=service-stop]")'));
+        await waitFor('the stop held', () => post.held.length === 1, 5000);
+        // Observed while the stop is in flight (it has not taken effect yet).
+        mock.environments.find((item) => item.id === MOCK_CODEX).reason = 'port_in_use';
+        const lists = mock.hold((method, url) => method === 'GET' && url === '/api/environments');
+        await waitFor('a list poll issued while the stop is in flight', () => lists.held.length >= 1, 12000);
+        assert.equal(await page.evaluate('document.getElementById("env-switch").disabled'), true, 'no switching during the write');
+        const stale = lists.held.length;
+        post.unhook();
+        post.release(0);
+        await waitFor('the read after the stop', () => lists.held.length > stale, 5000);
+        // The stale read answers first: dropped (issued before the stop returned).
+        for (let i = 0; i < stale; i++) lists.release(0);
+        await sleep(400);
+        let card = await page.evaluate('document.getElementById("env-card").innerText');
+        assert.ok(!card.includes('监听端口被占用'), card);
+        assert.equal(await page.evaluate('document.getElementById("env-switch").disabled'), true, 'token held until the read back');
+        assert.equal(await page.evaluate('Boolean(document.getElementById("env-notice"))'), false, 'no conclusion before the read back');
+        lists.stop();
+        await waitFor('the stop result', () => page.evaluate(`(document.getElementById('env-notice') || {}).innerText || ''`).then((text) => text.includes('已停止')));
+        card = await page.evaluate('document.getElementById("env-card").innerText');
+        assert.ok(card.includes('已停止') && !card.includes('监听端口被占用'), card);
+        assert.equal(await page.evaluate('document.getElementById("env-switch").disabled'), false, 'token released after the conclusion');
+    });
+    await check(results, 'chrome', 'multi-env: a request of the previous environment that fails after a switch is discarded; the page stays alive', async () => {
+        mock.releaseAll();
+        const hold = mock.hold((method, url) => method === 'GET' && url === '/api/env/default/snapshot');
+        await page.evaluate(selectEnv('default'));
+        await waitFor('the default read held', () => hold.held.length >= 1, 5000);
+        assert.equal(await page.evaluate(selectEnv(MOCK_CLAUDE)), MOCK_CLAUDE);
+        await waitFor('the project snapshot', () => page.evaluate(`${pageText}.includes('prov-project-a')`));
+        hold.unhook();
+        while (hold.held.length) hold.fail(0);
+        await sleep(600);
+        assert.equal(await page.evaluate('document.getElementById("dead").hidden'), true, 'the page is still alive');
+        assert.ok((await page.evaluate(pageText)).includes('prov-project-a'));
+        assert.equal(await page.evaluate('document.getElementById("env-switch").disabled'), false);
+    });
+    await check(results, 'chrome', 'multi-env: a configuration write reads the environment list again (card and switcher follow the write)', async () => {
+        mock.releaseAll();
+        mock.snapshots[MOCK_CLAUDE] = mockSnapshot('prov-project-a', '127.0.0.1:41003', 'project-alt');
+        await page.evaluate(selectEnv('default'));
+        await page.evaluate(selectEnv(MOCK_CLAUDE));
+        await waitFor('the project snapshot', () => page.evaluate(`${pageText}.includes('prov-project-a')`));
+        await page.evaluate(click(byText('.tab', '配置')));
+        await waitFor('the second profile', () => page.evaluate(`Boolean(${byText('.rail-item', 'project-alt')})`));
+        await page.evaluate(click(byText('.rail-item', 'project-alt')));
+        await waitFor('the switch button', () => page.evaluate('Boolean(document.getElementById("switch-btn")) && !document.getElementById("switch-btn").disabled'));
+        mock.onWrite = (env) => {
+            env.reason = 'writer_wait';
+        };
+        await page.evaluate(click('document.getElementById("switch-btn")'));
+        await waitFor('the switch confirmation', () => page.evaluate('document.getElementById("dlg-switch").open'));
+        await page.evaluate(click('document.querySelector(\'#dlg-switch button[value="ok"]\')'));
+        await waitFor('the card after the write', () => page.evaluate(`document.getElementById('env-card').innerText.includes('等待另一个写入完成')`), 3000);
+        const index = mock.requests.findIndex((r) => r.method === 'POST' && r.url === `/api/env/${MOCK_CLAUDE}/profiles/c_000000000002/use`);
+        assert.ok(index >= 0);
+        const next = mock.requests.slice(index + 1, index + 3).map((r) => `${r.method} ${r.url}`).sort();
+        assert.deepEqual(next, ['GET /api/env/' + MOCK_CLAUDE + '/snapshot', 'GET /api/environments'], 'snapshot and list read right after the write');
+        mock.onWrite = null;
+        mock.environments.find((item) => item.id === MOCK_CLAUDE).reason = null;
+        mock.snapshots[MOCK_CLAUDE] = mockSnapshot('prov-project-a', '127.0.0.1:41003');
+        await page.evaluate(click(byText('.tab', '服务商')));
+    });
     const openAdd = async () => {
         await page.evaluate(click('document.querySelector("[data-key=env-add]")'));
         await waitFor('the add dialog', () => page.evaluate('document.getElementById("dlg-env").open'));
@@ -1482,7 +1609,7 @@ async function mockSession(page, ws, results) {
         assert.equal(sent.key, key, 'the key sealed at the frozen values');
         assert.equal(sent.body.base_url, 'https://gw.example/api');
         assert.equal(sent.body.dir, '/work/new/.claude');
-        assert.equal(sent.body.op, 'op_0123456789');
+        assert.equal(sent.body.op, mock.lastOp, 'the op of this preflight');
         assert.ok(!JSON.stringify(sent.body).includes(key), 'plaintext key in the body');
         const text = await page.evaluate('document.getElementById("dlg-env").innerText');
         for (const word of ['已添加', '已登记到后台服务', '代理运行中', 'export CLAUDE_CONFIG_DIR=/work/new/.claude', '需要重开']) assert.ok(text.includes(word), `${word}: ${text}`);
@@ -1501,7 +1628,7 @@ async function mockSession(page, ws, results) {
         await waitFor('the preflight refusal', () => page.evaluate(`document.getElementById('e-error').innerText.includes('不能使用默认的')`));
         assert.equal(await page.evaluate('Boolean(document.getElementById("e-confirm")) || Boolean(document.getElementById("e-result"))'), false);
         assert.equal(await page.evaluate('document.getElementById("e-dir").disabled'), false);
-        mock.preflight = (body) => [200, {ok: true, dir: body.dir, id: MOCK_NEW, op: 'op_second'}];
+        mock.preflight = (body) => [200, {ok: true, dir: body.dir, id: MOCK_NEW}];
         mock.add = () => [409, {ok: false, error: 'exists', message: '未添加：这个目录已经初始化过'}];
         await fill('/work/again/.claude', 'https://gw.example/api', 'sk-refused-000000002');
         await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
@@ -1533,7 +1660,53 @@ async function mockSession(page, ws, results) {
         assert.ok((await page.evaluate('document.getElementById("dlg-env").innerText')).includes('响应不完整'));
         await closeAdd();
     });
+    await check(results, 'chrome', 'multi-env add: busy until the result is shown; resubmit, back, cancel, Esc and switching do nothing meanwhile; exactly one add', async () => {
+        mock.releaseAll();
+        mock.add = (body) => [200, {ok: true, outcome: 'done', id: MOCK_NEW, dir: body.dir, created: true, registered: true, running: true, message: null}];
+        const adds = () => mock.requests.filter((r) => r.method === 'POST' && r.url === '/api/environments').length;
+        const env = await page.evaluate('document.getElementById("env-switch").value');
+        await openAdd();
+        await fill('/work/once/.claude', 'https://gw.example/api', 'sk-once-00000000001');
+        await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
+        const before = adds();
+        const lists = mock.hold((method, url) => method === 'GET' && url === '/api/environments' && adds() > before);
+        await confirmAdd();
+        await waitFor('the list read after the add held', () => lists.held.length >= 1, 5000);
+        const stillOpen = async (after) => assert.equal(await page.evaluate('document.getElementById("dlg-env").open'), true, `still open after ${after}`);
+        await stillOpen('the add was sent');
+        await confirmAdd();
+        await stillOpen('a second submit');
+        await page.evaluate('(() => { document.getElementById("e-back").click(); document.getElementById("e-cancel").click(); return true; })()');
+        await stillOpen('back and cancel');
+        // A click first (as a user would have typed and clicked): Esc alone
+        // carries no user activation, and without one the browser closes a
+        // dialog whatever its cancel handler does.
+        const at = await page.evaluate('(() => { const r = document.getElementById("dlg-env-title").getBoundingClientRect(); return {x: r.left + 5, y: r.top + r.height / 2}; })()');
+        for (const type of ['mousePressed', 'mouseReleased']) await page.send('Input.dispatchMouseEvent', {type, x: at.x, y: at.y, button: 'left', clickCount: 1});
+        await page.send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
+        await page.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
+        await sleep(200);
+        await stillOpen('Esc');
+        await page.evaluate(selectEnv(env === 'default' ? MOCK_CLAUDE : 'default'));
+        await sleep(400);
+        assert.equal(await page.evaluate('document.getElementById("dlg-env").open'), true, 'still open');
+        assert.equal(await page.evaluate('document.getElementById("env-switch").value'), env, 'no switch while adding');
+        assert.equal(await page.evaluate('Boolean(document.getElementById("e-result"))'), false);
+        assert.ok(await page.evaluate('["e-next", "e-back", "e-cancel"].every((id) => document.getElementById(id).disabled)'));
+        assert.equal(adds(), before + 1, 'exactly one add');
+        lists.stop();
+        await waitFor('the result', () => page.evaluate('Boolean(document.getElementById("e-result"))'));
+        const text = await page.evaluate('document.getElementById("dlg-env").innerText');
+        assert.ok(text.includes('export CLAUDE_CONFIG_DIR=/work/once/.claude'), text);
+        assert.equal(await page.evaluate('document.getElementById("e-cancel").disabled'), false);
+        await sleep(300);
+        assert.equal(adds(), before + 1, 'exactly one add');
+        await closeAdd();
+    });
     await check(results, 'chrome', 'multi-env: a late read of the same environment from an earlier visit is dropped (generation, not id)', async () => {
+        mock.releaseAll();
+        if (await page.evaluate('document.getElementById("dlg-env").open')) await closeAdd();
+        await waitFor('no write in progress', async () => !(await page.evaluate('document.getElementById("env-switch").disabled')), 5000);
         await page.evaluate(selectEnv('default'));
         await waitFor('the default snapshot', () => page.evaluate(`${pageText}.includes('prov-default')`));
         mock.snapshots[MOCK_CLAUDE] = mockSnapshot('prov-old', '127.0.0.1:41003');
