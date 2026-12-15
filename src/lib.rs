@@ -78,6 +78,7 @@ mod provider_tx;
 mod redact;
 mod runtime;
 mod script_brand;
+mod service_migration;
 mod service_registry;
 // The local management page (`ui`, provider profiles only; feature `ui`).
 #[cfg(feature = "ui")]
@@ -500,6 +501,7 @@ fn run_with_args(
         Command::VSCode => configure_vscode(),
         Command::Desktop { product, args } => run_desktop(product, &args),
         Command::Uninstall(args) => uninstall::run(args),
+        Command::MigrateProbe(args) => service_migration::probe::run(args),
         Command::UpstreamProxy(value) => run_upstream_proxy_command(value),
         #[cfg(target_os = "linux")]
         Command::RunLinuxBackgroundProxy => run_linux_background_proxy_worker(),
@@ -595,6 +597,9 @@ enum Command {
         args: Vec<String>,
     },
     Uninstall(uninstall::Args),
+    /// Hidden: the migration's discovery / stop / port steps on their own
+    /// (tests and the 0.2.1 harness; not a user command).
+    MigrateProbe(service_migration::probe::Args),
     UpstreamProxy(Option<String>),
     /// `provider …` / `profile …` (provider profiles only).
     Profiles(provider_cli::ProfileCommand),
@@ -718,6 +723,11 @@ fn parse_command(args: &[String]) -> Result<Command> {
             );
         }
         "uninstall" => return Ok(Command::Uninstall(uninstall::parse_args(&args[1..])?)),
+        service_migration::probe::COMMAND => {
+            return Ok(Command::MigrateProbe(service_migration::probe::parse(
+                &args[1..],
+            )?));
+        }
         "upstream-proxy" => {
             return match &args[1..] {
                 [] => Ok(Command::UpstreamProxy(None)),

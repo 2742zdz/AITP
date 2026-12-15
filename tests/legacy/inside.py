@@ -703,6 +703,114 @@ def scenario_legacy_oneliner(ctx: Ctx) -> None:
               "uninstall must remove the new program before the way back works")
 
 
+def migrate_probe(ctx: Ctx, *args: str) -> tuple[int, dict]:
+    """The hidden `__migrate-probe` command of the candidate (discovery,
+    stop and port steps of `aitp migrate`, one JSON report on stdout)."""
+    result = ctx.aitp(None, "__migrate-probe", *args, timeout=120)
+    try:
+        report = json.loads(result.stdout)
+    except ValueError:
+        report = {}
+    if result.returncode != 0:
+        ctx.info(f"__migrate-probe {' '.join(args)} stderr", ctx.redact(result.stderr.strip())[-600:])
+    return result.returncode, report
+
+
+def scenario_migrate_probe(ctx: Ctx) -> None:
+    """PR3b part 1 (rev 6.1 §3 steps 1-4) on real 0.2.1 services:
+    discovery finds every old service with its owner and running state and
+    changes nothing; the port check sees every held listen; a damaged
+    intent file refuses before anything stops; stop records the running
+    set, stops and deletes every old definition. Plain mode also deletes
+    one worker's `aitp.pid` first (spawn-then-record window, matrix #10):
+    the port check must catch that worker and name its pid."""
+    names = ["default", "claude", "codex"]
+    _, before = legacy_layout(ctx, names)
+    ctx.install("candidate")
+    ids = {name: ("default" if name == "default" else ctx.env_dir(name).name) for name in names}
+    pids = {name: ctx.service_pid(name, before) for name in names}
+
+    rc, report = migrate_probe(ctx, "discover")
+    ctx.check("discover: exit 0, no blockers", rc == 0 and report.get("blockers") == [],
+              f"exit={rc} blockers={report.get('blockers')}")
+    ctx.check("discover: running set = the three environments",
+              sorted(report.get("running", [])) == sorted(ids.values()), f"running={report.get('running')}")
+    definitions = report.get("discovery", {}).get("definitions", [])
+    kind = "systemd_unit" if ctx.mode == "systemd" else "linux_worker"
+    owners = sorted(d["owner"].get("id", "?") for d in definitions)
+    ctx.check(f"discover: one {kind} per environment, owned by it",
+              all(d["kind"]["type"] == kind for d in definitions) and owners == sorted(ids.values()),
+              f"kinds={[d['kind']['type'] for d in definitions]} owners={owners}")
+    if ctx.mode == "systemd":
+        ctx.check("discover: units loaded per the manager",
+                  all(d["manager"]["state"] == "loaded" for d in definitions), str([d["manager"] for d in definitions]))
+    seen_pids = sorted(d["process"].get("pid") or 0 for d in definitions)
+    ctx.check("discover: running pids are the services' pids", seen_pids == sorted(p or -1 for p in pids.values()),
+              f"seen={seen_pids} services={pids}")
+    ctx.expect_same_services(before, ctx.observe("after discover"), "discover changes nothing")
+
+    rc, report = migrate_probe(ctx, "ports")
+    held = {p["environment"]: p for p in report.get("ports", []) if p["role"] == "main"}
+    ctx.check("ports: exit 1 while the old services listen", rc == 1, f"exit={rc}")
+    for name in names:
+        entry = held.get(ids[name], {})
+        holders = [h["pid"] for h in entry.get("outcome", {}).get("holders", [])]
+        ctx.check(f"ports: {name} listen held by its service pid", entry.get("outcome", {}).get("state") == "held"
+                  and pids[name] in holders, f"outcome={entry.get('outcome')} service pid={pids[name]}")
+
+    intent = ctx.root / "migrate-intent.json"
+    intent.write_text("{")
+    rc, report = migrate_probe(ctx, "stop")
+    ctx.check("stop with a damaged intent file: exit 1, nothing changed",
+              rc == 1 and report.get("changed") is False, f"exit={rc} changed={report.get('changed')}")
+    ctx.expect_same_services(before, ctx.observe("after refused stop"), "refused stop changes nothing")
+    intent.unlink()
+
+    expected_intent = sorted(ids.values())
+    orphan = None
+    if ctx.mode == "plain":
+        # The codex worker keeps running without its record.
+        (ctx.env_dir("codex") / "aitp.pid").unlink()
+        orphan = pids["codex"]
+        expected_intent = sorted([ids["default"], ids["claude"]])
+    rc, report = migrate_probe(ctx, "stop")
+    recorded = json.loads(intent.read_text()).get("running") if intent.exists() else None
+    ctx.check("stop: intent file = environments running at discovery", recorded == expected_intent,
+              f"intent={recorded} expected={expected_intent}")
+    if orphan is not None:
+        port = int(ctx.config("codex")["listen"].rsplit(":", 1)[1])
+        failed = [p for p in report.get("ports", []) if p["outcome"]["state"] != "free"]
+        ctx.check("stop: exit 1, the record-less worker's listen is caught with its pid",
+                  rc == 1 and len(failed) == 1 and failed[0]["address"].endswith(f":{port}")
+                  and orphan in [h["pid"] for h in failed[0]["outcome"].get("holders", [])],
+                  f"exit={rc} failed={failed} worker pid={orphan}")
+        os.kill(orphan, signal.SIGTERM)
+        time.sleep(1.5)
+        rc, report = migrate_probe(ctx, "stop")
+        recorded = json.loads(intent.read_text()).get("running") if intent.exists() else None
+        ctx.check("stop after ending that worker: exit 0, intent kept", rc == 0 and recorded == expected_intent,
+                  f"exit={rc} intent={recorded}")
+    else:
+        ctx.check("stop: exit 0", rc == 0, f"exit={rc}")
+
+    after = ctx.observe("after stop")
+    ctx.check("no old service process left", not after["probe"]["processes"],
+              str([p["argv"] for p in after["probe"]["processes"]]))
+    ctx.check("no unit file or pid file left",
+              not after["services"]["unit_files"] and not after["services"]["pid_files"] and not after["services"]["wants"],
+              f"units={list(after['services']['unit_files'])} pids={list(after['services']['pid_files'])}")
+    if ctx.mode == "systemd":
+        states = {name: after["services"]["units"].get(ctx.unit_name(name), {}).get("LoadState") for name in names}
+        ctx.check("the manager no longer knows the units", all(s == "not-found" for s in states.values()), str(states))
+    rc, report = migrate_probe(ctx, "ports")
+    ctx.check("ports: every listen free after stop", rc == 0, f"exit={rc}")
+    changed = [p for p, h in after["protected_sha256"].items() if before["protected_sha256"].get(p) != h]
+    ctx.check("protected product files unchanged", not changed, ", ".join(changed))
+    rc, report = migrate_probe(ctx, "stop")
+    ctx.check("stop again: exit 0, nothing to do", rc == 0 and not report.get("steps"),
+              f"exit={rc} steps={report.get('steps')}")
+
+
 def pending(text: str) -> Callable[[Ctx], None]:
     def run(ctx: Ctx) -> None:
         raise Pending(text)
@@ -726,6 +834,8 @@ SCENARIOS: dict[str, Scenario] = {
                          "0.2.1 layout + candidate status/launcher/restart/reboot (today's behavior)"),
     "legacy-oneliner": Scenario(scenario_legacy_oneliner, "6", LINUX,
                                 "pinned 0.2.1 one-liner reinstalls 0.2.1; keeps a newer program"),
+    "migrate-probe": Scenario(scenario_migrate_probe, "10", LINUX,
+                              "PR3b steps 1-4 (discover / intent / stop / port check) via __migrate-probe"),
     "m1-update-migrate": Scenario(pending(
         "default + claude + codex with 0.2.1; install candidate (update emulation); old layout keeps serving; "
         "`aitp migrate` -> 0, only the supervisor runs, same listens, protected files unchanged"),

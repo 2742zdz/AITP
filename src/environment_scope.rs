@@ -289,9 +289,10 @@ pub(crate) fn initialize(
     selector: Option<(String, String)>,
 ) -> Result<Resolution> {
     // Uninstall enumerates every environment itself and never uses a scope.
+    // So does the migration probe (it works on the whole root).
     if matches!(
         command,
-        Command::Help | Command::Version | Command::Uninstall(_)
+        Command::Help | Command::Version | Command::Uninstall(_) | Command::MigrateProbe(_)
     ) {
         return Ok(Resolution::Single);
     }

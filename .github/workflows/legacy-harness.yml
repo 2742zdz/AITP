@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - 'tests/legacy/**'
+      - 'src/service_migration/**'
       - 'scripts/e2e/mock_gateway.py'
       - '.github/workflows/legacy-harness.yml'
   workflow_dispatch:
@@ -54,7 +55,7 @@ jobs:
         run: |
           failed=0
           for mode in systemd plain; do
-            for scenario in baseline legacy-oneliner; do
+            for scenario in baseline legacy-oneliner migrate-probe; do
               echo "::group::$scenario ($mode)"
               set +e
               python3 tests/legacy/harness.py run --scenario "$scenario" --mode "$mode" \

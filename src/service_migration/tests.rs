@@ -1,0 +1,1775 @@
+//! Every shape and every error state, against a fake [`Host`] (so the
+//! decisions for all three platforms run on any platform), plus the file
+//! formats and the bind probe for real.
+
+use super::*;
+use crate::brand::BRAND;
+use crate::environment_scope::service_suffix_for;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::time::{Duration, Instant};
+
+// ------------------------------------------------------------ fake host
+
+#[derive(Clone)]
+struct FakeUnit {
+    load: String,
+    active: String,
+    main_pid: u32,
+    /// The directory ExecStart / Environment name.
+    dir: String,
+    /// Replaces the ExecStart value when set.
+    exec_start: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct FakeProc {
+    start_ticks: u64,
+    zombie: bool,
+    threads: usize,
+    marker: bool,
+    /// Dies on SIGTERM; otherwise only SIGKILL ends it (unless `immortal`).
+    obeys_term: bool,
+    immortal: bool,
+}
+
+impl FakeProc {
+    fn worker(start_ticks: u64) -> Self {
+        Self {
+            start_ticks,
+            zombie: false,
+            threads: 1,
+            marker: true,
+            obeys_term: true,
+            immortal: false,
+        }
+    }
+}
+
+struct Fake {
+    platform: Platform,
+    unit_dir: PathBuf,
+    reachable: bool,
+    units: RefCell<BTreeMap<String, FakeUnit>>,
+    show_fails: RefCell<BTreeSet<String>>,
+    disabled: RefCell<Vec<String>>,
+    reloads: Cell<u32>,
+    procs: RefCell<BTreeMap<u32, FakeProc>>,
+    proc_fails: RefCell<BTreeSet<u32>>,
+    signals: RefCell<Vec<(u32, LinuxSignal)>>,
+    agents_dir: PathBuf,
+    /// target -> `launchctl print` text of a loaded agent.
+    agents: RefCell<BTreeMap<String, String>>,
+    print_fails: RefCell<BTreeSet<String>>,
+    bootouts: RefCell<Vec<String>>,
+    win: RefCell<BTreeMap<u32, WindowsProcess>>,
+    win_fails: RefCell<BTreeSet<u32>>,
+    win_stopped: RefCell<Vec<u32>>,
+    followers: RefCell<Vec<PathBuf>>,
+    rows: Vec<ProcessRow>,
+    clock: Cell<Duration>,
+    base: Instant,
+}
+
+impl Fake {
+    fn new(platform: Platform, home: &Path) -> Self {
+        Self {
+            platform,
+            unit_dir: home.join(".config/systemd/user"),
+            reachable: true,
+            units: RefCell::default(),
+            show_fails: RefCell::default(),
+            disabled: RefCell::default(),
+            reloads: Cell::new(0),
+            procs: RefCell::default(),
+            proc_fails: RefCell::default(),
+            signals: RefCell::default(),
+            agents_dir: home.join("Library/LaunchAgents"),
+            agents: RefCell::default(),
+            print_fails: RefCell::default(),
+            bootouts: RefCell::default(),
+            win: RefCell::default(),
+            win_fails: RefCell::default(),
+            win_stopped: RefCell::default(),
+            followers: RefCell::default(),
+            rows: Vec::new(),
+            clock: Cell::new(Duration::ZERO),
+            base: Instant::now(),
+        }
+    }
+}
+
+fn show_text(unit: &FakeUnit) -> String {
+    let home = BRAND.env.home;
+    let program = "/home/user/.local/bin/prog";
+    let exec = unit.exec_start.clone().unwrap_or_else(|| {
+        if unit.load == "loaded" {
+            format!(
+                "{{ path={program} ; argv[]={program} --instance-dir {} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}",
+                quote_word(&unit.dir)
+            )
+        } else {
+            String::new()
+        }
+    });
+    let environment = if unit.load == "loaded" {
+        quote_word(&format!("{home}={}", unit.dir))
+    } else {
+        String::new()
+    };
+    format!(
+        "LoadState={}\nActiveState={}\nMainPID={}\nExecStart={exec}\nEnvironment={environment}\nFragmentPath=\n",
+        unit.load, unit.active, unit.main_pid
+    )
+}
+
+/// systemd's quoting of a word with special characters.
+fn quote_word(word: &str) -> String {
+    if word.contains(' ') {
+        format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        word.to_string()
+    }
+}
+
+impl Host for Fake {
+    fn platform(&self) -> Platform {
+        self.platform
+    }
+    fn systemd_unit_dir(&self) -> anyhow::Result<PathBuf> {
+        Ok(self.unit_dir.clone())
+    }
+    fn systemd_reachable(&self) -> bool {
+        self.reachable
+    }
+    fn systemd_show(&self, unit: &str) -> anyhow::Result<String> {
+        if self.show_fails.borrow().contains(unit) {
+            anyhow::bail!("Failed to connect to bus");
+        }
+        Ok(match self.units.borrow().get(unit) {
+            Some(fake) => show_text(fake),
+            None => "LoadState=not-found\nActiveState=inactive\nMainPID=0\nExecStart=\nEnvironment=\nFragmentPath=\n".into(),
+        })
+    }
+    fn systemd_disable_now(&self, unit: &str) -> anyhow::Result<()> {
+        self.disabled.borrow_mut().push(unit.to_string());
+        if let Some(fake) = self.units.borrow_mut().get_mut(unit) {
+            fake.active = "inactive".into();
+            fake.main_pid = 0;
+        }
+        Ok(())
+    }
+    fn systemd_daemon_reload(&self) -> anyhow::Result<()> {
+        self.reloads.set(self.reloads.get() + 1);
+        // Units whose file is gone are no longer known.
+        let dir = self.unit_dir.clone();
+        self.units
+            .borrow_mut()
+            .retain(|name, _| dir.join(name).exists());
+        Ok(())
+    }
+    fn linux_process(&self, pid: u32) -> anyhow::Result<Option<LinuxProcess>> {
+        if self.proc_fails.borrow().contains(&pid) {
+            anyhow::bail!("permission denied");
+        }
+        Ok(self.procs.borrow().get(&pid).map(|fake| LinuxProcess {
+            zombie: fake.zombie,
+            threads: fake.threads,
+            start_ticks: fake.start_ticks,
+            worker_marker: fake.marker,
+        }))
+    }
+    fn linux_signal(&self, pid: u32, signal: LinuxSignal) -> anyhow::Result<()> {
+        self.signals.borrow_mut().push((pid, signal));
+        let mut procs = self.procs.borrow_mut();
+        if let Some(fake) = procs.get(&pid).copied()
+            && !fake.immortal
+            && (signal == LinuxSignal::Kill || fake.obeys_term)
+        {
+            procs.remove(&pid);
+        }
+        Ok(())
+    }
+    fn launchd_domain(&self) -> anyhow::Result<String> {
+        Ok("gui/501".into())
+    }
+    fn launch_agents_dir(&self) -> anyhow::Result<PathBuf> {
+        Ok(self.agents_dir.clone())
+    }
+    fn launchctl_print(&self, target: &str) -> anyhow::Result<Option<String>> {
+        if self.print_fails.borrow().contains(target) {
+            anyhow::bail!("launchctl print failed (exit 5)");
+        }
+        Ok(self.agents.borrow().get(target).cloned())
+    }
+    fn launchctl_bootout(&self, target: &str) -> anyhow::Result<()> {
+        self.bootouts.borrow_mut().push(target.to_string());
+        self.agents.borrow_mut().remove(target);
+        Ok(())
+    }
+    fn windows_process(&self, pid: u32) -> anyhow::Result<WindowsProcess> {
+        if self.win_fails.borrow().contains(&pid) {
+            anyhow::bail!("OpenProcess failed");
+        }
+        Ok(self
+            .win
+            .borrow()
+            .get(&pid)
+            .copied()
+            .unwrap_or(WindowsProcess::Gone))
+    }
+    fn windows_stop(&self, pid: u32, created: u64) -> anyhow::Result<()> {
+        let mut win = self.win.borrow_mut();
+        if let Some(WindowsProcess::Present {
+            created: actual,
+            restricted,
+            ..
+        }) = win.get(&pid).copied()
+            && actual == created
+        {
+            if restricted {
+                anyhow::bail!("running with higher privileges");
+            }
+            win.remove(&pid);
+            self.win_stopped.borrow_mut().push(pid);
+        }
+        Ok(())
+    }
+    fn windows_stop_log_followers(&self, dir: &Path) -> anyhow::Result<()> {
+        self.followers.borrow_mut().push(dir.to_path_buf());
+        Ok(())
+    }
+    fn windows_program_processes(&self) -> anyhow::Result<Vec<ProcessRow>> {
+        Ok(self.rows.clone())
+    }
+    fn sleep(&self, duration: Duration) {
+        self.clock.set(self.clock.get() + duration);
+    }
+    fn now(&self) -> Instant {
+        self.base + self.clock.get()
+    }
+}
+
+// ------------------------------------------------------------ fixture
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = crate::environment_scope::normalize(temp.path()).unwrap();
+        let root = home.join(".prog");
+        fs::create_dir_all(&root).unwrap();
+        Self {
+            _temp: temp,
+            home,
+            root,
+        }
+    }
+
+    fn config(dir: &Path, listen: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(crate::CONFIG_FILENAME.get()),
+            format!("{{\"listen\":\"{listen}\"}}"),
+        )
+        .unwrap();
+    }
+
+    fn default_env(&self, listen: &str) -> PathBuf {
+        Self::config(&self.root, listen);
+        self.root.clone()
+    }
+
+    /// `environments/<product>-<24hex>`; returns (id, dir).
+    fn named(&self, product: &str, hex: char, listen: &str) -> (String, PathBuf) {
+        let id = format!("{product}-{}", hex.to_string().repeat(24));
+        let dir = self.root.join(ENVIRONMENTS_DIR).join(&id);
+        Self::config(&dir, listen);
+        (id, dir)
+    }
+
+    fn unit_name(&self, dir: &Path) -> String {
+        format!(
+            "{}{}.service",
+            BRAND.service.systemd_unit_prefix,
+            service_suffix_for(&self.root, dir)
+        )
+    }
+
+    fn label(&self, dir: &Path) -> String {
+        format!(
+            "{}{}",
+            BRAND.service.launchd_label,
+            service_suffix_for(&self.root, dir)
+        )
+    }
+
+    fn discover(&self, host: &dyn Host) -> Discovery {
+        discover(&self.root, host, &provisional_verdict)
+    }
+}
+
+fn linux_state(dir: &Path, pid: u32, ticks: u64, instance: Option<&Path>) {
+    let instance = instance
+        .map(|path| {
+            format!(
+                ",\"instance\":{}",
+                serde_json::to_string(&path.display().to_string()).unwrap()
+            )
+        })
+        .unwrap_or_default();
+    fs::write(
+        dir.join(BRAND.service.pid_filename),
+        format!("{{\"schema_version\":1,\"pid\":{pid},\"start_time_ticks\":{ticks}{instance}}}"),
+    )
+    .unwrap();
+}
+
+fn windows_state(dir: &Path, pid: u32, created: u64, instance: &Path) {
+    fs::write(
+        dir.join(BRAND.service.pid_filename),
+        serde_json::json!({"version": 2, "pid": pid, "created": created, "instance": instance.display().to_string()})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+/// The unit text 0.2.1 `render_user_service` writes.
+fn unit_text(program: &str, dir: &Path, home: &Path) -> String {
+    let quote = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+    format!(
+        "[Unit]\nDescription=Prog local Claude Code proxy\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nEnvironment={}\nWorkingDirectory={}\nExecStart={} --instance-dir {}\nRestart=on-failure\nRestartSec=2s\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=default.target\n",
+        quote(&format!("{}={}", BRAND.env.home, dir.display())),
+        home.display(),
+        quote(program),
+        quote(&dir.display().to_string()),
+    )
+}
+
+/// The plist 0.2.1 `render_launchd_plist` writes.
+fn plist_text(label: &str, program: &str, dir: &Path, home: &Path) -> String {
+    let dir = dir.display();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{label}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{program}</string>\n    <string>--instance-dir</string>\n    <string>{dir}</string>\n  </array>\n  <key>EnvironmentVariables</key>\n  <dict>\n    <key>{}</key>\n    <string>{dir}</string>\n  </dict>\n  <key>WorkingDirectory</key>\n  <string>{}</string>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>StandardOutPath</key>\n  <string>{dir}/prog.log</string>\n  <key>StandardErrorPath</key>\n  <string>{dir}/prog.log</string>\n</dict>\n</plist>\n",
+        BRAND.env.home,
+        home.display(),
+    )
+}
+
+/// `launchctl print` of a loaded agent (macOS 14/15 shape, abridged).
+fn print_text(label: &str, program: &str, dir: &Path, pid: Option<u32>) -> String {
+    let dir = dir.display();
+    let state = if pid.is_some() {
+        "running"
+    } else {
+        "not running"
+    };
+    let pid = pid
+        .map(|pid| format!("\tpid = {pid}\n"))
+        .unwrap_or_default();
+    format!(
+        "gui/501/{label} = {{\n\tactive count = 1\n\tpath = /Users/u/Library/LaunchAgents/{label}.plist\n\ttype = LaunchAgent\n\tstate = {state}\n\n\tprogram = {program}\n\targuments = {{\n\t\t{program}\n\t\t--instance-dir\n\t\t{dir}\n\t}}\n\n\tinherited environment = {{\n\t\tSSH_AUTH_SOCK => /private/tmp/x\n\t}}\n\n\tdefault environment = {{\n\t\tPATH => /usr/bin:/bin\n\t}}\n\n\tenvironment = {{\n\t\t{} => {dir}\n\t\tXPC_SERVICE_NAME => {label}\n\t}}\n\n\tdomain = gui/501 [100005]\n{pid}\tproperties = keepalive | runatload\n}}\n",
+        BRAND.env.home
+    )
+    // `XPC_SERVICE_NAME` is added by launchd itself; only the program's
+    // own variable is compared.
+}
+
+fn owners(discovery: &Discovery) -> Vec<Owner> {
+    discovery
+        .definitions
+        .iter()
+        .map(|definition| definition.owner.clone())
+        .collect()
+}
+
+fn sorted(mut owners: Vec<Owner>) -> Vec<Owner> {
+    owners.sort_by_key(|owner| format!("{owner:?}"));
+    owners
+}
+
+fn sorted_owners(discovery: &Discovery) -> Vec<Owner> {
+    sorted(owners(discovery))
+}
+
+fn env_owner(id: &str) -> Owner {
+    Owner::Environment { id: id.into() }
+}
+
+// ------------------------------------------------------------ Linux workers
+
+#[test]
+fn linux_workers_of_every_environment_are_found_with_their_owner() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let (claude, claude_dir) = fixture.named("claude", 'a', "127.0.0.1:41002");
+    let (codex, codex_dir) = fixture.named("codex", 'b', "127.0.0.1:41003");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    for (dir, pid) in [(&default, 101), (&claude_dir, 102), (&codex_dir, 103)] {
+        linux_state(dir, pid, 1000 + u64::from(pid), Some(dir));
+        host.procs
+            .borrow_mut()
+            .insert(pid, FakeProc::worker(1000 + u64::from(pid)));
+    }
+    let discovery = fixture.discover(&host);
+    assert!(
+        discovery.blockers().is_empty(),
+        "{:?}",
+        discovery.blockers()
+    );
+    assert_eq!(
+        owners(&discovery),
+        vec![env_owner("default"), env_owner(&claude), env_owner(&codex)]
+    );
+    assert!(
+        discovery
+            .definitions
+            .iter()
+            .all(|d| d.manager == Manager::Unmanaged)
+    );
+    assert_eq!(
+        discovery.running_ids(),
+        BTreeSet::from(["default".to_string(), claude.clone(), codex.clone()])
+    );
+    assert_eq!(discovery.environments.len(), 3);
+    // No systemd units, nothing queried as one.
+    assert!(
+        discovery
+            .definitions
+            .iter()
+            .all(|d| matches!(d.kind, Kind::LinuxWorker { .. }))
+    );
+}
+
+#[test]
+fn a_record_whose_process_is_gone_or_another_is_stopped() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    let cases: [(&str, Option<FakeProc>); 4] = [
+        ("gone", None),
+        (
+            "zombie",
+            Some(FakeProc {
+                zombie: true,
+                ..FakeProc::worker(7)
+            }),
+        ),
+        ("pid reused (start time)", Some(FakeProc::worker(8))),
+        (
+            "pid reused (no worker argument)",
+            Some(FakeProc {
+                marker: false,
+                ..FakeProc::worker(7)
+            }),
+        ),
+    ];
+    for (name, process) in cases {
+        linux_state(&default, 4242, 7, Some(&default));
+        host.procs.borrow_mut().clear();
+        if let Some(process) = process {
+            host.procs.borrow_mut().insert(4242, process);
+        }
+        let discovery = fixture.discover(&host);
+        assert_eq!(
+            discovery.definitions[0].process,
+            ProcessState::Stopped,
+            "{name}"
+        );
+        assert!(discovery.blockers().is_empty(), "{name}");
+        assert!(discovery.running_ids().is_empty(), "{name}");
+    }
+    // A zombie leader whose other threads still run is still running.
+    host.procs.borrow_mut().insert(
+        4242,
+        FakeProc {
+            zombie: true,
+            threads: 3,
+            marker: false,
+            ..FakeProc::worker(7)
+        },
+    );
+    let discovery = fixture.discover(&host);
+    assert_eq!(
+        discovery.definitions[0].process,
+        ProcessState::Running { pid: Some(4242) }
+    );
+}
+
+#[test]
+fn an_unreadable_record_or_process_is_an_error_not_absent() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    let pid_file = default.join(BRAND.service.pid_filename);
+
+    fs::write(&pid_file, "{not json").unwrap();
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].process,
+        ProcessState::Unknown { .. }
+    ));
+    assert_eq!(discovery.blockers().len(), 1);
+
+    fs::write(
+        &pid_file,
+        "{\"schema_version\":2,\"pid\":5,\"start_time_ticks\":1}",
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.discover(&host).blockers().len(),
+        1,
+        "unknown schema"
+    );
+
+    linux_state(&default, 77, 1, Some(&default));
+    host.proc_fails.borrow_mut().insert(77);
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].process,
+        ProcessState::Unknown { .. }
+    ));
+    assert_eq!(discovery.blockers().len(), 1);
+
+    fs::remove_file(&pid_file).unwrap();
+    fs::create_dir(&pid_file).unwrap();
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].process,
+        ProcessState::Unknown { .. }
+    ));
+}
+
+#[test]
+fn a_running_worker_recorded_for_another_directory_is_unknown() {
+    let fixture = Fixture::new();
+    fixture.default_env("127.0.0.1:41001");
+    let (_, claude_dir) = fixture.named("claude", 'a', "127.0.0.1:41002");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    linux_state(&claude_dir, 300, 9, Some(Path::new("/elsewhere/.prog")));
+    host.procs.borrow_mut().insert(300, FakeProc::worker(9));
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].owner,
+        Owner::Unknown { .. }
+    ));
+    assert_eq!(discovery.blockers().len(), 1);
+    assert!(discovery.running_ids().is_empty());
+
+    // Without a recorded directory 0.2.x accepted it for the default
+    // environment only.
+    linux_state(&claude_dir, 300, 9, None);
+    assert_eq!(fixture.discover(&host).blockers().len(), 1);
+    linux_state(&fixture.root, 301, 10, None);
+    fs::remove_file(claude_dir.join(BRAND.service.pid_filename)).unwrap();
+    host.procs.borrow_mut().insert(301, FakeProc::worker(10));
+    let discovery = fixture.discover(&host);
+    assert_eq!(owners(&discovery), vec![env_owner("default")]);
+
+    // A dead record for another directory is just a stale file.
+    linux_state(&claude_dir, 302, 11, Some(Path::new("/elsewhere/.prog")));
+    let discovery = fixture.discover(&host);
+    assert!(
+        discovery.blockers().is_empty(),
+        "{:?}",
+        discovery.blockers()
+    );
+}
+
+#[test]
+fn a_worker_of_a_root_without_configuration_is_an_orphan() {
+    let fixture = Fixture::new();
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    linux_state(&fixture.root, 55, 5, Some(&fixture.root));
+    host.procs.borrow_mut().insert(55, FakeProc::worker(5));
+    let discovery = fixture.discover(&host);
+    assert!(discovery.environments.is_empty(), "no default environment");
+    assert_eq!(
+        owners(&discovery),
+        vec![Owner::Orphan {
+            dir: fixture.root.clone()
+        }]
+    );
+    assert!(discovery.blockers().is_empty());
+    assert!(
+        discovery.running_ids().is_empty(),
+        "orphans are never registered"
+    );
+}
+
+#[test]
+fn an_unconfirmed_environment_blocks() {
+    let fixture = Fixture::new();
+    let (claude, claude_dir) = fixture.named("claude", 'a', "127.0.0.1:41002");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    linux_state(&claude_dir, 60, 6, Some(&claude_dir));
+    host.procs.borrow_mut().insert(60, FakeProc::worker(6));
+    let verify = |_: &Path, id: &str| {
+        if id == claude {
+            EnvVerdict::Mismatch
+        } else {
+            EnvVerdict::Missing
+        }
+    };
+    let discovery = discover(&fixture.root, &host, &verify);
+    assert!(matches!(
+        discovery.definitions[0].owner,
+        Owner::Unknown { .. }
+    ));
+    assert_eq!(discovery.blockers().len(), 1);
+}
+
+#[test]
+fn listing_and_configuration_errors_block() {
+    let fixture = Fixture::new();
+    fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    // `environments` that cannot be listed.
+    fs::write(fixture.root.join(ENVIRONMENTS_DIR), "not a directory").unwrap();
+    let discovery = fixture.discover(&host);
+    assert_eq!(discovery.errors.len(), 1, "{:?}", discovery.errors);
+    assert_eq!(discovery.blockers().len(), 1);
+    fs::remove_file(fixture.root.join(ENVIRONMENTS_DIR)).unwrap();
+
+    // A configuration without a listen address, a corrupt Desktop receipt.
+    let (_, claude_dir) = fixture.named("claude", 'a', "not an address");
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.environments[1].listens,
+        Listens::Error { .. }
+    ));
+    assert_eq!(discovery.blockers().len(), 1);
+    Fixture::config(&claude_dir, "127.0.0.1:41002");
+    let receipt = claude_dir.join("desktop/claude/state");
+    fs::create_dir_all(&receipt).unwrap();
+    fs::write(receipt.join("proxy.json"), "{").unwrap();
+    assert_eq!(fixture.discover(&host).blockers().len(), 1);
+    fs::write(
+        receipt.join("proxy.json"),
+        "{\"main_listen\":\"127.0.0.1:41002\",\"listen\":\"127.0.0.1:41012\"}",
+    )
+    .unwrap();
+    let discovery = fixture.discover(&host);
+    assert!(discovery.blockers().is_empty());
+    let Listens::Configured { main, desktop } = &discovery.environments[1].listens else {
+        panic!("configured");
+    };
+    assert_eq!(main.to_string(), "127.0.0.1:41002");
+    assert_eq!(desktop.unwrap().to_string(), "127.0.0.1:41012");
+
+    // Names this program does not create are not environments.
+    fs::create_dir_all(fixture.root.join(ENVIRONMENTS_DIR).join("gemini-x")).unwrap();
+    assert_eq!(fixture.discover(&host).environments.len(), 2);
+}
+
+#[test]
+fn a_missing_root_has_nothing() {
+    let fixture = Fixture::new();
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    let discovery = discover(&fixture.home.join("absent"), &host, &provisional_verdict);
+    assert!(discovery.environments.is_empty());
+    assert!(discovery.blockers().is_empty());
+}
+
+// ------------------------------------------------------------ systemd
+
+fn loaded(dir: &Path, active: bool, pid: u32) -> FakeUnit {
+    FakeUnit {
+        load: "loaded".into(),
+        active: if active { "active" } else { "inactive" }.into(),
+        main_pid: pid,
+        dir: dir.display().to_string(),
+        exec_start: None,
+    }
+}
+
+#[test]
+fn loaded_units_are_judged_by_the_managers_command_line() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let (claude, claude_dir) = fixture.named("claude", 'a', "127.0.0.1:41002");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    host.units
+        .borrow_mut()
+        .insert(fixture.unit_name(&default), loaded(&default, true, 900));
+    host.units.borrow_mut().insert(
+        fixture.unit_name(&claude_dir),
+        loaded(&claude_dir, false, 0),
+    );
+    let discovery = fixture.discover(&host);
+    assert!(
+        discovery.blockers().is_empty(),
+        "{:?}",
+        discovery.blockers()
+    );
+    assert_eq!(
+        sorted_owners(&discovery),
+        sorted(vec![env_owner("default"), env_owner(&claude)])
+    );
+    let unit = |id: &str| {
+        discovery
+            .definitions
+            .iter()
+            .find(|d| d.owner == env_owner(id))
+            .unwrap()
+    };
+    assert_eq!(
+        unit("default").process,
+        ProcessState::Running { pid: Some(900) }
+    );
+    assert_eq!(unit(&claude).process, ProcessState::Stopped);
+    assert_eq!(
+        discovery.running_ids(),
+        BTreeSet::from(["default".to_string()])
+    );
+}
+
+#[test]
+fn a_unit_with_spaces_in_its_paths_is_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = crate::environment_scope::normalize(temp.path())
+        .unwrap()
+        .join("my home");
+    let root = home.join(".prog");
+    Fixture::config(&root, "127.0.0.1:41001");
+    let host = Fake::new(Platform::Linux, &home);
+    let name = format!("{}.service", BRAND.service.systemd_unit_prefix);
+    host.units.borrow_mut().insert(name, loaded(&root, true, 5));
+    let discovery = discover(&root, &host, &provisional_verdict);
+    assert_eq!(owners(&discovery), vec![env_owner("default")]);
+}
+
+#[test]
+fn an_unloaded_unit_is_judged_by_its_file() {
+    let fixture = Fixture::new();
+    fixture.default_env("127.0.0.1:41001");
+    let (claude, claude_dir) = fixture.named("claude", 'a', "127.0.0.1:41002");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    fs::create_dir_all(&host.unit_dir).unwrap();
+    let name = fixture.unit_name(&claude_dir);
+    fs::write(
+        host.unit_dir.join(&name),
+        unit_text("/home/u/.local/bin/prog", &claude_dir, &fixture.home),
+    )
+    .unwrap();
+    let discovery = fixture.discover(&host);
+    assert_eq!(discovery.definitions.len(), 1);
+    assert_eq!(discovery.definitions[0].manager, Manager::NotLoaded);
+    assert_eq!(discovery.definitions[0].process, ProcessState::Stopped);
+    assert_eq!(owners(&discovery), vec![env_owner(&claude)]);
+    assert!(discovery.blockers().is_empty());
+
+    // Hand-edited: two ExecStart lines.
+    fs::write(
+        host.unit_dir.join(&name),
+        unit_text("/p", &claude_dir, &fixture.home) + "[Service]\nExecStart=/bin/true\n",
+    )
+    .unwrap();
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].owner,
+        Owner::Unknown { .. }
+    ));
+    assert_eq!(discovery.blockers().len(), 1);
+}
+
+#[test]
+fn units_of_deleted_environments_are_orphans_and_other_roots_are_left_alone() {
+    let fixture = Fixture::new();
+    fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    fs::create_dir_all(host.unit_dir.join("default.target.wants")).unwrap();
+    // A deleted environment of this root, found by file name.
+    let gone = fixture
+        .root
+        .join(ENVIRONMENTS_DIR)
+        .join(format!("codex-{}", "c".repeat(24)));
+    let gone_name = fixture.unit_name(&gone);
+    fs::write(
+        host.unit_dir.join(&gone_name),
+        unit_text("/p", &gone, &fixture.home),
+    )
+    .unwrap();
+    // Another root's isolated environment.
+    let other = fixture
+        .home
+        .join("other-root/environments")
+        .join(format!("claude-{}", "d".repeat(24)));
+    let other_name = format!(
+        "{}{}.service",
+        BRAND.service.systemd_unit_prefix,
+        service_suffix_for(&fixture.home.join("other-root"), &other)
+    );
+    fs::write(
+        host.unit_dir.join(&other_name),
+        unit_text("/p", &other, &fixture.home),
+    )
+    .unwrap();
+    host.units
+        .borrow_mut()
+        .insert(other_name.clone(), loaded(&other, true, 77));
+    let discovery = fixture.discover(&host);
+    let by_name = |name: &str| {
+        discovery
+            .definitions
+            .iter()
+            .find(|d| matches!(&d.kind, Kind::SystemdUnit { name: n, .. } if n == name))
+            .unwrap()
+    };
+    assert_eq!(
+        by_name(&gone_name).owner,
+        Owner::Orphan { dir: gone.clone() }
+    );
+    assert_eq!(
+        by_name(&other_name).owner,
+        Owner::Foreign { dir: other.clone() }
+    );
+    assert!(
+        discovery.blockers().is_empty(),
+        "{:?}",
+        discovery.blockers()
+    );
+    assert!(discovery.running_ids().is_empty());
+    assert!(!by_name(&other_name).owned());
+}
+
+#[test]
+fn another_roots_service_under_this_roots_name_blocks() {
+    let fixture = Fixture::new();
+    fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    let other_root = fixture.home.join("other-root");
+    fs::create_dir_all(&other_root).unwrap();
+    host.units.borrow_mut().insert(
+        format!("{}.service", BRAND.service.systemd_unit_prefix),
+        loaded(&other_root, true, 70),
+    );
+    let discovery = fixture.discover(&host);
+    assert_eq!(owners(&discovery), vec![Owner::Foreign { dir: other_root }]);
+    let blockers = discovery.blockers();
+    assert_eq!(blockers.len(), 1);
+    assert!(blockers[0].contains("another"), "{blockers:?}");
+}
+
+#[test]
+fn a_unit_whose_name_does_not_fit_its_directory_is_unknown() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let (_, claude_dir) = fixture.named("claude", 'a', "127.0.0.1:41002");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    // The default unit name serving the claude environment.
+    host.units
+        .borrow_mut()
+        .insert(fixture.unit_name(&default), loaded(&claude_dir, true, 70));
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].owner,
+        Owner::Unknown { .. }
+    ));
+    assert_eq!(discovery.blockers().len(), 1);
+}
+
+#[test]
+fn manager_failures_are_errors_not_absent() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let name = fixture.unit_name(&default);
+
+    // show fails for an expected name: blocks even without a file.
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    host.show_fails.borrow_mut().insert(name.clone());
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].manager,
+        Manager::QueryFailed(_)
+    ));
+    assert!(matches!(
+        discovery.definitions[0].process,
+        ProcessState::Unknown { .. }
+    ));
+    assert!(!discovery.blockers().is_empty());
+
+    // Masked / broken units are not guessed.
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    host.units.borrow_mut().insert(
+        name.clone(),
+        FakeUnit {
+            load: "masked".into(),
+            ..loaded(&default, false, 0)
+        },
+    );
+    assert!(!fixture.discover(&host).blockers().is_empty());
+
+    // An unknown ActiveState.
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    host.units.borrow_mut().insert(
+        name.clone(),
+        FakeUnit {
+            active: "maintenance".into(),
+            ..loaded(&default, true, 1)
+        },
+    );
+    assert!(!fixture.discover(&host).blockers().is_empty());
+
+    // A command line this program does not write.
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    host.units.borrow_mut().insert(
+        name.clone(),
+        FakeUnit {
+            exec_start: Some(
+                "{ path=/bin/sh ; argv[]=/bin/sh -c true ; ignore_errors=no ; pid=0 }".into(),
+            ),
+            ..loaded(&default, true, 1)
+        },
+    );
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].owner,
+        Owner::Unknown { .. }
+    ));
+
+    // The user manager does not answer: a unit file blocks, no file is
+    // nothing to do.
+    let mut host = Fake::new(Platform::Linux, &fixture.home);
+    host.reachable = false;
+    assert!(fixture.discover(&host).definitions.is_empty());
+    fs::create_dir_all(&host.unit_dir).unwrap();
+    fs::write(
+        host.unit_dir.join(&name),
+        unit_text("/p", &default, &fixture.home),
+    )
+    .unwrap();
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].manager,
+        Manager::QueryFailed(_)
+    ));
+    assert_eq!(discovery.definitions[0].owner, env_owner("default"));
+    assert!(!discovery.blockers().is_empty());
+}
+
+// ------------------------------------------------------------ launchd
+
+#[test]
+fn launch_agents_loaded_and_unloaded() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let (claude, claude_dir) = fixture.named("claude", 'a', "127.0.0.1:41002");
+    let host = Fake::new(Platform::MacOs, &fixture.home);
+    fs::create_dir_all(&host.agents_dir).unwrap();
+    let default_label = fixture.label(&default);
+    let claude_label = fixture.label(&claude_dir);
+    host.agents.borrow_mut().insert(
+        format!("gui/501/{default_label}"),
+        print_text(&default_label, "/u/bin/prog", &default, Some(812)),
+    );
+    // Booted out, plist kept (0.2.x stop).
+    fs::write(
+        host.agents_dir.join(format!("{claude_label}.plist")),
+        plist_text(&claude_label, "/u/bin/prog", &claude_dir, &fixture.home),
+    )
+    .unwrap();
+    let discovery = fixture.discover(&host);
+    assert!(
+        discovery.blockers().is_empty(),
+        "{:?}",
+        discovery.blockers()
+    );
+    assert_eq!(
+        sorted_owners(&discovery),
+        sorted(vec![env_owner(&claude), env_owner("default")])
+    );
+    let agent = |id: &str| {
+        discovery
+            .definitions
+            .iter()
+            .find(|d| d.owner == env_owner(id))
+            .unwrap()
+    };
+    assert_eq!(agent("default").manager, Manager::Loaded);
+    assert_eq!(
+        agent("default").process,
+        ProcessState::Running { pid: Some(812) }
+    );
+    assert_eq!(agent(&claude).manager, Manager::NotLoaded);
+    assert_eq!(agent(&claude).process, ProcessState::Stopped);
+    assert_eq!(
+        discovery.running_ids(),
+        BTreeSet::from(["default".to_string()])
+    );
+}
+
+#[test]
+fn launch_agent_errors_and_foreign_plists() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let label = fixture.label(&default);
+    let host = Fake::new(Platform::MacOs, &fixture.home);
+    fs::create_dir_all(&host.agents_dir).unwrap();
+    host.print_fails
+        .borrow_mut()
+        .insert(format!("gui/501/{label}"));
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].manager,
+        Manager::QueryFailed(_)
+    ));
+    assert!(!discovery.blockers().is_empty());
+
+    // An extra key in the plist: not one this program wrote.
+    let host = Fake::new(Platform::MacOs, &fixture.home);
+    fs::write(
+        host.agents_dir.join(format!("{label}.plist")),
+        plist_text(&label, "/p", &default, &fixture.home).replace(
+            "<key>RunAtLoad</key>",
+            "<key>Disabled</key>\n  <true/>\n  <key>RunAtLoad</key>",
+        ),
+    )
+    .unwrap();
+    let discovery = fixture.discover(&host);
+    assert!(matches!(
+        discovery.definitions[0].owner,
+        Owner::Unknown { .. }
+    ));
+
+    // The default label serving another root.
+    let other = fixture.home.join("other-root");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        host.agents_dir.join(format!("{label}.plist")),
+        plist_text(&label, "/p", &other, &fixture.home),
+    )
+    .unwrap();
+    let discovery = fixture.discover(&host);
+    assert_eq!(owners(&discovery), vec![Owner::Foreign { dir: other }]);
+    assert_eq!(
+        discovery.blockers().len(),
+        1,
+        "same name as this root's default"
+    );
+}
+
+#[test]
+fn launchctl_print_and_plist_parsers() {
+    let dir = Path::new("/Users/u/.prog/environments/claude-aaaaaaaaaaaaaaaaaaaaaaaa");
+    let printed = launchd::parse_print(&print_text("l", "/u/p", dir, Some(4))).unwrap();
+    assert_eq!(
+        printed.arguments,
+        ["/u/p", "--instance-dir", &dir.display().to_string()]
+    );
+    assert_eq!(printed.pid, Some(4));
+    assert!(printed.running);
+    assert_eq!(
+        launchd::served_dir(&printed.arguments, &printed.environment, BRAND.env.home).unwrap(),
+        dir.display().to_string()
+    );
+    let stopped = launchd::parse_print(&print_text("l", "/u/p", dir, None)).unwrap();
+    assert!(!stopped.running);
+    assert!(launchd::parse_print("gui/501/l = {\n\tstate = running\n}\n").is_err());
+
+    let text =
+        plist_text("l", "/u/p & q", dir, Path::new("/Users/u")).replace("/u/p & q", "/u/p &amp; q");
+    assert_eq!(
+        launchd::plist_dir(&text, "l", BRAND.env.home).unwrap(),
+        dir.display().to_string()
+    );
+    assert!(
+        launchd::plist_dir(&text, "other", BRAND.env.home).is_err(),
+        "label"
+    );
+    let different = text.replacen(
+        &format!("<string>{}</string>\n  </dict>", dir.display()),
+        "<string>/elsewhere</string>\n  </dict>",
+        1,
+    );
+    assert!(
+        launchd::plist_dir(&different, "l", BRAND.env.home).is_err(),
+        "home differs"
+    );
+    assert!(launchd::plist_dir(&(text.clone() + "junk"), "l", BRAND.env.home).is_err());
+    assert!(launchd::plist_dir("<plist><array/></plist>", "l", BRAND.env.home).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_plist_parser_reads_what_this_program_renders() {
+    let dir = Path::new("/Users/u/.prog");
+    let text = crate::render_launchd_plist(
+        Path::new("/Users/u/.local/bin/prog"),
+        dir,
+        Path::new("/Users/u"),
+        &dir.join("prog.log"),
+    )
+    .unwrap();
+    let label = crate::environment_scope::launchd_label();
+    assert_eq!(
+        launchd::plist_dir(&text, &label, BRAND.env.home).unwrap(),
+        "/Users/u/.prog"
+    );
+}
+
+// ------------------------------------------------------------ systemd parsers
+
+#[test]
+fn systemd_parsers() {
+    let argv = systemd::exec_start_argv(
+        "{ path=/h/.local/bin/prog ; argv[]=/h/.local/bin/prog --instance-dir \"/h/my dir/.prog\" ; ignore_errors=no ; start_time=[Mon 2026-12-14 10:00:00 UTC] ; stop_time=[n/a] ; pid=12 ; code=(null) ; status=0/0 }",
+    )
+    .unwrap();
+    assert_eq!(
+        argv,
+        ["/h/.local/bin/prog", "--instance-dir", "/h/my dir/.prog"]
+    );
+    assert!(systemd::exec_start_argv("").is_err());
+    assert!(
+        systemd::exec_start_argv("{ path=/a ; argv[]=/a ; x } { path=/b ; argv[]=/b ; y }")
+            .is_err()
+    );
+    assert_eq!(
+        systemd::environment("A=1 \"B=two words\"").unwrap(),
+        ["A=1", "B=two words"]
+    );
+    assert!(systemd::split_words("\"open").is_err());
+    let words = |text: &str| systemd::split_words(text).unwrap();
+    assert!(systemd::served_dir(&words("/p --instance-dir /d"), &words("H=/d"), "H").is_ok());
+    assert!(systemd::served_dir(&words("/p --instance-dir /d"), &words("H=/e"), "H").is_err());
+    assert!(systemd::served_dir(&words("/p --instance-dir /d"), &words("H=/d X=1"), "H").is_err());
+    assert!(systemd::served_dir(&words("/p --verbose /d"), &words("H=/d"), "H").is_err());
+    assert!(
+        systemd::served_dir(&words("/p --instance-dir /d extra"), &words("H=/d"), "H").is_err()
+    );
+
+    let text = unit_text("/h/bin/prog \"q\"", Path::new("/h/.prog"), Path::new("/h"));
+    assert_eq!(
+        systemd::unit_file_dir(&text, BRAND.env.home).unwrap(),
+        "/h/.prog"
+    );
+    assert!(
+        systemd::unit_file_dir(
+            &text.replace("ExecStart=", "ExecStart=\\\n"),
+            BRAND.env.home
+        )
+        .is_err()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_unit_parser_reads_what_this_program_renders() {
+    let text = crate::render_user_service(
+        Path::new("/home/u/.local/bin/prog"),
+        Path::new("/home/u/odd \"dir\"/.prog"),
+        Path::new("/home/u"),
+    )
+    .unwrap();
+    assert_eq!(
+        systemd::unit_file_dir(&text, BRAND.env.home).unwrap(),
+        "/home/u/odd \"dir\"/.prog"
+    );
+}
+
+// ------------------------------------------------------------ Windows
+
+#[test]
+fn windows_workers_by_their_v2_record() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let (claude, claude_dir) = fixture.named("claude", 'a', "127.0.0.1:41002");
+    let (codex, codex_dir) = fixture.named("codex", 'b', "127.0.0.1:41003");
+    let host = Fake::new(Platform::Windows, &fixture.home);
+    windows_state(&default, 10, 1000, &default);
+    windows_state(&claude_dir, 11, 1100, &claude_dir);
+    windows_state(&codex_dir, 12, 1200, &codex_dir);
+    let present = |created| WindowsProcess::Present {
+        created,
+        running: true,
+        restricted: false,
+    };
+    host.win.borrow_mut().insert(10, present(1000));
+    // pid reused by a process created later
+    host.win.borrow_mut().insert(11, present(9999));
+    // elevated worker: still identified (creation time readable)
+    host.win.borrow_mut().insert(
+        12,
+        WindowsProcess::Present {
+            created: 1200,
+            running: true,
+            restricted: true,
+        },
+    );
+    let discovery = fixture.discover(&host);
+    assert!(
+        discovery.blockers().is_empty(),
+        "{:?}",
+        discovery.blockers()
+    );
+    assert_eq!(
+        owners(&discovery),
+        vec![env_owner("default"), env_owner(&claude), env_owner(&codex)]
+    );
+    assert_eq!(
+        discovery.running_ids(),
+        BTreeSet::from(["default".to_string(), codex.clone()])
+    );
+}
+
+#[test]
+fn windows_records_that_cannot_prove_identity_block() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let (_, claude_dir) = fixture.named("claude", 'a', "127.0.0.1:41002");
+    let host = Fake::new(Platform::Windows, &fixture.home);
+    let running = WindowsProcess::Present {
+        created: 5,
+        running: true,
+        restricted: false,
+    };
+    // A bare pid that runs: unprovable.
+    fs::write(default.join(BRAND.service.pid_filename), "4321").unwrap();
+    host.win.borrow_mut().insert(4321, running);
+    assert_eq!(fixture.discover(&host).blockers().len(), 1);
+    // A bare pid whose process is gone: stale.
+    host.win.borrow_mut().clear();
+    assert!(fixture.discover(&host).blockers().is_empty());
+    // A running v2 worker recorded for another directory.
+    windows_state(&claude_dir, 44, 5, Path::new("C:\\other"));
+    host.win.borrow_mut().insert(44, running);
+    let discovery = fixture.discover(&host);
+    assert!(
+        discovery
+            .definitions
+            .iter()
+            .any(|d| matches!(d.owner, Owner::Unknown { .. }))
+    );
+    // The process cannot be opened.
+    windows_state(&claude_dir, 44, 5, &claude_dir);
+    host.win_fails.borrow_mut().insert(44);
+    let discovery = fixture.discover(&host);
+    assert!(
+        discovery
+            .definitions
+            .iter()
+            .any(|d| matches!(d.process, ProcessState::Unknown { .. }))
+    );
+    assert!(!discovery.blockers().is_empty());
+}
+
+fn row(pid: u32, path: Option<&str>, command: &str) -> ProcessRow {
+    ProcessRow {
+        pid,
+        executable: path.map(str::to_string),
+        command_line: Some(command.to_string()),
+    }
+}
+
+#[test]
+fn the_process_scan_separates_workers_from_other_occupants() {
+    let installed = Path::new(r"C:\Users\A B\AppData\Local\Programs\prog\ktest.exe");
+    let exe = installed.display().to_string();
+    let aside = format!(
+        r"C:\Users\A B\AppData\Local\Programs\prog\.{}.replace.0123abcd.bak",
+        BRAND.binary_name
+    );
+    let rows = vec![
+        row(
+            1,
+            Some(&exe),
+            &format!("\"{exe}\" __run-background-proxy --instance-v2"),
+        ),
+        row(
+            2,
+            Some(&aside),
+            &format!("\"{aside}\" __run-background-proxy"),
+        ),
+        row(
+            3,
+            Some(&exe),
+            &format!("\"{exe}\" --environment claude claude -- --resume"),
+        ),
+        row(4, Some(&exe), &format!("\"{exe}\" ui")),
+        row(5, Some(&exe), &format!("\"{exe}\" logs")),
+        row(6, Some(&exe), &format!("\"{exe}\"")),
+        row(
+            7,
+            Some(&exe),
+            &format!("\"{exe}\" --instance-dir \"C:\\x y\" status"),
+        ),
+        row(8, None, "?"),
+        row(
+            9,
+            Some(r"C:\Other\ktest.exe"),
+            "ktest.exe __run-background-proxy",
+        ),
+        row(
+            10,
+            Some(&exe.to_uppercase().replace("C:", r"\\?\C:")),
+            "x.exe codex",
+        ),
+        row(99, Some(&exe), &format!("\"{exe}\" __migrate-probe scan")),
+    ];
+    let scan = windows::classify(&rows, installed, 99);
+    assert_eq!(
+        scan.workers.iter().map(|o| o.pid).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let others = scan
+        .others
+        .iter()
+        .map(|o| (o.pid, o.role.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        others,
+        [
+            (3, OccupantRole::Launcher("claude".into())),
+            (4, OccupantRole::Ui),
+            (5, OccupantRole::Logs),
+            (6, OccupantRole::Foreground),
+            (7, OccupantRole::Other("status".into())),
+            (8, OccupantRole::Unidentified),
+            (10, OccupantRole::Launcher("codex".into())),
+        ]
+    );
+    let host = Fake {
+        rows,
+        ..Fake::new(Platform::Windows, Path::new("/h"))
+    };
+    let scan = scan_installed(&host, installed).unwrap();
+    assert_eq!(scan.workers.len(), 2);
+}
+
+#[test]
+fn windows_state_parser() {
+    assert_eq!(
+        windows::parse_state("{\"version\":2,\"pid\":9,\"created\":3,\"instance\":\"C:\\\\x\"}")
+            .unwrap(),
+        windows::State::V2 {
+            pid: 9,
+            created: 3,
+            instance: r"C:\x".into()
+        }
+    );
+    assert_eq!(
+        windows::parse_state(" 77\r\n").unwrap(),
+        windows::State::Bare(77)
+    );
+    assert!(
+        windows::parse_state("{\"version\":1,\"pid\":9,\"created\":3,\"instance\":\"x\"}").is_err()
+    );
+    assert!(windows::parse_state("1").is_err());
+    assert!(windows::parse_state("garbage").is_err());
+}
+
+// ------------------------------------------------------------ intent
+
+#[test]
+fn the_intent_only_grows_and_errors_are_not_empty() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    assert_eq!(read_intent(root).unwrap(), None);
+    let claude = format!("claude-{}", "a".repeat(24));
+    let set = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| item.to_string())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        record_intent(root, &set(&["default"])).unwrap(),
+        set(&["default"])
+    );
+    // An environment stopped meanwhile is not dropped; a new one is added.
+    assert_eq!(
+        record_intent(root, &set(&[&claude])).unwrap(),
+        set(&["default", &claude])
+    );
+    assert_eq!(read_intent(root).unwrap(), Some(set(&["default", &claude])));
+    assert_eq!(
+        record_intent(root, &BTreeSet::new()).unwrap(),
+        set(&["default", &claude])
+    );
+
+    let path = root.join(INTENT_FILENAME);
+    for damaged in [
+        "{".to_string(),
+        "{\"schema\":2,\"running\":[]}".to_string(),
+        "{\"schema\":1,\"running\":[\"nope\"]}".to_string(),
+        "{\"schema\":1,\"running\":[\"default\",\"default\"]}".to_string(),
+        "{\"schema\":1,\"running\":[],\"extra\":1}".to_string(),
+    ] {
+        fs::write(&path, &damaged).unwrap();
+        assert!(read_intent(root).is_err(), "{damaged}");
+        assert!(
+            record_intent(root, &set(&["default"])).is_err(),
+            "{damaged}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            damaged,
+            "left as it was"
+        );
+    }
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(read_intent(root).is_err(), "unreadable is not absent");
+    assert!(record_intent(root, &set(&["nope"])).is_err());
+}
+
+// ------------------------------------------------------------ stop / remove
+
+fn linux_worker_fixture() -> (Fixture, Fake, Discovery) {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    linux_state(&default, 500, 50, Some(&default));
+    host.procs.borrow_mut().insert(500, FakeProc::worker(50));
+    let discovery = fixture.discover(&host);
+    (fixture, host, discovery)
+}
+
+#[test]
+fn a_linux_worker_is_stopped_then_its_record_deleted_each_step_idempotent() {
+    let (fixture, host, discovery) = linux_worker_fixture();
+    let definition = &discovery.definitions[0];
+    let pid_file = fixture.root.join(BRAND.service.pid_filename);
+    // Deleting first is refused while it runs: the record is the only handle.
+    assert!(remove_definition(&fixture.root, definition, &host).is_err());
+    assert!(pid_file.exists());
+    assert_eq!(
+        stop_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::Done
+    );
+    assert_eq!(*host.signals.borrow(), [(500, LinuxSignal::Term)]);
+    assert_eq!(
+        stop_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::AlreadyDone
+    );
+    assert_eq!(
+        remove_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::Done
+    );
+    assert!(!pid_file.exists());
+    assert_eq!(
+        remove_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::AlreadyDone
+    );
+    assert_eq!(
+        stop_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::AlreadyDone
+    );
+}
+
+#[test]
+fn a_linux_worker_that_ignores_sigterm_is_killed_and_one_that_survives_fails() {
+    let (fixture, host, discovery) = linux_worker_fixture();
+    host.procs.borrow_mut().get_mut(&500).unwrap().obeys_term = false;
+    assert_eq!(
+        stop_definition(&fixture.root, &discovery.definitions[0], &host).unwrap(),
+        StepOutcome::Done
+    );
+    assert_eq!(
+        *host.signals.borrow(),
+        [(500, LinuxSignal::Term), (500, LinuxSignal::Kill)]
+    );
+
+    let (fixture, host, discovery) = linux_worker_fixture();
+    host.procs.borrow_mut().get_mut(&500).unwrap().immortal = true;
+    let error = stop_definition(&fixture.root, &discovery.definitions[0], &host).unwrap_err();
+    assert!(format!("{error:#}").contains("does not stop"), "{error:#}");
+    assert!(fixture.root.join(BRAND.service.pid_filename).exists());
+}
+
+#[test]
+fn a_replaced_record_is_not_signalled() {
+    let (fixture, host, discovery) = linux_worker_fixture();
+    // Meanwhile another worker was recorded for another directory.
+    linux_state(&fixture.root, 600, 60, Some(Path::new("/elsewhere")));
+    host.procs.borrow_mut().insert(600, FakeProc::worker(60));
+    assert!(stop_definition(&fixture.root, &discovery.definitions[0], &host).is_err());
+    assert!(host.signals.borrow().is_empty());
+}
+
+#[test]
+fn definitions_of_other_roots_or_unknown_owners_are_never_touched() {
+    let (fixture, host, discovery) = linux_worker_fixture();
+    for owner in [
+        Owner::Foreign {
+            dir: PathBuf::from("/elsewhere"),
+        },
+        Owner::Unknown { reason: "x".into() },
+    ] {
+        let definition = Definition {
+            owner,
+            ..discovery.definitions[0].clone()
+        };
+        assert!(stop_definition(&fixture.root, &definition, &host).is_err());
+        assert!(remove_definition(&fixture.root, &definition, &host).is_err());
+    }
+    assert!(host.signals.borrow().is_empty());
+    assert!(fixture.root.join(BRAND.service.pid_filename).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_held_environment_lock_fails_the_stop_after_the_deadline() {
+    let (fixture, host, discovery) = linux_worker_fixture();
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(fixture.root.join(BRAND.service.lock_filename))
+        .unwrap();
+    lock.lock().unwrap();
+    let error = stop_definition(&fixture.root, &discovery.definitions[0], &host).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("held by another"),
+        "{error:#}"
+    );
+    assert!(host.clock.get() >= Duration::from_secs(10));
+    assert!(host.signals.borrow().is_empty());
+    drop(lock);
+    assert_eq!(
+        stop_definition(&fixture.root, &discovery.definitions[0], &host).unwrap(),
+        StepOutcome::Done
+    );
+}
+
+#[test]
+fn systemd_units_are_disabled_then_deleted_then_reloaded() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    let wants = host.unit_dir.join("default.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    let name = fixture.unit_name(&default);
+    fs::write(
+        host.unit_dir.join(&name),
+        unit_text("/p", &default, &fixture.home),
+    )
+    .unwrap();
+    fs::write(wants.join(&name), "link").unwrap();
+    host.units
+        .borrow_mut()
+        .insert(name.clone(), loaded(&default, true, 31));
+    let discovery = fixture.discover(&host);
+    let definition = &discovery.definitions[0];
+    assert!(
+        remove_definition(&fixture.root, definition, &host).is_err(),
+        "still active"
+    );
+    assert_eq!(
+        stop_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::Done
+    );
+    assert_eq!(*host.disabled.borrow(), std::slice::from_ref(&name));
+    assert_eq!(
+        definition.environment_dir(&fixture.root),
+        Some(default.clone())
+    );
+    assert_eq!(
+        remove_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::Done
+    );
+    assert!(!host.unit_dir.join(&name).exists() && !wants.join(&name).exists());
+    finish_removals(&host, true).unwrap();
+    assert_eq!(host.reloads.get(), 1);
+    // After the reload the manager no longer knows it: both steps are done.
+    assert_eq!(
+        stop_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::AlreadyDone
+    );
+    assert_eq!(
+        remove_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::AlreadyDone
+    );
+    assert!(fixture.discover(&host).definitions.is_empty());
+    finish_removals(&host, false).unwrap();
+    assert_eq!(host.reloads.get(), 1);
+}
+
+#[test]
+fn launch_agents_are_booted_out_then_their_plist_deleted() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::MacOs, &fixture.home);
+    fs::create_dir_all(&host.agents_dir).unwrap();
+    let label = fixture.label(&default);
+    let plist = host.agents_dir.join(format!("{label}.plist"));
+    fs::write(&plist, plist_text(&label, "/p", &default, &fixture.home)).unwrap();
+    let target = format!("gui/501/{label}");
+    host.agents
+        .borrow_mut()
+        .insert(target.clone(), print_text(&label, "/p", &default, Some(3)));
+    let discovery = fixture.discover(&host);
+    let definition = &discovery.definitions[0];
+    assert!(
+        remove_definition(&fixture.root, definition, &host).is_err(),
+        "still loaded"
+    );
+    assert_eq!(
+        stop_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::Done
+    );
+    assert_eq!(*host.bootouts.borrow(), [target]);
+    assert_eq!(
+        stop_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::AlreadyDone
+    );
+    assert_eq!(
+        remove_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::Done
+    );
+    assert!(!plist.exists());
+    assert_eq!(
+        remove_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::AlreadyDone
+    );
+}
+
+#[test]
+fn windows_workers_are_terminated_with_their_followers_then_the_record_deleted() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Windows, &fixture.home);
+    windows_state(&default, 70, 700, &default);
+    host.win.borrow_mut().insert(
+        70,
+        WindowsProcess::Present {
+            created: 700,
+            running: true,
+            restricted: false,
+        },
+    );
+    let discovery = fixture.discover(&host);
+    let definition = &discovery.definitions[0];
+    assert!(remove_definition(&fixture.root, definition, &host).is_err());
+    assert_eq!(
+        stop_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::Done
+    );
+    assert_eq!(*host.win_stopped.borrow(), [70]);
+    // What the one-liner prints as `stopped: <dir>` and restores.
+    assert_eq!(
+        definition.environment_dir(&fixture.root),
+        Some(default.clone())
+    );
+    assert_eq!(*host.followers.borrow(), std::slice::from_ref(&default));
+    assert_eq!(
+        remove_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::Done
+    );
+    assert_eq!(
+        stop_definition(&fixture.root, definition, &host).unwrap(),
+        StepOutcome::AlreadyDone
+    );
+
+    // An elevated worker cannot be stopped: the step fails, the record stays.
+    windows_state(&default, 71, 710, &default);
+    host.win.borrow_mut().insert(
+        71,
+        WindowsProcess::Present {
+            created: 710,
+            running: true,
+            restricted: true,
+        },
+    );
+    let discovery = fixture.discover(&host);
+    assert!(stop_definition(&fixture.root, &discovery.definitions[0], &host).is_err());
+    assert!(remove_definition(&fixture.root, &discovery.definitions[0], &host).is_err());
+    assert!(default.join(BRAND.service.pid_filename).exists());
+}
+
+// ------------------------------------------------------------ ports
+
+#[test]
+fn the_port_check_binds_each_listen_and_names_the_holder() {
+    let fixture = Fixture::new();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_addr = held.local_addr().unwrap();
+    let free_addr = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap()
+    };
+    fixture.default_env(&free_addr.to_string());
+    let (claude, claude_dir) = fixture.named("claude", 'a', &held_addr.to_string());
+    let receipt = claude_dir.join("desktop/claude/state");
+    fs::create_dir_all(&receipt).unwrap();
+    fs::write(
+        receipt.join("proxy.json"),
+        format!("{{\"main_listen\":\"{held_addr}\",\"listen\":\"{free_addr}\"}}"),
+    )
+    .unwrap();
+    let host = Fake::new(Platform::Other, &fixture.home);
+    let discovery = fixture.discover(&host);
+    let checks = check_listens(&discovery);
+    let summary = checks
+        .iter()
+        .map(|check| (check.environment.clone(), check.role, check.passed()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        summary,
+        [
+            ("default".to_string(), "main", true),
+            (claude.clone(), "main", false),
+            (claude.clone(), "desktop", true),
+        ]
+    );
+    let PortOutcome::Held { holders } = &checks[1].outcome else {
+        panic!("held: {:?}", checks[1].outcome);
+    };
+    if cfg!(target_os = "linux") {
+        assert!(
+            holders
+                .iter()
+                .any(|holder| holder.pid == std::process::id()),
+            "{holders:?}"
+        );
+        assert!(
+            checks[1]
+                .describe()
+                .contains(&format!("pid {}", std::process::id()))
+        );
+    }
+    drop(held);
+    assert!(check_listens(&discovery).iter().all(PortCheck::passed));
+}
+
+#[test]
+fn lsof_output_names_the_holders_of_this_address_only() {
+    let text =
+        "p34136\ncprog\nn127.0.0.1:63138\np40\ncother\nn127.0.0.2:63138\np41\ncwild\nn*:63138\n";
+    let holders = ports::parse_lsof(text, "127.0.0.1:63138".parse().unwrap());
+    assert_eq!(
+        holders,
+        [
+            ports::Holder {
+                pid: 34136,
+                name: "prog".into()
+            },
+            ports::Holder {
+                pid: 41,
+                name: "wild".into()
+            }
+        ]
+    );
+    assert!(ports::parse_lsof("", "127.0.0.1:1".parse().unwrap()).is_empty());
+}
+
+#[test]
+fn the_probe_command_parses_only_its_own_arguments() {
+    let parse =
+        |args: &[&str]| probe::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+    assert!(parse(&["discover"]).is_ok());
+    assert!(parse(&["stop", "--no-service-manager"]).is_ok());
+    assert!(parse(&["scan", "--installed-exe", "C:\\p.exe"]).is_ok());
+    assert!(parse(&["scan"]).is_err());
+    assert!(parse(&["discover", "--installed-exe", "x"]).is_err());
+    assert!(parse(&["migrate"]).is_err());
+    assert!(parse(&[]).is_err());
+    assert!(parse(&["ports", "--yes"]).is_err());
+}

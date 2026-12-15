@@ -112,6 +112,11 @@ impl Process {
         Ok(Some(process))
     }
 
+    /// Opened with query rights only: it can be compared, not stopped.
+    pub fn restricted(&self) -> bool {
+        self.restricted
+    }
+
     pub fn running(&self) -> bool {
         if self.restricted {
             // No SYNCHRONIZE right: ask for the exit code instead.
