@@ -972,12 +972,11 @@ fn protect_existing_ca_key(key_path: &Path, key_pem: &str, private: bool) -> Res
 /// directory when it does not exist yet. With provider profiles every
 /// directory created here is 0700 on Unix (an existing one is left as it
 /// is); otherwise as before.
+/// A state directory (and the Claude configuration directory): a missing
+/// one is created owner-only in every distribution, an existing one is left
+/// as it is (`private_file::create_state_dir`).
 fn create_state_dir(directory: &Path) -> std::io::Result<()> {
-    if provider_profiles::enabled() {
-        private_file::create_dir_all(directory)
-    } else {
-        fs::create_dir_all(directory)
-    }
+    private_file::create_state_dir(directory)
 }
 
 fn generate_installation_ca() -> Result<(String, String)> {

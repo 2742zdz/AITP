@@ -403,13 +403,14 @@ pub(crate) fn record_product_dir(create: bool) -> Result<()> {
     let Some(scope) = active().filter(|scope| scope.isolated) else {
         return Ok(());
     };
-    record_product_dir_in(scope, create, crate::provider_profiles::enabled())
+    record_product_dir_in(scope, create)
 }
 
-/// [`record_product_dir`] for `scope`. With provider profiles (`profiles`)
-/// a missing environment directory is created 0700 (Unix) right before its
-/// first file; without them every step is as before.
-fn record_product_dir_in(scope: &Scope, create: bool, profiles: bool) -> Result<()> {
+/// [`record_product_dir`] for `scope`. A missing environment directory is
+/// created owner-only (`private_file::create_state_dir`, every
+/// distribution) right before its first file; an existing one is left as
+/// it is.
+fn record_product_dir_in(scope: &Scope, create: bool) -> Result<()> {
     let Some(product_dir) = &scope.product_dir else {
         return Ok(());
     };
@@ -423,10 +424,8 @@ fn record_product_dir_in(scope: &Scope, create: bool, profiles: bool) -> Result<
     if fs::read_to_string(&path).ok().as_deref() == Some(text) {
         return Ok(());
     }
-    if profiles {
-        crate::private_file::create_dir_all(&scope.directory)
-            .with_context(|| format!("failed to create {}", scope.directory.display()))?;
-    }
+    crate::private_file::create_state_dir(&scope.directory)
+        .with_context(|| format!("failed to create {}", scope.directory.display()))?;
     crate::write_bytes_atomic(&path, text.as_bytes(), 0o600)
         .with_context(|| format!("failed to record {}", path.display()))
 }
@@ -492,7 +491,7 @@ fn shell_quote(path: &Path) -> String {
     shell_quote_for(&path.to_string_lossy(), cfg!(windows))
 }
 
-fn shell_quote_for(text: &str, powershell: bool) -> String {
+pub(crate) fn shell_quote_for(text: &str, powershell: bool) -> String {
     if powershell {
         // PowerShell ends a single-quoted string at any of these; doubling
         // one keeps it literally.
@@ -552,12 +551,13 @@ pub(crate) fn pin_start(command: &mut std::process::Command) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Profiles off: the record is written exactly as before (nothing is
-    /// created before the product directory is checked; an existing record
-    /// is left untouched). Profiles on: a missing environment directory is
-    /// created 0700 (Unix) before the record.
+    /// The record is written as before: nothing is created before the
+    /// product directory is checked, an existing record is left untouched,
+    /// nothing is created when not asked to. A missing environment
+    /// directory is created 0700 (Unix) in every distribution (unit tests
+    /// run without provider profiles); an existing one keeps its mode.
     #[test]
-    fn product_dir_record_off_state_is_unchanged() {
+    fn product_dir_record_creates_only_missing_directories_private() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         let scope = |name: &str, product: PathBuf| {
@@ -569,38 +569,42 @@ mod tests {
         {
             use std::os::unix::ffi::OsStrExt;
             let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/p/\xff"));
-            for profiles in [false, true] {
-                let scope = scope("bad", bad.clone());
-                let error = record_product_dir_in(&scope, true, profiles).unwrap_err();
-                assert!(error.to_string().contains("valid UTF-8"), "{error:#}");
-                assert!(!scope.directory.exists());
-            }
+            let scope = scope("bad", bad.clone());
+            let error = record_product_dir_in(&scope, true).unwrap_err();
+            assert!(error.to_string().contains("valid UTF-8"), "{error:#}");
+            assert!(!scope.directory.exists());
         }
         let product = temp.path().join("product");
-        let off = scope("off", product.clone());
-        record_product_dir_in(&off, true, false).unwrap();
-        let record = off.directory.join(PRODUCT_DIR_FILENAME);
+        let fresh = scope("fresh", product.clone());
+        record_product_dir_in(&fresh, true).unwrap();
+        let record = fresh.directory.join(PRODUCT_DIR_FILENAME);
         assert_eq!(
             fs::read_to_string(&record).unwrap(),
             product.to_str().unwrap()
         );
-        // An existing record: nothing is written again.
-        let modified = fs::metadata(&record).unwrap().modified().unwrap();
-        record_product_dir_in(&off, false, false).unwrap();
-        assert_eq!(fs::metadata(&record).unwrap().modified().unwrap(), modified);
-        // Not created when not asked to.
-        let absent = scope("absent", product.clone());
-        record_product_dir_in(&absent, false, false).unwrap();
-        assert!(!absent.directory.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let on = scope("on", product.clone());
-            record_product_dir_in(&on, true, true).unwrap();
-            let mode = fs::metadata(&on.directory).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700);
-            assert!(on.directory.join(PRODUCT_DIR_FILENAME).is_file());
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            for path in [&root, &root.join("environments"), &fresh.directory] {
+                assert_eq!(mode(path), 0o700, "{}", path.display());
+            }
+            // An existing environment directory keeps its permissions.
+            let existing = scope("existing", product.clone());
+            fs::create_dir(&existing.directory).unwrap();
+            fs::set_permissions(&existing.directory, fs::Permissions::from_mode(0o755)).unwrap();
+            record_product_dir_in(&existing, true).unwrap();
+            assert_eq!(mode(&existing.directory), 0o755);
+            assert!(existing.directory.join(PRODUCT_DIR_FILENAME).is_file());
         }
+        // An existing record: nothing is written again.
+        let modified = fs::metadata(&record).unwrap().modified().unwrap();
+        record_product_dir_in(&fresh, false).unwrap();
+        assert_eq!(fs::metadata(&record).unwrap().modified().unwrap(), modified);
+        // Not created when not asked to.
+        let absent = scope("absent", product.clone());
+        record_product_dir_in(&absent, false).unwrap();
+        assert!(!absent.directory.exists());
     }
     #[test]
     fn normalized_aliases_share_identity() {

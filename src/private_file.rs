@@ -173,6 +173,111 @@ pub(crate) fn create_dir_all(directory: &Path) -> std::io::Result<()> {
     fs::create_dir_all(directory)
 }
 
+/// Creates a directory of this program's state (or the Claude
+/// configuration directory) and any missing parent, in every distribution.
+/// Only a directory created here is protected: one that exists (a link to
+/// one included) is left exactly as it is, and the call fails only where
+/// `fs::create_dir_all` fails.
+///
+/// Unix: [`create_dir_all`] (0700; the umask can only narrow it, and the
+/// owner bits are those of `fs::create_dir_all`). Windows 10 1709 or later:
+/// each missing directory is first created with a DACL granting only this
+/// user, inherited by what is created inside; where that does not work (a
+/// drive without file permissions, a path `CreateDirectoryW` refuses) what
+/// is still missing is created as before. Older Windows: as before.
+pub(crate) fn create_state_dir(directory: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if windows::os_build() >= MIN_WINDOWS_BUILD {
+            windows::create_state_directories(directory);
+        }
+        fs::create_dir_all(directory)
+    }
+    #[cfg(not(windows))]
+    create_dir_all(directory)
+}
+
+/// Who owns a file this user cannot use, for the message that names the
+/// manual fix (nothing here changes an owner or a permission).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OtherOwner {
+    /// The file belongs to this account (a name, or the id/SID when no
+    /// name is known); `directory_too` when its directory does as well.
+    File { owner: String, directory_too: bool },
+    /// The file cannot even be inspected, and its directory belongs to
+    /// this account (Unix).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Directory { owner: String },
+}
+
+/// The account owning `path` (a link followed) when it is not this user.
+/// `None` when this user owns it or the owner cannot be read.
+pub(crate) fn other_owner(path: &Path) -> Option<OtherOwner> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .and_then(|parent| fs::metadata(parent).ok())
+            .map(|metadata| metadata.uid())
+            .filter(|uid| *uid != effective_uid());
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.uid() != effective_uid() => Some(OtherOwner::File {
+                owner: unix_account(metadata.uid()),
+                directory_too: directory.is_some(),
+            }),
+            Ok(_) => None,
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                directory.map(|uid| OtherOwner::Directory {
+                    owner: unix_account(uid),
+                })
+            }
+            Err(_) => None,
+        }
+    }
+    #[cfg(windows)]
+    {
+        windows::other_owner(path).map(|owner| OtherOwner::File {
+            owner,
+            directory_too: false,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// `name (uid N)` from the user database, or `uid N`.
+#[cfg(unix)]
+fn unix_account(uid: u32) -> String {
+    let mut buffer = vec![0 as libc::c_char; 4096];
+    // SAFETY: an all-zero passwd is a valid out value for getpwuid_r.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: valid out pointers and a buffer of the given length; the
+    // name points into `buffer`, which outlives its use below.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status == 0 && !result.is_null() && !entry.pw_name.is_null() {
+        // SAFETY: a NUL-terminated name inside `buffer`.
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_string_lossy();
+        if !name.is_empty() {
+            return format!("{name} (uid {uid})");
+        }
+    }
+    format!("uid {uid}")
+}
+
 /// Unix: removes group and other access from a directory of this
 /// program's own state when this user owns it (`mode & 0o7700`: 0755
 /// becomes 0700; owner and special bits are kept). Opened once without
@@ -761,6 +866,24 @@ pub(crate) mod windows {
         Ok(owner == process_user_sid()? || owner == process_default_owner_sid()?)
     }
 
+    /// [`super::other_owner`]: the owner's name when it is neither this
+    /// user nor this process's default owner (opened for `READ_CONTROL`
+    /// only, a link followed as the readers do).
+    pub(crate) fn other_owner(path: &Path) -> Option<String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .share_mode(SHARE_ALL)
+            .open(path)
+            .ok()?;
+        let security = Security::of(&file).ok()?;
+        let owner = security.owner_sid().ok()?;
+        if owner_is_user(&owner).ok()? {
+            return None;
+        }
+        security.owner_name().ok()
+    }
+
     pub(crate) fn process_user_sid() -> Result<String> {
         let buffer = token_information(TokenUser)?;
         // SAFETY: the buffer holds a TOKEN_USER whose SID lies inside it.
@@ -822,8 +945,21 @@ pub(crate) mod windows {
 
     impl PrivateDescriptor {
         fn new() -> Result<Self> {
+            Self::with_ace_flags("")
+        }
+
+        /// `O:<user>D:P(A;OICI;FA;;;<user>)`: the same ACE, inherited by the
+        /// files and directories created inside, so what is created there
+        /// without its own descriptor (by any program, an elevated one of
+        /// this user included) gets this user's access rather than the
+        /// creating token's default DACL.
+        fn inherited() -> Result<Self> {
+            Self::with_ace_flags("OICI")
+        }
+
+        fn with_ace_flags(flags: &str) -> Result<Self> {
             let user = process_user_sid()?;
-            let sddl = wide(OsStr::new(&format!("O:{user}D:P(A;;FA;;;{user})")));
+            let sddl = wide(OsStr::new(&format!("O:{user}D:P(A;{flags};FA;;;{user})")));
             let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
             // SAFETY: a NUL-terminated SDDL; `descriptor` receives LocalAlloc'd memory.
             if unsafe {
@@ -1079,6 +1215,40 @@ pub(crate) mod windows {
                 bail!("no owner");
             }
             sid_string(self.owner)
+        }
+
+        /// `DOMAIN\name` of the owner, or its SID string when no account
+        /// name is found.
+        pub(crate) fn owner_name(&self) -> Result<String> {
+            use windows_sys::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
+            let sid = self.owner_sid()?;
+            let mut name = [0u16; 256];
+            let mut domain = [0u16; 256];
+            let mut name_length = name.len() as u32;
+            let mut domain_length = domain.len() as u32;
+            let mut kind: SID_NAME_USE = 0;
+            // SAFETY: a valid owner SID (checked above) and buffers of the
+            // given lengths in characters.
+            let found = unsafe {
+                LookupAccountSidW(
+                    null(),
+                    self.owner,
+                    name.as_mut_ptr(),
+                    &mut name_length,
+                    domain.as_mut_ptr(),
+                    &mut domain_length,
+                    &mut kind,
+                )
+            } != 0;
+            let text = |buffer: &[u16], length: u32| {
+                String::from_utf16_lossy(&buffer[..(length as usize).min(buffer.len())])
+            };
+            let (name, domain) = (text(&name, name_length), text(&domain, domain_length));
+            Ok(match (found, name.is_empty(), domain.is_empty()) {
+                (false, _, _) | (true, true, _) => sid,
+                (true, false, true) => name,
+                (true, false, false) => format!("{domain}\\{name}"),
+            })
         }
 
         pub(crate) fn protected(&self) -> bool {
@@ -1492,8 +1662,40 @@ pub(crate) mod windows {
     /// Creates `dir` with the private descriptor (owner = user, one
     /// full-access ACE for the user, protected) and checks it back.
     pub(crate) fn create_private_directory(dir: &Path) -> Result<()> {
+        create_directory_with(dir, PrivateDescriptor::new()?)
+    }
+
+    /// Best effort ([`super::create_state_dir`]): every missing directory
+    /// of `directory`, outermost first, created with the inherited private
+    /// descriptor and checked back. Stops at the first one that cannot be
+    /// created that way (it is removed again when its permissions could not
+    /// be confirmed); the caller then creates what is still missing as
+    /// before. Never touches a directory that exists.
+    pub(crate) fn create_state_directories(directory: &Path) {
+        let mut missing = Vec::new();
+        for ancestor in directory.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            match fs::symlink_metadata(ancestor) {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(ancestor);
+                }
+                Err(_) => return,
+            }
+        }
+        for dir in missing.into_iter().rev() {
+            let created = PrivateDescriptor::inherited()
+                .and_then(|descriptor| create_directory_with(dir, descriptor));
+            if created.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn create_directory_with(dir: &Path, descriptor: PrivateDescriptor) -> Result<()> {
         use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
-        let descriptor = PrivateDescriptor::new()?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: descriptor.as_ptr(),
@@ -1792,6 +1994,90 @@ mod tests {
         let error = format!("{:#}", narrow_own_directory(&file).unwrap_err());
         assert!(error.contains(&file.display().to_string()), "{error}");
         narrow_own_directory(&dir.path().join("absent")).unwrap();
+    }
+
+    /// State directories, in every distribution: each one created is 0700,
+    /// one that exists (or a link to one) keeps its mode, and the call
+    /// fails exactly where `fs::create_dir_all` fails.
+    #[test]
+    fn state_directories_are_created_0700_and_existing_ones_are_kept() {
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let nested = dir.path().join("home").join("environments").join("e");
+        create_state_dir(&nested).unwrap();
+        assert_eq!(mode(dir.path()), 0o755);
+        for path in [
+            dir.path().join("home"),
+            dir.path().join("home/environments"),
+            nested.clone(),
+        ] {
+            assert_eq!(mode(&path), 0o700, "{}", path.display());
+        }
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        create_state_dir(&existing).unwrap();
+        assert_eq!(mode(&existing), 0o755);
+        create_state_dir(&existing.join("new")).unwrap();
+        assert_eq!(mode(&existing), 0o755);
+        assert_eq!(mode(&existing.join("new")), 0o700);
+        // Another user's existing directory is not touched either.
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o775)).unwrap();
+        TEST_OWNER.with(|owner| owner.set(Some(4242)));
+        let foreign = create_state_dir(&existing);
+        TEST_OWNER.with(|owner| owner.set(None));
+        foreign.unwrap();
+        assert_eq!(mode(&existing), 0o775);
+        // A link to a directory is used as it is; its target keeps its mode.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&existing, &link).unwrap();
+        create_state_dir(&link).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(mode(&existing), 0o775);
+        // Failures are those of `fs::create_dir_all`: a file in the way,
+        // below a file, a dangling link.
+        let file = dir.path().join("file");
+        fs::write(&file, b"").unwrap();
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &dangling).unwrap();
+        for path in [file.clone(), file.join("child"), dangling.clone()] {
+            let ours = create_state_dir(&path).unwrap_err().kind();
+            let before = fs::create_dir_all(&path).unwrap_err().kind();
+            assert_eq!(ours, before, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn other_owner_names_the_account_and_its_directory() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"{}").unwrap();
+        assert_eq!(other_owner(&path), None);
+        assert_eq!(other_owner(&dir.path().join("absent")), None);
+        let uid = fs::metadata(&path).unwrap().uid();
+        TEST_OWNER.with(|owner| owner.set(Some(4242)));
+        let other = other_owner(&path);
+        TEST_OWNER.with(|owner| owner.set(None));
+        assert_eq!(
+            other,
+            Some(OtherOwner::File {
+                owner: unix_account(uid),
+                directory_too: true,
+            })
+        );
+        assert!(
+            unix_account(uid).ends_with(&format!("(uid {uid})"))
+                || unix_account(uid) == format!("uid {uid}")
+        );
+        assert_eq!(unix_account(0), "root (uid 0)");
+        assert_eq!(unix_account(3_999_999_999), "uid 3999999999");
     }
 }
 
@@ -2189,5 +2475,105 @@ pub(crate) mod windows_tests {
         );
         windows::verify_directory_writers(&dir).unwrap();
         windows::verify_directory_not_replaceable(&dir).unwrap();
+    }
+
+    /// (owner, protected, `(type, flags, mask, SID)` ACEs).
+    type Entries = (String, bool, Vec<(u8, u8, u32, String)>);
+
+    /// [`Entries`] of a file or a directory, without following a link.
+    fn entries(path: &Path) -> Entries {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let handle = fs::OpenOptions::new()
+            .access_mode(windows::READ_CONTROL)
+            .share_mode(windows::SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | windows::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
+        let security = Security::of(&handle).unwrap();
+        (
+            security.owner_sid().unwrap(),
+            security.protected(),
+            security.ace_entries().unwrap(),
+        )
+    }
+
+    /// From 1709: every directory created is owned by this user with one
+    /// protected full-access ACE for the user, inherited by files and
+    /// directories inside (what is created there gets only this user);
+    /// an existing directory is not changed. Older builds: as before.
+    #[test]
+    fn windows_new_state_directories_are_private_and_existing_ones_kept() {
+        const OBJECT_AND_CONTAINER_INHERIT: u8 = 0x3;
+        let user = process_user_sid().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let parent = entries(dir.path());
+        let nested = dir.path().join("home").join("e");
+        create_state_dir(&nested).unwrap();
+        assert_eq!(entries(dir.path()), parent);
+        for path in [dir.path().join("home"), nested.clone()] {
+            let (owner, protected, aces) = entries(&path);
+            assert_eq!(owner, user, "{}", path.display());
+            assert!(protected, "{}", path.display());
+            assert_eq!(
+                aces,
+                vec![(0u8, OBJECT_AND_CONTAINER_INHERIT, 0x1F01FFu32, user.clone())],
+                "{}",
+                path.display()
+            );
+        }
+        fs::write(nested.join("config.json"), b"{}").unwrap();
+        let (_, _, aces) = entries(&nested.join("config.json"));
+        let aces: Vec<_> = aces
+            .into_iter()
+            .map(|(kind, _, mask, sid)| (kind, mask, sid))
+            .collect();
+        assert_eq!(aces, vec![(0u8, 0x1F01FFu32, user.clone())]);
+        // An existing directory keeps its descriptor.
+        let created = entries(&nested);
+        create_state_dir(&nested).unwrap();
+        assert_eq!(entries(&nested), created);
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        let before = entries(&existing);
+        create_state_dir(&existing).unwrap();
+        assert_eq!(entries(&existing), before);
+        // Before 1709 the directories are created as before (inherited,
+        // not protected) and the call still succeeds.
+        TEST_BUILD.with(|build| build.set(Some(15063)));
+        let old = dir.path().join("old").join("e");
+        let result = create_state_dir(&old);
+        TEST_BUILD.with(|build| build.set(None));
+        result.unwrap();
+        for path in [dir.path().join("old"), old.clone()] {
+            assert!(!entries(&path).1, "{}", path.display());
+        }
+        // Failures are those of `fs::create_dir_all`.
+        let file = dir.path().join("file");
+        fs::write(&file, b"").unwrap();
+        for path in [file.clone(), file.join("child")] {
+            let ours = create_state_dir(&path).unwrap_err().kind();
+            let before = fs::create_dir_all(&path).unwrap_err().kind();
+            assert_eq!(ours, before, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn windows_other_owner_names_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"{}").unwrap();
+        assert_eq!(other_owner(&path), None);
+        assert_eq!(other_owner(&dir.path().join("absent")), None);
+        TEST_USER.with(|user| *user.borrow_mut() = Some("S-1-5-18".to_string()));
+        let other = other_owner(&path);
+        TEST_USER.with(|user| *user.borrow_mut() = None);
+        match other {
+            Some(OtherOwner::File {
+                owner,
+                directory_too: false,
+            }) => assert!(owner.contains('\\'), "{owner}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -2096,9 +2096,10 @@ fn config_value_bytes(value: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Digest of a file this user owns (`config.json`).
+/// Digest of a file this user owns (`config.json`; another owner is
+/// refused with the manual fix).
 fn file_digest(path: &Path) -> Result<Option<String>> {
-    Ok(private_file::read_owned(path)?.map(|bytes| sha256_hex(&bytes)))
+    Ok(crate::read_owned_config(path)?.map(|bytes| sha256_hex(&bytes)))
 }
 
 /// A JSON object from a file this user owns (empty when missing).
@@ -2427,9 +2428,10 @@ pub(crate) fn write_config_journaled(
     remove_journal(paths)
 }
 
-/// `config.json`, owned by this user.
+/// `config.json`, owned by this user (another owner is refused with the
+/// manual fix).
 pub(crate) fn read_config(paths: &StorePaths) -> Result<Option<AppConfig>> {
-    match private_file::read_owned(&paths.config)? {
+    match crate::read_owned_config(&paths.config)? {
         Some(raw) => Ok(Some(serde_json::from_slice(&raw).with_context(|| {
             format!("failed to parse {}", paths.config.display())
         })?)),

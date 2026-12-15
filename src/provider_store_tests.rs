@@ -1218,6 +1218,12 @@ fn config_and_settings_owner_checked() {
     let migrated = migrate_settings_token(&store, &config);
     let init = write_init_settings(&store, &config);
     crate::private_file::TEST_OWNER.with(|owner| owner.set(None));
+    // `config.json` names the manual fix (whichever read meets it first).
+    for error in [config_read.as_ref().err(), digest.as_ref().err()] {
+        let error = error.expect("refused");
+        assert!(error.is::<crate::ConfigNotOwned>(), "{error:#}");
+        assert!(format!("{error}").contains("sudo chown"), "{error}");
+    }
     for result in [
         config_read.map(|_| ()),
         digest.map(|_| ()),

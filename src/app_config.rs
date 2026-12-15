@@ -479,8 +479,9 @@ pub(crate) fn read_app_config_at_if_present(path: &Path) -> Result<Option<AppCon
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         _ => {
-            let raw = read_config_text(path)
-                .with_context(|| format!("failed to read {}", path.display()))?;
+            let raw = read_config_text(path).map_err(|error| {
+                with_read_context(error, || format!("failed to read {}", path.display()))
+            })?;
             serde_json::from_str(&raw)
                 .map(Some)
                 .with_context(|| format!("failed to parse {}", path.display()))
@@ -489,25 +490,234 @@ pub(crate) fn read_app_config_at_if_present(path: &Path) -> Result<Option<AppCon
 }
 
 /// The text of `config.json`. With provider profiles it holds the
-/// projected key: only a file this user owns is read.
+/// projected key: only a file this user owns is read. Without them it is a
+/// plain read; only a read this user is denied is explained (another owner
+/// and the fix), so nothing that was read before is refused now.
 fn read_config_text(path: &Path) -> Result<String> {
     if !crate::provider_profiles::enabled() {
-        return Ok(fs::read_to_string(path)?);
+        return fs::read_to_string(path).map_err(|error| {
+            if error.kind() == ErrorKind::PermissionDenied {
+                explain_config_read_error(path, error.into())
+            } else {
+                error.into()
+            }
+        });
     }
-    let raw = crate::private_file::read_owned(path)?.ok_or_else(|| {
+    let raw = read_owned_config(path)?.ok_or_else(|| {
         std::io::Error::new(ErrorKind::NotFound, format!("{} not found", path.display()))
     })?;
     Ok(String::from_utf8(raw)?)
 }
 
+/// `config.json` read through `private_file::read_owned` (provider
+/// profiles): a file of another account is refused with the manual fix.
+pub(crate) fn read_owned_config(path: &Path) -> Result<Option<Vec<u8>>> {
+    crate::private_file::read_owned(path).map_err(|error| explain_config_read_error(path, error))
+}
+
+/// `config.json` belongs to another account, typically because it was
+/// written by a command run with sudo or as administrator: the message says
+/// who owns it and how to fix it by hand. It is never repaired (an owner
+/// changed or a copy made) automatically.
+#[derive(Debug)]
+pub(crate) struct ConfigNotOwned(String);
+
+impl std::fmt::Display for ConfigNotOwned {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigNotOwned {}
+
+/// `error` from reading `config.json` at `path`, replaced by
+/// [`ConfigNotOwned`] when the file (or the directory that keeps it from
+/// being inspected) belongs to another account; otherwise unchanged.
+pub(crate) fn explain_config_read_error(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    match crate::private_file::other_owner(path) {
+        Some(other) => anyhow::Error::new(ConfigNotOwned(config_not_owned_message(
+            path,
+            &other,
+            cfg!(windows),
+        ))),
+        None => error,
+    }
+}
+
+/// One line (it is also a `doctor` row): what is wrong, the likely cause
+/// and the manual fix, in the brand's names.
+fn config_not_owned_message(
+    path: &Path,
+    other: &crate::private_file::OtherOwner,
+    windows: bool,
+) -> String {
+    use crate::private_file::OtherOwner;
+    let product = BRAND.product_name;
+    let bin = BRAND.binary_name;
+    let quote =
+        |path: &Path| crate::environment_scope::shell_quote_for(&path.to_string_lossy(), windows);
+    let directory = path.parent().unwrap_or(path);
+    let shown = path.display();
+    if windows {
+        let owner = match other {
+            OtherOwner::File { owner, .. } | OtherOwner::Directory { owner } => owner,
+        };
+        return format!(
+            "{shown} is owned by another user ({owner}), so {product} will not use it; this usually happens when {bin} was run as administrator. To fix it, run `takeown /F {path}` in a PowerShell window that is not running as administrator, or delete the file and run the {product} setup command again",
+            path = quote(path),
+        );
+    }
+    match other {
+        OtherOwner::File {
+            owner,
+            directory_too: false,
+        } => format!(
+            "{shown} is owned by another user ({owner}), so {product} will not use it; this usually happens when {bin} was run with sudo. To fix it, run `sudo chown \"$USER\" {path}`, or delete the file and run the {product} setup command again",
+            path = quote(path),
+        ),
+        OtherOwner::File {
+            owner,
+            directory_too: true,
+        } => format!(
+            "{shown} is owned by another user ({owner}), and so is its directory, so {product} will not use it; this usually happens when {bin} was run with sudo. To fix it, run `sudo chown -R \"$USER\" {directory}`",
+            directory = quote(directory),
+        ),
+        OtherOwner::Directory { owner } => format!(
+            "{shown} cannot be read: its directory is owned by another user ({owner}), so {product} cannot use it; this usually happens when {bin} was run with sudo. To fix it, run `sudo chown -R \"$USER\" {directory}`",
+            directory = quote(directory),
+        ),
+    }
+}
+
+/// `context` on a read error, except on [`ConfigNotOwned`]: it already
+/// names the file and the fix, and stays the first line (a `doctor` row
+/// shows only that line).
+fn with_read_context(error: anyhow::Error, context: impl FnOnce() -> String) -> anyhow::Error {
+    if error.is::<ConfigNotOwned>() {
+        error
+    } else {
+        error.context(context())
+    }
+}
+
 pub(crate) fn read_app_config() -> Result<AppConfig> {
     let path = app_config_path()?;
-    let raw = read_config_text(&path).with_context(|| {
-        format!(
-            "failed to read {}; run the {brand_product} setup command first",
-            path.display(),
-            brand_product = BRAND.product_name
-        )
+    let raw = read_config_text(&path).map_err(|error| {
+        with_read_context(error, || {
+            format!(
+                "failed to read {}; run the {brand_product} setup command first",
+                path.display(),
+                brand_product = BRAND.product_name
+            )
+        })
     })?;
     serde_json::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+#[cfg(test)]
+mod config_owner_tests {
+    use super::*;
+    use crate::private_file::OtherOwner;
+
+    /// Every wording names the file, the owner, the likely cause and the
+    /// manual fix in the brand's names, on one line.
+    #[test]
+    fn config_owner_messages_name_the_owner_and_the_fix() {
+        let path = Path::new("/home/u/it's/config.json");
+        let file = |directory_too| OtherOwner::File {
+            owner: "root (uid 0)".to_string(),
+            directory_too,
+        };
+        let message = config_not_owned_message(path, &file(false), false);
+        assert_eq!(
+            message,
+            "/home/u/it's/config.json is owned by another user (root (uid 0)), so KTEST will not use it; this usually happens when ktest was run with sudo. To fix it, run `sudo chown \"$USER\" '/home/u/it'\\''s/config.json'`, or delete the file and run the KTEST setup command again"
+        );
+        let message = config_not_owned_message(path, &file(true), false);
+        assert!(
+            message.contains("and so is its directory")
+                && message.ends_with("run `sudo chown -R \"$USER\" '/home/u/it'\\''s'`"),
+            "{message}"
+        );
+        let directory = OtherOwner::Directory {
+            owner: "root (uid 0)".to_string(),
+        };
+        let message = config_not_owned_message(path, &directory, false);
+        assert!(
+            message.starts_with("/home/u/it's/config.json cannot be read: its directory is owned by another user (root (uid 0))")
+                && message.ends_with("run `sudo chown -R \"$USER\" '/home/u/it'\\''s'`"),
+            "{message}"
+        );
+        let windows = OtherOwner::File {
+            owner: "BUILTIN\\Administrators".to_string(),
+            directory_too: false,
+        };
+        let path = Path::new("C:\\Users\\u\\AppData\\Roaming\\KTEST\\config.json");
+        let message = config_not_owned_message(path, &windows, true);
+        assert!(
+            message.contains("is owned by another user (BUILTIN\\Administrators)")
+                && message.contains("was run as administrator")
+                && message
+                    .contains("`takeown /F 'C:\\Users\\u\\AppData\\Roaming\\KTEST\\config.json'`")
+                && message.ends_with("or delete the file and run the KTEST setup command again"),
+            "{message}"
+        );
+        for message in [
+            config_not_owned_message(path, &windows, true),
+            config_not_owned_message(path, &file(false), false),
+            config_not_owned_message(path, &directory, false),
+        ] {
+            assert!(!message.contains('\n'), "{message}");
+            // `provider_cli::foreign_owner` recognizes the reason.
+            assert!(message.contains("is owned by another user"), "{message}");
+        }
+    }
+
+    /// Without provider profiles (unit tests) a config of another account
+    /// that can be read is still read; with them (`read_owned_config`) it
+    /// is refused with the fix. A denied plain read names the owner and
+    /// stays the first line; other errors are unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_of_another_account_is_explained_not_repaired() {
+        use crate::private_file::TEST_OWNER;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        fs::write(&path, b"{not json").unwrap();
+        let foreign = |run: &dyn Fn()| {
+            TEST_OWNER.with(|owner| owner.set(Some(4242)));
+            run();
+            TEST_OWNER.with(|owner| owner.set(None));
+        };
+        foreign(&|| {
+            let error = read_app_config_at_if_present(&path).err().unwrap();
+            assert!(
+                format!("{error:#}").contains("failed to parse"),
+                "{error:#}"
+            );
+            let error = read_owned_config(&path).err().unwrap();
+            assert!(error.is::<ConfigNotOwned>(), "{error:#}");
+            assert!(
+                error.to_string().contains("is owned by another user"),
+                "{error}"
+            );
+            assert!(error.to_string().contains("sudo chown -R"), "{error}");
+            let denied = explain_config_read_error(
+                &path,
+                std::io::Error::from(ErrorKind::PermissionDenied).into(),
+            );
+            let denied = with_read_context(denied, || "failed to read".to_string());
+            assert!(denied.is::<ConfigNotOwned>(), "{denied:#}");
+            assert!(denied.to_string().contains("run with sudo"), "{denied}");
+        });
+        // The file is this user's: nothing is explained, the context stays.
+        let denied = explain_config_read_error(
+            &path,
+            std::io::Error::from(ErrorKind::PermissionDenied).into(),
+        );
+        let denied = with_read_context(denied, || "failed to read".to_string());
+        assert!(!denied.is::<ConfigNotOwned>());
+        assert_eq!(format!("{denied:#}"), "failed to read: permission denied");
+        assert_eq!(fs::read(&path).unwrap(), b"{not json");
+    }
 }
