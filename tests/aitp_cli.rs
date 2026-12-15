@@ -5668,7 +5668,8 @@ mod profiles {
         assert!(tail > usage_end, "{text}");
         assert!(text.contains("aitp profile use <id|name>"), "{text}");
         assert!(text.contains("aitp profile edit <id|name>"), "{text}");
-        assert!(text.contains("aitp rotate-secret"), "{text}");
+        // Indented like the other usage lines.
+        assert!(text.contains("\n  aitp rotate-secret "), "{text}");
         assert_eq!(
             text.contains("aitp ui [--no-open]"),
             cfg!(feature = "ui"),

@@ -41,8 +41,8 @@ const PROFILE_USAGE_UI: &str = "  {bin} ui [--no-open]                          
 #[cfg(not(feature = "ui"))]
 const PROFILE_USAGE_UI: &str = "";
 
-const PROFILE_USAGE_REST: &str = "\
-  {bin} rotate-secret                                              # replace the local secret in Claude Code settings
+// No line continuation here: it would drop the leading spaces.
+const PROFILE_USAGE_REST: &str = "  {bin} rotate-secret                                              # replace the local secret in Claude Code settings
                                                                    # (the old one works 30 s more once the proxy applies it;
                                                                    #  exit 0 rotated, 2 refused, 3 saved but not finished)";
 
