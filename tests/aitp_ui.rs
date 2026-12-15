@@ -2655,3 +2655,68 @@ fn a_page_mapping_edit_is_applied_by_the_running_proxy() {
     assert_eq!(snapshot["saved_status"], "applied");
     assert_eq!(snapshot["proxy"]["state"], "applied");
 }
+
+/// Multi-environment routes in the old layout: `/api/env/<current id>/…`
+/// is served only while `<root>/services.json` is exactly absent. Once it
+/// appears after the page started (a migration), or cannot be examined,
+/// current-environment reads and writes answer 409 like
+/// `/api/environments`; the unprefixed routes keep their behaviour.
+#[test]
+fn environment_routes_follow_the_layout_after_start() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    sandbox.init(&gw.url, STORED_KEY);
+    let mut ui = sandbox.ui();
+    ui.login();
+    let write = "/api/env/default/profiles/c_0123456789ab/use";
+    let assert_served = |ui: &Ui| {
+        assert_eq!(ui.get("/api/environments").status, 200);
+        assert_eq!(ui.get("/api/env/default/snapshot").status, 200);
+        assert_eq!(ui.get("/api/env/default/diagnostics").status, 200);
+        // Reaches the handler (strict body: refused there, not by the gate).
+        let reply = ui.post(write, &json!({}));
+        assert_ne!(reply.status, 409, "{}", reply.text());
+    };
+    let assert_refused = |ui: &Ui, why: &str| {
+        for path in [
+            "/api/environments",
+            "/api/env/default/snapshot",
+            "/api/env/default/diagnostics",
+        ] {
+            let reply = ui.get(path);
+            assert_eq!(reply.status, 409, "{why} {path}: {}", reply.text());
+            assert_eq!(reply.json()["error"], "layout_unsupported", "{why} {path}");
+        }
+        let reply = ui.post(write, &json!({}));
+        assert_eq!(reply.status, 409, "{why}: {}", reply.text());
+        assert_eq!(reply.json()["error"], "layout_unsupported", "{why}");
+        // The unprefixed route is unchanged.
+        assert_eq!(ui.get("/api/snapshot").status, 200, "{why}");
+    };
+    assert_served(&ui);
+    let services = sandbox.aitp_dir().join("services.json");
+    // Created after the page started: the new layout.
+    std::fs::write(&services, b"{}").unwrap();
+    assert_refused(&ui, "services.json exists");
+    std::fs::remove_file(&services).unwrap();
+    assert_served(&ui);
+    // A dangling link: present but unreadable, never the old layout.
+    std::os::unix::fs::symlink(sandbox.root.join("nowhere"), &services).unwrap();
+    assert_refused(&ui, "dangling link");
+    std::fs::remove_file(&services).unwrap();
+    assert_served(&ui);
+    // Cannot be examined at all (no search permission on the directory;
+    // root is not stopped by modes, so only checked as another user).
+    if unsafe { libc::geteuid() } != 0 {
+        let dir = sandbox.aitp_dir();
+        let mode = std::fs::metadata(&dir).unwrap().mode() & 0o777;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let reply = ui.get("/api/env/default/snapshot");
+        let post = ui.post(write, &json!({}));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(reply.status, 409, "{}", reply.text());
+        assert_eq!(reply.json()["error"], "layout_unsupported");
+        assert_eq!(post.status, 409, "{}", post.text());
+        assert_served(&ui);
+    }
+}

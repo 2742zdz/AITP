@@ -17,6 +17,14 @@
  * - 模型映射（阶段 ③）：档位、预览、生效确认都来自快照（服务端用请求同一套规则算出）；
  *   多步提交（跨服务商确认后再提交）发送的是第一次校验过的同一份请求体，只加确认令牌；
  *   确认对话框绑定那份请求体的基线，快照变了就不能确认。
+ * - 多环境（单服务多环境规格 §3.10）：顶部切换环境；每个环境的读写都走 /api/env/<id>/…，
+ *   环境列表来自 GET /api/environments。每次切换生成新的页面代次（S.envGen）：读写、
+ *   确认、等待、错误、草稿都带 (环境 id, 代次)，旧代次的响应一律丢弃；切换时关闭本环境的
+ *   对话框（清空其中的凭证、作废未完成的确认）、清掉连通结果、结论和待确认的写入。
+ *   写令牌被持有时不能切换。Codex 环境只有状态与启停，不读快照。
+ * - 添加目录分两步：先预检（只送目录），再用预检那一刻冻结的表单值密封提交
+ *   （AAD = POST + 路径 + 规范化目录 + base URL + 操作 id）；结果 {created, registered,
+ *   running} 分别显示，缺键显示为“未知”。
  */
 "use strict";
 
@@ -40,7 +48,11 @@
   darkQuery.addEventListener("change", () => {
     if (savedTheme()) return;
     applyTheme();
-    if (S.snap && !S.dead) renderStrip();
+    if (S.envs && !S.dead) {
+      renderStrip();
+      // 重建的切换器等按钮要按写令牌重新停用。
+      syncControls();
+    }
   });
 
   // 页面内嵌的服务端证明密钥：读出后立即从文档里移除。
@@ -125,15 +137,31 @@
     unconfirmed: false,
     // POST 返回时的请求序号；之后发出的快照才能确认这次写入（null = 无待确认）。
     writeReturnedSeq: null,
+    // 读取下限：最近一次写 POST 返回时已发出的最大序号。不大于它的快照与环境列表读取
+    // 都在写入结果出来之前发出，到达时一律丢弃（不论写入成功、失败还是结果未知）。
+    readFloor: 0,
     poll: null,
     // 登录：每次尝试一个编号；会话一旦被接受，之后的尝试和迟到的回调都不再生效。
     loginGen: 0,
     loggedIn: false,
     dialogs: new Set(),
     afterValidSnapshot: [],
+    // 多环境：环境列表（已校验）、采用它的请求序号、所选环境与页面代次。
+    envs: null,
+    envsSeq: 0,
+    envsSig: null,
+    envsError: null,
+    envId: null,
+    envGen: 0,
+    // 启停结论与进行中的启停，都绑定 (环境 id, 代次)。
+    envNotice: null,
+    serviceBusy: null,
+    snapError: false,
   };
 
   class Dead extends Error {}
+  /** 旧代次的环境请求出错：只丢弃，不让页面失效（调用者按 Dead 一样静默返回）。 */
+  class Stale extends Dead {}
 
   const writeHeld = () => S.writeHeld !== 0;
 
@@ -178,9 +206,14 @@
     for (const node of nodes) if (node) node.value = "";
   }
 
-  function closeAllDialogs() {
-    for (const dialog of [...S.dialogs]) dialog.close();
+  /**
+   * 关闭对话框并清空其中的输入。envOnly：只关当前环境的对话框（切换环境、进入修复模式），
+   * 不碰与环境无关的“添加目录”对话框。
+   */
+  function closeAllDialogs(envOnly) {
+    for (const dialog of [...S.dialogs]) if (!envOnly || !dialog.global) dialog.close();
     for (const node of document.querySelectorAll("dialog")) {
+      if (envOnly && node.id === "dlg-env") continue;
       for (const input of node.querySelectorAll("input, textarea")) input.value = "";
       if (node.open) node.close();
       clear(node);
@@ -210,11 +243,16 @@
     veil.hidden = false;
   }
 
-  /** 发送请求；网络错误一律让页面失效。 */
+  /**
+   * 发送请求；网络错误让页面失效。例外：/api/env/<id>/… 的请求出错时页面已切换到
+   * 新代次，这个错误属于旧环境，只丢弃（抛 Stale），不影响当前页面。
+   */
   async function call(method, path, body, options) {
     const write = Boolean(options && options.write);
     if (S.dead) throw new Dead();
     const seq = ++S.seq;
+    // 发出时的页面代次：切换环境之后返回的响应据此丢弃。
+    const gen = S.envGen;
     if (write) S.lastWriteSeq = seq;
     const headers = {};
     if (S.session) headers["X-AITP-Session"] = S.session;
@@ -241,15 +279,20 @@
         }
       }
     } catch (_) {
+      if (write) S.readFloor = Math.max(S.readFloor, S.seq);
+      if (S.dead) throw new Dead();
+      if (path.startsWith("/api/env/") && gen !== S.envGen) throw new Stale();
       goDead();
       throw new Dead();
     }
+    // 写入的结果出来了：在此之前发出的读取都可能早于它，之后到达时丢弃。
+    if (write) S.readFloor = Math.max(S.readFloor, S.seq);
     if (S.dead) throw new Dead();
     if (response.status === 401 && path !== "/api/session") {
       goDead("会话已失效（aitp ui 可能已退出或重启）；重新运行 aitp ui。");
       throw new Dead();
     }
-    return { seq, status: response.status, data };
+    return { seq, gen, status: response.status, data };
   }
 
   function b64urlDecode(text) {
@@ -331,6 +374,7 @@
     if (S.loggedIn || S.dead) return;
     setLoggedIn(false);
     const main = clear($("main"));
+    delete main.dataset.view;
     const input = el("input", {
       class: "input mono",
       id: "code",
@@ -460,11 +504,16 @@
       }
       if (S.dead) return;
       S.poll = setInterval(() => {
-        refresh().catch(() => {});
+        poll().catch(() => {});
       }, 5000);
+      // 先读环境列表（决定所选环境），再读该环境的快照。
+      if (!(await refreshEnvs())) {
+        if (!S.envs && !S.dead) showPending(`已登录，但读取环境列表失败${S.envsError ? `：${S.envsError}` : ""}；稍后会自动重试。`, true);
+        return;
+      }
       const ok = await refresh();
       // 第一次读取失败：已登录，显示“未确认”的错误状态（不是登录表单），轮询会继续重试。
-      if (!ok && !S.snap && !S.dead) showPending("已登录，但读取当前状态失败；当前状态未确认，稍后会自动重试。", true);
+      if (!ok && !S.snap && !S.dead && claudeView()) render();
       return;
     }
     if (!latest()) return;
@@ -486,25 +535,39 @@
     clear($("strip"));
     clear($("rail"));
     const main = clear($("main"));
+    main.dataset.view = "pending";
     main.append(el("div", { class: "page", id: "pending" }, failed ? banner("warn", "alert", text) : el("p", { class: "muted", text })));
   }
 
   // ---------------------------------------------------------------- 快照
-  /** 读取快照；返回是否得到了一份有效快照。 */
+  /** 轮询：环境列表与所选环境的快照。 */
+  async function poll() {
+    await Promise.all([refreshEnvs(), refresh()]);
+  }
+
+  /** 读取所选环境的快照；返回是否得到了一份有效快照。Codex 环境没有快照。 */
   async function refresh() {
+    if (!claudeView()) return false;
     let result;
     try {
-      result = await call("GET", "/api/snapshot");
+      result = await call("GET", envPath("snapshot"));
     } catch (error) {
       if (error instanceof Dead) return false;
       throw error;
     }
+    // 切换环境之前发出的读取：属于另一个环境（或另一代），丢弃。
+    if (result.gen !== S.envGen) return false;
     // 比最近一次写操作（或已采用的快照）更早发出的读取：丢弃。
-    if (result.seq < S.lastWriteSeq || result.seq < S.appliedSeq) return false;
+    if (result.seq < S.lastWriteSeq || result.seq <= S.readFloor || result.seq < S.appliedSeq) return false;
     if (result.status !== 200 || !validSnapshot(result.data)) {
       toast("读取状态失败（快照不完整）", "bad");
+      if (!S.snap) {
+        S.snapError = true;
+        render();
+      }
       return false;
     }
+    S.snapError = false;
     S.appliedSeq = result.seq;
     const snap = result.data;
     // 没有变化（除了观测时间）就不重建界面，保持焦点和滚动位置。
@@ -523,8 +586,8 @@
       S.unconfirmed = false;
       waiting = S.afterValidSnapshot.splice(0);
     }
-    // 修复模式：先清空凭证再关掉所有对话框。
-    if (snap.mode === "repair") closeAllDialogs();
+    // 修复模式：先清空凭证再关掉本环境的所有对话框。
+    if (snap.mode === "repair") closeAllDialogs(true);
     // 一次写入（不论结果）之后，旧的连通结果作废：即使快照没有变化，也要重画所有连通标记。
     let dropped = false;
     for (const [key, slot] of S.net) {
@@ -600,6 +663,329 @@
   const profiles = () => (S.snap ? S.snap.profiles : []);
   const providerById = (id) => providers().find((provider) => provider.id === id);
   const profileById = (id) => profiles().find((profile) => profile.id === id);
+
+  // ---------------------------------------------------------------- 环境
+  const ENV_ID = /^(default|(claude|codex)-[0-9a-f]{24})$/;
+  const ENV_KINDS = ["default", "claude", "codex"];
+  const ENV_STATES = ["starting", "running", "draining", "stopped", "failed", "held"];
+  const IDENTITY = ["confirmed", "missing", "unusable", "mismatch", "legacy"];
+
+  const envList = () => (S.envs ? S.envs.environments : []);
+  const envById = (id) => envList().find((env) => env.id === id) || null;
+  const currentEnv = () => envById(S.envId);
+  /** 所选环境有 Claude 部分（服务商、配置、快照）。 */
+  const claudeView = () => {
+    const env = currentEnv();
+    return Boolean(env && env.providers);
+  };
+  /** 所选环境的接口路径；调用时取值，响应按发出时的代次核对。 */
+  const envPath = (sub) => `/api/env/${S.envId}/${sub}`;
+
+  /** 环境列表必须带齐这些键；缺键不当成空、0 或 false。 */
+  function validEnvs(data) {
+    if (!data || data.ok !== true || (data.layout !== "legacy" && data.layout !== "ready")) return false;
+    if (!strOrNull(data.notice) || !isBool(data.can_add) || !isStr(data.current) || !ENV_ID.test(data.current)) return false;
+    if (!Array.isArray(data.environments)) return false;
+    const seen = new Set();
+    for (const e of data.environments) {
+      if (!e || !isStr(e.id) || !ENV_ID.test(e.id) || seen.has(e.id) || !ENV_KINDS.includes(e.kind) || !isStr(e.dir)) return false;
+      seen.add(e.id);
+      if (!Array.isArray(e.products) || !e.products.every((p) => p && isStr(p.family) && strOrNull(p.dir) && (p.present === null || isBool(p.present)))) return false;
+      if (!IDENTITY.includes(e.identity) || !(e.enabled === null || isBool(e.enabled))) return false;
+      if (!(e.state === null || ENV_STATES.includes(e.state)) || !strOrNull(e.reason) || !strOrNull(e.listen) || !isStr(e.probe)) return false;
+      if (!isBool(e.providers) || !isBool(e.service)) return false;
+    }
+    return true;
+  }
+
+  /** 读取环境列表；返回是否采用了一份有效列表。 */
+  async function refreshEnvs() {
+    let result;
+    try {
+      result = await call("GET", "/api/environments");
+    } catch (error) {
+      if (error instanceof Dead) return false;
+      throw error;
+    }
+    // 比最近一次写操作的结果（或已采用的列表）更早发出的读取：丢弃（启停、添加、
+    // 配置写入之后不被旧列表覆盖）。
+    if (result.seq < S.lastWriteSeq || result.seq <= S.readFloor || result.seq < S.envsSeq) return false;
+    if (result.status !== 200 || !validEnvs(result.data)) {
+      S.envsError = result.status === 200 ? "列表不完整" : errorText(result, "未读取");
+      // 列表是全局的，但读取期间切换过环境时，失败提示不打扰新环境的页面。
+      if (S.envs && result.gen === S.envGen) toast(`读取环境列表失败：${S.envsError}`, "bad");
+      return false;
+    }
+    S.envsSeq = result.seq;
+    S.envsError = null;
+    const sig = JSON.stringify(result.data);
+    const first = !S.envs;
+    const changed = sig !== S.envsSig;
+    S.envs = result.data;
+    S.envsSig = sig;
+    // 第一次：选中 aitp ui 启动时所在的环境。之后所选环境不在列表里也不自动换（页面标出来）。
+    if (S.envId === null) S.envId = S.envs.current;
+    if (first || changed) render();
+    // 只通知发出读取时就已打开、仍属于当前代次的对话框（切换后本环境的对话框已关闭）。
+    for (const dialog of S.dialogs) if (dialog.onEnvs && (dialog.global || result.gen === S.envGen)) dialog.onEnvs();
+    return true;
+  }
+
+  /**
+   * 切换环境：新代次；本环境的对话框（含其中的凭证与未完成的确认）、连通结果、结论、
+   * 待确认的写入一律清掉；之后到达的旧代次响应都被丢弃。写令牌被持有时不切换。
+   */
+  function switchEnv(id) {
+    if (S.dead || writeHeld() || !ENV_ID.test(id) || id === S.envId) return false;
+    closeAllDialogs(true);
+    S.envGen += 1;
+    S.envId = id;
+    S.snap = null;
+    S.snapSig = null;
+    S.snapError = false;
+    S.net.clear();
+    S.notice = null;
+    S.envNotice = null;
+    S.unconfirmed = false;
+    S.writeReturnedSeq = null;
+    S.afterValidSnapshot = [];
+    S.switching = null;
+    S.selected = null;
+    S.view = "profiles";
+    clearToast();
+    render();
+    refresh().catch(() => {});
+    return true;
+  }
+
+  function envLabel(env) {
+    if (!env) return "未知环境";
+    if (env.kind === "default") return "默认环境";
+    const product = env.products.find((p) => p.family === env.kind);
+    const dir = product && product.dir ? shortPath(product.dir) : env.id;
+    return `${env.kind === "codex" ? "Codex" : "Claude"} · ${dir}`;
+  }
+
+  /** 路径的最后两段（完整路径在环境卡片和提示里）。 */
+  function shortPath(path) {
+    const parts = path.split(/[\\/]+/).filter(Boolean);
+    return parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : path;
+  }
+
+  const ENV_STATE_TEXT = {
+    starting: ["busy", "正在启动"],
+    running: ["ok", "运行中"],
+    draining: ["busy", "正在停止"],
+    stopped: ["idle", "已停止"],
+    failed: ["bad", "启动失败"],
+    held: ["warn", "暂停（初始化进行中）"],
+  };
+
+  const REASON_TEXT = {
+    port_in_use: "监听端口被占用",
+    legacy_service: "旧版服务仍在运行；运行 aitp migrate",
+    identity_unconfirmed: "环境身份无法确认",
+    config_unreadable: "配置文件无法读取",
+    future_schema: "配置来自更新的版本",
+    missing: "环境目录不存在",
+    unregistered: "未登记",
+    unsupported_family: "本版本不支持这个产品",
+    revision_regressed: "登记表修订号回退",
+    writer_wait: "等待另一个写入完成",
+    registry_unreadable: "登记表无法读取",
+  };
+
+  const PROBE_TEXT = {
+    applied: ["ok", "本环境的代理（CA 校验通过）"],
+    pending: ["ok", "本环境的代理（CA 校验通过）"],
+    refused: ["ok", "本环境的代理（CA 校验通过）"],
+    running: ["ok", "本环境的代理（CA 校验通过）"],
+    unsupported: ["warn", "本环境的代理（版本过旧）"],
+    not_running: ["idle", "没有程序在监听"],
+    foreign: ["bad", "监听地址上不是本环境的代理"],
+    user_mismatch: ["bad", "代理以另一个系统用户运行"],
+    unknown: ["idle", "未知"],
+  };
+
+  const IDENTITY_TEXT = {
+    confirmed: "已确认",
+    missing: "缺少目录记录",
+    unusable: "无法使用（权限、链接或格式）",
+    mismatch: "目录记录与 id 不一致",
+    legacy: "旧布局（未登记）",
+  };
+
+  function envState(env) {
+    if (!env || env.state === null) return ["idle", "状态未知"];
+    return ENV_STATE_TEXT[env.state];
+  }
+
+  /** 顶部的环境切换器（写入进行中停用）。 */
+  function envSwitcher() {
+    const select = el("select", { class: "select env-select", id: "env-switch", "data-key": "env-switch", "data-write": "1", "aria-label": "环境", title: "切换环境" });
+    for (const env of envList()) {
+      const [, state] = envState(env);
+      select.append(el("option", { value: env.id, text: `${envLabel(env)}（${state}）` }));
+    }
+    if (S.envId && !currentEnv()) select.append(el("option", { value: S.envId, text: `${S.envId}（不在环境列表中）` }));
+    select.value = S.envId || "";
+    if (envList().length < 2 && currentEnv()) select.dataset.blocked = "1";
+    select.addEventListener("change", () => {
+      if (!switchEnv(select.value)) select.value = S.envId || "";
+    });
+    return select;
+  }
+
+  /** 旧布局的提示（列表、添加、启停都要 migrate 之后才可用）。 */
+  function layoutBanner() {
+    if (!S.envs || !S.envs.notice) return null;
+    return el("div", { class: "banner info", id: "layout-notice" }, icon("alert"), el("span", { class: "grow", text: S.envs.notice }));
+  }
+
+  /** 启停结论：只属于发起它的 (环境, 代次)。 */
+  function envNoticeBanner() {
+    const n = S.envNotice;
+    if (!n || n.env !== S.envId || n.gen !== S.envGen) return null;
+    const dismiss = el("button", { class: "btn ghost", "data-key": "env-notice-close", text: "知道了", on: { click: () => { S.envNotice = null; render(); } } });
+    return el("div", { class: `banner ${n.kind}`, id: "env-notice" }, icon(n.kind === "ok" ? "check" : "alert"), el("span", { class: "grow", text: n.text }), dismiss);
+  }
+
+  function productRow(env, product) {
+    const name = product.family === "claude" ? "Claude Code" : product.family === "codex" ? "Codex" : product.family;
+    let value;
+    if (product.dir === null) value = [unknown(), " ", el("span", { class: "muted", text: "（没有可读的目录记录）" })];
+    else value = [mono(product.dir), product.present === false ? [" ", el("span", { class: "chip", text: "目录不存在" })] : product.present === null ? [" ", el("span", { class: "chip", text: "是否存在未知" })] : null];
+    // 默认环境：Codex 与 Claude 共用同一个代理，这一行就是 Codex 的状态行。
+    const shared = env.kind === "default" && product.family === "codex" ? el("span", { class: "muted", text: "（与默认环境共用代理）" }) : null;
+    return [el("dt", { text: `${name} 目录` }), el("dd", { "data-family": product.family }, value, shared ? " " : null, shared)];
+  }
+
+  /** 环境卡片：身份、产品目录、监听、状态/原因、CA 探测，以及启停。 */
+  function envCard(env) {
+    if (!env) {
+      return el(
+        "section",
+        { class: "env-card", id: "env-card", "aria-label": "环境" },
+        el("div", { class: "env-head" }, el("span", { class: "dot idle" }), el("h2", { text: S.envId || "未知环境" })),
+        el("p", { class: "muted", text: "这个环境已不在环境列表中（可能已被移除）；在上方选择其他环境。" }),
+      );
+    }
+    const [dot, stateText] = envState(env);
+    const busy = S.serviceBusy && S.serviceBusy.env === env.id && S.serviceBusy.gen === S.envGen ? S.serviceBusy.action : null;
+    const legacy = S.envs.layout === "legacy";
+    const hint = legacy && S.envs.notice ? S.envs.notice : "";
+    const controls = el(
+      "div",
+      { class: "actions" },
+      writeButton(
+        { class: "btn", "data-key": "service-start", disabled: !env.service || env.state === "running" || env.state === "starting", title: env.service ? "" : hint, on: { click: () => serviceAction(env.id, "start") } },
+        icon("switch", "sm"),
+        busy === "start" ? "正在启动…" : "启动",
+      ),
+      writeButton(
+        { class: "btn ghost", "data-key": "service-stop", disabled: !env.service || env.state === "stopped", title: env.service ? "" : hint, on: { click: () => serviceAction(env.id, "stop") } },
+        busy === "stop" ? "正在停止…" : "停止",
+      ),
+    );
+    const reason = env.reason === null ? null : REASON_TEXT[env.reason] || env.reason;
+    const [probeDot, probeText] = PROBE_TEXT[env.probe] || ["idle", `未知（${env.probe}）`];
+    const rows = el("dl", { class: "env-grid" });
+    append(rows, [el("dt", { text: "环境 id" }), el("dd", {}, mono(env.id))]);
+    append(rows, [el("dt", { text: "数据目录" }), el("dd", {}, mono(env.dir))]);
+    for (const product of env.products) append(rows, productRow(env, product));
+    append(rows, [el("dt", { text: "监听" }), el("dd", {}, env.listen === null ? unknown() : mono(env.listen))]);
+    append(rows, [el("dt", { text: "状态" }), el("dd", {}, el("span", { class: "state" }, el("span", { class: `dot ${dot}` }), stateText), reason ? [" · ", el("span", { text: reason })] : null)]);
+    append(rows, [el("dt", { text: "CA 探测" }), el("dd", {}, el("span", { class: "state" }, el("span", { class: `dot ${probeDot}` }), probeText))]);
+    append(rows, [el("dt", { text: "身份" }), el("dd", { text: IDENTITY_TEXT[env.identity] })]);
+    append(rows, [el("dt", { text: "自动启动" }), el("dd", {}, env.enabled === true ? "已启用" : env.enabled === false ? "已停用" : legacy ? el("span", { class: "muted", text: "旧布局不登记" }) : unknown())]);
+    return el(
+      "section",
+      { class: "env-card", id: "env-card", "aria-label": "环境" },
+      el("div", { class: "env-head" }, el("span", { class: `dot ${dot}` }), el("h2", { text: envLabel(env) }), env.id === S.envs.current ? el("span", { class: "chip", text: "aitp ui 所在环境" }) : null, el("span", { class: "spacer" }), controls),
+      rows,
+    );
+  }
+
+  /** 页面顶部（每个视图都有）：布局提示、启停结论、环境卡片。 */
+  function envHead() {
+    return [layoutBanner(), envNoticeBanner(), envCard(currentEnv())];
+  }
+
+  /** Codex 环境：只有状态和启停。 */
+  function renderCodexEnv() {
+    const env = currentEnv();
+    return el(
+      "div",
+      { class: "page" },
+      ...envHead(),
+      el("p", { class: "hint mt", text: `Codex 环境在管理页只显示状态和启停；Codex 的设置用命令行管理（aitp --environment ${env ? env.id : S.envId} status）。` }),
+    );
+  }
+
+  /** 选中的 Claude 环境还没有有效快照。 */
+  function renderEnvPending() {
+    return el(
+      "div",
+      { class: "page" },
+      ...envHead(),
+      S.snapError ? banner("warn", "alert", "已登录，但读取当前状态失败；当前状态未确认，稍后会自动重试。") : el("p", { class: "muted", id: "env-pending", text: "正在读取这个环境的状态…" }),
+    );
+  }
+
+  const SERVICE_OUTCOMES = ["ok", "unconfirmed", "overridden", "failed"];
+
+  function validService(data) {
+    return data && isBool(data.ok) && SERVICE_OUTCOMES.includes(data.outcome) && has(data, "state") && (data.state === null || ENV_STATES.includes(data.state)) && has(data, "reason") && strOrNull(data.reason) && has(data, "message") && strOrNull(data.message);
+  }
+
+  /** 启停的结论（绑定发起时的环境与代次）。 */
+  function serviceNotice(id, action, result) {
+    const label = `${action === "start" ? "启动" : "停止"}「${envById(id) ? envLabel(envById(id)) : id}」`;
+    const status = `运行 aitp --environment ${id} status 查看`;
+    const data = result.data;
+    if (result.status === 200 && validService(data)) {
+      const reason = data.reason === null ? "" : `（${REASON_TEXT[data.reason] || data.reason}）`;
+      const extra = data.message ? `；${data.message}` : "";
+      if (data.outcome === "ok") return { kind: "ok", text: `${label}：${action === "start" ? "已启动，代理运行中" : "已停止"}${extra}` };
+      if (data.outcome === "unconfirmed") return { kind: "warn", text: `${label}：已记录，但没有在时限内确认结果${reason}${extra}；${status}` };
+      if (data.outcome === "overridden") return { kind: "warn", text: `${label}：被随后的另一个启停操作覆盖${extra}；${status}` };
+      return { kind: "bad", text: `${label}：失败${reason}${extra}；${status}` };
+    }
+    if (result.status === 200) return { kind: "bad", text: `${label}：结果未知（响应不完整）；以页面上的当前状态为准` };
+    if (result.status >= 500) return { kind: "bad", text: `${label}：结果未知；以页面上的当前状态为准，或${status}` };
+    return { kind: "bad", text: `${label}：${errorText(result, "未执行")}` };
+  }
+
+  /**
+   * 启动 / 停止：写操作。写令牌一直持有到写后读（环境列表与本环境快照）和结论都已
+   * 放到页面上，期间不能切换环境、不能再发起写入。
+   */
+  async function serviceAction(id, action) {
+    if (S.dead || id !== S.envId) return;
+    const gen = S.envGen;
+    const token = takeWrite();
+    if (!token) return;
+    S.serviceBusy = { env: id, gen, action };
+    S.envNotice = null;
+    render();
+    try {
+      let result;
+      try {
+        result = await call("POST", `/api/env/${id}/service/${action}`, {}, { write: true });
+      } catch (error) {
+        if (error instanceof Dead) return;
+        throw error;
+      }
+      // 写后读：列表（各环境状态）与本环境快照（代理状态）都在这次写入返回之后重新读取。
+      await Promise.all([refreshEnvs(), refresh()]);
+      if (S.dead || gen !== S.envGen) return;
+      S.envNotice = Object.assign({ env: id, gen }, serviceNotice(id, action, result));
+    } finally {
+      S.serviceBusy = null;
+      releaseWrite(token);
+      if (!S.dead) render();
+    }
+  }
 
   // ---------------------------------------------------------------- 文案
   const PROXY_STATE = {
@@ -688,9 +1074,10 @@
 
   // ---------------------------------------------------------------- 渲染（保留焦点）
   function render() {
-    if (S.dead || !S.snap) return;
+    if (S.dead || !S.envs) return;
+    setLoggedIn(true);
     const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
-    normalizeSelection();
+    if (S.snap) normalizeSelection();
     renderStrip();
     renderRail();
     renderMain();
@@ -716,32 +1103,25 @@
     const snap = S.snap;
     const strip = clear($("strip"));
     const theme = root.dataset.theme;
-    strip.append(el("div", { class: "brand" }, icon("logo"), "AITP"));
-    const proxy = snap.proxy;
-    const [dotClass, proxyText] = PROXY_STATE[proxy.state] || ["idle", "代理状态未知"];
-    strip.append(stripItem(el("span", { class: `dot ${dotClass}` }), proxyText, snap.listen ? mono(snap.listen, "hide-sm") : null));
-    strip.append(el("span", { class: "strip-sep" }));
-    const pending = proxy.state === "pending";
-    const rev = el("div", { class: pending ? "strip-item rev pending" : "strip-item rev", title: "已保存的修订号 → 代理实际在用的修订号" });
-    if (pending) rev.append(el("span", { class: "dot busy" }));
-    rev.append(
-      "已保存 ",
-      snap.revision === null ? mono("—") : mono(`r${snap.revision}`),
-      el("span", { class: "arrow", text: "→" }),
-      "已生效 ",
-      proxy.applied_revision === null ? (proxy.state === "not_running" ? mono("—", "applied") : unknown()) : mono(`r${proxy.applied_revision}`, "applied"),
-    );
-    strip.append(rev);
-    strip.append(el("span", { class: "strip-sep" }));
-    const activeProfile = snap.saved_active ? profileById(snap.saved_active) : null;
-    strip.append(stripItem("当前配置 ", el("strong", { text: snap.saved_active === null ? "无" : activeProfile ? activeProfile.name : snap.saved_active })));
-    strip.append(el("span", { class: "strip-sep hide-sm" }));
-    const [settingsDot, settingsText] = SETTINGS_TEXT[snap.settings] || ["idle", "Claude Code 状态未知"];
-    strip.append(el("div", { class: "strip-item hide-sm" }, el("span", { class: `dot ${settingsDot}` }), settingsText));
+    strip.append(el("div", { class: "brand" }, icon("logo"), "AITP", envSwitcher()));
+    if (claudeView() && snap) renderSnapStrip(strip, snap);
+    else {
+      // Codex 环境，或还没有快照：只显示环境状态。
+      const [dot, text] = envState(currentEnv());
+      const env = currentEnv();
+      strip.append(stripItem(el("span", { class: `dot ${dot}` }), text, env && env.listen ? mono(env.listen, "hide-sm") : null));
+    }
     strip.append(el("span", { class: "spacer" }));
     strip.append(
-      el("button", { class: "icon-btn", "data-key": "diagnostics", "aria-label": "复制诊断信息", title: "复制诊断信息（已脱敏）", on: { click: copyDiagnostics } }, icon("doc")),
+      writeButton(
+        { class: "icon-btn", "data-key": "env-add", "aria-label": "添加目录", title: S.envs.can_add ? "添加并初始化一个 Claude 目录" : S.envs.notice || "这个版本不能添加目录", disabled: !S.envs.can_add, on: { click: (event) => openAddEnv(event.currentTarget) } },
+        icon("plus"),
+      ),
     );
+    if (claudeView() && snap)
+      strip.append(
+        el("button", { class: "icon-btn", "data-key": "diagnostics", "aria-label": "复制诊断信息", title: "复制诊断信息（已脱敏）", on: { click: copyDiagnostics } }, icon("doc")),
+      );
     strip.append(
       el(
         "button",
@@ -767,6 +1147,31 @@
     );
   }
 
+  /** 状态栏里本环境快照的部分（代理、修订号、当前配置、Claude Code 设置）。 */
+  function renderSnapStrip(strip, snap) {
+    const proxy = snap.proxy;
+    const [dotClass, proxyText] = PROXY_STATE[proxy.state] || ["idle", "代理状态未知"];
+    strip.append(stripItem(el("span", { class: `dot ${dotClass}` }), proxyText, snap.listen ? mono(snap.listen, "hide-sm") : null));
+    strip.append(el("span", { class: "strip-sep" }));
+    const pending = proxy.state === "pending";
+    const rev = el("div", { class: pending ? "strip-item rev pending" : "strip-item rev", title: "已保存的修订号 → 代理实际在用的修订号" });
+    if (pending) rev.append(el("span", { class: "dot busy" }));
+    rev.append(
+      "已保存 ",
+      snap.revision === null ? mono("—") : mono(`r${snap.revision}`),
+      el("span", { class: "arrow", text: "→" }),
+      "已生效 ",
+      proxy.applied_revision === null ? (proxy.state === "not_running" ? mono("—", "applied") : unknown()) : mono(`r${proxy.applied_revision}`, "applied"),
+    );
+    strip.append(rev);
+    strip.append(el("span", { class: "strip-sep" }));
+    const activeProfile = snap.saved_active ? profileById(snap.saved_active) : null;
+    strip.append(stripItem("当前配置 ", el("strong", { text: snap.saved_active === null ? "无" : activeProfile ? activeProfile.name : snap.saved_active })));
+    strip.append(el("span", { class: "strip-sep hide-sm" }));
+    const [settingsDot, settingsText] = SETTINGS_TEXT[snap.settings] || ["idle", "Claude Code 状态未知"];
+    strip.append(el("div", { class: "strip-item hide-sm" }, el("span", { class: `dot ${settingsDot}` }), settingsText));
+  }
+
   /** 连通状态（只看“测试连接”的结果）。 */
   function healthOf(providerId) {
     const slot = S.net.get(`${providerId}|test`);
@@ -788,6 +1193,28 @@
 
   function renderRail() {
     const rail = clear($("rail"));
+    if (!claudeView() || !S.snap) {
+      // Codex 环境（或还在读取）：侧栏列出所有环境，点一下切换。
+      rail.append(el("div", { class: "rail-head" }, el("span", { text: "环境" })));
+      const list = el("ul", { class: "rail-list", id: "env-list" });
+      for (const env of envList()) {
+        const [dot, label] = envState(env);
+        list.append(
+          el(
+            "li",
+            {},
+            el(
+              "button",
+              { class: "rail-item", "data-key": `env:${env.id}`, "data-write": "1", "aria-current": String(env.id === S.envId), on: { click: () => switchEnv(env.id) } },
+              el("span", { class: `dot ${dot}`, title: label }),
+              el("span", {}, el("span", { class: "name", text: envLabel(env) }), el("span", { class: "sub mono", text: env.id })),
+            ),
+          ),
+        );
+      }
+      rail.append(list);
+      return;
+    }
     const repair = S.snap.mode === "repair";
     const tabs = el("div", { class: "tabs", role: "tablist" });
     for (const [view, label] of [
@@ -937,10 +1364,26 @@
   function renderMain() {
     const main = clear($("main"));
     const snap = S.snap;
-    if (snap.mode === "repair") main.append(renderRepair(snap.repair));
-    else if (!providers().length) main.append(renderEmpty());
-    else if (S.view === "profiles") main.append(renderProfile());
-    else main.append(renderProviders());
+    // 主区域显示的是什么：codex（只有状态）、pending（还没有有效快照）、claude（快照视图）。
+    if (!claudeView()) {
+      main.dataset.view = "codex";
+      main.append(renderCodexEnv());
+      return;
+    }
+    if (!snap) {
+      main.dataset.view = "pending";
+      main.append(renderEnvPending());
+      return;
+    }
+    main.dataset.view = "claude";
+    let page;
+    if (snap.mode === "repair") page = renderRepair(snap.repair);
+    else if (!providers().length) page = renderEmpty();
+    else if (S.view === "profiles") page = renderProfile();
+    else page = renderProviders();
+    // 每个视图顶部：布局提示、启停结论、环境卡片。
+    page.prepend(...envHead().filter(Boolean));
+    main.append(page);
   }
 
   function copyButton(text, key) {
@@ -1252,10 +1695,13 @@
       if (error instanceof Dead) return null;
       throw error;
     }
+    // 写令牌被持有时不能切换环境；万一代次已变，这个结果不属于当前视图。
+    if (result.gen !== S.envGen) return null;
     // 从现在起发出的快照才能确认这次写入。
     S.writeReturnedSeq = S.seq;
-    await refresh();
-    if (S.dead) return null;
+    // 写后读：快照和环境列表（环境卡片、切换器上的探测与状态）都在写入之后重新读取。
+    await Promise.all([refresh(), refreshEnvs()]);
+    if (S.dead || result.gen !== S.envGen) return null;
     if (outcome && S.snap.mode === "repair") {
       S.notice = outcome(result);
       render();
@@ -1426,7 +1872,9 @@
    * 拿不到写令牌）或 {cancelled: true}（未确认）。onToken(token) 让调用者标记“保存中”。
    */
   async function writeConfirmed(path, payload, title, onToken, alive, outcome) {
-    const live = () => !S.dead && (!alive || alive());
+    // 绑定发起时的页面代次：切换环境之后不再弹出确认，也不再提交。
+    const gen = S.envGen;
+    const live = () => !S.dead && gen === S.envGen && (!alive || alive());
     let body = payload;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!live()) return null;
@@ -1545,18 +1993,23 @@
   async function doSwitch(profile, baseline) {
     if (S.snap.mode === "repair" || writeHeld()) return;
     const label = `切换到「${profile.name}」`;
+    const gen = S.envGen;
+    const alive = () => gen === S.envGen;
     S.notice = null;
     const done = await writeConfirmed(
-      `/api/profiles/${profile.id}/use`,
+      envPath(`profiles/${profile.id}/use`),
       { baseline },
       label,
       (token) => {
+        if (!alive()) return;
         S.switching = token ? profile.id : null;
         render();
       },
-      null,
+      alive,
       (result) => noticeFor(label, result),
     );
+    // 期间切换了环境：结论属于旧环境，不放到新页面上（switchEnv 已清掉 switching）。
+    if (!alive()) return;
     S.switching = null;
     if (!done) {
       render();
@@ -1605,13 +2058,14 @@
     render();
     let result;
     try {
-      result = await call("POST", `/api/providers/${provider.id}/${action}`, { baseline });
+      result = await call("POST", envPath(`providers/${provider.id}/${action}`), { baseline });
     } catch (error) {
       if (error instanceof Dead) return null;
       throw error;
     }
     const slot = S.net.get(key);
-    if (!slot || slot.seq !== seq || S.dead) return null;
+    // 切换环境之后到达：属于另一个环境（槽位已在切换时清空）。
+    if (result.gen !== S.envGen || !slot || slot.seq !== seq || S.dead) return null;
     if (!S.snap || S.snap.baseline !== baseline || S.writeCounter !== gen) {
       S.net.delete(key);
       render();
@@ -1996,7 +2450,7 @@
           saving = token;
           dialog.sync();
           const label = `删除「${current.name}」`;
-          const done = await postWrite(`/api/providers/${current.id}/delete`, { baseline }, (result) => noticeFor(label, result));
+          const done = await postWrite(envPath(`providers/${current.id}/delete`), { baseline }, (result) => noticeFor(label, result));
           saving = 0;
           releaseWrite(token);
           if (!done || my !== instance) return;
@@ -2049,7 +2503,8 @@
         }
         // 本次提交的快照：第一个 await 之前读完所有输入。
         const draft = Object.assign(readDraft(), { baseline, template });
-        const path = editing ? `/api/providers/${current.id}/edit` : "/api/providers";
+        // 密封的上下文是完整路径（含环境 id）：为一个环境加密的凭证在另一个环境打不开。
+        const path = editing ? envPath(`providers/${current.id}/edit`) : envPath("providers");
         if (!editing && !draft.credential) {
           showError(official ? "请填写 setup-token" : "请填写 API Key");
           return;
@@ -2390,7 +2845,7 @@
         if (frozen.passthrough !== current.passthrough) payload.passthrough = frozen.passthrough;
         const label = `修改「${current.name}」的模型映射`;
         const done = await writeConfirmed(
-          `/api/profiles/${profileId}`,
+          envPath(`profiles/${profileId}`),
           payload,
           label,
           (token) => {
@@ -2463,26 +2918,310 @@
     node.showModal();
   }
 
+
+  // ---------------------------------------------------------------- 添加目录
+  const ADD_OUTCOMES = ["done", "timed_out", "failed"];
+  const OP_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+  function validPreflight(data) {
+    return data && data.ok === true && isStr(data.dir) && data.dir !== "" && isStr(data.id) && /^claude-[0-9a-f]{24}$/.test(data.id) && isStr(data.op) && OP_ID.test(data.op);
+  }
+
+  /**
+   * 添加结果：三项分别读取，缺键或类型不对的那一项是“未知”（null），从不当成 false；
+   * 只要有一项不完整，整体标为不完整。
+   */
+  function readAddResult(data) {
+    const tri = (key) => (data && has(data, key) && (data[key] === null || isBool(data[key])) ? data[key] : undefined);
+    const fields = { created: tri("created"), registered: tri("registered"), running: tri("running") };
+    const complete = Boolean(data) && isBool(data.ok) && ADD_OUTCOMES.includes(data.outcome) && Object.values(fields).every((v) => v !== undefined) && strOrNull(data.message);
+    for (const key of Object.keys(fields)) if (fields[key] === undefined) fields[key] = null;
+    return Object.assign(fields, { complete, outcome: complete ? data.outcome : null, message: data && isStr(data.message) ? data.message : null });
+  }
+
+  /** 单引号包起来（含特殊字符时），可直接粘贴到 sh / zsh / bash。 */
+  function shellQuote(text) {
+    return /^[A-Za-z0-9_@%+=:,./-]+$/.test(text) ? text : `'${text.replace(/'/g, "'\\''")}'`;
+  }
+
+  /**
+   * 添加并初始化一个 Claude 目录（v1：base URL + Bearer Key）。两步：
+   * 1. 预检只送目录，服务端返回规范化目录、期望的环境 id 和一次性操作 id；
+   * 2. 确认后用第 1 步那一刻冻结的表单值（不是当前输入框）密封 Key 并提交。
+   * 进行中不能关闭；结束后（不论结果）重新读取环境列表。
+   */
+  function openAddEnv(trigger) {
+    if (writeHeld() || S.dead || !S.envs || !S.envs.can_add) return;
+    const node = clear($("dlg-env"));
+    let instance = 0;
+    let busy = false;
+    let frozen = null; // 第 1 步提交时的 {dir, base_url, key}
+    let pre = null; // 预检结果 {dir, id, op}
+    let added = null; // 第 2 步的结果
+    const dialog = {
+      global: true,
+      sync: () => {},
+      onSnapshot: () => {},
+      onEnvs: () => {},
+      close() {
+        if (node.open) node.close();
+      },
+      retire() {
+        instance += 1;
+        if (frozen) frozen.key = "";
+        frozen = null;
+        pre = null;
+        clearSecrets([...node.querySelectorAll("input")]);
+      },
+    };
+    ownDialog(node, dialog);
+    // 预检或提交进行中：Esc 不关闭（结果要显示在这里）。
+    node.oncancel = (event) => {
+      if (busy) event.preventDefault();
+    };
+    node.onclose = () => {
+      if (node.open) return;
+      dialog.retire();
+      S.dialogs.delete(dialog);
+      clear(node);
+      restoreFocus(trigger);
+    };
+
+    const dir = el("input", { class: "input mono", id: "e-dir", placeholder: "/path/to/project/.claude", autocomplete: "off", spellcheck: "false" });
+    const url = el("input", { class: "input mono", id: "e-url", placeholder: "https://example.com/api", autocomplete: "off", spellcheck: "false" });
+    const key = el("input", { class: "input mono", id: "e-key", type: "password", placeholder: "sk-…", autocomplete: "off", spellcheck: "false" });
+    // 结果页不再显示输入框（那里可能已不是提交的值）；提交的值见上方的确认摘要。
+    const fields = el(
+      "div",
+      { class: "env-fields" },
+      el("div", { class: "field" }, el("label", { for: "e-dir", text: "Claude 配置目录（CLAUDE_CONFIG_DIR）" }), dir, el("span", { class: "hint", text: "不能是默认的 ~/.claude、~/.codex，不能在 AITP 数据目录里，也不能与已有环境的目录重叠。目录不存在时会创建。" })),
+      el("div", { class: "two" }, el("div", { class: "field" }, el("label", { for: "e-url", text: "服务商地址" }), url), el("div", { class: "field" }, el("label", { for: "e-key" }, "API Key", el("span", { class: "req", text: " *" })), key)),
+    );
+    const errorBox = el("div", { class: "form-error", role: "alert", id: "e-error", hidden: true });
+    const showError = (text) => {
+      clear(errorBox);
+      errorBox.append(icon("alert", "sm"), el("span", { text }));
+      errorBox.hidden = false;
+    };
+    const step = el("div", { class: "env-step" });
+    const back = el("button", { type: "button", class: "btn ghost", id: "e-back", text: "返回修改" });
+    const next = el("button", { type: "submit", class: "btn primary", id: "e-next", text: "检查目录" });
+    const cancel = el("button", { type: "button", class: "btn ghost", id: "e-cancel", text: "取消", on: { click: () => dialog.close() } });
+
+    dialog.sync = () => {
+      const form = pre === null && added === null;
+      for (const input of [dir, url, key]) input.disabled = busy || !form || S.dead;
+      next.disabled = busy || S.dead || added !== null || (pre !== null && writeHeld());
+      next.hidden = added !== null;
+      back.hidden = pre === null || added !== null;
+      back.disabled = busy;
+      cancel.disabled = busy;
+      cancel.textContent = added !== null ? "关闭" : "取消";
+      fields.hidden = added !== null;
+      for (const button of node.querySelectorAll("[data-goto]")) button.disabled = busy || writeHeld() || S.dead || !envById(button.dataset.goto);
+    };
+    dialog.onEnvs = () => dialog.sync();
+
+    const toForm = (message) => {
+      if (frozen) frozen.key = "";
+      frozen = null;
+      pre = null;
+      next.textContent = "检查目录";
+      clear(step);
+      if (message) showError(message);
+      dialog.sync();
+    };
+    back.addEventListener("click", () => toForm(null));
+
+    const showConfirm = () => {
+      clear(step);
+      next.textContent = "添加并初始化";
+      step.append(
+        el(
+          "div",
+          { class: "diff", id: "e-confirm" },
+          el("span", { class: "k", text: "目录" }),
+          mono(pre.dir),
+          el("span", { class: "k", text: "环境" }),
+          mono(pre.id),
+          el("span", { class: "k", text: "服务商" }),
+          el("span", {}, mono(frozen.base_url), " · Bearer"),
+        ),
+        pre.dir !== frozen.dir ? el("p", { class: "hint", text: `规范化后的目录与输入不同（输入：${frozen.dir}）；将使用上面的目录。` }) : null,
+        el("p", { class: "hint", text: "确认后会在这个目录初始化 Claude 配置，并为它启动一个独立的代理。" }),
+      );
+    };
+
+    const line = (value, yes, no, unsure) =>
+      el("li", { "data-state": value === true ? "yes" : value === false ? "no" : "unknown" }, icon(value === true ? "check" : value === false ? "x" : "alert", "sm"), el("span", { text: value === true ? yes : value === false ? no : unsure }));
+
+    /** 结果只按提交时的快照 sent（目录、环境 id）显示。 */
+    const showResult = (r, status, sent) => {
+      const summary = node.querySelector("#e-confirm");
+      clear(step);
+      if (summary) step.append(summary);
+      const id = sent.id;
+      const dirText = sent.dir;
+      if (status !== 200) step.append(banner("bad", "alert", `结果未知（HTTP ${status}）；下面以重新读取的环境列表为准。`));
+      else if (!r.complete) step.append(banner("bad", "alert", "结果未知（响应不完整）；缺少的项显示为“未知”，以环境列表为准。"));
+      else if (r.outcome === "timed_out") step.append(banner("warn", "alert", "初始化超过 120 秒，已终止；下面是重新观察到的落盘状态。"));
+      else if (r.outcome === "failed") step.append(banner("bad", "alert", `初始化没有完成${r.message ? `：${r.message}` : ""}。`));
+      step.append(
+        el(
+          "ul",
+          { class: "consequences add-result", id: "e-result" },
+          line(r.created, "已添加：目录已初始化", "未添加：目录没有初始化", "是否已添加：未知"),
+          line(r.registered, "已登记到后台服务", "未登记到后台服务", "是否已登记：未知"),
+          line(r.running, "代理运行中", "代理未运行（可在环境页启动）", "代理是否运行：未知"),
+        ),
+      );
+      if (r.created !== false && dirText) {
+        const command = `export CLAUDE_CONFIG_DIR=${shellQuote(dirText)}`;
+        step.append(
+          el(
+            "div",
+            { class: "banner info", id: "e-hint" },
+            el(
+              "div",
+              { class: "grow" },
+              el("p", { class: "hint-text", text: "Claude Code 只有在项目里 CLAUDE_CONFIG_DIR 指向这个目录时才会使用它，例如在项目的 direnv .envrc 里写：" }),
+              el("div", { class: "cmd" }, el("code", { text: command }), copyButton(command, "e-hint-copy")),
+              el("p", { class: "hint-text", text: "之前借用默认环境代理的 Claude Code 会话需要重开。" }),
+            ),
+          ),
+        );
+      }
+      if (id) step.append(el("div", { class: "row-gap" }, el("button", { type: "button", class: "btn", "data-goto": id, id: "e-goto", text: "切换到这个环境", on: { click: () => { dialog.close(); switchEnv(id); } } })));
+      dialog.sync();
+    };
+
+    async function submit() {
+      if (busy || added !== null || S.dead) return;
+      errorBox.hidden = true;
+      const my = instance;
+      if (pre === null) {
+        // 第 1 步：冻结本次提交的表单值，只把目录发给预检。
+        const values = { dir: dir.value.trim(), base_url: url.value.trim(), key: key.value };
+        if (!values.dir || !values.base_url || !values.key) {
+          values.key = "";
+          showError("目录、地址和 Key 都要填写");
+          return;
+        }
+        frozen = values;
+        busy = true;
+        dialog.sync();
+        let result;
+        try {
+          result = await call("POST", "/api/environments/preflight", { dir: frozen.dir });
+        } catch (error) {
+          if (error instanceof Dead) return;
+          throw error;
+        } finally {
+          busy = false;
+        }
+        if (my !== instance || S.dead) return;
+        if (result.status === 200 && validPreflight(result.data)) {
+          pre = { dir: result.data.dir, id: result.data.id, op: result.data.op };
+          showConfirm();
+          dialog.sync();
+          return;
+        }
+        toForm(result.status === 200 ? "检查结果不完整；没有添加，请重试" : errorText(result, "未添加"));
+        return;
+      }
+      // 第 2 步：用冻结的值和预检结果提交；当前输入框的内容不参与。
+      // 写令牌和 busy 一直持有到结果（或退回表单）已经显示：这期间不能再次提交、
+      // 返回或取消。预检结果在这里被消耗成不可变的快照，结果只按这份快照显示。
+      const token = takeWrite();
+      if (!token) return;
+      busy = true;
+      const sent = Object.freeze({ dir: pre.dir, id: pre.id, op: pre.op, base_url: frozen.base_url });
+      const secret = frozen.key;
+      frozen.key = "";
+      // 操作 id 只用一次：之后再提交必须重新预检。
+      pre = null;
+      dialog.sync();
+      const path = "/api/environments";
+      try {
+        let credential;
+        try {
+          credential = await seal(path, `${sent.dir}\n${sent.base_url}\n${sent.op}`, secret);
+        } catch (_) {
+          if (my === instance) toForm("加密凭证失败；请重新运行 aitp ui");
+          return;
+        }
+        let result;
+        try {
+          result = await call("POST", path, { op: sent.op, id: sent.id, dir: sent.dir, base_url: sent.base_url, credential }, { write: true });
+        } catch (error) {
+          if (error instanceof Dead) return;
+          throw error;
+        }
+        // 写后读：不论结果，都重新读取环境列表（POST 返回之前发出的列表读取已被丢弃）。
+        await refreshEnvs();
+        if (my !== instance || S.dead) return;
+        clearSecrets([key]);
+        if (result.status === 200) {
+          added = readAddResult(result.data);
+          showResult(added, 200, sent);
+          return;
+        }
+        if (result.status >= 500) {
+          added = readAddResult(null);
+          showResult(added, result.status, sent);
+          return;
+        }
+        // 明确拒绝（什么都没写）：回到第 1 步，预检结果作废，要重新检查。
+        toForm(errorText(result, "未添加"));
+      } finally {
+        busy = false;
+        releaseWrite(token);
+        if (my === instance && !S.dead) dialog.sync();
+      }
+    }
+
+    node.append(
+      el(
+        "form",
+        { method: "dialog", novalidate: true, on: { submit: (event) => { event.preventDefault(); submit(); } } },
+        el("div", { class: "dlg-head" }, el("h3", { id: "dlg-env-title", text: "添加目录" }), el("p", { text: "为一个项目添加独立的 Claude 环境。这个版本只支持自定义服务商：地址 + Bearer Key。" })),
+        el(
+          "div",
+          { class: "dlg-body" },
+          fields,
+          step,
+          errorBox,
+        ),
+        el("div", { class: "dlg-foot" }, back, el("div", { class: "right" }, cancel, next)),
+      ),
+    );
+    dialog.sync();
+    node.showModal();
+    dir.focus();
+  }
+
   // ---------------------------------------------------------------- 诊断
   async function copyDiagnostics(event) {
     const trigger = event && event.currentTarget;
     let result;
     try {
-      result = await call("GET", "/api/diagnostics", undefined, { text: true });
+      result = await call("GET", envPath("diagnostics"), undefined, { text: true });
     } catch (error) {
       if (error instanceof Dead) return;
       throw error;
     }
-    if (S.dead) return;
+    // 读取期间切换了环境：这份诊断属于另一个环境，不复制。
+    if (S.dead || result.gen !== S.envGen) return;
     if (result.status !== 200 || !isStr(result.data)) {
       toast("读取诊断信息失败", "bad");
       return;
     }
-    if (await copyText(result.data)) {
-      if (!S.dead) toast("已复制诊断信息（已脱敏）", "ok");
+    const copied = await copyText(result.data);
+    if (S.dead || result.gen !== S.envGen) return;
+    if (copied) {
+      toast("已复制诊断信息（已脱敏）", "ok");
       return;
     }
-    if (S.dead) return;
     const node = clear($("dlg-text"));
     node.append(
       el(
@@ -2507,6 +3246,16 @@
 
   // ---------------------------------------------------------------- 吐司
   let toastTimer = null;
+  /** 切换环境时清掉旧环境的提示和它的计时器。 */
+  function clearToast() {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    const node = $("toast");
+    if (node) {
+      clear(node);
+      node.className = "toast";
+    }
+  }
   function toast(text, kind) {
     if (S.dead) return;
     const node = clear($("toast"));

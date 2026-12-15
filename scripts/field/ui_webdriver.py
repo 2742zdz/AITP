@@ -75,7 +75,8 @@ sys.path.insert(0, str(HERE.parent / "e2e"))
 import run_acceptance as e2e  # noqa: E402
 
 CODE_RE = re.compile(r"[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}")
-LOGGED_IN = "const s = document.getElementById('strip'); return Boolean(s && !s.hidden && document.querySelector('.brand'));"
+# Logged in and the selected environment shown (not still waiting for its first snapshot).
+LOGGED_IN = "const s = document.getElementById('strip'); const v = document.getElementById('main').dataset.view; return Boolean(s && !s.hidden && document.querySelector('.brand') && v && v !== 'pending');"
 DEAD_TEXT = "const v = document.getElementById('dead'); return v && !v.hidden ? v.innerText : '';"
 
 

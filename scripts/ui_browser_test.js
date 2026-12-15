@@ -34,7 +34,19 @@
 //   - disconnect: the page goes dead, every input empty and disabled;
 //   - reload: dead, no login form;
 //   - another user's data (debug build, AITP_TEST_EUID): the page names the
-//     owner and offers no command.
+//     owner and offers no command;
+//   - the old layout (multi-environment spec §3.10, rev 6): one environment
+//     with the `migrate` hint, `/api/env/<id>/…` reaching the old handlers,
+//     other ids / add / start / stop refused with 409 and the same hint;
+//   - multiple environments against a mock back end serving the same page
+//     (default, an isolated Claude, a Codex-only environment): a clean
+//     first use, switching, a late response of the previous environment
+//     dropped, a stale list read after start not undoing it, the Codex
+//     environment with start / stop only, the add flow (preflight, the
+//     sealed submit using the values frozen at the preflight, success,
+//     refusals, a timeout with a partial result, a response missing keys),
+//     an open dialog's credential cleared by a switch; screenshots narrow
+//     and wide with --screenshots <dir>.
 // Firefox: launch file -> page -> exchange, code entry, reload, a mapping
 // edit through the dialog.
 //
@@ -58,11 +70,12 @@ const os = require('node:os');
 const path = require('node:path');
 
 function parseArgs(argv) {
-    const args = {aitp: null, browsers: ['chrome', 'firefox'], keep: false};
+    const args = {aitp: null, browsers: ['chrome', 'firefox'], keep: false, screenshots: null};
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === '--aitp') args.aitp = path.resolve(argv[++i]);
         else if (argv[i] === '--browsers') args.browsers = argv[++i].split(',').filter(Boolean);
         else if (argv[i] === '--keep') args.keep = true;
+        else if (argv[i] === '--screenshots') args.screenshots = path.resolve(argv[++i]);
         else throw new Error(`unknown argument ${argv[i]}`);
     }
     if (!args.aitp) throw new Error('--aitp <path to the aitp program> is required');
@@ -318,6 +331,16 @@ async function withChrome(binary, ws, body) {
         const page = {
             browser: 'chrome',
             dialogMessages,
+            send: (method, params) => cdp.send(method, params, sessionId),
+            /** The session header of the page's latest request. */
+            lastSession: () => {
+                for (const event of [...cdp.events].reverse()) {
+                    if (event.method !== 'Network.requestWillBeSent' || event.sessionId !== sessionId) continue;
+                    const headers = event.params.request.headers || {};
+                    for (const [key, value] of Object.entries(headers)) if (key.toLowerCase() === 'x-aitp-session') return value;
+                }
+                return null;
+            },
             navigate: (url) => cdp.send('Page.navigate', {url}, sessionId),
             reload: () => cdp.send('Page.reload', {}, sessionId),
             evaluate: async (expression) => {
@@ -422,8 +445,11 @@ async function withFirefox(binary, ws, body) {
 
 // ---------------------------------------------------------------- Checks
 
+// Logged in and the selected environment shown (not still waiting for its
+// first valid snapshot).
 const LOGGED_IN = `(() => { const strip = document.getElementById('strip');
-  return Boolean(strip && !strip.hidden && document.querySelector('.brand')); })()`;
+  const view = document.getElementById('main').dataset.view;
+  return Boolean(strip && !strip.hidden && document.querySelector('.brand') && view && view !== 'pending'); })()`;
 const DEAD_TEXT = `(() => { const veil = document.getElementById('dead'); return veil && !veil.hidden ? veil.innerText : ''; })()`;
 const INPUTS_EMPTY = `[...document.querySelectorAll('input, textarea')].every((input) => input.value === '' || input.type === 'radio' || input.type === 'checkbox')`;
 
@@ -546,7 +572,7 @@ async function chromeSession(page, ws, results, gateway) {
         await page.navigate(`http://127.0.0.1:${ui.port}/`);
         await waitFor('code entry', () => page.evaluate('Boolean(document.getElementById("code"))'));
         let failedReads = 0;
-        const gate = await page.intercept([{urlPattern: '*/api/snapshot', requestStage: 'Request'}], () => {
+        const gate = await page.intercept([{urlPattern: '*/api/env/*/snapshot', requestStage: 'Request'}], () => {
             if (failedReads === 0) {
                 failedReads += 1;
                 return 'fail500';
@@ -571,7 +597,7 @@ async function chromeSession(page, ws, results, gateway) {
     const proxyPassword = `pw${Date.now()}secret`;
     await check(results, 'chrome', 'add a provider: the request body carries only ciphertext', async () => {
         const bodies = [];
-        const capture = await page.intercept([{urlPattern: '*/api/providers', requestStage: 'Request'}], (params) => {
+        const capture = await page.intercept([{urlPattern: '*/api/env/*/providers', requestStage: 'Request'}], (params) => {
             if (params.request.method === 'POST') bodies.push(params.request.postData || '');
             return 'continue';
         });
@@ -598,10 +624,56 @@ async function chromeSession(page, ws, results, gateway) {
         assert.ok(!(await page.evaluate('document.body.innerText')).includes(key));
         assert.ok(await page.evaluate(INPUTS_EMPTY), 'inputs cleared after save');
     });
+    // 4b. The old layout (no services.json): one environment, the migrate
+    //     hint, the environment routes reaching the old handlers, everything
+    //     else refused with 409 and the same hint (nothing read or written).
+    await check(results, 'chrome', 'old layout: one environment, the migrate hint, 409 for other ids, add and start/stop', async () => {
+        const hint = 'aitp migrate` 后可管理多个环境';
+        await waitFor('the layout notice', () => page.evaluate(`(document.getElementById('layout-notice') || {}).innerText || ''`).then((text) => text.includes(hint)));
+        assert.equal(await page.evaluate('document.getElementById("env-switch").options.length'), 1);
+        assert.equal(await page.evaluate('document.getElementById("env-switch").value'), 'default');
+        assert.equal(await page.evaluate('document.querySelector("[data-key=service-start]").disabled && document.querySelector("[data-key=service-stop]").disabled'), true);
+        assert.equal(await page.evaluate('document.querySelector("[data-key=env-add]").disabled'), true);
+        // The default environment shows the Claude part and the Codex row.
+        assert.ok(await page.evaluate('Boolean(document.querySelector("#env-card dd[data-family=codex]")) && document.getElementById("main").dataset.view === "claude"'));
+        const session = page.lastSession();
+        assert.ok(session, 'the session header');
+        const api = (method, apiPath, body) => fetch(`http://127.0.0.1:${ui.port}${apiPath}`, {
+            method,
+            headers: Object.assign({'X-AITP-Session': session}, body === undefined ? {} : {'Content-Type': 'application/json', Origin: `http://127.0.0.1:${ui.port}`}),
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        const list = await (await api('GET', '/api/environments')).json();
+        assert.equal(list.layout, 'legacy');
+        assert.ok(list.notice.includes(hint), list.notice);
+        assert.equal(list.can_add, false);
+        assert.deepEqual(list.environments.map((env) => env.id), ['default']);
+        assert.equal(list.environments[0].service, false);
+        const legacyRefusal = async (response, what) => {
+            assert.equal(response.status, 409, what);
+            const data = await response.json();
+            assert.equal(data.error, 'legacy_layout', what);
+            assert.ok(data.message.includes(hint), what);
+        };
+        const other = 'claude-0123456789abcdef01234567';
+        await legacyRefusal(await api('GET', `/api/env/${other}/snapshot`), 'another id (read)');
+        await legacyRefusal(await api('POST', `/api/env/${other}/providers/p_0123456789ab/delete`, {baseline: 'absent'}), 'another id (write)');
+        await legacyRefusal(await api('POST', '/api/env/default/service/start', {}), 'start');
+        await legacyRefusal(await api('POST', '/api/env/default/service/stop', {}), 'stop');
+        await legacyRefusal(await api('POST', '/api/environments/preflight', {dir: '/tmp/x'}), 'preflight');
+        await legacyRefusal(await api('POST', '/api/environments', {}), 'add');
+        assert.equal((await api('GET', '/api/env/Default/snapshot')).status, 404, 'a malformed id');
+        // The environment route and the old unprefixed route read the same.
+        const scoped = await (await api('GET', '/api/env/default/snapshot')).json();
+        const plain = await (await api('GET', '/api/snapshot')).json();
+        assert.equal(scoped.ok, true);
+        assert.equal(scoped.baseline, plain.baseline);
+        return list.notice;
+    });
     // 6. An older snapshot resolving after a write does not undo it.
     await check(results, 'chrome', 'an older snapshot arriving after a write is dropped', async () => {
         let first = true;
-        const hold = await page.intercept([{urlPattern: '*/api/snapshot', requestStage: 'Response'}], () => {
+        const hold = await page.intercept([{urlPattern: '*/api/env/*/snapshot', requestStage: 'Response'}], () => {
             if (first) {
                 first = false;
                 return 'hold';
@@ -634,7 +706,7 @@ async function chromeSession(page, ws, results, gateway) {
         let failed = 0;
         const gate = await page.intercept([
             {urlPattern: '*/use', requestStage: 'Response'},
-            {urlPattern: '*/api/snapshot', requestStage: 'Request'},
+            {urlPattern: '*/api/env/*/snapshot', requestStage: 'Request'},
         ], (params) => {
             if (params.request.url.endsWith('/use')) {
                 failing = true;
@@ -715,7 +787,7 @@ async function chromeSession(page, ws, results, gateway) {
     //     follow the snapshot read after the write.
     const gatewayProfile = () => ws.store().profiles.find((profile) => profile.tiers.default.provider === ws.store().providers.find((p) => p.name === 'gateway').id);
     const mappingBodies = [];
-    const captureMapping = async () => page.intercept([{urlPattern: '*/api/profiles/*', requestStage: 'Request'}], (params) => {
+    const captureMapping = async () => page.intercept([{urlPattern: '*/api/env/*/profiles/*', requestStage: 'Request'}], (params) => {
         if (params.request.method === 'POST') mappingBodies.push({url: params.request.url, body: JSON.parse(params.request.postData || '{}')});
         return 'continue';
     });
@@ -753,7 +825,7 @@ async function chromeSession(page, ws, results, gateway) {
     // M2. An older snapshot resolving after a mapping write does not undo it.
     await check(results, 'chrome', 'model mapping: an older snapshot arriving after the write is dropped', async () => {
         let first = true;
-        const hold = await page.intercept([{urlPattern: '*/api/snapshot', requestStage: 'Response'}], () => {
+        const hold = await page.intercept([{urlPattern: '*/api/env/*/snapshot', requestStage: 'Response'}], () => {
             if (first) {
                 first = false;
                 return 'hold';
@@ -776,7 +848,7 @@ async function chromeSession(page, ws, results, gateway) {
     // M3. A snapshot with a missing key is refused (never read as empty).
     await check(results, 'chrome', 'a snapshot missing the tiers is refused, the page keeps the last valid one', async () => {
         let mutated = 0;
-        const gate = await page.intercept([{urlPattern: '*/api/snapshot', requestStage: 'Response'}], () => (json) => {
+        const gate = await page.intercept([{urlPattern: '*/api/env/*/snapshot', requestStage: 'Response'}], () => (json) => {
             mutated += 1;
             for (const profile of json.profiles) delete profile.tiers;
             return json;
@@ -907,7 +979,7 @@ async function chromeSession(page, ws, results, gateway) {
         await page.evaluate(click(byText('#dlg-mapping button', '按最新数据继续')));
         // Haiku's target on browser-b2 renamed: the active route changes.
         const posts = [];
-        const hold = await page.intercept([{urlPattern: '*/api/profiles/*', requestStage: 'Request'}], (params) => {
+        const hold = await page.intercept([{urlPattern: '*/api/env/*/profiles/*', requestStage: 'Request'}], (params) => {
             if (params.request.method !== 'POST') return 'continue';
             posts.push(params.request.postData);
             return 'hold';
@@ -1033,7 +1105,7 @@ async function chromeSession(page, ws, results, gateway) {
         await page.evaluate(click(byText('.rail-item', 'browser-b2')));
         await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
         const journal = path.join(ws.home, '.aitp', 'providers.journal.json');
-        const gate = await page.intercept([{urlPattern: '*/api/providers/*', requestStage: 'Request'}], (params) => {
+        const gate = await page.intercept([{urlPattern: '*/api/env/*/providers/*', requestStage: 'Request'}], (params) => {
             if (params.request.method !== 'POST') return 'continue';
             fs.writeFileSync(journal, '{"schema":1}\n', {mode: 0o600});
             return 'fail500';
@@ -1079,7 +1151,591 @@ async function chromeSession(page, ws, results, gateway) {
             await ws.stopUi(ui);
         }
     });
+    await mockSession(page, ws, results);
     void gateway;
+}
+
+// ---------------------------------------------------------------- Mock multi-environment back end
+//
+// The page's own files (src/ui/assets) served by a small HTTP server that
+// speaks the page's protocol: the signed hello and exchange, the sealed
+// credentials (opened here with the same HKDF / AES-GCM and AAD), and the
+// multi-environment contract of spec §3.10 that the back end of the new
+// layout will serve. Responses can be held and released in any order.
+
+const ASSETS = path.join(__dirname, '..', 'src', 'ui', 'assets');
+const PREVIEW = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-haiku-4-5-20251001', 'claude-fable-5-2', 'other-model-name'];
+const MOCK_CLAUDE = 'claude-aaaaaaaaaaaaaaaaaaaaaaaa';
+const MOCK_CODEX = 'codex-bbbbbbbbbbbbbbbbbbbbbbbb';
+
+function mockSnapshot(providerName, listen, alternative) {
+    const provider = 'p_000000000001';
+    const profile = 'c_000000000001';
+    const tiers = () => ['opus', 'sonnet', 'haiku', 'fable', 'default'].map((tier) => ({tier, state: tier === 'default' ? 'keep' : 'inherit', provider_id: provider, model: null, forwards: true}));
+    const preview = () => PREVIEW.map((name) => ({name, tier: name.includes('opus') ? 'opus' : name.includes('sonnet') ? 'sonnet' : name.includes('haiku') ? 'haiku' : name.includes('fable') ? 'fable' : 'default', provider_id: provider, sent: name, rule: 'passthrough', refused: null}));
+    const extra = alternative ? [{id: 'c_000000000002', name: alternative, provider_id: provider, model: null, active: false, source: 'manual', passthrough: true, cross_provider: false, tiers: tiers(), preview: preview()}] : [];
+    return {
+        ok: true, mode: 'ok', repair: null, baseline: 'a'.repeat(32), revision: 3, saved_active: profile,
+        providers: [{
+            id: provider, name: providerName, template: 'custom', protocol: 'anthropic', base_url: `https://${providerName}.example/api`,
+            auth: 'bearer', credential: '****wxyz', egress: {mode: 'inherit', proxy: null}, source: 'manual', active: true,
+            plain_http_remote: false, used_by: ['opus', 'sonnet', 'haiku', 'fable', 'default'].map((tier) => ({profile_id: profile, tier})),
+            removes: [profile], in_active_route: true,
+        }],
+        profiles: [{
+            id: profile, name: providerName, provider_id: provider, model: null, active: true, source: 'manual', passthrough: true, cross_provider: false,
+            tiers: ['opus', 'sonnet', 'haiku', 'fable', 'default'].map((tier) => ({tier, state: tier === 'default' ? 'keep' : 'inherit', provider_id: provider, model: null, forwards: true})),
+            preview: PREVIEW.map((name) => ({name, tier: name.includes('opus') ? 'opus' : name.includes('sonnet') ? 'sonnet' : name.includes('haiku') ? 'haiku' : name.includes('fable') ? 'fable' : 'default', provider_id: provider, sent: name, rule: 'passthrough', refused: null})),
+        }, ...extra],
+        settings: 'this_instance', receipt: {status: 'present', applied_active: profile, applied_revision: 3},
+        proxy: {state: 'applied', observed_at: '2026-12-15T00:00:00Z', applied_revision: 3, applied_profile: profile},
+        listen, notice: null, version: '0.3.0', store_schema: 2, saved_status: 'applied', model_hints: [],
+    };
+}
+
+function mockEnvironments() {
+    return [
+        {id: 'default', kind: 'default', dir: '/home/u/.aitp', products: [{family: 'claude', dir: '/home/u/.claude', present: true}, {family: 'codex', dir: '/home/u/.codex', present: true}],
+            identity: 'confirmed', enabled: true, state: 'running', reason: null, listen: '127.0.0.1:41001', probe: 'applied', providers: true, service: true},
+        {id: MOCK_CLAUDE, kind: 'claude', dir: `/home/u/.aitp/environments/${MOCK_CLAUDE}`, products: [{family: 'claude', dir: '/work/project-a/.claude', present: true}],
+            identity: 'confirmed', enabled: true, state: 'running', reason: null, listen: '127.0.0.1:41003', probe: 'applied', providers: true, service: true},
+        {id: MOCK_CODEX, kind: 'codex', dir: `/home/u/.aitp/environments/${MOCK_CODEX}`, products: [{family: 'codex', dir: '/work/project-b/.codex', present: true}],
+            identity: 'confirmed', enabled: false, state: 'stopped', reason: null, listen: '127.0.0.1:41005', probe: 'not_running', providers: false, service: true},
+    ];
+}
+
+class MockBackend {
+    constructor() {
+        const crypto = require('node:crypto');
+        this.crypto = crypto;
+        const {privateKey, publicKey} = crypto.generateKeyPairSync('ec', {namedCurve: 'P-256'});
+        this.privateKey = privateKey;
+        const jwk = publicKey.export({format: 'jwk'});
+        this.publicText = Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, 'base64url'), Buffer.from(jwk.y, 'base64url')]).toString('base64url');
+        const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+        this.code = [...crypto.randomBytes(16)].map((byte) => alphabet[byte % 32]).join('');
+        this.session = null;
+        this.seal = null;
+        this.challenges = new Set();
+        this.reset();
+    }
+
+    reset() {
+        this.environments = mockEnvironments();
+        this.snapshots = {default: mockSnapshot('prov-default', '127.0.0.1:41001'), [MOCK_CLAUDE]: mockSnapshot('prov-project-a', '127.0.0.1:41003')};
+        this.requests = [];
+        this.holds = [];
+        // The preflight answer without its op and id: the route issues a
+        // fresh op per preflight (an add consumes it once) and one
+        // environment id per directory, so every scenario adds its own
+        // environment (like the back end).
+        this.preflight = (body) => [200, {ok: true, dir: body.dir.replace('/./', '/')}];
+        this.ids = new Map();
+        this.lastId = null;
+        this.ops = new Set();
+        this.opCount = 0;
+        this.lastOp = null;
+        // Called with the environment on a profile write (a test changes what
+        // the next list read shows).
+        this.onWrite = null;
+        this.add = (body) => [200, {ok: true, outcome: 'done', id: body.id, dir: body.dir, created: true, registered: true, running: true, message: null}];
+        this.added = [];
+    }
+
+    sign(message) {
+        return this.crypto.sign('sha256', Buffer.from(message), {key: this.privateKey, dsaEncoding: 'ieee-p1363'}).toString('base64url');
+    }
+
+    open(sealed, aad) {
+        const key = Buffer.from(this.crypto.hkdfSync('sha256', Buffer.from(this.seal, 'base64url'), Buffer.alloc(0), Buffer.from('aitp-ui-cred-v1'), 32));
+        const data = Buffer.from(sealed.ct, 'base64url');
+        const decipher = this.crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(sealed.nonce, 'base64url'));
+        decipher.setAAD(Buffer.from(aad));
+        decipher.setAuthTag(data.subarray(data.length - 16));
+        return Buffer.concat([decipher.update(data.subarray(0, data.length - 16)), decipher.final()]).toString('utf8');
+    }
+
+    /** Drops every hold and sends what is held (a failed check leaves none behind). */
+    releaseAll() {
+        for (const entry of this.holds.splice(0)) for (const send of entry.held.splice(0)) send();
+        this.onWrite = null;
+    }
+
+    /** Holds the next responses matching `predicate(method, path)` until released. */
+    hold(predicate) {
+        const entry = {predicate, held: []};
+        this.holds.push(entry);
+        return {
+            held: entry.held,
+            release: (index) => entry.held.splice(index, 1)[0](),
+            fail: (index) => entry.held.splice(index, 1)[0].fail(),
+            // Stops holding new responses; the held ones stay until released.
+            unhook: () => this.holds.splice(this.holds.indexOf(entry), 1),
+            stop: () => {
+                this.holds.splice(this.holds.indexOf(entry), 1);
+                for (const send of entry.held.splice(0)) send();
+            },
+        };
+    }
+
+    route(method, url, body) {
+        const index = /^\/api\/env\/([^/]+)\/(.*)$/.exec(url);
+        if (method === 'GET' && url === '/api/environments')
+            return [200, {ok: true, layout: 'ready', notice: null, can_add: true, current: 'default', environments: JSON.parse(JSON.stringify(this.environments))}];
+        if (method === 'POST' && url === '/api/environments/preflight') {
+            const [status, data] = this.preflight(body);
+            if (status === 200) {
+                data.op = `op_${String(++this.opCount).padStart(6, '0')}`;
+                this.ops.add(data.op);
+                this.lastOp = data.op;
+                if (!this.ids.has(data.dir)) this.ids.set(data.dir, `claude-${(0xc00000 + this.ids.size).toString(16).padStart(24, '0')}`);
+                data.id = this.ids.get(data.dir);
+                this.lastId = data.id;
+            }
+            return [status, data];
+        }
+        if (method === 'POST' && url === '/api/environments') {
+            if (!this.ops.delete(body.op)) return [409, {ok: false, error: 'op_unknown', message: '检查结果已过期，请重新检查目录'}];
+            let key;
+            try {
+                key = this.open(body.credential, `POST\n/api/environments\n${body.dir}\n${body.base_url}\n${body.op}`);
+            } catch (_) {
+                return [400, {ok: false, error: 'credential_sealed', message: '凭证必须在页面内加密后提交'}];
+            }
+            this.added.push({body, key});
+            const [status, data] = this.add(body);
+            if (this.environments.some((item) => item.id === body.id)) return [409, {ok: false, error: 'exists', message: '未添加：这个目录已经初始化过'}];
+            if (status === 200 && data.created) {
+                this.environments.push({id: body.id, kind: 'claude', dir: `/home/u/.aitp/environments/${body.id}`, products: [{family: 'claude', dir: body.dir, present: true}],
+                    identity: 'confirmed', enabled: data.registered === true, state: data.running ? 'running' : 'stopped', reason: null, listen: '127.0.0.1:41007',
+                    probe: data.running ? 'running' : 'not_running', providers: true, service: true});
+                this.snapshots[body.id] = mockSnapshot('prov-new', '127.0.0.1:41007');
+            }
+            return [status, data];
+        }
+        if (!index) return [404, null];
+        const [, id, rest] = index;
+        const env = this.environments.find((item) => item.id === id);
+        if (!env) return [404, {ok: false, error: 'unknown_environment', message: '环境不存在'}];
+        if (method === 'GET' && rest === 'snapshot') {
+            if (!env.providers) return [404, null];
+            // The proxy part of the snapshot and the list come from the same
+            // state (the environment's probe and listen address).
+            const snap = JSON.parse(JSON.stringify(this.snapshots[id]));
+            snap.listen = env.listen;
+            snap.proxy.state = env.probe;
+            return [200, snap];
+        }
+        if (method === 'POST' && /^service\/(start|stop)$/.test(rest)) {
+            const start = rest.endsWith('start');
+            const state = start ? 'running' : 'stopped';
+            // Takes effect when the answer is sent (a held start / stop has
+            // not happened yet for reads issued meanwhile).
+            const effect = () => {
+                env.state = state;
+                env.probe = start ? 'running' : 'not_running';
+                env.enabled = start;
+                env.reason = null;
+            };
+            return [200, {ok: true, outcome: 'ok', state, reason: null, message: null}, effect];
+        }
+        const use = /^profiles\/(c_[0-9a-f]{12})\/use$/.exec(rest);
+        if (method === 'POST' && use && env.providers) {
+            const snap = this.snapshots[id];
+            for (const profile of snap.profiles) profile.active = profile.id === use[1];
+            snap.saved_active = use[1];
+            if (this.onWrite) this.onWrite(env);
+            return [200, {ok: true, disk: 'committed', target: {store_id: 's_mock', revision: 4}, proxy: 'applied', observed_revision: 4}];
+        }
+        return [404, null];
+    }
+
+    async start() {
+        const server = http.createServer((request, response) => {
+            let raw = '';
+            request.on('data', (chunk) => (raw += chunk));
+            request.on('end', () => {
+                const url = request.url.split('?')[0].split('#')[0];
+                const reply = (status, type, body) => {
+                    response.writeHead(status, {'content-type': type, 'cache-control': 'no-store'});
+                    response.end(body);
+                };
+                if (request.method === 'GET' && (url === '/' || url === '/app.js' || url === '/style.css')) {
+                    const file = url === '/' ? 'index.html' : url.slice(1);
+                    let text = fs.readFileSync(path.join(ASSETS, file), 'utf8');
+                    if (file === 'index.html') text = text.replace('<meta name="aitp-key" content="">', `<meta name="aitp-key" content="${this.publicText}">`);
+                    reply(200, file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8', text);
+                    return;
+                }
+                if (!url.startsWith('/api/')) {
+                    reply(404, 'text/plain', '');
+                    return;
+                }
+                let body = null;
+                try {
+                    body = raw ? JSON.parse(raw) : null;
+                } catch (_) {
+                    body = null;
+                }
+                const json = (status, data) => reply(status, 'application/json', data === null ? '' : JSON.stringify(data));
+                if (url === '/api/hello') {
+                    const challenge = this.crypto.randomBytes(16).toString('base64url');
+                    this.challenges.add(challenge);
+                    json(200, {ok: true, challenge, signature: this.sign(`aitp-ui-hello\n${body.nonce}\n${challenge}`)});
+                    return;
+                }
+                if (url === '/api/session') {
+                    const proof = this.crypto.createHmac('sha256', this.code).update(`aitp-ui-code\n${body.challenge}\n${body.nonce}`).digest('base64url');
+                    if (this.session || !this.challenges.has(body.challenge) || proof !== body.proof) {
+                        json(401, {ok: false, error: 'code_refused', message: '登录码不对'});
+                        return;
+                    }
+                    this.session = this.crypto.randomBytes(24).toString('base64url');
+                    this.seal = this.crypto.randomBytes(32).toString('base64url');
+                    json(200, {ok: true, session: this.session, seal: this.seal, signature: this.sign(`aitp-ui-exchange\n${body.nonce}\n${body.challenge}\n${this.session}\n${this.seal}`)});
+                    return;
+                }
+                if (!this.session || request.headers['x-aitp-session'] !== this.session) {
+                    json(401, null);
+                    return;
+                }
+                this.requests.push({method: request.method, url, body});
+                // Computed now (the state at the time of the request), sent when released.
+                const [status, data, effect] = this.route(request.method, url, body);
+                const send = () => {
+                    if (effect) effect();
+                    json(status, data);
+                };
+                // A body that cannot be read: the headers promise more than is sent.
+                send.fail = () => {
+                    response.writeHead(200, {'content-type': 'application/json', 'content-length': '4096'});
+                    response.write('{');
+                    response.destroy();
+                };
+                const hold = this.holds.find((entry) => entry.predicate(request.method, url));
+                if (hold) hold.held.push(send);
+                else send();
+            });
+        });
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        this.server = server;
+        this.port = server.address().port;
+        return this;
+    }
+}
+
+const pageText = 'document.body.innerText';
+const mainView = 'document.getElementById("main").dataset.view';
+const selectEnv = (id) => `(() => { const select = document.getElementById('env-switch'); select.value = ${JSON.stringify(id)}; select.dispatchEvent(new Event('change')); return select.value; })()`;
+
+async function screenshot(page, dir, name, width, height) {
+    if (!dir) return null;
+    fs.mkdirSync(dir, {recursive: true});
+    await page.send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: 1, mobile: width < 600});
+    await sleep(400);
+    const {data} = await page.send('Page.captureScreenshot', {format: 'png'});
+    const file = path.join(dir, `${name}-${width}.png`);
+    fs.writeFileSync(file, Buffer.from(data, 'base64'));
+    await page.send('Emulation.clearDeviceMetricsOverride', {});
+    return file;
+}
+
+async function mockSession(page, ws, results) {
+    const mock = await new MockBackend().start();
+    ws.servers.push(mock.server);
+    const shots = ws.screenshots;
+    const shotAll = async (name) => {
+        const files = [];
+        for (const [width, height] of [[390, 844], [1440, 900]]) files.push(await screenshot(page, shots, name, width, height));
+        return files.filter(Boolean).join(', ');
+    };
+    const ok = await check(results, 'chrome', 'multi-env: clean first use, three environments, default shows Claude + the Codex row', async () => {
+        const code = `${mock.code.slice(0, 4)}-${mock.code.slice(4, 8)}-${mock.code.slice(8, 12)}-${mock.code.slice(12)}`;
+        await page.navigate(`http://127.0.0.1:${mock.port}/#k=${code}`);
+        await waitFor('logged in (mock)', () => page.evaluate(LOGGED_IN), 20000);
+        await waitFor('the default snapshot', () => page.evaluate(`${pageText}.includes('prov-default')`));
+        assert.equal(await page.evaluate(mainView), 'claude');
+        const options = await page.evaluate('[...document.getElementById("env-switch").options].map((o) => o.value)');
+        assert.deepEqual(options, ['default', MOCK_CLAUDE, MOCK_CODEX]);
+        assert.ok(await page.evaluate('Boolean(document.querySelector("#env-card dd[data-family=codex]")) && Boolean(document.querySelector("#env-card dd[data-family=claude]"))'));
+        assert.equal(await page.evaluate('Boolean(document.getElementById("layout-notice"))'), false, 'no migrate hint in the new layout');
+        assert.ok(mock.requests.some((r) => r.url === '/api/env/default/snapshot'));
+        return shotAll('default');
+    });
+    if (!ok) return;
+    await check(results, 'chrome', 'multi-env: a late snapshot of the previous environment is dropped after a switch', async () => {
+        const hold = mock.hold((method, url) => method === 'GET' && url === '/api/env/default/snapshot');
+        await waitFor('a default poll held', () => hold.held.length >= 1, 12000);
+        mock.snapshots.default = mockSnapshot('prov-default-late', '127.0.0.1:41001');
+        assert.equal(await page.evaluate(selectEnv(MOCK_CLAUDE)), MOCK_CLAUDE);
+        await waitFor('the project snapshot', () => page.evaluate(`${pageText}.includes('prov-project-a')`));
+        hold.stop();
+        await sleep(600);
+        const text = await page.evaluate(pageText);
+        assert.ok(text.includes('prov-project-a') && !text.includes('prov-default'), text.slice(0, 400));
+        assert.equal(await page.evaluate('document.getElementById("env-switch").value'), MOCK_CLAUDE);
+        mock.snapshots.default = mockSnapshot('prov-default', '127.0.0.1:41001');
+        return shotAll('claude');
+    });
+    await check(results, 'chrome', 'multi-env: switching closes an open dialog and clears its credential', async () => {
+        await page.evaluate(click(byText('.tab', '服务商')));
+        await page.evaluate(click(byText('button', '新增服务商')));
+        await waitFor('the provider dialog', () => page.evaluate('document.getElementById("dlg-provider").open'));
+        await page.evaluate(`(() => { document.getElementById('f-cred').value = 'sk-typed-before-switch-01'; return true; })()`);
+        await page.evaluate(selectEnv('default'));
+        await waitFor('the dialog closed', async () => !(await page.evaluate('document.getElementById("dlg-provider").open')));
+        assert.ok(await page.evaluate(INPUTS_EMPTY));
+        assert.ok(!(await page.evaluate('document.documentElement.outerHTML')).includes('sk-typed-before-switch-01'));
+        await waitFor('the default snapshot again', () => page.evaluate(`${pageText}.includes('prov-default')`));
+    });
+    await check(results, 'chrome', 'multi-env: the Codex environment has status and start/stop only; a stale list read after start is dropped', async () => {
+        const before = mock.requests.length;
+        await page.evaluate(selectEnv(MOCK_CODEX));
+        await waitFor('the codex view', async () => (await page.evaluate(mainView)) === 'codex');
+        const state = await page.evaluate(`(() => ({
+            tabs: document.querySelectorAll('.tab').length,
+            diagnostics: Boolean(document.querySelector('[data-key=diagnostics]')),
+            buttons: [...document.querySelectorAll('#main button')].map((b) => b.dataset.key).filter(Boolean),
+            text: document.getElementById('env-card').innerText,
+        }))()`);
+        assert.equal(state.tabs, 0);
+        assert.equal(state.diagnostics, false);
+        assert.deepEqual(state.buttons.sort(), ['service-start', 'service-stop']);
+        for (const word of ['/work/project-b/.codex', '127.0.0.1:41005', '已停止', '没有程序在监听', '已确认']) assert.ok(state.text.includes(word), `${word}: ${state.text}`);
+        await sleep(300);
+        assert.ok(!mock.requests.slice(before).some((r) => r.url.startsWith(`/api/env/${MOCK_CODEX}/`) && r.method === 'GET'), 'no snapshot read for a Codex environment');
+        // A list read sent before the start, answered after it: dropped.
+        const stale = mock.hold((method, url) => method === 'GET' && url === '/api/environments');
+        await waitFor('a list poll held', () => stale.held.length >= 1, 12000);
+        const heldCount = stale.held.length;
+        mock.holds.splice(mock.holds.indexOf(mock.holds.find((h) => h.held === stale.held)), 1);
+        await page.evaluate(click('document.querySelector("[data-key=service-start]")'));
+        await waitFor('the start result', () => page.evaluate(`(document.getElementById('env-notice') || {}).innerText || ''`).then((text) => text.includes('已启动，代理运行中')));
+        assert.ok(mock.requests.some((r) => r.method === 'POST' && r.url === `/api/env/${MOCK_CODEX}/service/start`));
+        for (let i = 0; i < heldCount; i++) stale.release(0);
+        await sleep(600);
+        const card = await page.evaluate('document.getElementById("env-card").innerText');
+        assert.ok(card.includes('运行中') && !card.includes('已停止'), card);
+        assert.equal(await page.evaluate('document.querySelector("[data-key=service-start]").disabled'), true);
+        return shotAll('codex');
+    });
+    await check(results, 'chrome', 'multi-env: a list read issued while a stop is in flight is dropped even when answered first; the write token is held until the conclusion', async () => {
+        mock.releaseAll();
+        const post = mock.hold((method, url) => method === 'POST' && url === `/api/env/${MOCK_CODEX}/service/stop`);
+        await page.evaluate(click('document.querySelector("[data-key=service-stop]")'));
+        await waitFor('the stop held', () => post.held.length === 1, 5000);
+        // Observed while the stop is in flight (it has not taken effect yet).
+        mock.environments.find((item) => item.id === MOCK_CODEX).reason = 'port_in_use';
+        const lists = mock.hold((method, url) => method === 'GET' && url === '/api/environments');
+        await waitFor('a list poll issued while the stop is in flight', () => lists.held.length >= 1, 12000);
+        assert.equal(await page.evaluate('document.getElementById("env-switch").disabled'), true, 'no switching during the write');
+        const stale = lists.held.length;
+        post.unhook();
+        post.release(0);
+        await waitFor('the read after the stop', () => lists.held.length > stale, 5000);
+        // The stale read answers first: dropped (issued before the stop returned).
+        for (let i = 0; i < stale; i++) lists.release(0);
+        await sleep(400);
+        let card = await page.evaluate('document.getElementById("env-card").innerText');
+        assert.ok(!card.includes('监听端口被占用'), card);
+        assert.equal(await page.evaluate('document.getElementById("env-switch").disabled'), true, 'token held until the read back');
+        assert.equal(await page.evaluate('Boolean(document.getElementById("env-notice"))'), false, 'no conclusion before the read back');
+        lists.stop();
+        await waitFor('the stop result', () => page.evaluate(`(document.getElementById('env-notice') || {}).innerText || ''`).then((text) => text.includes('已停止')));
+        card = await page.evaluate('document.getElementById("env-card").innerText');
+        assert.ok(card.includes('已停止') && !card.includes('监听端口被占用'), card);
+        assert.equal(await page.evaluate('document.getElementById("env-switch").disabled'), false, 'token released after the conclusion');
+    });
+    await check(results, 'chrome', 'multi-env: a request of the previous environment that fails after a switch is discarded; the page stays alive', async () => {
+        mock.releaseAll();
+        const hold = mock.hold((method, url) => method === 'GET' && url === '/api/env/default/snapshot');
+        await page.evaluate(selectEnv('default'));
+        await waitFor('the default read held', () => hold.held.length >= 1, 5000);
+        assert.equal(await page.evaluate(selectEnv(MOCK_CLAUDE)), MOCK_CLAUDE);
+        await waitFor('the project snapshot', () => page.evaluate(`${pageText}.includes('prov-project-a')`));
+        hold.unhook();
+        while (hold.held.length) hold.fail(0);
+        await sleep(600);
+        assert.equal(await page.evaluate('document.getElementById("dead").hidden'), true, 'the page is still alive');
+        assert.ok((await page.evaluate(pageText)).includes('prov-project-a'));
+        assert.equal(await page.evaluate('document.getElementById("env-switch").disabled'), false);
+    });
+    await check(results, 'chrome', 'multi-env: a configuration write reads the environment list again (card and switcher follow the write)', async () => {
+        mock.releaseAll();
+        mock.snapshots[MOCK_CLAUDE] = mockSnapshot('prov-project-a', '127.0.0.1:41003', 'project-alt');
+        await page.evaluate(selectEnv('default'));
+        await page.evaluate(selectEnv(MOCK_CLAUDE));
+        await waitFor('the project snapshot', () => page.evaluate(`${pageText}.includes('prov-project-a')`));
+        await page.evaluate(click(byText('.tab', '配置')));
+        await waitFor('the second profile', () => page.evaluate(`Boolean(${byText('.rail-item', 'project-alt')})`));
+        await page.evaluate(click(byText('.rail-item', 'project-alt')));
+        await waitFor('the switch button', () => page.evaluate('Boolean(document.getElementById("switch-btn")) && !document.getElementById("switch-btn").disabled'));
+        mock.onWrite = (env) => {
+            env.reason = 'writer_wait';
+        };
+        await page.evaluate(click('document.getElementById("switch-btn")'));
+        await waitFor('the switch confirmation', () => page.evaluate('document.getElementById("dlg-switch").open'));
+        await page.evaluate(click('document.querySelector(\'#dlg-switch button[value="ok"]\')'));
+        await waitFor('the card after the write', () => page.evaluate(`document.getElementById('env-card').innerText.includes('等待另一个写入完成')`), 3000);
+        const index = mock.requests.findIndex((r) => r.method === 'POST' && r.url === `/api/env/${MOCK_CLAUDE}/profiles/c_000000000002/use`);
+        assert.ok(index >= 0);
+        const next = mock.requests.slice(index + 1, index + 3).map((r) => `${r.method} ${r.url}`).sort();
+        assert.deepEqual(next, ['GET /api/env/' + MOCK_CLAUDE + '/snapshot', 'GET /api/environments'], 'snapshot and list read right after the write');
+        mock.onWrite = null;
+        mock.environments.find((item) => item.id === MOCK_CLAUDE).reason = null;
+        mock.snapshots[MOCK_CLAUDE] = mockSnapshot('prov-project-a', '127.0.0.1:41003');
+        await page.evaluate(click(byText('.tab', '服务商')));
+    });
+    const openAdd = async () => {
+        await page.evaluate(click('document.querySelector("[data-key=env-add]")'));
+        await waitFor('the add dialog', () => page.evaluate('document.getElementById("dlg-env").open'));
+    };
+    const fill = (dir, url, key) => page.evaluate(`(() => { document.getElementById('e-dir').value = ${JSON.stringify(dir)};
+        document.getElementById('e-url').value = ${JSON.stringify(url)}; document.getElementById('e-key').value = ${JSON.stringify(key)};
+        document.querySelector('#dlg-env form').requestSubmit(); return true; })()`);
+    const confirmAdd = () => page.evaluate(`(() => { document.querySelector('#dlg-env form').requestSubmit(); return true; })()`);
+    const closeAdd = async () => {
+        await page.evaluate(click('document.getElementById("e-cancel")'));
+        await waitFor('the add dialog closed', async () => !(await page.evaluate('document.getElementById("dlg-env").open')));
+    };
+    await check(results, 'chrome', 'multi-env add: preflight, then the values frozen at the preflight sealed and sent; result and hint shown', async () => {
+        await openAdd();
+        const key = `sk-add-${Date.now()}-0123456789`;
+        await fill('/work/new/./.claude', 'https://gw.example/api', key);
+        await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
+        const confirmText = await page.evaluate('document.getElementById("e-confirm").innerText');
+        const added = mock.lastId;
+        assert.ok(confirmText.includes('/work/new/.claude') && confirmText.includes(added), confirmText);
+        assert.ok(await page.evaluate('document.getElementById("e-url").disabled && document.getElementById("e-key").disabled'));
+        // Changed behind the form's back after the preflight: not what is sent.
+        await page.evaluate(`(() => { document.getElementById('e-url').value = 'https://other.example'; document.getElementById('e-key').value = 'sk-other-value-000'; return true; })()`);
+        await confirmAdd();
+        await waitFor('the result', () => page.evaluate('Boolean(document.getElementById("e-result"))'));
+        const preflight = mock.requests.filter((r) => r.url === '/api/environments/preflight').pop();
+        assert.deepEqual(Object.keys(preflight.body), ['dir'], 'the preflight carries only the directory');
+        const sent = mock.added.pop();
+        assert.equal(sent.key, key, 'the key sealed at the frozen values');
+        assert.equal(sent.body.base_url, 'https://gw.example/api');
+        assert.equal(sent.body.dir, '/work/new/.claude');
+        assert.equal(sent.body.op, mock.lastOp, 'the op of this preflight');
+        assert.ok(!JSON.stringify(sent.body).includes(key), 'plaintext key in the body');
+        const text = await page.evaluate('document.getElementById("dlg-env").innerText');
+        for (const word of ['已添加', '已登记到后台服务', '代理运行中', 'export CLAUDE_CONFIG_DIR=/work/new/.claude', '需要重开']) assert.ok(text.includes(word), `${word}: ${text}`);
+        assert.ok(await page.evaluate('[...document.querySelectorAll("#dlg-env input")].every((i) => i.type !== "password" || i.value === "")'), 'key cleared');
+        // The list read after the add shows the new environment (write, then read).
+        await waitFor('the new environment listed', () => page.evaluate(`[...document.getElementById('env-switch').options].some((o) => o.value === ${JSON.stringify(added)})`));
+        const shot = await shotAll('add-result');
+        await page.evaluate(click('document.getElementById("e-goto")'));
+        await waitFor('switched to the new environment', () => page.evaluate(`document.getElementById('env-switch').value === ${JSON.stringify(added)} && document.body.innerText.includes('prov-new')`));
+        return shot;
+    });
+    await check(results, 'chrome', 'multi-env add: refusals keep the form; nothing reported as added', async () => {
+        mock.preflight = () => [409, {ok: false, error: 'default_product_dir', message: '未添加：不能使用默认的 ~/.claude'}];
+        await openAdd();
+        await fill('/home/u/.claude', 'https://gw.example/api', 'sk-refused-000000001');
+        await waitFor('the preflight refusal', () => page.evaluate(`document.getElementById('e-error').innerText.includes('不能使用默认的')`));
+        assert.equal(await page.evaluate('Boolean(document.getElementById("e-confirm")) || Boolean(document.getElementById("e-result"))'), false);
+        assert.equal(await page.evaluate('document.getElementById("e-dir").disabled'), false);
+        mock.preflight = (body) => [200, {ok: true, dir: body.dir}];
+        mock.add = () => [409, {ok: false, error: 'exists', message: '未添加：这个目录已经初始化过'}];
+        await fill('/work/again/.claude', 'https://gw.example/api', 'sk-refused-000000002');
+        await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
+        await confirmAdd();
+        await waitFor('the submit refusal', () => page.evaluate(`document.getElementById('e-error').innerText.includes('已经初始化过')`));
+        assert.equal(await page.evaluate('Boolean(document.getElementById("e-result")) || Boolean(document.getElementById("e-confirm"))'), false);
+        assert.equal(await page.evaluate('document.getElementById("e-key").value'), '', 'the key is not kept after a submit');
+        await closeAdd();
+    });
+    await check(results, 'chrome', 'multi-env add: a timeout reports the partial result; a response missing keys is unknown, never "no"', async () => {
+        mock.add = (body) => [200, {ok: false, outcome: 'timed_out', id: body.id, dir: body.dir, created: true, registered: false, running: null, message: '初始化超过 120 秒'}];
+        await openAdd();
+        await fill('/work/slow/.claude', 'https://gw.example/api', 'sk-timeout-0000000001');
+        await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
+        await confirmAdd();
+        await waitFor('the result', () => page.evaluate('Boolean(document.getElementById("e-result"))'));
+        let states = await page.evaluate('[...document.querySelectorAll("#e-result li")].map((li) => li.dataset.state + ":" + li.innerText)');
+        assert.deepEqual(states.map((line) => line.split(':')[0]), ['yes', 'no', 'unknown'], states.join(' | '));
+        assert.ok((await page.evaluate('document.getElementById("dlg-env").innerText')).includes('120 秒'));
+        await closeAdd();
+        mock.add = (body) => [200, {ok: true, outcome: 'done', id: body.id, dir: body.dir, created: true}];
+        await openAdd();
+        await fill('/work/partial/.claude', 'https://gw.example/api', 'sk-partial-0000000001');
+        await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
+        await confirmAdd();
+        await waitFor('the result', () => page.evaluate('Boolean(document.getElementById("e-result"))'));
+        states = await page.evaluate('[...document.querySelectorAll("#e-result li")].map((li) => li.dataset.state)');
+        assert.deepEqual(states, ['yes', 'unknown', 'unknown']);
+        assert.ok((await page.evaluate('document.getElementById("dlg-env").innerText')).includes('响应不完整'));
+        await closeAdd();
+    });
+    await check(results, 'chrome', 'multi-env add: busy until the result is shown; resubmit, back, cancel, Esc and switching do nothing meanwhile; exactly one add', async () => {
+        mock.releaseAll();
+        mock.add = (body) => [200, {ok: true, outcome: 'done', id: body.id, dir: body.dir, created: true, registered: true, running: true, message: null}];
+        const adds = () => mock.requests.filter((r) => r.method === 'POST' && r.url === '/api/environments').length;
+        const env = await page.evaluate('document.getElementById("env-switch").value');
+        await openAdd();
+        await fill('/work/once/.claude', 'https://gw.example/api', 'sk-once-00000000001');
+        await waitFor('the confirmation', () => page.evaluate('Boolean(document.getElementById("e-confirm"))'));
+        const before = adds();
+        const lists = mock.hold((method, url) => method === 'GET' && url === '/api/environments' && adds() > before);
+        await confirmAdd();
+        await waitFor('the list read after the add held', () => lists.held.length >= 1, 5000);
+        const stillOpen = async (after) => assert.equal(await page.evaluate('document.getElementById("dlg-env").open'), true, `still open after ${after}`);
+        await stillOpen('the add was sent');
+        await confirmAdd();
+        await stillOpen('a second submit');
+        await page.evaluate('(() => { document.getElementById("e-back").click(); document.getElementById("e-cancel").click(); return true; })()');
+        await stillOpen('back and cancel');
+        // A click first (as a user would have typed and clicked): Esc alone
+        // carries no user activation, and without one the browser closes a
+        // dialog whatever its cancel handler does.
+        const at = await page.evaluate('(() => { const r = document.getElementById("dlg-env-title").getBoundingClientRect(); return {x: r.left + 5, y: r.top + r.height / 2}; })()');
+        for (const type of ['mousePressed', 'mouseReleased']) await page.send('Input.dispatchMouseEvent', {type, x: at.x, y: at.y, button: 'left', clickCount: 1});
+        await page.send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
+        await page.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
+        await sleep(200);
+        await stillOpen('Esc');
+        await page.evaluate(selectEnv(env === 'default' ? MOCK_CLAUDE : 'default'));
+        await sleep(400);
+        assert.equal(await page.evaluate('document.getElementById("dlg-env").open'), true, 'still open');
+        assert.equal(await page.evaluate('document.getElementById("env-switch").value'), env, 'no switch while adding');
+        assert.equal(await page.evaluate('Boolean(document.getElementById("e-result"))'), false);
+        assert.ok(await page.evaluate('["e-next", "e-back", "e-cancel"].every((id) => document.getElementById(id).disabled)'));
+        assert.equal(adds(), before + 1, 'exactly one add');
+        lists.stop();
+        await waitFor('the result', () => page.evaluate('Boolean(document.getElementById("e-result"))'));
+        const text = await page.evaluate('document.getElementById("dlg-env").innerText');
+        assert.ok(text.includes('export CLAUDE_CONFIG_DIR=/work/once/.claude'), text);
+        assert.equal(await page.evaluate('document.getElementById("e-cancel").disabled'), false);
+        await sleep(300);
+        assert.equal(adds(), before + 1, 'exactly one add');
+        await closeAdd();
+    });
+    await check(results, 'chrome', 'multi-env: a late read of the same environment from an earlier visit is dropped (generation, not id)', async () => {
+        mock.releaseAll();
+        if (await page.evaluate('document.getElementById("dlg-env").open')) await closeAdd();
+        await waitFor('no write in progress', async () => !(await page.evaluate('document.getElementById("env-switch").disabled')), 5000);
+        await page.evaluate(selectEnv('default'));
+        await waitFor('the default snapshot', () => page.evaluate(`${pageText}.includes('prov-default')`));
+        mock.snapshots[MOCK_CLAUDE] = mockSnapshot('prov-old', '127.0.0.1:41003');
+        let first = true;
+        const hold = mock.hold((method, url) => {
+            if (method !== 'GET' || url !== `/api/env/${MOCK_CLAUDE}/snapshot` || !first) return false;
+            first = false;
+            return true;
+        });
+        await page.evaluate(selectEnv(MOCK_CLAUDE));
+        await waitFor('the first visit read held', () => hold.held.length === 1, 5000);
+        mock.snapshots[MOCK_CLAUDE] = mockSnapshot('prov-fresh', '127.0.0.1:41003');
+        await page.evaluate(selectEnv('default'));
+        await page.evaluate(selectEnv(MOCK_CLAUDE));
+        await waitFor('the second visit read', () => page.evaluate(`${pageText}.includes('prov-fresh')`));
+        hold.stop();
+        await sleep(600);
+        const text = await page.evaluate(pageText);
+        assert.ok(text.includes('prov-fresh') && !text.includes('prov-old'), text.slice(0, 300));
+    });
+    mock.server.close();
 }
 
 async function firefoxSession(page, ws, results) {
@@ -1132,6 +1788,7 @@ async function main() {
             continue;
         }
         const ws = new Workspace(args.aitp);
+        ws.screenshots = args.screenshots;
         try {
             const gateway = await startGateway();
             ws.servers.push(gateway.server);
