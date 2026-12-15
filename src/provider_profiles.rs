@@ -1309,10 +1309,16 @@ fn single_credential(headers: &[(String, String)]) -> Option<(&str, bool)> {
 /// - an `Authorization` that is not a Bearer token: 401;
 /// - another local proxy program's local secret (its exact shape): 401,
 ///   never forwarded (a local secret only opens its own program's
-///   loopback proxy).
+///   loopback proxy);
+/// - with `refuse_own` (the Preserve forwarder, which is reached without
+///   provider profiles; a not-enabled store answers its own shape with 503
+///   before): this program's own exact shape, 401, never forwarded.
 ///
 /// A request without any credential is not refused here.
-pub(crate) fn caller_credential_refusal(headers: &[(String, String)]) -> Option<CredentialRefusal> {
+pub(crate) fn caller_credential_refusal(
+    headers: &[(String, String)],
+    refuse_own: bool,
+) -> Option<CredentialRefusal> {
     let authorization = header_values(headers, "authorization");
     let api_keys = header_values(headers, "x-api-key");
     if authorization.len() > 1
@@ -1327,8 +1333,19 @@ pub(crate) fn caller_credential_refusal(headers: &[(String, String)]) -> Option<
         return Some(environment_refusal("非 Bearer 的", "scheme"));
     }
     let (value, _) = single_credential(headers)?;
-    let name = crate::local_secret::foreign_issuer(value.trim())?;
     let bin = bin();
+    let name = crate::local_secret::issuer(value.trim())?;
+    if name == bin {
+        return refuse_own.then(|| CredentialRefusal {
+            kind: "own_local_secret",
+            body: anthropic_error(
+                "authentication_error",
+                &format!(
+                    "{bin}：请求带的是 {bin} 的本机密钥，这个版本不使用本机密钥，已拒绝，没有转发。Claude Code 的设置可能来自其他版本的 {bin}：请重新运行 `{bin} init …` 后重启 Claude Code。"
+                ),
+            ),
+        });
+    }
     Some(CredentialRefusal {
         kind: "foreign_local_secret",
         body: anthropic_error(
@@ -1397,7 +1414,7 @@ impl ProfileRuntime {
             }
             StoreStatus::Active => {}
         }
-        if let Some(refusal) = caller_credential_refusal(headers) {
+        if let Some(refusal) = caller_credential_refusal(headers, false) {
             return refusal.into();
         }
         let Some((value, from_api_key)) = single_credential(headers) else {

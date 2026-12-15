@@ -58,11 +58,6 @@ pub(crate) fn is_own(value: &str) -> bool {
     issuer(value) == Some(BRAND.binary_name)
 }
 
-/// The name of the other program whose local secret this value is.
-pub(crate) fn foreign_issuer(value: &str) -> Option<&str> {
-    issuer(value).filter(|name| *name != BRAND.binary_name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,16 +71,14 @@ mod tests {
         let own = issue();
         assert_eq!(issuer(&own), Some(BRAND.binary_name));
         assert!(is_own(&own));
-        assert_eq!(foreign_issuer(&own), None);
         // Any other valid brand name is another program's secret.
         for name in ["aitp", "other", "a", "two-part", "x9"] {
             let value = format!("{name}-local-{}", random('A'));
             assert_eq!(issuer(&value), Some(name), "{value}");
             assert!(!is_own(&value));
-            assert_eq!(foreign_issuer(&value), Some(name));
         }
         let mixed = format!("other-local-{}", "aZ09-_".repeat(7) + "q");
-        assert_eq!(foreign_issuer(&mixed), Some("other"));
+        assert_eq!(issuer(&mixed), Some("other"));
         // The prefix alone, other lengths, characters or names: not a secret.
         let near_misses = [
             format!("{}-local-abc", BRAND.binary_name),

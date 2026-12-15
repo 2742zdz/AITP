@@ -97,7 +97,8 @@ credentials on the proxy.
   Bearer token, or another local proxy program's local secret (exactly
   `<name>-local-` followed by 43 base64url characters) are refused (401)
   and never forwarded. This holds in every distribution of the proxy,
-  also before provider profiles are enabled. A local secret of any
+  also before provider profiles are enabled; a distribution without
+  provider profiles also refuses its own local-secret shape. A local secret of any
   program, this one included, is refused as a provider or route key when
   it is entered, migrated or imported. One saved by an earlier version is
   never sent: requests to that provider or route are refused (503) and

@@ -254,8 +254,9 @@ struct UpstreamRoute {
 }
 
 impl UpstreamRoute {
-    /// A refusal answer for a request on an unusable route (503, not
-    /// retried: the configuration must change).
+    /// A refusal answer for a request on an unusable route: 503 with
+    /// `x-should-retry: false` (Claude Code honors it and shows the error at
+    /// once; Codex does not read it).
     fn refusal_body(&self) -> Option<Vec<u8>> {
         let reason = self.unusable.as_ref()?;
         serde_json::to_vec(&json!({
@@ -309,11 +310,10 @@ fn validate_route_with(name: &str, route: RouteConfig, profiles: bool) -> Result
     // of the route would send it upstream. Only this route is refused (a
     // value an earlier version saved must not stop the other routes).
     let unusable = crate::local_secret::issuer(route.api_key.trim()).map(|issuer| {
-        let command = if name == "Codex" { "init-codex" } else { "init" };
         format!(
-            "{name} {brand_product} API key is a local secret of {issuer}, not a provider key; requests on this route are refused. Run `{brand_binary} {command}` with the key your provider gave you",
+            "{name} {brand_product} API key is a local secret of {issuer}, not a provider key; requests on this route are refused. {}",
+            crate::route_key_fix(name),
             brand_product = BRAND.product_name,
-            brand_binary = BRAND.binary_name
         )
     });
     Ok(UpstreamRoute {
@@ -1747,7 +1747,8 @@ async fn serve_openai_websocket(
         .context("OpenAI WebSocket request did not include Sec-WebSocket-Key")?;
     let route = state.route_for_host(CHATGPT_HOST);
     if let Some(body) = route.refusal_body() {
-        // Refused before any upgrade: the handshake gets a plain answer.
+        // Refused before any upgrade: the handshake gets a plain answer
+        // (`x-should-retry` as on HTTP; Codex does not read it).
         return write_static_response_with_headers(
             &mut client_stream,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2250,7 +2251,8 @@ where
     // enabled). The rules every distribution shares hold here, before
     // anything is sent; every other policy drops the caller's credentials.
     if credentials == CredentialPolicy::Preserve
-        && let Some(refusal) = crate::provider_profiles::caller_credential_refusal(&request.headers)
+        && let Some(refusal) =
+            crate::provider_profiles::caller_credential_refusal(&request.headers, true)
     {
         if state.verbose {
             // The kind only, never a credential value.
@@ -8875,15 +8877,11 @@ mod tests {
                         "{text}"
                     );
                     assert!(!text.contains(key.as_str()), "{text}");
-                    let command = if name == "Codex" {
-                        "init-codex"
-                    } else {
-                        "init"
-                    };
-                    assert!(
-                        text.contains(&format!("`{} {command}`", BRAND.binary_name)),
-                        "{text}"
-                    );
+                    let bin = BRAND.binary_name;
+                    let (init, codex) = (format!("`{bin} init`"), format!("`{bin} init-codex`"));
+                    // The default route serves both entries: both commands.
+                    assert_eq!(text.contains(&init), name != "Codex", "{text}");
+                    assert_eq!(text.contains(&codex), name != "Claude", "{text}");
                     let body = String::from_utf8(route.refusal_body().unwrap()).unwrap();
                     assert!(body.contains("route_key_is_local_secret"), "{body}");
                     assert!(!body.contains(key.as_str()), "{body}");

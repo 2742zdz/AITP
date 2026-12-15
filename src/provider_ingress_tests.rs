@@ -2444,7 +2444,8 @@ fn capabilities_path_is_204_fallback_when_off() {
 /// A provider whose saved key is a local secret (an earlier version could
 /// save one) leaves the store usable: inactive, nothing changes for the
 /// others; active, or as a mapped tier, only the requests that would go to
-/// it are refused (503, not retried, naming it), and its key is never sent.
+/// it are refused (503 with `x-should-retry: false`, naming it), and its key
+/// is never sent.
 #[tokio::test]
 async fn a_saved_local_secret_key_refuses_only_its_provider() {
     let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);

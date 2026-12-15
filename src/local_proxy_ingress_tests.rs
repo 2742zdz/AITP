@@ -259,11 +259,12 @@ async fn main_preserves_provider_and_reserved_bearers_and_does_not_inspect_email
 
 /// The Preserve table without provider profiles. Refused in every
 /// distribution (401, nothing sent): several `Authorization` or `x-api-key`
-/// headers, both kinds together, a non-Bearer scheme, and another
-/// program's local secret in either header. Unchanged: one Bearer
-/// forwarded as it is and signed with it (also this program's own shape and
-/// look-alikes), only `x-api-key` forwarded together with the filled route
-/// Bearer, and no credential filled with the route Bearer.
+/// headers, both kinds together, a non-Bearer scheme, and any program's
+/// local secret (another's or this program's own exact shape) in either
+/// header. Unchanged: one Bearer forwarded as it is and signed with it
+/// (also look-alikes of the shape), only `x-api-key` forwarded together
+/// with the filled route Bearer, and no credential filled with the route
+/// Bearer.
 #[tokio::test]
 async fn main_preserve_refuses_ambiguous_and_foreign_credentials_and_keeps_the_rest() {
     let other = format!("other-local-{}", "A".repeat(43));
@@ -291,12 +292,6 @@ async fn main_preserve_refuses_ambiguous_and_foreign_credentials_and_keeps_the_r
             vec!["Bearer MOCK_ONLY_GATEWAY".into()],
             vec![],
             "MOCK_ONLY_GATEWAY".into(),
-        ),
-        (
-            vec![("Authorization", format!("Bearer {own}"))],
-            vec![format!("Bearer {own}")],
-            vec![],
-            own.clone(),
         ),
         (
             vec![("Authorization", format!("Bearer {placeholder}"))],
@@ -334,6 +329,13 @@ async fn main_preserve_refuses_ambiguous_and_foreign_credentials_and_keeps_the_r
         (vec![("Authorization", format!("Bearer {other}"))], "other"),
         (vec![("x-api-key", other.clone())], "other"),
         (vec![("Authorization", format!("Bearer {aitp}"))], "aitp"),
+        // This program's own exact shape: no local secret is used without
+        // provider profiles.
+        (
+            vec![("Authorization", format!("Bearer {own}"))],
+            "这个版本不使用本机密钥",
+        ),
+        (vec![("x-api-key", own.clone())], "这个版本不使用本机密钥"),
     ];
     let (url, server) = capture_gateway_requests(allowed.len(), 0).await;
     let (state, _root) = proof_test_state(&url);
@@ -362,7 +364,9 @@ async fn main_preserve_refuses_ambiguous_and_foreign_credentials_and_keeps_the_r
         assert!(text_response.contains(text), "{headers:?}: {text_response}");
         assert!(text_response.contains("authentication_error"));
         assert!(
-            !text_response.contains(&other) && !text_response.contains(&aitp),
+            !text_response.contains(&other)
+                && !text_response.contains(&aitp)
+                && !text_response.contains(&own),
             "the refused value is never echoed: {text_response}"
         );
     }
@@ -2121,7 +2125,8 @@ fn trace_redactor_records_metadata_only_for_a_short_credential_value() {
 
 /// A route whose key is a local secret (an earlier version could save one)
 /// is refused on its own: its HTTP requests and WebSocket handshakes get a
-/// 503 that is not retried, nothing is sent; the other routes start and
+/// 503 with `x-should-retry: false` (honored by Claude Code; Codex does not
+/// read it), nothing is sent; the other routes start and
 /// forward normally.
 #[tokio::test]
 async fn a_route_key_that_is_a_local_secret_refuses_only_that_route() {
