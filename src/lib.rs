@@ -56,6 +56,7 @@ mod local_secret;
 mod model_map;
 // Provider profiles (opt-in through `run_with`).
 mod private_file;
+mod product_policy;
 mod provider_cli;
 mod provider_profiles;
 mod provider_store;
