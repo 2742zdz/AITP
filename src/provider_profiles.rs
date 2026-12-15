@@ -636,7 +636,7 @@ impl ProfileRuntime {
             }
             Err(error) => {
                 if !ledger.publish_error {
-                    eprintln!("provider store: could not write the receipt: {error:#}");
+                    svc_log!("provider store: could not write the receipt: {error:#}");
                 }
                 ledger.publish_error = true;
                 Err(error)
@@ -721,14 +721,14 @@ impl ProfileRuntime {
                 }
                 ledger.recheck = true;
                 if ledger.writer_wait_logged {
-                    eprintln!("provider store: took over {}", store::APPLIED_LOCK_FILE);
+                    svc_log!("provider store: took over {}", store::APPLIED_LOCK_FILE);
                 }
                 true
             }
             Ok(None) => {
                 ledger.writer_error = None;
                 if !ledger.writer_wait_logged {
-                    eprintln!(
+                    svc_log!(
                         "provider store: another proxy of this environment still holds {}; Claude requests get 503 until it exits",
                         store::APPLIED_LOCK_FILE
                     );
@@ -742,7 +742,7 @@ impl ProfileRuntime {
                     store::APPLIED_LOCK_FILE
                 ));
                 if !ledger.writer_wait_logged {
-                    eprintln!(
+                    svc_log!(
                         "provider store: cannot lock {}: {error:#}; Claude requests get 503",
                         store::APPLIED_LOCK_FILE
                     );
@@ -864,7 +864,7 @@ impl ProfileRuntime {
                         };
                         if current.status != status {
                             if status == StoreStatus::Unknown {
-                                eprintln!(
+                                svc_log!(
                                     "provider store: missing, but provider profiles were enabled here; requests get 503 until a store is saved"
                                 );
                             }
@@ -881,7 +881,7 @@ impl ProfileRuntime {
                             reason: "missing".to_string(),
                         };
                         if ledger.last_refused.as_ref() != Some(&missing) {
-                            eprintln!(
+                            svc_log!(
                                 "provider store: providers.json is missing; keeping {}",
                                 current.describe()
                             );
@@ -972,7 +972,7 @@ impl ProfileRuntime {
                         let content =
                             self.compose(&ledger, routes.applied(), Some(trusted.clone()), None);
                         if let Err(error) = self.persist(source, &mut ledger, content) {
-                            eprintln!(
+                            svc_log!(
                                 "provider store: not applied (revision {}): {error:#}; keeping {}",
                                 store.revision,
                                 current.describe()
@@ -989,7 +989,7 @@ impl ProfileRuntime {
                             }
                             return;
                         }
-                        eprintln!("provider store: applied {}", routes.describe());
+                        svc_log!("provider store: applied {}", routes.describe());
                         self.swap(routes);
                         ledger.trusted = Some(trusted);
                         ledger.last_refused = None;
@@ -1053,7 +1053,7 @@ impl ProfileRuntime {
         } else {
             format!(" ({detail})")
         };
-        eprintln!(
+        svc_log!(
             "provider store: not applied: {reason}{detail}; keeping {}",
             current.describe()
         );
@@ -1139,7 +1139,7 @@ impl ProfileRuntime {
                     return Ok(());
                 };
                 let runtime = Arc::clone(&runtime);
-                tokio::task::spawn_blocking(move || runtime.poll_once())
+                crate::local_proxy::generation::spawn_blocking_env(move || runtime.poll_once())
                     .await
                     .map_err(|error| format!("provider store poller failed: {error}"))?;
             }

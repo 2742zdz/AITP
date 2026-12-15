@@ -1696,7 +1696,7 @@ pub(crate) fn narrow_own_directories(dir: &Path) {
         )],
     };
     for warning in warnings {
-        eprintln!("warning: {warning}");
+        svc_log!("warning: {warning}");
     }
 }
 
@@ -1959,7 +1959,7 @@ pub(crate) fn read_floor(paths: &StorePaths) -> Option<Trusted> {
     match read_receipt(paths) {
         Ok(receipt) => receipt.and_then(|receipt| receipt.trusted),
         Err(error) => {
-            eprintln!("warning: {error:#}; restored-store detection uses the settings only");
+            svc_log!("warning: {error:#}; restored-store detection uses the settings only");
             None
         }
     }
@@ -3382,7 +3382,7 @@ pub(crate) fn check_projection(
         listen,
     )?;
     for warning in warnings.into_iter().chain(outcome.warnings) {
-        eprintln!("warning: {warning}");
+        svc_log!("warning: {warning}");
     }
     Ok(Mismatch::Imported(format!(
         "检测到本版本之外的修改: imported the new key for {name}"

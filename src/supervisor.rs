@@ -690,7 +690,7 @@ impl Supervisor {
                     let (shared, retire, status) = spec_parts;
                     // Blocking work, off the control thread (one start per slot
                     // at a time).
-                    let ready = tokio::task::spawn_blocking(move || prepared.prepare())
+                    let ready = generation::spawn_blocking_env(move || prepared.prepare())
                         .await
                         .map_err(|error| anyhow::anyhow!("the start failed: {error}"))??;
                     if retire.is_retired() {

@@ -1300,7 +1300,8 @@ impl UpstreamProxy {
         let proxy = Arc::clone(self);
         tokio::spawn(async move {
             let warming = Arc::clone(&proxy);
-            let _ = tokio::task::spawn_blocking(move || warming.prewarm()).await;
+            let _ =
+                crate::local_proxy::generation::spawn_blocking_env(move || warming.prewarm()).await;
             let mut interval = tokio::time::interval(REFRESH_INTERVAL);
             interval.tick().await;
             loop {
@@ -1310,7 +1311,7 @@ impl UpstreamProxy {
                     _ = interval.tick() => {}
                 }
                 let refreshing = Arc::clone(&proxy);
-                let changed = tokio::task::spawn_blocking(move || {
+                let changed = crate::local_proxy::generation::spawn_blocking_env(move || {
                     if let Some(system) = &refreshing.system {
                         system.refresh();
                     }
@@ -1322,7 +1323,7 @@ impl UpstreamProxy {
                 })
                 .await;
                 match changed {
-                    Ok(true) => eprintln!("upstream proxy: {}", proxy.snapshot().description()),
+                    Ok(true) => svc_log!("upstream proxy: {}", proxy.snapshot().description()),
                     Ok(false) => {}
                     Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
                     Err(_) => return,
@@ -1354,7 +1355,7 @@ impl UpstreamProxy {
                 })
                 .await;
                 if let Ok(true) = changed {
-                    eprintln!("upstream proxy: {}", proxy.snapshot().description());
+                    svc_log!("upstream proxy: {}", proxy.snapshot().description());
                 }
             }
         });

@@ -25,9 +25,34 @@ tokio::task_local! {
     static LOG_TAG: Arc<str>;
 }
 
-/// The environment the current task serves (single service), for the log.
+std::thread_local! {
+    /// The environment of the blocking call running on this thread.
+    static BLOCKING_TAG: std::cell::RefCell<Option<Arc<str>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The environment the current task or blocking call serves (single
+/// service), for the log; `None` everywhere else.
 pub(crate) fn log_tag() -> Option<Arc<str>> {
-    LOG_TAG.try_with(Arc::clone).ok()
+    LOG_TAG
+        .try_with(Arc::clone)
+        .ok()
+        .or_else(|| BLOCKING_TAG.with(|tag| tag.borrow().clone()))
+}
+
+/// `tokio::task::spawn_blocking` that keeps the caller's log tag.
+pub(crate) fn spawn_blocking_env<F, R>(work: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let tag = log_tag();
+    tokio::task::spawn_blocking(move || {
+        let previous = BLOCKING_TAG.with(|cell| cell.replace(tag));
+        let result = work();
+        BLOCKING_TAG.with(|cell| *cell.borrow_mut() = previous);
+        result
+    })
 }
 
 /// Runs `future` with the log tag `tag`.
@@ -456,7 +481,7 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
             let profiles = Arc::clone(profiles);
             let _permit = Arc::clone(&shared.blocking).acquire_owned().await?;
             let bound = bound.clone();
-            tokio::task::spawn_blocking(move || profiles.bound(&bound))
+            spawn_blocking_env(move || profiles.bound(&bound))
                 .await
                 .map_err(|error| anyhow::anyhow!("the first provider apply failed: {error}"))?
         }
@@ -695,6 +720,23 @@ mod tests {
         shared.current_generation.store(2, Ordering::SeqCst);
         assert!(old.write(&path, b"three").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"one");
+    }
+
+    /// Log lines carry the environment only inside its tasks and blocking
+    /// calls (`svc_log!` in a plain process prints as `eprintln!` did).
+    #[tokio::test]
+    async fn the_log_tag_follows_tasks_and_blocking_calls() {
+        assert_eq!(log_tag(), None);
+        let tag: Arc<str> = Arc::from("codex-0123456789abcdef01234567");
+        let seen = with_log_tag(Arc::clone(&tag), async {
+            let task = log_tag();
+            let blocking = spawn_blocking_env(log_tag).await.unwrap();
+            (task, blocking)
+        })
+        .await;
+        assert_eq!(seen, (Some(Arc::clone(&tag)), Some(Arc::clone(&tag))));
+        assert_eq!(spawn_blocking_env(log_tag).await.unwrap(), None);
+        assert_eq!(log_tag(), None);
     }
 
     #[tokio::test]

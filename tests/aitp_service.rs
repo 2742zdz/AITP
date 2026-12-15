@@ -563,6 +563,8 @@ fn one_service_serves_every_environment_independently() {
     let output = service.output();
     assert!(output.contains("[service] started"), "{output}");
     assert!(output.contains(&format!("[env={codex}]")), "{output}");
+    // Lines of the provider store's startup name their environment too.
+    assert!(output.contains("[env=default] provider store:"), "{output}");
 }
 
 impl Sandbox {

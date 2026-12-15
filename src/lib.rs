@@ -29,6 +29,18 @@ use toml_edit::{DocumentMut, Item, Table, value};
 use url::Url;
 use uuid::Uuid;
 
+/// `eprintln!` for lines of the proxy path: unchanged for a process
+/// serving one environment; in the single service, a line written for an
+/// environment (its tasks, its blocking work) starts with `[env=<id>]`.
+macro_rules! svc_log {
+    ($($arg:tt)*) => {
+        match $crate::local_proxy::generation::log_tag() {
+            Some(tag) => ::std::eprintln!("[env={tag}] {}", format_args!($($arg)*)),
+            None => ::std::eprintln!($($arg)*),
+        }
+    };
+}
+
 mod app_config;
 mod brand;
 // The kernel's test brand (unit-test fallback brand).

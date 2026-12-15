@@ -4185,6 +4185,23 @@ fn pending_migration_is_what_prepare_migrates() {
 
 // ------------------------------------------------------------------ Generation handoff (single service)
 
+/// `runtime` takes the writer lock within 5 s: a lock released by one
+/// generation may still be held for a moment by a child process another
+/// test is forking (its copy of the descriptor, until its exec closes it).
+fn takes_writer_lock(runtime: &ProfileRuntime) -> crate::provider_profiles::Bound {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        runtime.poll_once();
+        let bound = runtime.bound_state();
+        if bound != crate::provider_profiles::Bound::WriterWait
+            || std::time::Instant::now() >= deadline
+        {
+            return bound;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// A retired runtime (an old generation) never takes the writer lock again,
 /// applies or writes a receipt, even from a poller tick submitted before
 /// the retirement and run after it; the next generation takes the lock at
@@ -4218,8 +4235,7 @@ fn a_retired_runtime_hands_the_writer_lock_to_the_next_generation() {
     // A late tick of the old generation: nothing taken, nothing written.
     old.poll_once();
     assert_eq!(old.bound_state(), Bound::Refused("retired".to_string()));
-    new.poll_once();
-    assert_eq!(new.bound_state(), Bound::Active);
+    assert_eq!(takes_writer_lock(&new), Bound::Active);
     let taken = receipt(&env);
     assert_ne!(taken.run_id, old_run);
     // A newer store: only the new generation applies and records it.
@@ -4236,8 +4252,8 @@ fn a_retired_runtime_hands_the_writer_lock_to_the_next_generation() {
 
 /// The old generation's poller ticks keep running on another thread while
 /// it is retired: whatever the interleaving, once `retire` returns no tick
-/// of it holds or takes the lock (the next generation gets it on its first
-/// try) and none writes the receipt.
+/// of it holds or takes the lock (the next generation gets it) and none
+/// writes the receipt.
 #[test]
 fn retirement_is_a_barrier_for_ticks_under_way() {
     use crate::provider_profiles::Bound;
@@ -4277,7 +4293,8 @@ fn retirement_is_a_barrier_for_ticks_under_way() {
                 settings_path: Some(env.settings_path()),
             }),
         );
-        assert_eq!(new.bound(LISTEN), Bound::Active);
+        new.bound(LISTEN);
+        assert_eq!(takes_writer_lock(&new), Bound::Active);
         let new_run = receipt(&env).run_id;
         assert_ne!(new_run, old_run);
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4312,4 +4329,124 @@ fn a_never_enabled_environment_is_bound_inactive_without_a_receipt() {
     runtime.poll_once();
     assert_eq!(runtime.bound_state(), Bound::Inactive);
     assert!(!env.paths.dir.join(APPLIED_FILE).exists());
+}
+
+/// Two registered environments (the single service's contexts) driven on
+/// one thread, interleaved: store creation, recovery and the startup
+/// settings migration of each touch only its own program and product
+/// directories. The process's Claude directory holds the same migratable
+/// grant; the last step shows it is rewritten as soon as anything falls
+/// back to the process's Claude paths, so a fallback fails this test.
+#[test]
+fn registered_environments_touch_only_their_own_directories() {
+    use crate::env_identity::{EnvId, EnvIdentity, Verified};
+    // The process's (test) Claude directory, with a grant of the provider.
+    let sentinel_env = Env::new();
+    sentinel_env.write_settings(KEY_A);
+    let sentinel = fs::read(sentinel_env.settings_path()).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let base = environment_scope::normalize(temporary.path()).unwrap();
+    let private_dir = |path: &Path| {
+        fs::create_dir_all(path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    };
+    let (root, home) = (base.join("root"), base.join("home"));
+    private_dir(&root);
+    private_dir(&home);
+    private_dir(&root.join("environments"));
+    let settings = |product: &Path, token: &str| {
+        fs::write(
+            product.join("settings.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({"env": {
+                "CLAUDE_CODE_OAUTH_TOKEN": token,
+                "https_proxy": format!("http://{LISTEN}"),
+                "NODE_EXTRA_CA_CERTS": "/ca/test-ca.crt",
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let token = |product: &Path| -> String {
+        let value: Value =
+            serde_json::from_slice(&fs::read(product.join("settings.json")).unwrap()).unwrap();
+        value["env"]["CLAUDE_CODE_OAUTH_TOKEN"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let config = app_config(Some((URL_A, KEY_A)), None);
+    let environment = |name: &str| -> (StoreCtx, PathBuf) {
+        let product = base.join(name);
+        private_dir(&product);
+        let id = EnvId::parse(&environment_scope::environment_name("claude", &product)).unwrap();
+        let dir = id.dir(&root);
+        private_dir(&dir);
+        fs::write(
+            dir.join(environment_scope::PRODUCT_DIR_FILENAME),
+            product.to_str().unwrap(),
+        )
+        .unwrap();
+        let identity = EnvIdentity::verify(&root, &home, id);
+        assert_eq!(identity.verified, Verified::Confirmed);
+        let paths = StoreCtx::new(EnvContext::registered(root.clone(), identity)).unwrap();
+        private_file::write(&paths.config, &config_bytes(&config).unwrap()).unwrap();
+        settings(&product, KEY_A);
+        (paths, product)
+    };
+    let (a, product_a) = environment("project-a");
+    let (b, product_b) = environment("project-b");
+    let listen = LISTEN.parse().ok();
+    let create = |paths: &StoreCtx| {
+        let (store, warning) = migrated_store(paths, &config);
+        assert!(warning.is_none());
+        let store = store.unwrap();
+        let mut target = config.clone();
+        target.providers.claude = store.projection();
+        commit(
+            paths,
+            None,
+            Op::Create,
+            store,
+            Some(&target),
+            SettingsStep::None,
+            listen,
+        )
+        .unwrap();
+    };
+    let loaded = |paths: &StoreCtx| match load(&paths.store, listen) {
+        Loaded::Ok(store, _) => *store,
+        other => panic!("{}", other.describe()),
+    };
+    // Interleaved, one thread.
+    create(&a);
+    create(&b);
+    recover(&b, Caller::Proxy, listen).unwrap();
+    recover(&a, Caller::Proxy, listen).unwrap();
+    let (store_a, store_b) = (loaded(&a), loaded(&b));
+    assert_ne!(store_a.store_id, store_b.store_id);
+    assert!(migrate_settings_token(&b, &store_b, &config).unwrap());
+    assert!(migrate_settings_token(&a, &store_a, &config).unwrap());
+    recover(&a, Caller::Proxy, listen).unwrap();
+    // Each environment's own files, and nothing else.
+    assert_eq!(
+        token(&product_a),
+        store_a.local_secret.as_ref().unwrap().expose()
+    );
+    assert_eq!(
+        token(&product_b),
+        store_b.local_secret.as_ref().unwrap().expose()
+    );
+    assert_eq!(fs::read(sentinel_env.settings_path()).unwrap(), sentinel);
+    assert!(!root.join(STORE_FILE).exists());
+    assert!(!sentinel_env.paths.dir.join(STORE_FILE).exists());
+    assert!(a.dir.join(STORE_FILE).is_file() && b.dir.join(STORE_FILE).is_file());
+    // Control: the same step through the process's own context (its global
+    // Claude paths) reaches the sentinel.
+    let process = StoreCtx::for_dir(&a.dir);
+    assert!(migrate_settings_token(&process, &store_a, &config).unwrap());
+    assert_ne!(fs::read(sentinel_env.settings_path()).unwrap(), sentinel);
 }

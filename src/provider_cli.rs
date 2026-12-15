@@ -277,7 +277,7 @@ fn exit_with(code: i32, message: &str) -> ! {
     if code == 3 {
         println!("{message}");
     } else {
-        eprintln!("{message}");
+        svc_log!("{message}");
     }
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
@@ -2286,7 +2286,7 @@ pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
     let floor = match store::read_receipt(&paths) {
         Ok(receipt) => receipt.and_then(|receipt| receipt.trusted),
         Err(error) => {
-            eprintln!(
+            svc_log!(
                 "provider store: warning: {error:#}; restored-store detection uses the Claude settings only"
             );
             None
@@ -2308,24 +2308,24 @@ pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
             Some(_locks) => {
                 let prepared = store::prepare(&paths, store::Preparer::Proxy)?;
                 for notice in &prepared.notices {
-                    eprintln!("provider store: {notice}");
+                    svc_log!("provider store: {notice}");
                 }
                 if let Some(error) = &prepared.settings_error {
-                    eprintln!("provider store: Claude Code settings not migrated: {error}");
+                    svc_log!("provider store: Claude Code settings not migrated: {error}");
                 }
                 if prepared.recovery.settings_pending {
-                    eprintln!(
+                    svc_log!(
                         "provider store: Claude Code settings are pending; the next `{}` command finishes them",
                         bin()
                     );
                 }
                 if prepared.recovery.refuse_writes {
-                    eprintln!(
+                    svc_log!(
                         "provider store: config.json and providers.json disagree; run `{} init …`",
                         bin()
                     );
                 } else if !store::identity_confirmed(&paths) {
-                    eprintln!(
+                    svc_log!(
                         "provider store: this process cannot confirm its environment; Claude Code settings are left as they are"
                     );
                 } else if let (Some(config), Loaded::Ok(store, digest)) =
@@ -2336,20 +2336,18 @@ pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
                     // provider: the settings follow it to the local secret.
                     match store::migrate_settings_token(&paths, store, config) {
                         Ok(true) => {
-                            eprintln!(
+                            svc_log!(
                                 "provider store: Claude Code settings now use the local secret"
                             )
                         }
                         Ok(false) => {}
                         Err(error) => {
-                            eprintln!(
-                                "provider store: Claude Code settings not migrated: {error:#}"
-                            )
+                            svc_log!("provider store: Claude Code settings not migrated: {error:#}")
                         }
                     }
                 }
             }
-            None => eprintln!(
+            None => svc_log!(
                 "provider store: busy (another {} command is running); using the store on disk",
                 bin()
             ),
@@ -2357,7 +2355,7 @@ pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
         Ok(())
     };
     if let Err(error) = prepare() {
-        eprintln!("provider store: startup recovery failed: {error:#}; using the store on disk");
+        svc_log!("provider store: startup recovery failed: {error:#}; using the store on disk");
     }
     // 3–4: the store on disk against the floor (the settings token only
     // when no floor is recorded).
@@ -2399,7 +2397,7 @@ pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
                     ) {
                         Ok(routes) => (routes, Some(store)),
                         Err(error) => {
-                            eprintln!("provider store: not applied: {error:#}");
+                            svc_log!("provider store: not applied: {error:#}");
                             last_refused = Some(refused("corrupt", Some((&store, &digest))));
                             (
                                 ActiveRoutes::with_status(StoreStatus::Broken(
@@ -2411,7 +2409,7 @@ pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
                     }
                 }
                 FloorCheck::Restored(kind) => {
-                    eprintln!("provider store: {}", store::restored_message(kind));
+                    svc_log!("provider store: {}", store::restored_message(kind));
                     last_refused = Some(refused(kind, Some((&store, &digest))));
                     (
                         ActiveRoutes::with_status(StoreStatus::Broken(
@@ -2435,7 +2433,7 @@ pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
             (ActiveRoutes::with_status(StoreStatus::Broken(reason)), None)
         }
     };
-    eprintln!("provider store: {}", routes.describe());
+    svc_log!("provider store: {}", routes.describe());
     Ok(StartupStore {
         state: StartupState {
             routes,
@@ -2461,7 +2459,7 @@ pub(crate) fn recover_before_start() -> Result<()> {
     };
     let prepared = store::prepare(&paths, store::Preparer::Proxy)?;
     for notice in &prepared.notices {
-        eprintln!("provider store: {notice}");
+        svc_log!("provider store: {notice}");
     }
     Ok(())
 }
