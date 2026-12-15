@@ -14,9 +14,9 @@ Auth method / 认证方式:
 - **API key in settings** (0.1.x): `aitp init --base-url <url> --api-key <key>`
   (the one-line installer does this) writes the Gateway key into Claude
   Code's settings. / 0.1.x：`aitp init` 把 Gateway Key 写进 Claude Code 设置。
-- **Local secret** (provider profiles, added after 0.1.7): the same `aitp
+- **Local secret** (provider profiles, since 0.2.0): the same `aitp
   init` writes a random local secret into Claude Code's settings; the proxy
-  replaces it with the provider's key (Bearer). / 0.1.7 之后：设置里是本机
+  replaces it with the provider's key (Bearer). / 0.2.0 起：设置里是本机
   密钥，代理换成服务商 Key（Bearer）。
 - **x-api-key provider**, **official template** (setup-token): providers
   added with `aitp provider add`. / 用 `aitp provider add` 添加的服务商。

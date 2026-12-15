@@ -33,7 +33,7 @@ are two ways to update, and they check different things:
 ## Where AITP keeps keys
 
 AITP stores keys unencrypted in files in your user profile. Since provider
-profiles (added after 0.1.7), what AITP writes and what it checks on reading
+profiles (since 0.2.0), what AITP writes and what it checks on reading
 differ by file:
 
 - **Writing.** The files in the table, except the CA key, are written as
@@ -131,7 +131,7 @@ credentials on the proxy.
   secret or key can come back this way, which is one more reason to revoke
   a leaked key where it was issued.
 
-## The local management page (`aitp ui`, unreleased)
+## The local management page (`aitp ui`, since 0.2.0)
 
 `aitp ui` runs its own short-lived process that serves the page on
 `127.0.0.1` at a random port; the background proxy gets no management
@@ -301,7 +301,7 @@ AITP 由一个人维护，报告按**尽力而为**的方式处理，不承诺�
 
 ## AITP 把 Key 存在哪里
 
-AITP 把 Key 不加密地保存在你用户目录下的文件里。从多服务商功能（0.1.7 之后加入）
+AITP 把 Key 不加密地保存在你用户目录下的文件里。从多服务商功能（0.2.0 起）
 开始，AITP 写入时和读取时对不同文件的处理不同：
 
 - **写入。** 下表中除 CA 私钥外的文件都写成私有文件：macOS 和 Linux 上权限为
@@ -372,7 +372,7 @@ Key 的请求（升级前已打开的会话还在发送的旧服务商 Key，转
   和服务商 Key 就是那份备份里的。旧的密钥或 Key 可能这样回来，这也是泄露的 Key 要到
   签发方撤销的原因之一。
 
-## 本地管理页（`aitp ui`，尚未发布）
+## 本地管理页（`aitp ui`，0.2.0 起）
 
 `aitp ui` 自己启动一个短时进程，在 `127.0.0.1` 的随机端口上提供页面；后台代理不增加
 任何管理端口。按 Ctrl-C、页面 30 分钟没有操作、或一次性登录码 10 分钟内未使用时，进程
