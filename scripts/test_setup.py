@@ -79,7 +79,9 @@ DONE_MIGRATED = "Done: AITP is installed and migrated; each environment's state 
 # AITP_STUB_STOP_FOR_UPDATE says (same values); on a failure it prints a
 # reason on standard output. `__check-replaced --installed-exe <path>` ends as
 # AITP_STUB_CHECK_AFTER says when <path> is a copy of the stub itself (after
-# the replacement), else as AITP_STUB_CHECK_BEFORE says.
+# the replacement), else as AITP_STUB_CHECK_BEFORE says. With
+# AITP_STUB_STOP_TAIL=1 it also prints an unterminated `stopped:` line last.
+# `stop` stops, then ends as AITP_STUB_STOP_RESULT says (same values).
 STUB_SH = """#!/bin/sh
 # aitp test stub {version} {variant}
 if [ "$1" = --version ]; then echo "aitp {version}"; exit 0; fi
@@ -106,7 +108,9 @@ finish() {{
   case "${{1:-0}}" in
     0) exit 0 ;;
     kill) kill -KILL $$ ;;
-    *) echo "STUB $2 failed: something still holds 127.0.0.1:1"; exit "$1" ;;
+    *) echo "STUB $2 failed: something still holds 127.0.0.1:1"
+       [ "$2" != stop-for-update ] || [ -z "${{AITP_STUB_STOP_TAIL:-}}" ] || printf 'stopped: %s/codex' "$AITP_STUB_ROOT"
+       exit "$1" ;;
   esac
 }}
 if [ "$command" = __check-replaced ]; then
@@ -128,7 +132,7 @@ if [ "$command" = migrate ]; then
 fi
 if [ -n "$state" ]; then
   case "$command" in
-    stop) rm -f "$state/active-$environment" ;;
+    stop) rm -f "$state/active-$environment"; finish "${{AITP_STUB_STOP_RESULT:-0}}" stop ;;
     start) : > "$state/active-$environment" ;;
     init|init-codex) [ "${{AITP_SKIP_START:-}}" = 1 ] || : > "$state/active-$environment" ;;
   esac
@@ -190,7 +194,16 @@ public static class Stub {{
                 output.Flush();
                 result = Environment.GetEnvironmentVariable("AITP_STUB_STOP_FOR_UPDATE") ?? "0";
                 if (result == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
-                if (result != "0") {{ Console.WriteLine("STUB stop-for-update failed: something still holds 127.0.0.1:1"); return int.Parse(result); }}
+                if (result != "0") {{
+                    Console.WriteLine("STUB stop-for-update failed: something still holds 127.0.0.1:1");
+                    Console.Out.Flush();
+                    if (Environment.GetEnvironmentVariable("AITP_STUB_STOP_TAIL") == "1") {{
+                        byte[] tail = new UTF8Encoding(false).GetBytes("stopped: " + Path.Combine(Environment.GetEnvironmentVariable("AITP_STUB_ROOT"), "codex"));
+                        output.Write(tail, 0, tail.Length);
+                        output.Flush();
+                    }}
+                    return int.Parse(result);
+                }}
                 return 0;
             }}
             if (result == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
@@ -198,7 +211,12 @@ public static class Stub {{
             return 0;
         }}
         if (active.Length > 0) {{
-            if (command == "stop") {{ File.Delete(active); Console.WriteLine("STUB proxy stopped " + environment); }}
+            if (command == "stop") {{
+                File.Delete(active); Console.WriteLine("STUB proxy stopped " + environment);
+                string stopResult = Environment.GetEnvironmentVariable("AITP_STUB_STOP_RESULT") ?? "0";
+                if (stopResult == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
+                if (stopResult != "0") return int.Parse(stopResult);
+            }}
             else if (command == "start") File.WriteAllText(active, "");
             else if ((command == "init" || command == "init-codex") && Environment.GetEnvironmentVariable("AITP_SKIP_START") != "1") File.WriteAllText(active, "");
         }}
@@ -1144,7 +1162,8 @@ class PowerShellSetupTests(SetupTests):
                                  [self.stop_for_update_action(), self.restore_action("claude")])
                 self.assertEqual(self.active(), ["active-claude", "active-codex"])
                 self.assertIn("aitp migrate --stop-for-update failed (exit ", output)
-                self.assertIn("nothing was replaced and the local proxies it stopped run again", output)
+                self.assertIn("nothing was replaced and the local proxies it reported stopped were started again", output)
+                self.assertIn("then run the setup command again", output)
                 if outcome != "kill":
                     self.assertIn("STUB stop-for-update failed: something still holds 127.0.0.1:1", output)
                 self.assertNotIn("Done:", output)
@@ -1163,7 +1182,7 @@ class PowerShellSetupTests(SetupTests):
         # writes the console in its OEM code page; the log above has it).
         self.assertEqual(output.count('error: aitp --instance-dir "'), 2, output)
         self.assertEqual(output.count('" start exited with 3'), 2, output)
-        self.assertIn("not every stopped local proxy could be started again", output)
+        self.assertIn("not every local proxy it reported stopped could be started again", output)
 
     def test_a_failed_migrate_after_the_update_says_to_run_it(self):
         # The program was replaced: what was stopped is not started with
@@ -1193,7 +1212,7 @@ class PowerShellSetupTests(SetupTests):
         self.assertFalse(any(action.endswith(" start") or action.endswith(": migrate")
                              for action in self.actions(program=True)), self.actions(program=True))
         self.assertIn("the local proxies stopped for the update are not running; once the problem is fixed, "
-                      "run: aitp migrate", output)
+                      "run the setup command again (it ends with aitp migrate)", output)
 
     def test_without_start_the_proxies_are_stopped_and_started_again(self):
         # -NoStart, AITP_SKIP_START=1, -InstallOnly: no migrate command; the
@@ -1289,10 +1308,10 @@ class PowerShellSetupTests(SetupTests):
                 self.assertEqual(self.actions(program=True), [self.stop_for_update_action(), self.check_action()])
                 self.assertIn("The previous program still runs after the update (aitp __check-replaced exited with ",
                               output)
-                self.assertIn("then run aitp migrate.", output)
+                self.assertIn("then run the setup command again.", output)
                 if outcome != "kill":
                     self.assertIn("STUB check-replaced failed", output)
-                self.assertIn("run: aitp migrate", output)
+                self.assertIn("run the setup command again (it ends with aitp migrate)", output)
                 self.assertEqual(self.leftovers(), [])
 
     def test_without_start_a_running_program_is_not_replaced(self):
@@ -1331,9 +1350,59 @@ class PowerShellSetupTests(SetupTests):
 
     def test_old_programs_renamed_aside_are_removed(self):
         self.install_old_with_running_proxies()
-        (self.install / ".aitp.replace.0123456789abcdef.bak").write_bytes(b"old")
+        (self.install / ".aitp.replace.0123456789abcdef0123456789abcdef.bak").write_bytes(b"old")
+        # Not a name setup writes: left alone.
+        (self.install / ".aitp.replace.other.bak").write_bytes(b"other")
         self.assert_ok(self.run_setup())
-        self.assertEqual(self.leftovers(), [])
+        self.assertEqual(self.leftovers(), [".aitp.replace.other.bak"])
+
+    def test_an_aside_program_is_kept_while_aitp_exe_is_missing(self):
+        # An earlier replacement failed and could not move the old program
+        # back: the .bak is the only copy and survives a failed setup.
+        self.install.mkdir()
+        aside = self.install / ".aitp.replace.0123456789abcdef0123456789abcdef.bak"
+        aside.write_bytes(b"the only old program")
+        environment = self.environment()
+        environment["AITP_STUB_FAIL"] = "init"
+        result = self.run_setup(environment=environment)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(aside.read_bytes(), b"the only old program")
+
+    def test_without_start_a_failed_stop_replaces_nothing(self):
+        # `stop` stopped the proxy but exits non-zero (or is killed): not
+        # known to be stopped, so nothing is replaced and the installed
+        # program starts again what was stopped.
+        for outcome in ("1", "kill"):
+            with self.subTest(outcome=outcome):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                self.install_old_with_running_proxies()
+                environment = self.environment()
+                environment["AITP_STUB_STOP_RESULT"] = outcome
+                result = self.run_setup(no_start=True, environment=environment)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("aitp --environment claude stop exited with ", output)
+                self.assertIn("nothing was replaced", output)
+                self.assertEqual(self.installed().read_bytes(), self.old)
+                self.assertEqual(self.actions(program=True),
+                                 ["1.2.2: --environment claude stop", "1.2.2: --environment claude start"])
+                self.assertEqual(self.active(), ["active-claude", "active-codex"])
+                self.assertEqual(self.leftovers(), [])
+
+    def test_an_incomplete_stopped_line_is_not_started_again(self):
+        # The program died while writing: only complete lines count.
+        self.install_old_with_running_proxies()
+        environment = self.environment()
+        environment.update(AITP_STUB_STOP_FOR_UPDATE="1", AITP_STUB_STOP_LIMIT="1", AITP_STUB_STOP_TAIL="1")
+        result = self.run_setup(environment=environment)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertEqual(self.actions(program=True), [self.stop_for_update_action(), self.restore_action("claude")])
+        self.assertIn("ended in an incomplete line", output)
+        self.assertEqual(self.installed().read_bytes(), self.old)
 
     def test_a_failed_replacement_puts_the_previous_program_back(self):
         # Move-Replace from the script itself, with a source that cannot be
