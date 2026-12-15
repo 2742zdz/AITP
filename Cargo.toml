@@ -20,7 +20,16 @@ path = "src/lib.rs"
 name = "aitp"
 path = "src/bin/aitp/main.rs"
 
+[[test]]
+name = "aitp_ui"
+required-features = ["ui"]
+
 [features]
+default = ["ui"]
+# The local management page (`aitp ui`): its HTTP server and embedded page.
+# A distribution without it builds with `default-features = false`; the
+# command then does not exist and no page bytes are compiled in.
+ui = []
 # Test entry points for a distribution's contract tests (see `contract`);
 # never enabled for a release build.
 contract = []

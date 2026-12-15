@@ -25,6 +25,7 @@ pub(crate) fn egress(setting: &EgressSetting) -> String {
 }
 
 /// A base URL without user information, query or fragment.
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
 pub(crate) fn url(raw: &str) -> String {
     crate::provider_store::display_url(raw)
 }
@@ -33,10 +34,12 @@ pub(crate) fn url(raw: &str) -> String {
 /// error). Values shorter than four characters are not scrubbed (they
 /// would erase ordinary text); such keys are never printed whole anyway.
 #[derive(Default)]
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
 pub(crate) struct Scrubber {
     values: Vec<Zeroizing<String>>,
 }
 
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
 impl Scrubber {
     pub(crate) fn add(&mut self, value: &str) {
         if value.chars().count() >= 4 && !self.values.iter().any(|known| **known == value) {

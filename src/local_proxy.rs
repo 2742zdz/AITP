@@ -2505,6 +2505,7 @@ fn without_query(error: anyhow::Error, full_url: Option<&str>, upstream: &str) -
 /// with the request target and normalized, accepted only when the final
 /// method and path (below the base path) are a Messages, count_tokens or
 /// Models request. Errors are fixed reason codes.
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
 pub(crate) fn provider_upstream_url(
     base_url: &str,
     method: &str,

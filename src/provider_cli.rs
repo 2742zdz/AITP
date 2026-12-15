@@ -40,7 +40,17 @@ Provider profiles (Claude Code):
 
 /// The usage tail printed after the unchanged usage text.
 pub(crate) fn usage_tail() -> String {
-    PROFILE_USAGE_TAIL.replace("{bin}", bin())
+    let tail: String = if cfg!(feature = "ui") {
+        PROFILE_USAGE_TAIL.to_string()
+    } else {
+        // Without the `ui` feature the command does not exist.
+        PROFILE_USAGE_TAIL
+            .lines()
+            .filter(|line| !line.starts_with("  {bin} ui "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    tail.replace("{bin}", bin())
 }
 
 #[derive(Debug)]
@@ -67,6 +77,7 @@ pub(crate) enum ProfileCommand {
     /// `profile edit` with arguments that do not validate: exit 2 (§7.2).
     ProfileEditInvalid(String),
     /// `ui`: the local management page.
+    #[cfg(feature = "ui")]
     Ui {
         no_open: bool,
     },
@@ -75,6 +86,7 @@ pub(crate) enum ProfileCommand {
 }
 
 /// Parses `ui [--no-open]`.
+#[cfg(feature = "ui")]
 pub(crate) fn parse_ui(args: &[String]) -> Result<ProfileCommand> {
     match args {
         [] => Ok(ProfileCommand::Ui { no_open: false }),
@@ -791,7 +803,7 @@ impl InitCommitted {
 pub(crate) fn report_init(committed: &InitCommitted, waited: &Waited) {
     let line = result_line(&committed.name, &committed.target, waited);
     println!("{}", line.text);
-    if !brief_output() {
+    if cfg!(feature = "ui") && !brief_output() {
         println!("管理服务商：运行 {} ui", bin());
     }
 }
@@ -815,6 +827,7 @@ pub(crate) fn run(command: ProfileCommand) -> Result<()> {
             yes,
         } => edit_profile(&reference, &input, yes),
         ProfileCommand::ProfileEditInvalid(message) => exit_with(2, &message),
+        #[cfg(feature = "ui")]
         ProfileCommand::Ui { no_open } => crate::ui::run(no_open),
         ProfileCommand::RotateSecret => rotate_secret::run(),
     }

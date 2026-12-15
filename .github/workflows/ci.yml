@@ -50,11 +50,18 @@ jobs:
         run: cargo fmt --all --check
 
       # With and without the contract entries (test entry points for a
-      # distribution's contract tests; never enabled for a release build).
+      # distribution's contract tests; never enabled for a release build),
+      # and without the default `ui` feature (a distribution that leaves
+      # the management page out).
       - name: Lint
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --features contract -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features --features contract -- -D warnings
+
+      - name: Test without the ui feature
+        run: cargo test --locked --no-default-features --lib
 
       - name: Test
         run: cargo test --locked
