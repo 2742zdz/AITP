@@ -314,7 +314,7 @@ fn a_detached_supervisor_is_stopped_by_its_recorded_identity() {
     ));
     let mut locks = RootLocks::default();
     assert_eq!(
-        stop_supervisor(&supervisor_of(&root), &mut locks).unwrap(),
+        stop_supervisor(&confirmed_supervisor(&root), &mut locks).unwrap(),
         Outcome::Done
     );
     assert!(!child.wait().unwrap().success());
@@ -322,20 +322,166 @@ fn a_detached_supervisor_is_stopped_by_its_recorded_identity() {
 }
 
 /// Another program with the same arguments and the recorded pid and start
-/// time is not this program: it is never signalled.
+/// time is not this program: it is never signalled, and the stop fails.
 #[cfg(target_os = "linux")]
 #[test]
 fn another_program_with_the_service_argument_is_not_stopped() {
     let (_home, root) = root_with(&[]);
     let mut child = recorded_shell(&root, &fs::canonicalize("/bin/sh").unwrap());
     let mut locks = RootLocks::default();
-    assert_eq!(
-        stop_supervisor(&supervisor_of(&root), &mut locks).unwrap(),
-        Outcome::Done
+    let error = stop_supervisor(&confirmed_supervisor(&root), &mut locks).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("not stopping it"),
+        "{error:#}"
     );
     assert!(child.try_wait().unwrap().is_none(), "it was stopped");
+    assert!(registry::service_pid_path(&root).exists());
     child.kill().unwrap();
     child.wait().unwrap();
+}
+
+/// The supervisor as planned: the identity `service.pid` names now.
+#[cfg(target_os = "linux")]
+fn confirmed_supervisor(root: &Path) -> Supervisor {
+    let record = registry::read_service_pid(root).unwrap();
+    Supervisor {
+        process: Some(ProcessId {
+            pid: record.pid,
+            started: record.started,
+        }),
+        ..supervisor_of(root)
+    }
+}
+
+/// B7: the stop uses the identity confirmed in the plan. A `service.pid`
+/// that names another process at stop time is an error; neither process
+/// is signalled.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_service_pid_that_changed_since_the_plan_fails_the_stop() {
+    let (home, root) = root_with(&[]);
+    let program = home.path().join(BRAND.binary_name);
+    fs::copy("/bin/sh", &program).unwrap();
+    let mut first = recorded_shell(&root, &program);
+    let confirmed = confirmed_supervisor(&root);
+    // Another supervisor recorded itself meanwhile.
+    let mut second = recorded_shell(&root, &program);
+    let mut locks = RootLocks::default();
+    let error = stop_supervisor(&confirmed, &mut locks).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("not the background service confirmed in the plan"),
+        "{error:#}"
+    );
+    for child in [&mut first, &mut second] {
+        assert!(child.try_wait().unwrap().is_none(), "it was stopped");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert!(registry::service_pid_path(&root).exists());
+}
+
+/// B2: a supervisor wants link left without its unit file is reported and
+/// left in place, never planned for deletion.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dangling_supervisor_wants_link_is_left_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = registry::systemd_unit();
+    let wants = dir.path().join("default.target.wants");
+    fs::create_dir(&wants).unwrap();
+    std::os::unix::fs::symlink(dir.path().join(&name), wants.join(&name)).unwrap();
+    let (unit_exists, files, note) = supervisor::systemd::on_disk(dir.path(), &name);
+    assert!(!unit_exists);
+    assert_eq!(files, [wants.join(&name)]);
+    assert!(
+        note.as_deref()
+            .is_some_and(|note| note.contains("left in place")),
+        "{note:?}"
+    );
+    fs::write(dir.path().join(&name), b"[Service]\n").unwrap();
+    let (unit_exists, files, note) = supervisor::systemd::on_disk(dir.path(), &name);
+    assert!(unit_exists);
+    assert_eq!(files, [wants.join(&name), dir.path().join(&name)]);
+    assert_eq!(note, None);
+}
+
+/// B8: a failed intent removal before the stops, or a failed reload, ends
+/// the run: nothing after it changes.
+#[test]
+fn a_failed_intent_removal_or_reload_changes_nothing_else() {
+    let (_home, root) = root_with(&["notes"]);
+    // A directory under the intent's name: removing it as a file fails.
+    fs::create_dir(root.join(INTENT_FILENAME)).unwrap();
+    fs::write(root.join(INTENT_FILENAME).join("x"), b"x").unwrap();
+    for first in [
+        Action::RemoveIntent(root.join(INTENT_FILENAME)),
+        // The service manager is off in tests: the reload fails.
+        Action::ReloadOldUnits,
+    ] {
+        let mut plan = Plan::default();
+        plan.act(Area::Services, "first", first);
+        plan.remove_file(Area::Claude, root.join("notes"));
+        let mut locks = RootLocks::default();
+        execute_plan(&mut plan, &mut locks);
+        assert!(
+            matches!(plan.items[0].outcome, Outcome::Failed(_)),
+            "{:?}",
+            plan.items[0].outcome
+        );
+        assert_eq!(plan.items[1].outcome, Outcome::Skipped);
+        assert!(root.join("notes").exists());
+    }
+}
+
+/// B3/B4: an environment's listen addresses are never skipped. A Desktop
+/// receipt that cannot be parsed stops the uninstall before the plan,
+/// naming the file to fix or delete; a readable one adds its address to
+/// the check next to the main one.
+#[test]
+fn an_unreadable_desktop_receipt_blocks_and_a_readable_one_is_checked() {
+    let (_home, root) = root_with(&[]);
+    fs::write(
+        root.join(crate::CONFIG_FILENAME.get()),
+        br#"{"listen":"127.0.0.1:47001"}"#,
+    )
+    .unwrap();
+    let state = root.join("desktop/claude/state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("proxy.json"), b"{").unwrap();
+    let error = plan_old_services(&root, &mut Plan::default()).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("proxy.json"), "{text}");
+    assert!(
+        text.contains("fix or delete that file, then rerun"),
+        "{text}"
+    );
+
+    fs::write(
+        state.join("proxy.json"),
+        br#"{"main_listen":"127.0.0.1:47001","listen":"127.0.0.1:47002"}"#,
+    )
+    .unwrap();
+    let mut plan = Plan::default();
+    plan_old_services(&root, &mut plan).unwrap();
+    let checked = plan
+        .items
+        .iter()
+        .find_map(|item| match &item.action {
+            Action::CheckListens(listens) => Some(listens),
+            _ => None,
+        })
+        .expect("a listen check");
+    let addresses = migration::check_listens(&checked.0)
+        .into_iter()
+        .map(|check| (check.role, check.address.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        addresses,
+        [
+            ("main", "127.0.0.1:47001".to_string()),
+            ("desktop", "127.0.0.1:47002".to_string())
+        ]
+    );
 }
 
 fn plan_of(root: &Path, extra: impl FnOnce(&mut Plan)) -> Plan {

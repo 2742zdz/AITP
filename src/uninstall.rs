@@ -157,6 +157,9 @@ enum Action {
     /// The old services of one environment, through `service_migration`
     /// (`single`).
     StopOldServices(single::OldServices),
+    /// An earlier `migrate-intent.json`, by path, before the old services
+    /// stop (`single`).
+    RemoveIntent(PathBuf),
     /// `daemon-reload` after old units were deleted (`single`).
     ReloadOldUnits,
     /// Every configured listen must be free after the stops (`single`).
@@ -3126,7 +3129,7 @@ fn execute_item(action: &Action, args: &Args) -> Result<Outcome> {
             replacement,
             private,
         } => execute_edit(path, original, replacement.as_deref(), *private),
-        Action::RemoveFile(path) => execute_remove_file(path, args),
+        Action::RemoveFile(path) | Action::RemoveIntent(path) => execute_remove_file(path, args),
         Action::RemoveTree(path) => match fs::symlink_metadata(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Outcome::Absent),
             Ok(meta) if !meta.is_dir() => {
@@ -3327,8 +3330,9 @@ fn execute(
     root_locks: &mut single::RootLocks,
 ) {
     println!();
-    // The single service: once a service could not be stopped (or its exit
-    // confirmed, or a listen is still held), nothing else changes.
+    // The single service: once a service step failed (a stop, its exit, the
+    // intent removal before the stops, the reload, a listen still held),
+    // nothing else changes.
     let mut stopped_short = false;
     let mut old_service_deadline = None;
     for gated in [false, true] {
@@ -3382,7 +3386,11 @@ fn execute(
             };
             if matches!(
                 plan.items[index].action,
-                Action::StopSupervisor(_) | Action::StopOldServices(_) | Action::CheckListens(_)
+                Action::StopSupervisor(_)
+                    | Action::RemoveIntent(_)
+                    | Action::StopOldServices(_)
+                    | Action::ReloadOldUnits
+                    | Action::CheckListens(_)
             ) && !outcome.succeeded()
             {
                 stopped_short = true;

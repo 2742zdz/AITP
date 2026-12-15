@@ -196,11 +196,13 @@ pub(super) fn refuse_linked_root(discovery: &Discovery) -> Result<()> {
 /// The supervisor step, first in the plan. Fails (nothing is shown or
 /// changed) when a definition serves another root or cannot be confirmed.
 pub(super) fn plan_supervisor(root: &Path, plan: &mut Plan) -> Result<()> {
-    if let Some((text, supervisor)) = supervisor::plan(root)
+    let mut notes = Vec::new();
+    if let Some((text, supervisor)) = supervisor::plan(root, &mut notes)
         .context("uninstall stopped before changing anything (background service)")?
     {
         plan.act(Area::Services, text, Action::StopSupervisor(supervisor));
     }
+    note_left_in_place(plan, &notes);
     Ok(())
 }
 
@@ -242,19 +244,7 @@ pub(crate) struct Listens(migration::Discovery);
 /// alone. Then every configured listen must be free.
 pub(super) fn plan_old_services(root: &Path, plan: &mut Plan) -> Result<()> {
     let host = migration_host();
-    let mut found = migration::discover(root, &host, &migration::provisional_verdict);
-    // An address that cannot be read is not a reason to keep the data
-    // (uninstall deletes that configuration); that one is not re-checked.
-    let mut unread = Vec::new();
-    for environment in &mut found.environments {
-        if let migration::Listens::Error { reason } = &environment.listens {
-            unread.push(format!(
-                "listen of environment {} is not re-checked: {reason}",
-                environment.id
-            ));
-            environment.listens = migration::Listens::NotConfigured;
-        }
-    }
+    let found = migration::discover(root, &host, &migration::provisional_verdict);
     let blockers = found.blockers();
     if !blockers.is_empty() {
         bail!(
@@ -262,15 +252,23 @@ pub(super) fn plan_old_services(root: &Path, plan: &mut Plan) -> Result<()> {
             root.display(),
             blockers
                 .iter()
-                .map(|blocker| for_uninstall(blocker))
+                .map(
+                    |blocker| if blocker.contains("cannot read its listen address") {
+                        // An address that cannot be read is never skipped
+                        // (a damaged Desktop receipt would hide the main one).
+                        format!(
+                            "{blocker}; fix or delete that file, then rerun `{} uninstall`",
+                            BRAND.binary_name
+                        )
+                    } else {
+                        for_uninstall(blocker)
+                    }
+                )
                 .collect::<Vec<_>>()
                 .join("\n  - ")
         );
     }
-    for note in found.notes.iter().chain(&unread) {
-        let (text, reason) = note.split_once("; ").unwrap_or((note, "left in place"));
-        plan.note(Area::Services, text, Outcome::Manual(reason.to_string()));
-    }
+    note_left_in_place(plan, &found.notes);
     let groups = found.owned_by_environment();
     if !groups.is_empty() {
         // `service_migration` records every environment it stops in the
@@ -285,7 +283,7 @@ pub(super) fn plan_old_services(root: &Path, plan: &mut Plan) -> Result<()> {
                     "remove {} (an earlier migration's record, not read)",
                     intent.display()
                 ),
-                Action::RemoveFile(intent),
+                Action::RemoveIntent(intent),
             );
         }
     }
@@ -331,6 +329,14 @@ pub(super) fn plan_old_services(root: &Path, plan: &mut Plan) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// What is seen and deliberately left alone ("<what>; <why>").
+fn note_left_in_place(plan: &mut Plan, notes: &[String]) {
+    for note in notes {
+        let (text, reason) = note.split_once("; ").unwrap_or((note, "left in place"));
+        plan.note(Area::Services, text, Outcome::Manual(reason.to_string()));
+    }
 }
 
 /// `service_migration`'s advice, for a rerun of uninstall.

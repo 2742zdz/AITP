@@ -9,9 +9,7 @@ use super::RootLocks;
 use super::confirm::{Entry, ProcessId, RawPath};
 use crate::brand::BRAND;
 use crate::service_registry as registry;
-#[cfg(not(windows))]
-use anyhow::bail;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -80,12 +78,14 @@ impl Supervisor {
 
 /// The supervisor step, or why the uninstall must not go on (a definition
 /// that serves another root or cannot be confirmed, a manager that cannot
-/// be asked).
-pub(crate) fn plan(root: &Path) -> Result<Option<(String, Supervisor)>> {
+/// be asked); with notes on what is left in place.
+pub(crate) fn plan(root: &Path, notes: &mut Vec<String>) -> Result<Option<(String, Supervisor)>> {
     let root_exists = root.is_dir();
     let mut parts = Vec::new();
     #[cfg(target_os = "linux")]
-    let unit = systemd::plan(root)?;
+    let unit = systemd::plan(root, notes)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = &notes;
     #[cfg(target_os = "linux")]
     if let Some(unit) = &unit {
         parts.push(format!("systemd user unit {}", unit.name));
@@ -260,18 +260,38 @@ pub(crate) mod systemd {
         super::super::systemd_words(line.trim_start_matches(['-', '@', ':', '+', '!']))
     }
 
-    pub(crate) fn plan(root: &Path) -> Result<Option<Definition>> {
+    /// A wants link left without its unit file is the link's only evidence:
+    /// when the manager does not load the unit either, it is left in place
+    /// and reported in `notes` (as `service_migration` does for old units).
+    /// The unit's files under `unit_dir` (the wants link first): whether
+    /// the unit file exists, the files that do, and the note for a wants
+    /// link left without its unit file.
+    pub(crate) fn on_disk(unit_dir: &Path, name: &str) -> (bool, Vec<PathBuf>, Option<String>) {
+        let unit_file = unit_dir.join(name);
+        let wants = unit_dir.join("default.target.wants").join(name);
+        let unit_exists = fs::symlink_metadata(&unit_file).is_ok();
+        let dangling = (!unit_exists && fs::symlink_metadata(&wants).is_ok()).then(|| {
+            format!(
+                "{} points to a unit file that no longer exists; left in place (remove it by hand if unwanted)",
+                wants.display()
+            )
+        });
+        let files = [wants, unit_file]
+            .into_iter()
+            .filter(|path| fs::symlink_metadata(path).is_ok())
+            .collect();
+        (unit_exists, files, dangling)
+    }
+
+    pub(crate) fn plan(root: &Path, notes: &mut Vec<String>) -> Result<Option<Definition>> {
         let name = registry::systemd_unit();
         let unit_dir = crate::user_systemd_dir()?;
         let unit_file = unit_dir.join(&name);
-        let wants = unit_dir.join("default.target.wants").join(&name);
-        let files = [wants, unit_file.clone()]
-            .into_iter()
-            .filter(|path| fs::symlink_metadata(path).is_ok())
-            .collect::<Vec<_>>();
+        let (unit_exists, files, dangling) = on_disk(&unit_dir, &name);
         let what = format!("systemd user unit {name}");
         if crate::ensure_systemd_user_available().is_err() {
-            if files.is_empty() {
+            if !unit_exists {
+                notes.extend(dangling);
                 // No manager runs it here; a supervisor running anyway is
                 // found by its lifetime lock.
                 return Ok(None);
@@ -287,7 +307,8 @@ pub(crate) mod systemd {
         }
         let load = query(&name).with_context(|| format!("{what}: nothing was changed"))?;
         let loaded = matches!(load, Load::Loaded(_));
-        if !loaded && files.is_empty() {
+        if !loaded && !unit_exists {
+            notes.extend(dangling);
             return Ok(None);
         }
         // What the manager runs…
@@ -491,7 +512,7 @@ pub(crate) fn stop(supervisor: &Supervisor, locks: &mut RootLocks) -> Result<Out
     }
     let root = &supervisor.root;
     if supervisor.root_exists {
-        stop_detached(root)?;
+        stop_detached(root, supervisor.process.as_ref())?;
         let lock = registry::try_lock_supervisor(root)?.with_context(|| {
             format!(
                 "a {brand_product} background service of {} is still running (it holds {}); end the `{} {}` process, then rerun",
@@ -532,33 +553,53 @@ fn is_program_image(path: &Path) -> bool {
         .is_some_and(|name| BRAND.is_executable_name(name) || is_program_file(name))
 }
 
-/// The detached supervisor `<root>/service.pid` names, when that process
-/// still has the recorded identity: the same creation time, this
-/// program's image, and on Linux the service command. Anything else (a
-/// reused pid, another program with the same arguments) is not touched;
-/// the lifetime lock then decides whether a supervisor still runs.
-pub(crate) fn stop_detached(root: &Path) -> Result<()> {
-    let Some(record) = registry::read_service_pid(root) else {
+/// The detached supervisor confirmed in the plan (`confirmed`: the pid
+/// and start time `service.pid` named then; the file is not read again to
+/// pick a process). A `service.pid` that now names another process or
+/// root is an error. The confirmed pid is stopped only while it still has
+/// that start time, this program's image and (Linux) the service command;
+/// a pid that is gone or started at another time has exited. A process
+/// with the confirmed pid and start time that is not this program's
+/// service is an error, never signalled.
+pub(crate) fn stop_detached(root: &Path, confirmed: Option<&ProcessId>) -> Result<()> {
+    if let Some(record) = registry::read_service_pid(root) {
+        let now = ProcessId {
+            pid: record.pid,
+            started: record.started.clone(),
+        };
+        if confirmed != Some(&now) || Path::new(&record.root) != root {
+            bail!(
+                "{} now names pid {} (started {}) of {}, not the background service confirmed in the plan; nothing else was changed, rerun `{} uninstall`",
+                registry::service_pid_path(root).display(),
+                record.pid,
+                record.started,
+                record.root,
+                BRAND.binary_name
+            );
+        }
+    }
+    let Some(confirmed) = confirmed else {
         return Ok(());
     };
-    if Path::new(&record.root) != root {
-        return Ok(());
-    }
     #[cfg(unix)]
     {
-        unix::stop(record.pid, &record.started)
+        unix::stop(confirmed.pid, &confirmed.started)
     }
     #[cfg(windows)]
     {
         // The handle checked is the handle stopped.
-        let Some(process) = crate::windows_background::Process::open(record.pid, true)? else {
+        let Some(process) = crate::windows_background::Process::open(confirmed.pid, true)? else {
             return Ok(());
         };
-        if format!("filetime:{}", process.created) != record.started || !process.running() {
+        if format!("filetime:{}", process.created) != confirmed.started || !process.running() {
             return Ok(());
         }
         if !is_program_image(&process.image()?) {
-            return Ok(());
+            bail!(
+                "pid {} has the confirmed creation time but is not {}; not stopping it",
+                confirmed.pid,
+                BRAND.binary_name
+            );
         }
         process.stop()
     }
@@ -690,15 +731,22 @@ mod unix {
     const STOP_WAIT: Duration = Duration::from_secs(10);
 
     pub(super) fn stop(pid: u32, started: &str) -> Result<()> {
-        // "Cannot tell" is not "gone".
-        if let Err(error) = registry::process_start_checked(pid) {
-            bail!(
+        // "Cannot tell" is not "gone"; gone or started at another time is.
+        match registry::process_start_checked(pid) {
+            Err(error) => bail!(
                 "cannot tell whether the {} background service (pid {pid}) runs: {error}",
                 BRAND.product_name
-            );
+            ),
+            Ok(None) => return Ok(()),
+            Ok(Some(now)) if now != started => return Ok(()),
+            Ok(Some(_)) => {}
         }
         if !same(pid, started) {
-            return Ok(());
+            bail!(
+                "pid {pid} has the confirmed start time but is not this program's `{} {}`; not stopping it",
+                BRAND.binary_name,
+                registry::SERVICE_COMMAND
+            );
         }
         let target = Target::open(pid)?;
         for (signal, wait) in [
