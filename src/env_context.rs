@@ -8,9 +8,11 @@
 //! errors (the environment this process resolved, its variables, its home).
 //! Nothing is resolved when a context is built.
 use crate::app_config::AppConfig;
+use crate::brand::BRAND;
 use crate::claude_settings::ClaudeConfigPaths;
 use crate::provider_store::StorePaths;
 use anyhow::Result;
+use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -152,12 +154,9 @@ impl EnvContext {
             return Some(dir.clone());
         }
         match self.source {
-            Source::Process => std::env::var_os(crate::BRAND.env.home)
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(|home| PathBuf::from(home).join(crate::BRAND.home_dir_name))
-                }),
+            Source::Process => env::var_os(BRAND.env.home).map(PathBuf::from).or_else(|| {
+                env::var_os("HOME").map(|home| PathBuf::from(home).join(BRAND.home_dir_name))
+            }),
         }
     }
 
@@ -563,13 +562,24 @@ mod tests {
                 format!("{product}-<digest>"),
             ));
         }
+        // The root as resolved (Windows: without the verbatim prefix; a
+        // long name where the temporary directory has a short one) and as
+        // given; each also as `Debug` writes it (Windows: doubled `\`).
+        let mut roots = Vec::new();
         if let Ok(canonical) = fs::canonicalize(root.path()) {
-            spellings.push((canonical.to_string_lossy().into_owned(), "<T>".to_string()));
+            let canonical = canonical.to_string_lossy().into_owned();
+            if let Some(plain) = canonical.strip_prefix(r"\\?\") {
+                roots.push(plain.to_string());
+            }
+            roots.push(canonical);
         }
-        spellings.push((
-            root.path().to_string_lossy().into_owned(),
-            "<T>".to_string(),
-        ));
+        roots.push(root.path().to_string_lossy().into_owned());
+        for spelling in roots {
+            if spelling.contains('\\') {
+                spellings.push((spelling.replace('\\', r"\\"), "<T>".to_string()));
+            }
+            spellings.push((spelling, "<T>".to_string()));
+        }
         let lines: Vec<String> = stdout
             .lines()
             .filter_map(|line| line.strip_prefix(MARKER))

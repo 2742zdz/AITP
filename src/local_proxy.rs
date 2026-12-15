@@ -4245,7 +4245,8 @@ fn oauth_claim_account_id(headers: &[(String, String)]) -> Option<String> {
 }
 
 fn desktop_account_id_fallback(env: &EnvContext) -> Option<String> {
-    let root = env.desktop_account_root()?;
+    // A direct call: the brand variable read stays visible to source checks.
+    let root = EnvContext::desktop_account_root(env)?;
     let value = fs::read_to_string(root.join("desktop/account-id")).ok()?;
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_string())
