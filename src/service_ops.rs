@@ -87,7 +87,7 @@ fn environment_of(root: &Path, dir: &Path) -> Option<EnvId> {
 /// to: `<R>/environments/<id>` is environment `id` of `R`; any other
 /// directory is its own root (rev 6 §2). The one resolver of every
 /// single-service entry.
-fn service_root_of(named: &Path) -> (PathBuf, Option<EnvId>) {
+pub(crate) fn service_root_of(named: &Path) -> (PathBuf, Option<EnvId>) {
     match environment_parent(named) {
         Some((root, id)) => (root, Some(id)),
         None => (named.to_path_buf(), None),
@@ -118,9 +118,8 @@ fn resolve_single(root: &Path, directory: &Path) -> Result<Option<(PathBuf, EnvI
         }
         return Ok(None);
     };
-    if !is_single_layout(&service_root)? {
-        return Ok(None);
-    }
+    // A home variable naming an environment directory is checked before
+    // any layout decision (old layout included).
     if named.is_some() {
         let identity = EnvIdentity::verify(&service_root, &home()?, env);
         if identity.verified != Verified::Confirmed {
@@ -131,6 +130,9 @@ fn resolve_single(root: &Path, directory: &Path) -> Result<Option<(PathBuf, EnvI
                 env_command(&env, "status")
             );
         }
+    }
+    if !is_single_layout(&service_root)? {
+        return Ok(None);
     }
     Ok(Some((service_root, env)))
 }
@@ -1056,6 +1058,27 @@ pub(crate) fn stop(ctx: &Ctx, target: &Target) -> Result<Report> {
     Ok(report)
 }
 
+/// What a whole restart waits for: the new run and every enabled
+/// environment served by it.
+fn whole_restart_pending(root: &Path, registry: &Registry, snapshot: &Snapshot) -> Vec<Pending> {
+    let mut pending = vec![Pending {
+        op: Operation::RestartAll,
+        written: written(registry, None, snapshot),
+        config: None,
+        stop_listen: StopListen::Unknown,
+    }];
+    for env in enabled_envs(registry) {
+        pending.push(Pending {
+            // A new supervisor: any running generation is new.
+            op: Operation::Start(env),
+            written: written(registry, Some(&env), snapshot),
+            config: env_config(root, env),
+            stop_listen: StopListen::Unknown,
+        });
+    }
+    pending
+}
+
 /// `restart`: the whole service, or these enabled environments (a new
 /// generation each).
 pub(crate) fn restart(ctx: &Ctx, target: &Target) -> Result<Report> {
@@ -1069,21 +1092,7 @@ pub(crate) fn restart(ctx: &Ctx, target: &Target) -> Result<Report> {
             let snapshot = before_write(&ctx.root);
             platform::ensure_running(&ctx.root, &program, true)?;
             drop(control);
-            let mut pending = vec![Pending {
-                op: Operation::RestartAll,
-                written: written(&registry, None, &snapshot),
-                config: None,
-                stop_listen: StopListen::Unknown,
-            }];
-            for env in enabled_envs(&registry) {
-                pending.push(Pending {
-                    // A new supervisor: any running generation is new.
-                    op: Operation::Start(env),
-                    written: written(&registry, Some(&env), &snapshot),
-                    config: env_config(&ctx.root, env),
-                    stop_listen: StopListen::Unknown,
-                });
-            }
+            let pending = whole_restart_pending(&ctx.root, &registry, &snapshot);
             wait_all(&ctx.root, pending, deadline, &mut report);
         }
         Target::Envs(envs) => {
@@ -1250,12 +1259,21 @@ pub(crate) fn update_service_running(root: &Path) -> Result<bool> {
     match platform::state(root) {
         platform::State::Running(_) => Ok(true),
         platform::State::Stopped => Ok(false),
-        platform::State::Unknown(reason) => bail!(
-            "cannot tell whether the {} background service runs ({reason}); nothing was replaced. Run `{}`",
-            BRAND.product_name,
-            all_command("status")
-        ),
+        platform::State::Unknown(reason) => {
+            Err(anyhow::Error::new(platform::Unconfirmed(format!(
+                "cannot tell whether the {} background service runs ({reason}); nothing was replaced. Run `{}`",
+                BRAND.product_name,
+                all_command("status")
+            ))))
+        }
     }
+}
+
+/// Whether `error` is an unconfirmed state (the command exits 3).
+pub(crate) fn is_unconfirmed(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<platform::Unconfirmed>())
 }
 
 /// rev 6 §5 (S7): before the old layout is removed (0.4), a 0.3 `update`
@@ -1264,8 +1282,8 @@ pub(crate) fn refuse_update_to(target_version: &str) -> Result<()> {
     if !single() {
         return Ok(());
     }
-    let (_, root) = crate::environment_scope::layout()?;
-    refuse_update_of(&root, target_version)
+    let (_, named) = crate::environment_scope::layout()?;
+    refuse_update_of(&service_root_of(&named).0, target_version)
 }
 
 /// [`refuse_update_to`] for `root`: an old-layout root that has an
@@ -1865,46 +1883,30 @@ impl SingleInit {
             if whole {
                 platform::ensure_running(&self.ctx.root, &program, true)?;
                 drop(control);
-                let pending = vec![Pending {
-                    op: Operation::RestartAll,
-                    written: written(&registry, None, &snapshot),
-                    config: None,
-                    stop_listen: StopListen::Unknown,
-                }];
+                let pending = whole_restart_pending(&self.ctx.root, &registry, &snapshot);
                 wait_all(&self.ctx.root, pending, deadline, &mut report);
             }
             return Ok(report);
         }
         platform::ensure_running(&self.ctx.root, &program, whole)?;
         drop(control);
-        let config = env_config(&self.ctx.root, env);
-        let mut pending = Vec::new();
-        if whole {
-            pending.push(Pending {
-                op: Operation::RestartAll,
-                written: written(&registry, None, &snapshot),
-                config: None,
-                stop_listen: StopListen::Unknown,
-            });
-            pending.push(Pending {
-                op: Operation::Start(env),
-                written: written(&registry, Some(&env), &snapshot),
-                config,
-                stop_listen: StopListen::Unknown,
-            });
+        let pending = if whole {
+            // Every enabled environment (this one included) is confirmed,
+            // as a whole restart does.
+            whole_restart_pending(&self.ctx.root, &registry, &snapshot)
         } else {
             let op = if restarted && !new {
                 Operation::Restart(env)
             } else {
                 Operation::Start(env)
             };
-            pending.push(Pending {
+            vec![Pending {
                 op,
                 written: written(&registry, Some(&env), &snapshot),
-                config,
+                config: env_config(&self.ctx.root, env),
                 stop_listen: StopListen::Unknown,
-            });
-        }
+            }]
+        };
         wait_all(&self.ctx.root, pending, deadline, &mut report);
         Ok(report)
     }

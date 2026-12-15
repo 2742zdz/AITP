@@ -735,6 +735,53 @@ fn an_unreadable_service_state_is_never_taken_for_stopped() {
     assert!(status.contains("service active: not confirmed"), "{status}");
 }
 
+/// systemd answers, but asking it for the supervisor's process fails:
+/// the state is unknown (exit 3), never "not running".
+#[test]
+fn a_failed_systemd_query_is_never_taken_for_stopped() {
+    let sandbox = Sandbox::new();
+    let skip = PathBuf::from("1");
+    sandbox.ok(
+        &[
+            "init",
+            "--base-url",
+            &sandbox.gateway,
+            "--api-key",
+            "TEST_ONLY_AITP_KEY_A",
+        ],
+        &[("AITP_SKIP_START", &skip)],
+    );
+    assert!(sandbox.supervisors().is_empty());
+    // From now on systemd is available, but `show -p MainPID` fails.
+    let shim = sandbox.base.join("shim").join("systemctl");
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\ncase \"$*\" in *MainPID*) exit 1;; esac\nexit 0\n",
+    )
+    .unwrap();
+    let (code, text) = sandbox.run(&["--environment", "default", "stop"], &[]);
+    assert_eq!(code, 3, "{text}");
+    assert!(
+        !text.contains("recorded as stopped (the background"),
+        "{text}"
+    );
+    let (code, text) = sandbox.run(&["--environment", "all", "stop"], &[]);
+    assert_eq!(code, 3, "{text}");
+    let (code, text) = sandbox.run(&["--environment", "all", "start"], &[]);
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains("cannot tell whether"), "{text}");
+    // Nothing was installed on an unknown state.
+    assert!(
+        !sandbox
+            .home
+            .join(".config/systemd/user/aitp-service.service")
+            .exists()
+    );
+    let (_, status) = sandbox.run(&["--environment", "all", "status"], &[]);
+    assert!(status.contains("service active: not confirmed"), "{status}");
+    assert!(sandbox.supervisors().is_empty());
+}
+
 /// A root with an old per-environment service trace is not a fresh
 /// installation: init, start, stop and status keep the one-service-per-
 /// environment behavior and never create the registry; status shows how

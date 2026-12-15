@@ -332,17 +332,44 @@ impl State {
 }
 
 pub(crate) fn state(root: &Path) -> State {
-    match detached_state(root) {
-        State::Stopped => {}
-        other => return other,
-    }
-    match manager() {
-        Manager::Detached => State::Stopped,
-        Manager::Systemd | Manager::Launchd => match registry::manager_main_pid() {
-            Ok(Some(pid)) => State::Running(pid),
-            Ok(None) => State::Stopped,
-            Err(error) => State::Unknown(error),
+    let found = match detached_state(root) {
+        State::Stopped => match manager() {
+            Manager::Detached => State::Stopped,
+            Manager::Systemd | Manager::Launchd => match registry::manager_main_pid() {
+                Ok(Some(pid)) => State::Running(pid),
+                Ok(None) => State::Stopped,
+                Err(error) => State::Unknown(error),
+            },
         },
+        other => other,
+    };
+    match found {
+        State::Stopped => lock_proves_stopped(root),
+        other => other,
+    }
+}
+
+/// "Stopped" also needs this root's supervisor lock (L7) free: a
+/// supervisor that holds it but was not identified is unknown.
+fn lock_proves_stopped(root: &Path) -> State {
+    match registry::try_lock_supervisor(root) {
+        Ok(Some(_free)) => State::Stopped,
+        Ok(None) => State::Unknown(format!(
+            "{} is held by a process that was not identified",
+            registry::SUPERVISOR_LOCK
+        )),
+        Err(error) => State::Unknown(format!("{error:#}")),
+    }
+}
+
+/// Linux: whether `pid`'s command line has `arg` (`Err`: unreadable).
+#[cfg(target_os = "linux")]
+fn cmdline_has(pid: u32, arg: &str) -> std::result::Result<bool, String> {
+    match fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(bytes) => Ok(bytes
+            .split(|byte| *byte == 0)
+            .any(|part| part == arg.as_bytes())),
+        Err(error) => Err(format!("/proc/{pid}/cmdline: {error}")),
     }
 }
 
@@ -372,8 +399,10 @@ fn detached_state(root: &Path) -> State {
         Err(error) => State::Unknown(error),
         Ok(Some(started)) if started == record.started => {
             #[cfg(target_os = "linux")]
-            if !registry::linux_cmdline_has(record.pid, SERVICE_COMMAND) {
-                return State::Stopped;
+            match cmdline_has(record.pid, SERVICE_COMMAND) {
+                Ok(true) => {}
+                Ok(false) => return State::Stopped,
+                Err(error) => return State::Unknown(error),
             }
             State::Running(record.pid)
         }
@@ -406,6 +435,10 @@ pub(crate) enum Ensured {
 /// when its definition changed. The caller holds L4.
 pub(crate) fn ensure_running(root: &Path, program: &Path, restart: bool) -> Result<Ensured> {
     check_owner(root)?;
+    // Never start or restart on an unknown state (exit 3).
+    if let State::Unknown(reason) = state(root) {
+        return Err(unknown_state(&reason));
+    }
     if !program.is_file() {
         bail!(
             "the {bin} program {} no longer exists; run `{bin} --environment all restart` with the installed program",
@@ -416,7 +449,7 @@ pub(crate) fn ensure_running(root: &Path, program: &Path, restart: bool) -> Resu
     match manager() {
         Manager::Systemd => systemd_ensure(root, program, restart),
         Manager::Launchd => launchd_ensure(root, program, restart),
-        Manager::Detached => match detached_state(root) {
+        Manager::Detached => match state(root) {
             State::Running(pid) => {
                 if !restart {
                     return Ok(Ensured::AlreadyRunning);
@@ -661,13 +694,26 @@ pub(crate) enum StopOutcome {
     Unknown(String),
 }
 
+/// A state that could not be confirmed: the command exits 3
+/// ([`crate::service_ops::EXIT_UNCONFIRMED`]), never 1.
+#[derive(Debug)]
+pub(crate) struct Unconfirmed(pub(crate) String);
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
 /// The error of a command that may not act while the state is unknown.
 fn unknown_state(reason: &str) -> anyhow::Error {
-    anyhow::anyhow!(
+    anyhow::Error::new(Unconfirmed(format!(
         "cannot tell whether the {product} background service runs ({reason}); nothing was started. Run `{bin} --environment all status`",
         product = BRAND.product_name,
         bin = BRAND.binary_name,
-    )
+    )))
 }
 
 /// Stops the supervisor of `root` by its OS identity and turns off its
@@ -680,12 +726,19 @@ pub(crate) fn stop(root: &Path) -> Result<StopOutcome> {
         State::Unknown(reason) => StopOutcome::Unknown(reason),
     };
     let managed = stop_manager()?;
-    Ok(match (detached, managed) {
+    let outcome = match (detached, managed) {
         (StopOutcome::Unknown(reason), _) | (_, StopOutcome::Unknown(reason)) => {
             StopOutcome::Unknown(reason)
         }
         (StopOutcome::Stopped, _) | (_, StopOutcome::Stopped) => StopOutcome::Stopped,
         _ => StopOutcome::NotRunning,
+    };
+    // Nothing of this root runs only when its supervisor lock is free.
+    Ok(match (outcome, lock_proves_stopped(root)) {
+        (StopOutcome::Unknown(reason), _) | (_, State::Unknown(reason)) => {
+            StopOutcome::Unknown(reason)
+        }
+        (outcome, _) => outcome,
     })
 }
 

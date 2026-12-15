@@ -398,12 +398,22 @@ pub fn run_with(
     context: RuntimeContext,
     features: Features,
 ) -> Result<()> {
-    run_with_args(
+    let result = run_with_args(
         distribution,
         context,
         features,
         env::args().skip(1).collect(),
-    )
+    );
+    // The single service: a state that could not be confirmed is exit 3.
+    if let Err(error) = &result
+        && service_ops::is_unconfirmed(error)
+    {
+        eprintln!("Error: {error:#}");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(service_ops::EXIT_UNCONFIRMED);
+    }
+    result
 }
 
 /// [`run_with`] with the command-line arguments (without the program).
@@ -1190,7 +1200,15 @@ fn try_lock_initialization() -> Result<Option<fs::File>> {
 
 fn open_initialization_lock() -> Result<fs::File> {
     let directory = environment_scope::active()
-        .map(|s| s.root.clone())
+        .map(|s| {
+            // The single service: the resolved service root (a home
+            // variable naming `<R>/environments/<id>` locks `R`).
+            if service_ops::single() {
+                service_ops::service_root_of(&s.root).0
+            } else {
+                s.root.clone()
+            }
+        })
         .unwrap_or(app_config_dir()?);
     open_initialization_lock_in(&directory)
 }
