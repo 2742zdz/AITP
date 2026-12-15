@@ -1,0 +1,99 @@
+$ aitp uninstall --dry-run
+exit 0
+--- stdout
+AITP uninstall plan
+AITP home: <SANDBOX>/home/.aitp
+
+Claude Code:
+  - edit <SANDBOX>/home/.claude/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+  = keep <SANDBOX>/home/.claude/settings.json: env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, env.ENABLE_PROMPT_CACHING_1H, env.ENABLE_TOOL_SEARCH, env.CLAUDE_STREAM_IDLE_TIMEOUT_MS: generic Claude Code settings; may have been set by AITP
+  - edit <SANDBOX>/claude-config/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+  = keep <SANDBOX>/claude-config/settings.json: env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, env.ENABLE_PROMPT_CACHING_1H, env.ENABLE_TOOL_SEARCH, env.CLAUDE_STREAM_IDLE_TIMEOUT_MS: generic Claude Code settings; may have been set by AITP
+
+AITP data:
+  - remove <SANDBOX>/home/.aitp/config.json
+  - remove <SANDBOX>/home/.aitp/initialization.lock
+  - remove directory <SANDBOX>/home/.aitp/environments/claude-<ID>
+  - remove <SANDBOX>/home/.aitp/environments if it is empty
+  - remove <SANDBOX>/home/.aitp if it is empty
+  - remove <SANDBOX>/home/.claude/aitp-ca.crt
+  - remove <SANDBOX>/home/.claude/aitp-ca.key
+
+Program:
+  - remove <SANDBOX>/bin/aitp
+
+AITP data and the program are removed only if every earlier step succeeds.
+
+Dry run: nothing was changed.
+--- stderr
+--- end
+
+$ aitp uninstall --yes
+exit 0
+--- stdout
+AITP uninstall plan
+AITP home: <SANDBOX>/home/.aitp
+
+Claude Code:
+  - edit <SANDBOX>/home/.claude/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+  = keep <SANDBOX>/home/.claude/settings.json: env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, env.ENABLE_PROMPT_CACHING_1H, env.ENABLE_TOOL_SEARCH, env.CLAUDE_STREAM_IDLE_TIMEOUT_MS: generic Claude Code settings; may have been set by AITP
+  - edit <SANDBOX>/claude-config/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+  = keep <SANDBOX>/claude-config/settings.json: env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, env.ENABLE_PROMPT_CACHING_1H, env.ENABLE_TOOL_SEARCH, env.CLAUDE_STREAM_IDLE_TIMEOUT_MS: generic Claude Code settings; may have been set by AITP
+
+AITP data:
+  - remove <SANDBOX>/home/.aitp/config.json
+  - remove <SANDBOX>/home/.aitp/initialization.lock
+  - remove directory <SANDBOX>/home/.aitp/environments/claude-<ID>
+  - remove <SANDBOX>/home/.aitp/environments if it is empty
+  - remove <SANDBOX>/home/.aitp if it is empty
+  - remove <SANDBOX>/home/.claude/aitp-ca.crt
+  - remove <SANDBOX>/home/.claude/aitp-ca.key
+
+Program:
+  - remove <SANDBOX>/bin/aitp
+
+AITP data and the program are removed only if every earlier step succeeds.
+
+DONE edit <SANDBOX>/home/.claude/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+DONE edit <SANDBOX>/claude-config/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+DONE remove <SANDBOX>/home/.aitp/config.json
+DONE remove <SANDBOX>/home/.aitp/initialization.lock
+DONE remove directory <SANDBOX>/home/.aitp/environments/claude-<ID>
+DONE remove <SANDBOX>/home/.aitp/environments if it is empty
+KEEP remove <SANDBOX>/home/.aitp if it is empty: not empty
+DONE remove <SANDBOX>/home/.claude/aitp-ca.crt
+DONE remove <SANDBOX>/home/.claude/aitp-ca.key
+DONE remove <SANDBOX>/bin/aitp
+
+uninstall summary: 9 done, 3 kept, 0 already absent, 0 manual, 0 failed, 0 skipped
+Kept or needs your attention:
+  - <SANDBOX>/home/.claude/settings.json: env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, env.ENABLE_PROMPT_CACHING_1H, env.ENABLE_TOOL_SEARCH, env.CLAUDE_STREAM_IDLE_TIMEOUT_MS: generic Claude Code settings; may have been set by AITP
+  - <SANDBOX>/claude-config/settings.json: env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, env.ENABLE_PROMPT_CACHING_1H, env.ENABLE_TOOL_SEARCH, env.CLAUDE_STREAM_IDLE_TIMEOUT_MS: generic Claude Code settings; may have been set by AITP
+  - remove <SANDBOX>/home/.aitp if it is empty: not empty
+Next steps:
+  - Claude Code: log in again (`claude`, then /login). AITP did not change ~/.claude.json, .credentials.json or oauthAccount.
+  - Codex: run `codex login` to sign in again.
+  - If you use the Codex app-server daemon, run `codex app-server daemon update`; it may still be pinned to the AITP setup.
+  - Close and reopen running Claude Code, Codex, Codex Desktop and VSCode windows; they keep the old settings until restarted.
+--- stderr
+--- end
+
+--- tree
+bin/
+claude-config/
+claude-config/.claude.json
+claude-config/settings.json
+home/
+home/.aitp/
+home/.aitp/.services.json.aitp-tmp-1-0123456789abcdef0123456789abcdef
+home/.aitp/migrate-intent.json
+home/.aitp/service-control.lock
+home/.aitp/service.log
+home/.aitp/service.pid
+home/.aitp/services.json
+home/.aitp/services.lock
+home/.aitp/services.state.json
+home/.aitp/supervisor.lock
+home/.claude.json
+home/.claude/
+home/.claude/settings.json

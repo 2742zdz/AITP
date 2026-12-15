@@ -55,7 +55,7 @@ jobs:
         run: |
           failed=0
           for mode in systemd plain; do
-            for scenario in baseline legacy-oneliner migrate-probe; do
+            for scenario in baseline legacy-oneliner migrate-probe m6-old-layout m6-new-layout m6-mid-migration m6-leftover-intent; do
               echo "::group::$scenario ($mode)"
               set +e
               python3 tests/legacy/harness.py run --scenario "$scenario" --mode "$mode" \

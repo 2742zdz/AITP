@@ -152,11 +152,12 @@ impl Sandbox {
         // `cargo test`) never reach the user's launchd domain; a release-mode
         // test run on macOS is not isolated from it.
         #[cfg(unix)]
-        for tool in ["systemctl", "launchctl"] {
+        // (`launchctl` exits 113, launchd's "no such service".)
+        for (tool, code) in [("systemctl", 1), ("launchctl", 113)] {
             use std::os::unix::fs::PermissionsExt;
             let shim = root.join("shim").join(tool);
             std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
-            std::fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::write(&shim, format!("#!/bin/sh\nexit {code}\n")).unwrap();
             std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         Self {
@@ -189,6 +190,9 @@ impl Sandbox {
             .env("LOCALAPPDATA", self.home.join("AppData/Local"))
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("AITP_SKIP_START", "1")
+            // A debug build then never asks the host's `systemd --user`
+            // about old services (uninstall, through `service_migration`).
+            .env("AITP_TEST_NO_SERVICE_MANAGER", "1")
             .stdin(Stdio::null());
         #[cfg(unix)]
         {

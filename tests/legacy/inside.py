@@ -48,6 +48,8 @@ CANDIDATE = Path("/opt/aitp/candidate")
 EVIDENCE = Path("/evidence")
 GATEWAY_LOG = EVIDENCE / "gateway.jsonl"
 UNIT_PREFIX = "aitp"
+SUPERVISOR_UNIT = "aitp-service.service"
+ONLINE_BASE = "https://github.com/2742zdz/AITP/releases/download/v0.2.1"
 LOCAL_SECRET = re.compile(r"aitp-local-[A-Za-z0-9_\-]+")
 
 
@@ -184,6 +186,7 @@ class Ctx:
     snapshots: int = 0
     gateway: subprocess.Popen | None = None
     created: list = field(default_factory=list)  # environment names
+    known_units: set = field(default_factory=set)  # every unit name seen so far
 
     # ------------------------------------------------------------ paths
     @property
@@ -385,7 +388,11 @@ class Ctx:
         way back to 0.2.x, rev 6.1 §7). Offline: a loopback HTTP server
         serves the published manifest and program (setup.sh allows plain
         http to 127.0.0.1); the URL layout is the same as
-        https://github.com/2742zdz/AITP/releases/download/v0.2.1."""
+        https://github.com/2742zdz/AITP/releases/download/v0.2.1, which a
+        run with `harness.py run --online` uses itself."""
+        if os.environ.get("AITP_LEGACY_ONLINE") == "1":
+            return self.run_user(["bash", str(RELEASE / "setup.sh"), "--download-base", ONLINE_BASE, *args],
+                                 timeout=300, label=label + " (online)")
         server = subprocess.Popen(["python3", "-I", "-m", "http.server", "--bind", "127.0.0.1", "--directory",
                                    str(RELEASE), "18181"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -432,15 +439,20 @@ class Ctx:
     # ------------------------------------------------------------ observation
     def services(self) -> dict:
         """What the service manager knows, per environment and in total."""
-        out: dict = {"units": {}, "unit_files": {}, "pid_files": {}}
+        out: dict = {"units": {}, "unit_files": {}, "pid_files": {}, "query_errors": []}
         unit_dir = self.home / ".config/systemd/user"
         for path in sorted(unit_dir.glob("aitp*.service")) if unit_dir.is_dir() else []:
             out["unit_files"][path.name] = {"sha256": sha256_file(path), "text": path.read_text()}
         wants = unit_dir / "default.target.wants"
         out["wants"] = sorted(p.name for p in wants.glob("aitp*")) if wants.is_dir() else []
         if self.mode == "systemd":
-            names = set(out["unit_files"]) | {self.unit_name(n) for n in self.created}
+            # Every unit ever seen (and the supervisor's) is asked for
+            # explicitly; a failed query is recorded, never read as "gone".
+            names = (set(out["unit_files"]) | {self.unit_name(n) for n in self.created}
+                     | self.known_units | {SUPERVISOR_UNIT})
             listed = self.systemctl_user("list-units", "--all", "--no-legend", "--plain", "aitp*")
+            if listed.returncode != 0:
+                out["query_errors"].append(f"list-units exit {listed.returncode}: {listed.stderr.strip()[-200:]}")
             for line in listed.stdout.splitlines():
                 if line.split():
                     names.add(line.split()[0])
@@ -448,7 +460,11 @@ class Ctx:
                 shown = self.systemctl_user("show", name, "-p",
                                             "Id,LoadState,ActiveState,SubState,UnitFileState,MainPID,"
                                             "NeedDaemonReload,FragmentPath,ExecStart,Environment")
-                out["units"][name] = dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
+                unit = dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
+                if shown.returncode != 0 or "LoadState" not in unit:
+                    out["query_errors"].append(f"show {name} exit {shown.returncode}: {shown.stderr.strip()[-200:]}")
+                out["units"][name] = unit
+            self.known_units |= names
         for directory in [self.root, *sorted((self.root / "environments").glob("*"))] if self.root.is_dir() else []:
             pid_file = directory / "aitp.pid"
             if pid_file.exists():
@@ -817,6 +833,171 @@ def scenario_migrate_probe(ctx: Ctx) -> None:
               f"exit={rc} environments={report.get('environments')} stopped={report.get('stopped')}")
 
 
+# ------------------------------------------------------------ matrix #6
+
+
+def expect_uninstalled(ctx: Ctx, label: str, before: dict) -> None:
+    """After the candidate's `aitp uninstall --yes`: the root, every
+    service (old per-environment units / workers and the single service),
+    every listener and the program are gone."""
+    after = ctx.observe(f"{label}: after uninstall")
+    ctx.check(f"{label}: {ctx.root} is gone", not ctx.root.exists(), json.dumps(after["root_tree"])[:600])
+    ctx.check(f"{label}: no {USER} aitp process runs", not after["probe"]["processes"],
+              json.dumps([p["argv"] for p in after["probe"]["processes"]]))
+    ports = {int(listen.rsplit(":", 1)[1]) for listen in before["listens"].values() if listen}
+    held = sorted({l["port"] for l in after["probe"]["listeners"] if l["port"] in ports})
+    ctx.check(f"{label}: no environment listener is left", not held, f"held={held}")
+    services = after["services"]
+    ctx.check(f"{label}: every service-manager query answered", not services["query_errors"],
+              "; ".join(services["query_errors"]))
+    ctx.check(f"{label}: no unit file or wants link is left", not services["unit_files"] and not services["wants"],
+              f"{sorted(services['unit_files'])} {services['wants']}")
+    if ctx.mode == "systemd":
+        loaded = sorted(name for name, unit in services["units"].items()
+                        if unit.get("LoadState") not in (None, "not-found"))
+        ctx.check(f"{label}: the user manager knows no aitp unit", not loaded, f"loaded={loaded}")
+    ctx.check(f"{label}: the program is gone", not ctx.program.exists())
+
+
+def back_to_legacy(ctx: Ctx, label: str) -> None:
+    """The documented way back: the pinned 0.2.1 one-liner installs exactly
+    0.2.1 and serves the default environment."""
+    spec = ENVIRONMENTS["default"]
+    result = ctx.legacy_oneliner("--base-url", f"http://127.0.0.1:{GATEWAY_PORT}", "--api-key", spec.key,
+                                 label=f"{label}: pinned 0.2.1 one-liner")
+    ctx.check(f"{label}: pinned 0.2.1 one-liner exit {result.returncode}", result.returncode == 0,
+              ctx.redact(result.stderr.strip().splitlines()[-1]) if result.returncode and result.stderr.strip() else "")
+    version = ctx.aitp(None, "--version").stdout.strip()
+    ctx.check(f"{label}: installed program is the published 0.2.1", sha256_file(ctx.program) == sha256_file(LEGACY),
+              version)
+    ctx.created = ["default"]
+    ctx.expect_serving(["default"], f"{label}: 0.2.1 again", image=sha256_file(LEGACY))
+
+
+def uninstall(ctx: Ctx, label: str) -> None:
+    result = ctx.aitp(None, "uninstall", "--yes", timeout=180)
+    ctx.check(f"{label}: candidate `aitp uninstall --yes` exit {result.returncode}", result.returncode == 0,
+              ctx.redact((result.stdout + result.stderr).strip()[-1500:]) if result.returncode else "")
+
+
+def write_user_file(ctx: Ctx, path: Path, text: str, mode: int = 0o600) -> None:
+    assert ctx.user is not None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(mode)
+    os.chown(path, ctx.user.pw_uid, ctx.user.pw_gid)
+
+
+def scenario_m6_old_layout(ctx: Ctx) -> None:
+    """Matrix #6, old layout: three environments served by 0.2.1, the
+    candidate installed over it (update emulation), `aitp uninstall`, then
+    the pinned 0.2.1 one-liner."""
+    names = ["default", "claude", "codex"]
+    _legacy, before = legacy_layout(ctx, names)
+    ctx.install("candidate")
+    uninstall(ctx, "old layout")
+    expect_uninstalled(ctx, "old layout", before)
+    back_to_legacy(ctx, "old layout")
+
+
+def scenario_m6_new_layout(ctx: Ctx) -> None:
+    """Matrix #6, new layout: environments created by the candidate, a
+    registry, and the single service running (systemd: a user unit
+    `aitp-service.service` with `AITP_HOME`; plain: the detached
+    `__service` with `service.pid`); `aitp uninstall`, then the pinned
+    0.2.1 one-liner."""
+    ctx.prepare()
+    ctx.install("candidate")
+    names = ["default", "claude"]
+    for name in names:
+        spec = ENVIRONMENTS[name]
+        result = ctx.aitp(name, spec.init, "--base-url", f"http://127.0.0.1:{GATEWAY_PORT}", "--api-key", spec.key,
+                          extra={"AITP_SKIP_START": "1"}, timeout=120)
+        if not ctx.check(f"{name}: candidate {spec.init} (exit {result.returncode})", result.returncode == 0):
+            raise Failed(f"init of {name} failed")
+        ctx.created.append(name)
+    ids = {name: ("default" if name == "default" else ctx.env_dir(name).name) for name in names}
+    registry = {"schema": 1, "instance": "harness", "revision": 1,
+                "environments": {ids[n]: {"enabled": True, "restart": 0} for n in names}}
+    write_user_file(ctx, ctx.root / "services.json", json.dumps(registry))
+    supervisor = None
+    if ctx.mode == "systemd":
+        unit = ("[Unit]\nDescription=AITP single service (harness)\n\n[Service]\nType=simple\n"
+                f"Environment=\"AITP_HOME={ctx.root}\"\nExecStart={ctx.program} __service\n"
+                "Restart=on-failure\n\n[Install]\nWantedBy=default.target\n")
+        write_user_file(ctx, ctx.home / ".config/systemd/user" / SUPERVISOR_UNIT, unit, 0o644)
+        subprocess.run(["chown", "-R", f"{USER}:{USER}", str(ctx.home / ".config")], check=True)
+        ctx.systemctl_user("daemon-reload")
+        started = ctx.systemctl_user("enable", "--now", SUPERVISOR_UNIT)
+        ctx.check("supervisor unit enabled and started", started.returncode == 0, started.stderr.strip()[-300:])
+    else:
+        supervisor = ctx.aitp_background(None, "__service", "--detached")
+    deadline = time.time() + 60
+    receipt: dict = {}
+    while time.time() < deadline:
+        try:
+            receipt = json.loads((ctx.root / "services.state.json").read_text())
+        except (OSError, ValueError):
+            receipt = {}
+        if all(receipt.get("environments", {}).get(ids[n], {}).get("state") == "running" for n in names):
+            break
+        time.sleep(0.5)
+    ctx.check("the single service runs every registered environment",
+              all(receipt.get("environments", {}).get(ids[n], {}).get("state") == "running" for n in names),
+              json.dumps(receipt)[:600])
+    ctx.check("plain: service.pid written" if ctx.mode == "plain" else "systemd: unit active",
+              (ctx.root / "service.pid").exists() if ctx.mode == "plain"
+              else ctx.systemctl_user("is-active", SUPERVISOR_UNIT).stdout.strip() == "active")
+    before = ctx.observe("new layout: single service running")
+    uninstall(ctx, "new layout")
+    if supervisor is not None:
+        try:
+            supervisor.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+        ctx.check("plain: the detached service exited", supervisor.poll() is not None)
+        if supervisor.poll() is None:
+            Ctx.kill_tree(supervisor)
+    expect_uninstalled(ctx, "new layout", before)
+    back_to_legacy(ctx, "new layout")
+
+
+def scenario_m6_mid_migration(ctx: Ctx) -> None:
+    """Matrix #6, a migration interrupted in step 3 (emulated, the
+    migration itself comes later): the intent file recorded, one
+    environment's old service already stopped and its definition deleted,
+    no registry yet; `aitp uninstall`, then the pinned 0.2.1 one-liner."""
+    names = ["default", "claude", "codex"]
+    _legacy, before = legacy_layout(ctx, names)
+    ctx.install("candidate")
+    ids = ["default"] + [ctx.env_dir(n).name for n in names if n != "default"]
+    write_user_file(ctx, ctx.root / "migrate-intent.json", json.dumps({"schema": 1, "running": sorted(ids)}))
+    if ctx.mode == "systemd":
+        unit = ctx.unit_name("claude")
+        ctx.systemctl_user("disable", "--now", unit)
+        (ctx.home / ".config/systemd/user" / unit).unlink()
+        ctx.systemctl_user("daemon-reload")
+    else:
+        ctx.stop_env("claude")
+    ctx.observe("mid-migration: claude's old service stopped and deleted, intent recorded")
+    uninstall(ctx, "mid-migration")
+    expect_uninstalled(ctx, "mid-migration", before)
+    back_to_legacy(ctx, "mid-migration")
+
+
+def scenario_m6_leftover_intent(ctx: Ctx) -> None:
+    """Matrix #6, a leftover intent file in an old layout (and a temporary
+    file of an interrupted registry write); `aitp uninstall`, then the
+    pinned 0.2.1 one-liner."""
+    _legacy, before = legacy_layout(ctx, ["default", "claude"])
+    ctx.install("candidate")
+    write_user_file(ctx, ctx.root / "migrate-intent.json", json.dumps({"schema": 1, "running": ["default"]}))
+    write_user_file(ctx, ctx.root / ".services.json.aitp-tmp-1-0123456789abcdef0123456789abcdef", "{")
+    uninstall(ctx, "leftover intent")
+    expect_uninstalled(ctx, "leftover intent", before)
+    back_to_legacy(ctx, "leftover intent")
+
+
 def pending(text: str) -> Callable[[Ctx], None]:
     def run(ctx: Ctx) -> None:
         raise Pending(text)
@@ -859,10 +1040,14 @@ SCENARIOS: dict[str, Scenario] = {
         "after migrate put back the default and one isolated old unit (systemd) / start old workers (plain), "
         "reboot; they exit non-zero with the log line; `aitp migrate` removes them"),
         "5", LINUX, "leftover old definitions after migration"),
-    "m6-uninstall-then-legacy": Scenario(pending(
-        "candidate `aitp uninstall --yes` in new layout / old layout / mid-migration / with an intent file; root "
-        "gone; then ctx.legacy_oneliner(...) installs 0.2.1 and serves (see legacy-oneliner)"),
-        "6", LINUX, "uninstall, then the pinned 0.2.1 one-liner"),
+    "m6-old-layout": Scenario(scenario_m6_old_layout, "6", LINUX,
+                              "old layout: candidate uninstall, then the pinned 0.2.1 one-liner"),
+    "m6-new-layout": Scenario(scenario_m6_new_layout, "6", LINUX,
+                              "single service running: candidate uninstall, then the pinned 0.2.1 one-liner"),
+    "m6-mid-migration": Scenario(scenario_m6_mid_migration, "6", LINUX,
+                                 "migration step 3 interrupted (emulated): uninstall, then 0.2.1"),
+    "m6-leftover-intent": Scenario(scenario_m6_leftover_intent, "6", LINUX,
+                                   "leftover migrate-intent.json: uninstall, then 0.2.1"),
     "m7-setup-script": Scenario(pending(
         "0.3 scripts/setup.sh with --download-base over a 0.2.1 layout: init -> migrate 0 -> success; "
         "migrate forced non-zero -> setup fails with the hint"), "7", LINUX, "0.3 one-liner over 0.2.1"),
