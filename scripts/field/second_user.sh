@@ -27,8 +27,9 @@
 #
 # Runs either as the owner (the other user is reached with `sudo -n -u`;
 # needs passwordless sudo to that account) or as root with --owner (both
-# users are reached with `runuser`; for a disposable container, see
-# second_user_docker.sh). Never creates or deletes accounts. Everything else
+# users are reached with `runuser`, or `sudo -n -u` where there is no
+# runuser, as on macOS; for a disposable container, see
+# second_user_docker.sh; for a Mac, macos_run_as_root.sh). Never creates or deletes accounts. Everything else
 # lives in a new temporary directory: HOME, AITP_HOME, CLAUDE_CONFIG_DIR,
 # CODEX_HOME and TMPDIR point into it, proxy variables are removed and the
 # proxy runs in the foreground (AITP_SKIP_START=1): no service is installed.
@@ -57,8 +58,13 @@ AITP=$(cd "$(dirname "$AITP")" && pwd)/$(basename "$AITP")
 if [ -n "$OWNER" ]; then
   [ "$(id -u)" = 0 ] || { echo "--owner needs root (runuser)" >&2; exit 2; }
   [ "$(id -u "$OWNER" 2>/dev/null || echo 0)" != 0 ] || { echo "--owner must be an existing ordinary account" >&2; exit 2; }
-  as_owner() { runuser -u "$OWNER" -- "$@"; }
-  as_other() { runuser -u "$OTHER" -- "$@"; }
+  if command -v runuser >/dev/null 2>&1; then
+    as_owner() { runuser -u "$OWNER" -- "$@"; }
+    as_other() { runuser -u "$OTHER" -- "$@"; }
+  else # macOS has no runuser; root's sudo asks for no password
+    as_owner() { sudo -n -u "$OWNER" -- "$@"; }
+    as_other() { sudo -n -u "$OTHER" -- "$@"; }
+  fi
 else
   [ "$(id -u)" != 0 ] || { echo "run as the owner (an ordinary user), or as root with --owner" >&2; exit 2; }
   OWNER=$(id -un)
@@ -512,7 +518,7 @@ print("named" if ok else "NOT", json.dumps(r, ensure_ascii=False)[:300])' "$owne
         *) fail "other: its page's hint: ${hint:-unreadable}" ;; esac
       text=$(as_other cat "$OH/ui.out" 2>/dev/null | tr -d '\r')  # the notice follows the code
       case "$text" in *chown*) fail "other: \`aitp ui\` printed a chown hint" ;;
-        *"${owner_name:+$owner_name（}uid $owner_uid"*) pass "other: \`aitp ui\` names the owner (${owner_name:-name not resolved}, uid $owner_uid) in the terminal and prints no chown" ;;
+        *"${owner_name:+${owner_name}（}uid ${owner_uid}"*) pass "other: \`aitp ui\` names the owner (${owner_name:-name not resolved}, uid $owner_uid) in the terminal and prints no chown" ;;
         *) fail "other: \`aitp ui\` did not name the owner (${owner_name:-name not resolved}, uid $owner_uid) in the terminal" ;; esac
       # Refused by the eligibility check, definitely: 409 `repair`,
       # "未写入" (nothing written), never 500 "unknown".

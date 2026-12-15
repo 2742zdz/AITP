@@ -10,8 +10,8 @@ foreground-proxy drills of macOS and Windows, see gate 4).
 
 | Gate | What | Linux | macOS | Windows | Script |
 | --- | --- | --- | --- | --- | --- |
-| 1 | another local user cannot read the credentials, use the proxy, or use `aitp ui` | automated, `aitp ui` included (container with two accounts) | owner side automated (`aitp ui` included); second account with passwordless sudo to it | owner side automated; second account over ssh with `run_as_other.ps1` + `other_user_probes.ps1` (`aitp ui` half-manual) | `second_user.sh`, `second_user_docker.sh`, `second_user.ps1`, `run_as_other.ps1`, `other_user_probes.ps1` |
-| 2 | `aitp ui` works in Safari and Edge | – | WebDriver (Safari; needs "Allow remote automation" turned on once) | WebDriver (Edge headless) | `ui_webdriver.py` |
+| 1 | another local user cannot read the credentials, use the proxy, or use `aitp ui` | automated, `aitp ui` included (container with two accounts) | owner side automated (`aitp ui` included); second account automated in one `sudo` run (`macos_run_as_root.sh`) | owner side automated; second account over ssh with `run_as_other.ps1` + `other_user_probes.ps1` (`aitp ui` half-manual) | `second_user.sh`, `second_user_docker.sh`, `second_user.ps1`, `macos_run_as_root.sh`, `run_as_other.ps1`, `other_user_probes.ps1` |
+| 2 | `aitp ui` works in Safari and Edge | – | WebDriver (Safari; `safaridriver --enable` once, as root) | WebDriver (Edge headless) | `ui_webdriver.py` |
 | 3 | mid-session switch with real Claude Code, by command line or page | automated (both) | automated (both; Claude Code as the native program) | automated (command line) | `real_switch.py`, `relay.py` |
 | 4 | round trip old → new → old (new key) → new | automated | automated | automated | `rollback_drill.sh`, `rollback_drill.ps1` |
 | 5 | official (setup-token) ⇄ custom | simulated (mock of the official API, real Claude Code); real: manual, needs the user's setup-token | | | `official_switch.py` |
@@ -37,6 +37,7 @@ pass, whatever `[PASS]` lines came before.
 | `second_user_docker.sh` | exit status of `second_user.sh` in the container | | | | | |
 | `probe.py` (called by the `.ps1` scripts) | all its checks passed | a check failed or the probe could not run | | | | |
 | `run_as_other.ps1` | exit status of the script run as the other account (124: timed out) | | STOP: the account is an administrator | the script's process or the saved ACLs could not be cleaned up | | |
+| `macos_run_as_root.sh` | passed, the temporary account is gone | a check failed | setup error | the temporary account could not be removed | – | – |
 | `other_user_probes.ps1` | every probe got the expected refusal | a probe showed access, failed otherwise, or the input was unusable | | | | |
 
 ## Ground rules (every gate)
@@ -67,7 +68,9 @@ pass, whatever `[PASS]` lines came before.
   Administrators; `providers.json` and `config.json` additionally carry a
   protected (not inherited) ACL that allows only the user.
 - **Accounts:** `second_user.sh` / `.ps1`, `run_as_other.ps1` and
-  `other_user_probes.ps1` never create or delete an OS account. `second_user_docker.sh` creates two accounts inside a disposable
+  `other_user_probes.ps1` never create or delete an OS account;
+  `macos_run_as_root.sh` creates one temporary standard account per run on
+  the Mac and always deletes it (owner's approval needed). `second_user_docker.sh` creates two accounts inside a disposable
   container (no network, removed with it); nothing on the host. A second
   account on a real Mac or Windows PC needs the owner's approval first.
 - **Real Gateway key:** read only from a file (`--key-file`), copied into the
@@ -190,11 +193,22 @@ Clean up: exit Claude Code, `kill "$PROXY_PID" "$RELAY_PID"`, check that
    Expected: every `[PASS]` of 1a, exit 0.
 4. Delete the account: `sudo sysadminctl -deleteUser fieldother`.
 
-Over ssh this needs sudo without a typed password (`sudo -n true` must
-succeed): `sysadminctl -addUser` / `-deleteUser` and `sudo -n -u` both
-need it. Where sudo asks for a password, a person runs steps 2–4 in one
-terminal session on the Mac (the cached credential of `sudo -v` belongs to
-that terminal).
+**In one `sudo` run (also over ssh).** `scripts/field/macos_run_as_root.sh`
+does steps 2–4 and `safaridriver --enable` (gate 2a) with one password
+prompt. Copy it as `run_as_root.sh` into a new directory
+`~/aitp-field-mac` (mode 700) with the program under test
+(`aitp-macos-aarch64`), its SHA-256 (`aitp.sha256`) and the kit
+(`kit/scripts/field`, `kit/scripts/e2e`), then run `sudo bash
+~/aitp-field-mac/run_as_root.sh` (over ssh: `sudo -S` with the password on
+standard input, then `sudo -k`). As root it checks the program's SHA-256,
+creates `aitpfield<4 hex>` (standard; password random, only in a 0600 file
+of that directory), runs `second_user.sh --owner <you> --other <account>`
+(both sides through `sudo -n -u`), always deletes the account in a trap
+(`sysadminctl -deleteUser`, then checks that the account record and
+`/Users/<account>` are gone), appends everything to `results.log` and
+prints one `SUMMARY:` line. An account left by an interrupted run is
+deleted first on the next run. Exit 0: passed and the account is gone; 1:
+a check failed; 2: setup error; 3: the account could not be removed.
 
 ### 1c. Windows (owner side automated; second account needs approval)
 
@@ -345,11 +359,13 @@ dead with inputs emptied and disabled once the process stops.
   only its repair page.
 - macOS, Safari: `--browser safari` (default driver `/usr/bin/safaridriver`;
   `aitp ui`'s own launch file through the opener shim). Needs a logged-in
-  GUI session and remote automation turned on once, by a person: Safari →
-  Settings → Advanced → "Show features for web developers", then Settings →
-  Developer → "Allow remote automation" (or `sudo safaridriver --enable`).
+  GUI session and remote automation turned on once: `sudo safaridriver
+  --enable` (enough on Safari 18.6 / macOS 15.8.3; Safari's own Settings →
+  Developer → "Allow remote automation" box did not have to be ticked).
   Without it the session is refused ("You must enable 'Allow remote
-  automation'").
+  automation' in the Developer section of Safari Settings"). Safari opens
+  its own automation window; the test runs fine over ssh while the user is
+  logged in at the Mac.
 
 ### 2b. By hand
 
@@ -565,7 +581,9 @@ Claude Code version, and the `summary:` lines.
 
 Programs (answer `aitp 0.1.7`): Linux x86_64 built here from ebb7754
 (`cargo build --locked --release`, sha256 `a35d681c…`); Windows x86_64
-cross-built here from ebb7754 (`x86_64-pc-windows-gnu`, `1936e888…`).
+cross-built here from ebb7754 (`x86_64-pc-windows-gnu`, `1936e888…`);
+macOS arm64 = the `aitp-macos-aarch64` artifact of `Release` preview run
+49405852949, whose head tree is identical to ebb7754 (`ff86a320…`).
 Claude Code 2.1.347 (native program of the npm package). Kit: ebb7754 plus
 the kit changes of the pull request that adds this section. Only gates 1,
 2 and 5 were run; the earlier results below stand for the others. Exit
@@ -573,9 +591,9 @@ codes in brackets.
 
 | Gate | Linux x86_64 | macOS 15.8.3 arm64 | Windows 11 26200 x64 |
 | --- | --- | --- | --- |
-| 1c second account | – | not run: `sudo -n true` asks for a password (no account can be created or used over ssh) | PASS: `second_user.ps1 -Hold` 17 [0]; the other account (a standard account made for this run, member of Users only) through `run_as_other.ps1`: reading `config.json`, `providers.json`, `settings.json`, `aitp-ca.key` denied, creating a file in `.aitp` denied, listing `.aitp`, `.claude` and the owner's profile folder denied, both proxy requests 401; nothing reached the Gateway meanwhile (2 → 2 log lines) |
-| 1d `aitp ui`, second account | – | not run (as 1c) | PASS: the owner's `aitp ui --no-open` (ssh terminal); from the other account its snapshot and writes without or with a guessed session 401, a guessed code 401 `code_refused`; the other account's own `aitp ui --no-open` with the owner's profile variables exits 1 without a code ("cannot resolve directory `\\?\C:\Users\<owner>`": access denied); the owner's `.aitp` entries unchanged; the owner's code then logs in (mode `ok`, 2 profiles) and is refused a second time (`code_gone`) |
-| 2 browsers | – | Safari 18.6 not run: Safari's "Allow remote automation" is off and `sudo safaridriver --enable` needs the password (a person must turn it on once, see gate 2a) | Edge 142.0.3595.53 headless + msedgedriver 142.0.3595.53: PASS 8 [4] (`ui_webdriver.py`: launch file (code then `code_gone`), add provider, test connection (the Gateway got the new key), switch, mapping, reload → dead, code entry, a typed key then stopped → dead and emptied) |
+| 1b/1c second account | – | PASS (`macos_run_as_root.sh` → `second_user.sh --owner stoa --other aitpfieldf282`, 52 [0], 1d included): every owner check of 1a; the other account cannot read, list or write `.aitp` / `.claude`, `aitp provider list` and `profile use` with the owner's `AITP_HOME` refused (`untrusted_directory` / permission denied) with the active profile unchanged, its proxy requests 401, nothing at the Gateway | PASS: `second_user.ps1 -Hold` 17 [0]; the other account (a standard account made for this run, member of Users only) through `run_as_other.ps1`: reading `config.json`, `providers.json`, `settings.json`, `aitp-ca.key` denied, creating a file in `.aitp` denied, listing `.aitp`, `.claude` and the owner's profile folder denied, both proxy requests 401; nothing reached the Gateway meanwhile (2 → 2 log lines) |
+| 1d `aitp ui`, second account | – | PASS (in the 52 above): launch directory 700 / file 600, the other account cannot list or read it; no or guessed session and a guessed code refused for both users; the other account's own `aitp ui` with the owner's `HOME` serves a repair page without the owner's data whose hint names the owner (`stoa`, uid 501) without a command, its write a 409 `repair` ("未写入：…"); nothing created in `.aitp`; the owner's code then works once (`code_gone` after) | PASS: the owner's `aitp ui --no-open` (ssh terminal); from the other account its snapshot and writes without or with a guessed session 401, a guessed code 401 `code_refused`; the other account's own `aitp ui --no-open` with the owner's profile variables exits 1 without a code ("cannot resolve directory `\\?\C:\Users\<owner>`": access denied); the owner's `.aitp` entries unchanged; the owner's code then logs in (mode `ok`, 2 profiles) and is refused a second time (`code_gone`) |
+| 2 browsers | – | Safari 18.6 (safaridriver of Safari 18.6, after `safaridriver --enable` in the run above): PASS 8 [4] (`ui_webdriver.py`, with `aitp ui`'s own launch file) | Edge 142.0.3595.53 headless + msedgedriver 142.0.3595.53: PASS 8 [4] (`ui_webdriver.py`: launch file (code then `code_gone`), add provider, test connection (the Gateway got the new key), switch, mapping, reload → dead, code entry, a typed key then stopped → dead and emptied) |
 | 5 official ⇄ custom, **simulated** | PASS 17 [0] (`official_switch.py`, Claude Code 2.1.347) | not run | not run |
 
 Gate 5 (simulated) details: the official mock received the token as
@@ -596,6 +614,18 @@ nothing reached the mock. Credential hashes: the official mock saw only
 the token and the wrong token, the custom provider only its key, neither
 the local secret; the egress proxy saw 7 tunnels, all to
 `api.anthropic.com:443` with only a `Host` header, none refused.
+
+The temporary Mac accounts: `macos_run_as_root.sh` ran three times
+(2026-12-15 00:07–00:09 UTC), each with its own account, created and
+deleted in the same run: `aitpfield6121` and `aitpfield8252` (the first two
+runs stopped in `second_user.sh` on a kit bug: under bash 3.2 with a UTF-8
+locale, `$owner_name（` reads the full-width parenthesis as part of the
+variable name, "unbound variable"; the second run still had the unfixed
+copy), then `aitpfieldf282` (the passing run). After each run the account
+record was gone (`dscl . -read`) and so was `/Users/<account>`; afterwards
+`dscl . -list /Users` lists no `aitpfield*`, `/tmp` holds no
+`aitp-field-*` directory and `sudo -n true` asks for a password again (no
+cached credential). `safaridriver --enable` stays on (approved).
 
 The second Windows account: created with `net user … /add` (standard,
 Users only) before the run and deleted after it (`net user … /delete`,
