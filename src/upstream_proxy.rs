@@ -874,6 +874,10 @@ pub(crate) struct Snapshot {
     listen: Listen,
     #[cfg(target_os = "windows")]
     pac: windows::PacState,
+    /// The single service: the environment's blocking-work limit, held by
+    /// each proxy auto-configuration evaluation.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    blocking: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Snapshot {
@@ -890,7 +894,13 @@ impl Snapshot {
             listen: listen.into(),
             #[cfg(target_os = "windows")]
             pac: windows::PacState::default(),
+            blocking: None,
         }
+    }
+
+    fn with_blocking(mut self, blocking: Option<Arc<tokio::sync::Semaphore>>) -> Self {
+        self.blocking = blocking;
+        self
     }
 
     #[cfg(test)]
@@ -975,11 +985,29 @@ impl Snapshot {
                 )
             })?
             .context("proxy auto-configuration is shutting down")?;
+        // The environment's own limit too (single service), held until the
+        // evaluation ends.
+        let environment = match &self.blocking {
+            Some(blocking) => Some(
+                tokio::time::timeout(PAC_QUEUE_BUDGET, Arc::clone(blocking).acquire_owned())
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "upstream proxy unavailable: proxy auto-configuration is not responding"
+                        )
+                    })?
+                    .context("proxy auto-configuration is shutting down")?,
+            ),
+            None => None,
+        };
         let snapshot = Arc::clone(self);
         let host = host.to_string();
-        tokio::task::spawn_blocking(move || snapshot.route_blocking(https, &host, port))
-            .await
-            .context("proxy auto-configuration task failed")?
+        tokio::task::spawn_blocking(move || {
+            let _environment = environment;
+            snapshot.route_blocking(https, &host, port)
+        })
+        .await
+        .context("proxy auto-configuration task failed")?
     }
 
     /// Opens a TCP connection to `host:port`, through an HTTP CONNECT tunnel
@@ -1168,6 +1196,9 @@ pub(crate) struct UpstreamProxy {
     /// configured one for providers whose egress is `System`. Off (`None`)
     /// unless provider profiles turn it on.
     system: Option<Arc<UpstreamProxy>>,
+    /// The single service: the environment's blocking-work limit (proxy
+    /// auto-configuration and prewarming hold it).
+    blocking: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl UpstreamProxy {
@@ -1180,7 +1211,7 @@ impl UpstreamProxy {
         listen: Option<SocketAddr>,
         prewarm: Vec<(String, u16)>,
     ) -> Self {
-        Self::new_with(setting, listen.into(), prewarm)
+        Self::new_with(setting, listen.into(), prewarm, None)
     }
 
     /// [`Self::new`] that never uses any of `listen`'s listeners.
@@ -1188,6 +1219,7 @@ impl UpstreamProxy {
         setting: Option<&str>,
         listen: Listen,
         prewarm: Vec<(String, u16)>,
+        blocking: Option<Arc<tokio::sync::Semaphore>>,
     ) -> Self {
         let env_setting = std::env::var(UPSTREAM_PROXY_ENV.get())
             .ok()
@@ -1213,6 +1245,7 @@ impl UpstreamProxy {
             ))),
             last_inputs: Mutex::new(None),
             system: None,
+            blocking,
         };
         proxy.refresh();
         proxy
@@ -1233,6 +1266,7 @@ impl UpstreamProxy {
             ))),
             last_inputs: Mutex::new(None),
             system: None,
+            blocking: self.blocking.clone(),
         };
         system.refresh();
         self.system = Some(Arc::new(system));
@@ -1274,7 +1308,10 @@ impl UpstreamProxy {
         }
         let (policy, description) = policy_from_inputs(&inputs, &self.listen);
         let generation = self.snapshot().generation + 1;
-        let snapshot = Arc::new(Snapshot::new(generation, policy, description, &self.listen));
+        let snapshot = Arc::new(
+            Snapshot::new(generation, policy, description, &self.listen)
+                .with_blocking(self.blocking.clone()),
+        );
         *last = Some(inputs);
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
         true
@@ -1290,6 +1327,14 @@ impl UpstreamProxy {
         }
     }
 
+    /// A permit of the environment's blocking-work limit, if it has one.
+    async fn blocking_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(self.blocking.as_ref()?)
+            .acquire_owned()
+            .await
+            .ok()
+    }
+
     /// [`Self::spawn_refresh`] for a single-service generation: started
     /// after its listener is bound, ended when `stop` turns true (the work
     /// under way finishes first); the handle tells whether it ended early.
@@ -1298,10 +1343,18 @@ impl UpstreamProxy {
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
         let proxy = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::local_proxy::generation::spawn_env(async move {
             let warming = Arc::clone(&proxy);
-            let _ =
-                crate::local_proxy::generation::spawn_blocking_env(move || warming.prewarm()).await;
+            let permit = proxy.blocking_permit().await;
+            if let Err(error) = crate::local_proxy::generation::spawn_blocking_env(move || {
+                let _permit = permit;
+                warming.prewarm()
+            })
+            .await
+                && error.is_panic()
+            {
+                std::panic::resume_unwind(error.into_panic());
+            }
             let mut interval = tokio::time::interval(REFRESH_INTERVAL);
             interval.tick().await;
             loop {
@@ -1311,7 +1364,9 @@ impl UpstreamProxy {
                     _ = interval.tick() => {}
                 }
                 let refreshing = Arc::clone(&proxy);
+                let permit = proxy.blocking_permit().await;
                 let changed = crate::local_proxy::generation::spawn_blocking_env(move || {
+                    let _permit = permit;
                     if let Some(system) = &refreshing.system {
                         system.refresh();
                     }

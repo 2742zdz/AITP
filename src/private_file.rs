@@ -910,7 +910,7 @@ pub(crate) fn read_with(path: &Path, cap: usize, repair: Repair) -> PrivateRead 
             return PrivateRead::Unreadable(format!("chmod: {error}"));
         }
         fixed_mode = true;
-        eprintln!(
+        svc_log!(
             "warning: {} was readable by other users; permissions fixed; consider rotating stored keys",
             path.display()
         );
@@ -969,7 +969,7 @@ pub(crate) fn read_with(path: &Path, cap: usize, repair: Repair) -> PrivateRead 
             return PrivateRead::Unreadable(format!("acl: {error}"));
         }
         fixed_mode = true;
-        eprintln!(
+        svc_log!(
             "warning: {} was readable by other users; permissions fixed; consider rotating stored keys",
             path.display()
         );

@@ -473,67 +473,125 @@ pub(crate) fn parse_systemd_main_pid(text: &str) -> Option<u32> {
         .filter(|pid| *pid != 0)
 }
 
-/// The `pid = <n>` line of `launchctl print`'s top-level service block.
+/// The `pid = <n>` field of `launchctl print`'s top-level service block
+/// (one tab deep; nested blocks such as the endpoints are deeper).
 pub(crate) fn parse_launchctl_pid(text: &str) -> Option<u32> {
     text.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("pid")?;
-        let value = rest.trim_start().strip_prefix('=')?;
+        let rest = line.strip_prefix('\t')?;
+        if rest.starts_with(['\t', ' ']) {
+            return None;
+        }
+        let value = rest.strip_prefix("pid")?.trim_start().strip_prefix('=')?;
         value.trim().parse::<u32>().ok()
     })
 }
 
+/// Whether a run is the supervisor running now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Validity {
+    Current,
+    /// Proven not current (no such process, another start time, the
+    /// manager names another process or none).
+    NotCurrent,
+    /// Could not be decided (a query failed): never treated as current.
+    Unknown(String),
+}
+
+/// [`process_start`], telling "no such process" (`Ok(None)`) from a
+/// failed query.
+pub(crate) fn process_start_checked(pid: u32) -> std::result::Result<Option<String>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("/proc/{pid}/stat: {error}")),
+            Ok(_) => Ok(process_start(pid)),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(process_start(pid))
+    }
+}
+
 /// Whether `run` is the supervisor of `root` running now: that process
 /// exists with the recorded creation time, and it is the process the
-/// service manager (or the detached state file) names (§2.2). Anything
-/// that cannot be confirmed is not.
-pub(crate) fn run_is_current(root: &Path, run: &RunInfo) -> bool {
-    if process_start(run.pid).as_deref() != Some(run.started.as_str()) {
-        return false;
+/// service manager (or the detached state file) names (§2.2). Linux:
+/// the detached state file and the `__service` command line, or systemd's
+/// main process; macOS: launchd's process only; Windows: the detached
+/// state file.
+pub(crate) fn run_validity(root: &Path, run: &RunInfo) -> Validity {
+    match process_start_checked(run.pid) {
+        Ok(Some(started)) if started == run.started => {}
+        Ok(_) => return Validity::NotCurrent,
+        Err(error) => return Validity::Unknown(error),
     }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if let Some(record) = read_service_pid(root)
         && record.pid == run.pid
         && record.started == run.started
         && Path::new(&record.root) == root
     {
         #[cfg(target_os = "linux")]
-        return linux_cmdline_has(run.pid, SERVICE_COMMAND);
-        #[cfg(not(target_os = "linux"))]
-        return true;
+        return if linux_cmdline_has(run.pid, SERVICE_COMMAND) {
+            Validity::Current
+        } else {
+            Validity::NotCurrent
+        };
+        #[cfg(target_os = "windows")]
+        return Validity::Current;
     }
-    manager_main_pid() == Some(run.pid)
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let _ = root;
+    match manager_main_pid() {
+        Ok(Some(pid)) if pid == run.pid => Validity::Current,
+        Ok(_) => Validity::NotCurrent,
+        Err(error) => Validity::Unknown(error),
+    }
 }
 
-/// The main process of the supervisor's service as its manager reports it.
-fn manager_main_pid() -> Option<u32> {
+/// [`run_validity`] is `Current`.
+pub(crate) fn run_is_current(root: &Path, run: &RunInfo) -> bool {
+    run_validity(root, run) == Validity::Current
+}
+
+/// The main process of the supervisor's service as its manager reports it
+/// (`Ok(None)`: not loaded or not running; `Err`: the query failed).
+fn manager_main_pid() -> std::result::Result<Option<u32>, String> {
     #[cfg(target_os = "linux")]
     {
         let output = crate::systemctl_user_command()
             .args(["show", "-p", "MainPID", &systemd_unit()])
             .stdin(std::process::Stdio::null())
             .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| parse_systemd_main_pid(&String::from_utf8_lossy(&output.stdout)))
-            .flatten()
+            .map_err(|error| format!("systemctl: {error}"))?;
+        if !output.status.success() {
+            return Err(format!("systemctl show exited with {}", output.status));
+        }
+        Ok(parse_systemd_main_pid(&String::from_utf8_lossy(
+            &output.stdout,
+        )))
     }
     #[cfg(target_os = "macos")]
     {
-        let uid = crate::command_output(crate::MACOS_ID_COMMAND, &["-u"]).ok()?;
+        let uid = crate::command_output(crate::MACOS_ID_COMMAND, &["-u"])
+            .map_err(|error| format!("{error:#}"))?;
         let output = std::process::Command::new(crate::macos_launchctl_command())
             .args(["print", &format!("gui/{}/{}", uid.trim(), launchd_label())])
             .stdin(std::process::Stdio::null())
             .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| parse_launchctl_pid(&String::from_utf8_lossy(&output.stdout)))
-            .flatten()
+            .map_err(|error| format!("launchctl: {error}"))?;
+        // 113: no such service (not loaded).
+        match output.status.code() {
+            Some(0) => Ok(parse_launchctl_pid(&String::from_utf8_lossy(
+                &output.stdout,
+            ))),
+            Some(113) => Ok(None),
+            _ => Err(format!("launchctl print exited with {}", output.status)),
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    None
+    Ok(None)
 }
 
 /// The receipt when it is valid now (its run is the current supervisor).
@@ -548,7 +606,7 @@ pub(crate) fn valid_receipt(root: &Path) -> Option<ServiceReceipt> {
 
 // ------------------------------------------------------------------ Judging a write
 
-/// What a command wrote, and what it saw before writing (§2.2).
+/// What a command wrote (§2.2).
 #[derive(Clone, Debug)]
 pub(crate) struct Written {
     /// `I`: the registry instance.
@@ -557,10 +615,39 @@ pub(crate) struct Written {
     pub(crate) revision: u64,
     /// `N`: the restart value written (restart only).
     pub(crate) restart: u64,
-    /// `run0`, `G0`: the receipt's run id and the environment's generation
-    /// before the write.
-    pub(crate) run0: Option<String>,
-    pub(crate) generation0: Option<u64>,
+    /// What was known of the running service before the write.
+    pub(crate) before: Before,
+}
+
+/// The service before a write (`run0`, `G0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Before {
+    /// Proven: no supervisor was running.
+    NoSupervisor,
+    /// A valid receipt named this run and (if it served the environment)
+    /// this generation.
+    Run { id: String, generation: Option<u64> },
+    /// The receipt could not be read or confirmed: nothing can be proven
+    /// new against it.
+    Unknown,
+}
+
+/// The listener a stop must see closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StopListen {
+    /// Proven: the environment was not listening.
+    NotListening,
+    Address(String),
+    /// Its address could not be read.
+    Unknown,
+}
+
+/// The registry as re-read for judging.
+#[derive(Clone, Debug)]
+pub(crate) enum Reread {
+    Read(Registry),
+    /// Missing or not readable as a registry.
+    Unreadable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -595,27 +682,30 @@ pub(crate) enum Verdict {
 
 /// Judges the receipt after `written` for `operation`, in the fixed order:
 /// not yet valid or not yet seen → superseded → succeeded → failed.
-/// `receipt` is `None` unless it is valid ([`valid_receipt`]); `registry`
-/// is the registry re-read now; `probe` asks an address (the receipt's
-/// `listen` for start / restart, `stop_listen` for stop); `version` is
-/// this program's.
+/// Anything missing waits (no evidence is never success). `receipt` is
+/// `None` unless it is valid ([`valid_receipt`]); `registry` is the
+/// registry re-read now; `probe` asks an address; `version` is this
+/// program's.
 pub(crate) fn judge(
     operation: Operation,
     written: &Written,
     receipt: Option<&ServiceReceipt>,
-    registry: Option<&Registry>,
-    stop_listen: Option<&str>,
+    registry: &Reread,
+    stop_listen: &StopListen,
     version: &str,
     probe: &dyn Fn(&str) -> Probe,
 ) -> Verdict {
-    // 1. Valid, same registry, seen our revision.
+    // 1. A valid receipt of a healthy registry view that saw our write,
+    // and a registry that still is ours.
     let Some(receipt) = receipt else {
         return Verdict::Wait;
     };
     let Some(run) = &receipt.run else {
         return Verdict::Wait;
     };
-    if receipt.registry.instance.as_deref() != Some(written.instance.as_str())
+    if receipt.registry.status != "ok"
+        || receipt.registry.reason.is_some()
+        || receipt.registry.instance.as_deref() != Some(written.instance.as_str())
         || receipt
             .registry
             .observed_revision
@@ -623,26 +713,56 @@ pub(crate) fn judge(
     {
         return Verdict::Wait;
     }
+    let Reread::Read(registry) = registry else {
+        return Verdict::Wait;
+    };
+    if registry.instance != written.instance || registry.revision < written.revision {
+        return Verdict::Wait;
+    }
     let env = match operation {
         Operation::Start(env) | Operation::Restart(env) | Operation::Stop(env) => Some(env),
         Operation::StartAll | Operation::RestartAll => None,
     };
     // 2. Superseded: a later revision set another `enabled`.
-    if let (Some(env), Some(registry)) = (env, registry) {
+    if let Some(env) = env {
         let wrote_enabled = !matches!(operation, Operation::Stop(_));
         let entry = registry.environments.get(&env.to_string());
-        if registry.instance == written.instance
-            && registry.revision > written.revision
+        if registry.revision > written.revision
             && entry.map(|entry| entry.enabled) != Some(wrote_enabled)
         {
             return Verdict::Superseded;
         }
     }
+    // A new run (whole-service restart) or a new generation (restart).
+    let newer_than_before = |generation: Option<u64>| match &written.before {
+        Before::NoSupervisor => true,
+        Before::Run {
+            id,
+            generation: before,
+        } => {
+            if *id != run.id {
+                true
+            } else {
+                match (before, generation) {
+                    (None, Some(_)) => true,
+                    (Some(before), Some(now)) => now > *before,
+                    _ => false,
+                }
+            }
+        }
+        Before::Unknown => false,
+    };
     // 3. Succeeded.
     let Some(env) = env else {
-        let restarted =
-            operation != Operation::RestartAll || written.run0.as_deref() != Some(run.id.as_str());
-        return if restarted && run.version == version {
+        let renewed = match operation {
+            Operation::RestartAll => match &written.before {
+                Before::NoSupervisor => true,
+                Before::Run { id, .. } => *id != run.id,
+                Before::Unknown => false,
+            },
+            _ => true,
+        };
+        return if renewed && run.version == version {
             Verdict::Succeeded
         } else {
             Verdict::Wait
@@ -652,29 +772,28 @@ pub(crate) fn judge(
         return Verdict::Wait;
     };
     let serving = |slot: &EnvReceipt| {
+        let (Some(listen), Some(run_id)) = (&slot.listen, &slot.profile_run_id) else {
+            return false;
+        };
         slot.enabled_seen
             && slot.state == SlotState::Running
-            && slot.listen.as_deref().is_some_and(|listen| {
-                matches!(
-                    probe(listen),
-                    Probe::Serving(id) if slot.profile_run_id.as_ref().is_none_or(|run| *run == id)
-                )
-            })
+            && probe(listen) == Probe::Serving(run_id.clone())
     };
     let succeeded = match operation {
         Operation::Start(_) => serving(slot),
         Operation::Restart(_) => {
             slot.applied_restart >= written.restart
-                && (written.run0.as_deref() != Some(run.id.as_str())
-                    || written
-                        .generation0
-                        .is_none_or(|before| slot.generation > before))
+                && newer_than_before(Some(slot.generation))
                 && serving(slot)
         }
         Operation::Stop(_) => {
             !slot.enabled_seen
                 && slot.state == SlotState::Stopped
-                && stop_listen.is_none_or(|listen| probe(listen) == Probe::NotRunning)
+                && match stop_listen {
+                    StopListen::NotListening => true,
+                    StopListen::Address(listen) => probe(listen) == Probe::NotRunning,
+                    StopListen::Unknown => false,
+                }
         }
         Operation::StartAll | Operation::RestartAll => unreachable!("handled above"),
     };
@@ -770,6 +889,10 @@ mod tests {
         assert_eq!(parse_systemd_main_pid(""), None);
         let print = "gui/501/x.service = {\n\tactive count = 1\n\tpath = /x.plist\n\tstate = running\n\tpid = 977\n\tprogram = /bin/aitp\n}\n";
         assert_eq!(parse_launchctl_pid(print), Some(977));
+        // Only the top-level field (a nested block's pid is not it).
+        let nested =
+            "gui/501/x.service = {\n\tstate = waiting\n\tendpoints = {\n\t\tpid = 5\n\t}\n}\n";
+        assert_eq!(parse_launchctl_pid(nested), None);
         assert_eq!(
             parse_launchctl_pid("gui/501/x.service = {\n\tstate = waiting\n}\n"),
             None
@@ -779,22 +902,16 @@ mod tests {
     }
 
     #[test]
-    fn a_running_process_has_a_start_time_and_a_finished_one_has_none() {
+    fn a_running_process_has_a_start_time_and_a_missing_one_has_none() {
         let own = process_start(std::process::id());
         assert!(own.is_some());
         assert_eq!(own, process_start(std::process::id()));
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--list")
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        assert_eq!(process_start(pid), None);
+        // No process has this id (above every system's pid limit).
+        assert_eq!(process_start(u32::MAX - 1), None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(process_start_checked(u32::MAX - 1), Ok(None));
     }
 
-    /// A receipt naming a process that is not this root's supervisor (a
-    /// stale one after a forced stop, or another process) is never valid.
     #[test]
     fn a_receipt_is_valid_only_for_the_recorded_running_supervisor() {
         let root = tempfile::tempdir().unwrap();
@@ -829,8 +946,12 @@ mod tests {
         // supervisor's: still not valid there.
         #[cfg(target_os = "linux")]
         assert!(!run_is_current(root.path(), &run));
-        #[cfg(not(target_os = "linux"))]
+        // Windows: the detached state file and the process identity.
+        #[cfg(target_os = "windows")]
         assert!(run_is_current(root.path(), &run));
+        // macOS: only launchd's report counts.
+        #[cfg(target_os = "macos")]
+        assert!(!run_is_current(root.path(), &run));
         // The state file of another root.
         let other = ServicePid {
             root: "/elsewhere".to_string(),
@@ -891,9 +1012,18 @@ mod tests {
             instance: "instance-1".to_string(),
             revision,
             restart: 1,
-            run0: Some("run-1".to_string()),
-            generation0: Some(4),
+            before: Before::Run {
+                id: "run-1".to_string(),
+                generation: Some(4),
+            },
         }
+    }
+
+    fn now(revision: u64, enabled: bool) -> Reread {
+        Reread::Read(Registry {
+            revision,
+            ..registry(&[(CLAUDE, enabled, 1)])
+        })
     }
 
     fn serving(_: &str) -> Probe {
@@ -904,170 +1034,242 @@ mod tests {
         Probe::NotRunning
     }
 
+    const OLD_LISTEN: &str = "127.0.0.1:41001";
+
+    fn address() -> StopListen {
+        StopListen::Address(OLD_LISTEN.to_string())
+    }
+
+    /// `judge` with the common arguments.
+    fn verdict(
+        operation: Operation,
+        written: &Written,
+        receipt: Option<&ServiceReceipt>,
+        registry: &Reread,
+        stop_listen: &StopListen,
+        probe: &dyn Fn(&str) -> Probe,
+    ) -> Verdict {
+        judge(
+            operation,
+            written,
+            receipt,
+            registry,
+            stop_listen,
+            "0.3.0",
+            probe,
+        )
+    }
+
     /// A stop (revision 17) and a start (revision 18) of the same
     /// environment race: the stop never reports success from the start's
     /// later revision, it reports being superseded; the start succeeds.
     #[test]
     fn concurrent_stop_and_start_are_told_apart() {
-        let now = registry(&[(CLAUDE, true, 1)]);
-        let now = Registry {
-            revision: 18,
-            ..now
-        };
         let running = receipt(slot(SlotState::Running, true, 5), 18);
+        let start = Operation::Start(env());
+        let stop = Operation::Stop(env());
+        let n = StopListen::NotListening;
         assert_eq!(
-            judge(
-                Operation::Stop(env()),
+            verdict(
+                stop,
                 &written(17),
                 Some(&running),
-                Some(&now),
-                Some("127.0.0.1:41001"),
-                "0.3.0",
+                &now(18, true),
+                &address(),
                 &serving
             ),
             Verdict::Superseded
         );
         assert_eq!(
-            judge(
-                Operation::Start(env()),
+            verdict(
+                start,
                 &written(18),
                 Some(&running),
-                Some(&now),
-                None,
-                "0.3.0",
+                &now(18, true),
+                &n,
                 &serving
             ),
             Verdict::Succeeded
         );
         // The reverse order: the start is superseded by the later stop.
-        let stopped_now = Registry {
-            revision: 18,
-            ..registry(&[(CLAUDE, false, 1)])
-        };
         let stopped = receipt(slot(SlotState::Stopped, false, 5), 18);
         assert_eq!(
-            judge(
-                Operation::Start(env()),
+            verdict(
+                start,
                 &written(17),
                 Some(&stopped),
-                Some(&stopped_now),
-                None,
-                "0.3.0",
+                &now(18, false),
+                &n,
                 &serving
             ),
             Verdict::Superseded
         );
         assert_eq!(
-            judge(
-                Operation::Stop(env()),
+            verdict(
+                stop,
                 &written(18),
                 Some(&stopped),
-                Some(&stopped_now),
-                Some("127.0.0.1:41001"),
-                "0.3.0",
+                &now(18, false),
+                &address(),
                 &not_running
             ),
             Verdict::Succeeded
         );
         // A stop whose old listener still answers is not done yet.
         assert_eq!(
-            judge(
-                Operation::Stop(env()),
+            verdict(
+                stop,
                 &written(18),
                 Some(&stopped),
-                Some(&stopped_now),
-                Some("127.0.0.1:41001"),
-                "0.3.0",
+                &now(18, false),
+                &address(),
                 &serving
+            ),
+            Verdict::Wait
+        );
+        // Proven not listening before: no probe needed; its address
+        // unknown: never proven.
+        assert_eq!(
+            verdict(
+                stop,
+                &written(18),
+                Some(&stopped),
+                &now(18, false),
+                &n,
+                &serving
+            ),
+            Verdict::Succeeded
+        );
+        assert_eq!(
+            verdict(
+                stop,
+                &written(18),
+                Some(&stopped),
+                &now(18, false),
+                &StopListen::Unknown,
+                &not_running
             ),
             Verdict::Wait
         );
     }
 
+    /// Missing evidence never succeeds: no valid receipt, a receipt that
+    /// has not seen the write, of another registry, or whose registry view
+    /// is unhealthy; a registry that cannot be re-read, was replaced, or
+    /// went back below the write.
     #[test]
-    fn nothing_is_judged_before_the_supervisor_saw_the_write() {
-        let now = Registry {
-            revision: 18,
-            ..registry(&[(CLAUDE, true, 1)])
-        };
-        let running = receipt(slot(SlotState::Running, true, 5), 17);
+    fn missing_evidence_waits() {
+        let running = receipt(slot(SlotState::Running, true, 5), 18);
+        let n = StopListen::NotListening;
         for operation in [
             Operation::Start(env()),
             Operation::Stop(env()),
             Operation::Restart(env()),
+            Operation::StartAll,
+            Operation::RestartAll,
         ] {
-            assert_eq!(
-                judge(
-                    operation,
-                    &written(18),
-                    Some(&running),
-                    Some(&now),
-                    None,
-                    "0.3.0",
-                    &serving
-                ),
-                Verdict::Wait
+            let wait = |receipt: Option<&ServiceReceipt>, registry: &Reread| {
+                assert_eq!(
+                    verdict(operation, &written(18), receipt, registry, &n, &serving),
+                    Verdict::Wait,
+                    "{operation:?}"
+                );
+            };
+            wait(None, &now(18, true));
+            wait(
+                Some(&receipt(slot(SlotState::Running, true, 5), 17)),
+                &now(18, true),
             );
-            // No valid receipt.
-            assert_eq!(
-                judge(
-                    operation,
-                    &written(18),
-                    None,
-                    Some(&now),
-                    None,
-                    "0.3.0",
-                    &serving
-                ),
-                Verdict::Wait
-            );
+            let mut other = running.clone();
+            other.registry.instance = Some("instance-0".to_string());
+            wait(Some(&other), &now(18, true));
+            for why in [
+                reason::REVISION_REGRESSED,
+                reason::FUTURE_SCHEMA,
+                reason::REGISTRY_UNREADABLE,
+            ] {
+                let mut unhealthy = running.clone();
+                unhealthy.registry.status = "error".to_string();
+                unhealthy.registry.reason = Some(why.to_string());
+                wait(Some(&unhealthy), &now(18, true));
+            }
+            let mut stopped_run = running.clone();
+            stopped_run.run = None;
+            wait(Some(&stopped_run), &now(18, true));
+            wait(Some(&running), &Reread::Unreadable);
+            let Reread::Read(mut replaced) = now(18, true) else {
+                unreachable!()
+            };
+            replaced.instance = "instance-2".to_string();
+            wait(Some(&running), &Reread::Read(replaced));
+            wait(Some(&running), &now(17, true));
         }
-        // A receipt of another registry (rebuilt with a lower revision).
-        let mut other = receipt(slot(SlotState::Running, true, 5), 100);
-        other.registry.instance = Some("instance-0".to_string());
+    }
+
+    /// Serving is this slot's profile run, exactly: a receipt without one,
+    /// or a proxy answering another run, is not.
+    #[test]
+    fn serving_needs_the_exact_profile_run() {
+        let start = Operation::Start(env());
+        let n = StopListen::NotListening;
+        let mut without = slot(SlotState::Running, true, 5);
+        without.profile_run_id = None;
         assert_eq!(
-            judge(
-                Operation::Start(env()),
-                &written(2),
-                Some(&other),
-                Some(&now),
-                None,
-                "0.3.0",
+            verdict(
+                start,
+                &written(18),
+                Some(&receipt(without, 18)),
+                &now(18, true),
+                &n,
                 &serving
             ),
             Verdict::Wait
         );
+        let running = receipt(slot(SlotState::Running, true, 5), 18);
+        for probe in [
+            Probe::Serving("profile-other".to_string()),
+            Probe::NotRunning,
+            Probe::Unconfirmed,
+        ] {
+            assert_eq!(
+                verdict(
+                    start,
+                    &written(18),
+                    Some(&running),
+                    &now(18, true),
+                    &n,
+                    &|_| probe.clone()
+                ),
+                Verdict::Wait
+            );
+        }
     }
 
     #[test]
     fn a_restart_needs_a_new_generation_within_the_same_run() {
-        let now = Registry {
-            revision: 18,
-            ..registry(&[(CLAUDE, true, 1)])
-        };
+        let restart = Operation::Restart(env());
+        let n = StopListen::NotListening;
         // Same run, same generation as before the write: not yet.
         let same = receipt(slot(SlotState::Running, true, 4), 18);
         assert_eq!(
-            judge(
-                Operation::Restart(env()),
+            verdict(
+                restart,
                 &written(18),
                 Some(&same),
-                Some(&now),
-                None,
-                "0.3.0",
+                &now(18, true),
+                &n,
                 &serving
             ),
             Verdict::Wait
         );
         let newer = receipt(slot(SlotState::Running, true, 5), 18);
         assert_eq!(
-            judge(
-                Operation::Restart(env()),
+            verdict(
+                restart,
                 &written(18),
                 Some(&newer),
-                Some(&now),
-                None,
-                "0.3.0",
+                &now(18, true),
+                &n,
                 &serving
             ),
             Verdict::Succeeded
@@ -1076,43 +1278,61 @@ mod tests {
         let mut other_run = receipt(slot(SlotState::Running, true, 1), 18);
         other_run.run.as_mut().unwrap().id = "run-2".to_string();
         assert_eq!(
-            judge(
-                Operation::Restart(env()),
+            verdict(
+                restart,
                 &written(18),
                 Some(&other_run),
-                Some(&now),
-                None,
-                "0.3.0",
+                &now(18, true),
+                &n,
                 &serving
             ),
             Verdict::Succeeded
         );
-        // A proxy answering with another profile run is not this slot.
+        // Proven: no supervisor before. Unknown before: never proven new.
+        let mut proven = written(18);
+        proven.before = Before::NoSupervisor;
         assert_eq!(
-            judge(
-                Operation::Restart(env()),
-                &written(18),
-                Some(&newer),
-                Some(&now),
-                None,
-                "0.3.0",
-                &|_| Probe::Serving("profile-other".to_string())
+            verdict(restart, &proven, Some(&same), &now(18, true), &n, &serving),
+            Verdict::Succeeded
+        );
+        let mut unknown = written(18);
+        unknown.before = Before::Unknown;
+        assert_eq!(
+            verdict(
+                restart,
+                &unknown,
+                Some(&other_run),
+                &now(18, true),
+                &n,
+                &serving
             ),
             Verdict::Wait
         );
-        // A restart superseded by a later stop.
-        let stopped_now = Registry {
-            revision: 19,
-            ..registry(&[(CLAUDE, false, 1)])
+        // The environment had no generation in that run: any is new.
+        let mut first = written(18);
+        first.before = Before::Run {
+            id: "run-1".to_string(),
+            generation: None,
         };
         assert_eq!(
-            judge(
-                Operation::Restart(env()),
+            verdict(restart, &first, Some(&same), &now(18, true), &n, &serving),
+            Verdict::Succeeded
+        );
+        // The restart value not applied yet.
+        let mut lower = written(18);
+        lower.restart = 2;
+        assert_eq!(
+            verdict(restart, &lower, Some(&newer), &now(18, true), &n, &serving),
+            Verdict::Wait
+        );
+        // Superseded by a later stop.
+        assert_eq!(
+            verdict(
+                restart,
                 &written(18),
                 Some(&newer),
-                Some(&stopped_now),
-                None,
-                "0.3.0",
+                &now(19, false),
+                &n,
                 &serving
             ),
             Verdict::Superseded
@@ -1121,37 +1341,44 @@ mod tests {
 
     #[test]
     fn a_failed_or_held_slot_fails_the_command() {
-        let now = Registry {
-            revision: 18,
-            ..registry(&[(CLAUDE, true, 1)])
-        };
         let failed = receipt(slot(SlotState::Failed, true, 5), 18);
         assert_eq!(
-            judge(
+            verdict(
                 Operation::Start(env()),
                 &written(18),
                 Some(&failed),
-                Some(&now),
-                None,
-                "0.3.0",
+                &now(18, true),
+                &StopListen::NotListening,
                 &not_running
             ),
             Verdict::Failed(reason::PORT_IN_USE.to_string())
+        );
+        let held = receipt(slot(SlotState::Held, true, 5), 18);
+        assert_eq!(
+            verdict(
+                Operation::Start(env()),
+                &written(18),
+                Some(&held),
+                &now(18, true),
+                &StopListen::NotListening,
+                &not_running
+            ),
+            Verdict::Failed(reason::START_FAILED.to_string())
         );
     }
 
     #[test]
     fn whole_service_restart_needs_a_new_run_of_this_version() {
         let running = receipt(slot(SlotState::Running, true, 5), 18);
-        let written = written(18);
+        let n = StopListen::NotListening;
+        let all = Operation::RestartAll;
         assert_eq!(
-            judge(
-                Operation::RestartAll,
-                &written,
+            verdict(
+                all,
+                &written(18),
                 Some(&running),
-                None,
-                None,
-                "0.3.0",
+                &now(18, true),
+                &n,
                 &serving
             ),
             Verdict::Wait
@@ -1159,24 +1386,29 @@ mod tests {
         let mut renewed = running.clone();
         renewed.run.as_mut().unwrap().id = "run-2".to_string();
         assert_eq!(
-            judge(
-                Operation::RestartAll,
-                &written,
+            verdict(
+                all,
+                &written(18),
                 Some(&renewed),
-                None,
-                None,
-                "0.3.0",
+                &now(18, true),
+                &n,
                 &serving
             ),
             Verdict::Succeeded
         );
+        let mut unknown = written(18);
+        unknown.before = Before::Unknown;
+        assert_eq!(
+            verdict(all, &unknown, Some(&renewed), &now(18, true), &n, &serving),
+            Verdict::Wait
+        );
         assert_eq!(
             judge(
                 Operation::StartAll,
-                &written,
+                &written(18),
                 Some(&running),
-                None,
-                None,
+                &now(18, true),
+                &n,
                 "0.3.1",
                 &serving
             ),

@@ -123,8 +123,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         root.display(),
         crate::runtime::version()
     ));
-    control.block_on(supervisor.serve(shutdown_signal()));
-    supervisor.finish();
+    // One stop budget from the signal on: the slots, the runtime, the
+    // trace, the receipt, the state file and the lock.
+    let deadline = control.block_on(supervisor.serve(shutdown_signal()));
+    supervisor.finish(deadline);
     if detached
         && registry::read_service_pid(&root).is_some_and(|record| record.pid == std::process::id())
     {
@@ -238,6 +240,10 @@ struct Slot {
     config_unreadable: bool,
     /// The current generation's phase when last seen (`since` follows it).
     seen_phase: Option<Phase>,
+    /// The listener and CA of the last generation that ran: the other
+    /// environments' managed set keeps them even when this environment's
+    /// config can no longer be read.
+    served: Option<(String, String)>,
 }
 
 impl Slot {
@@ -257,6 +263,7 @@ impl Slot {
             retry_at: None,
             config_unreadable: false,
             seen_phase: None,
+            served: None,
         }
     }
 
@@ -278,12 +285,10 @@ impl Slot {
         }
     }
 
-    /// Whether a new generation may start: every retired one released the
-    /// provider writer lock (or ended).
+    /// Whether a new generation may start: every retired one ended (its
+    /// writer lock, Desktop writes and connections are all done).
     fn handoff_ready(&self) -> bool {
-        self.draining
-            .iter()
-            .all(|old| old.task.is_finished() || old.status().released)
+        self.draining.iter().all(|old| old.task.is_finished())
     }
 
     fn backoff(&self) -> Duration {
@@ -347,6 +352,18 @@ struct Observed {
     stamp: Option<Stamp>,
     last_full: Option<Instant>,
     last_metadata: Option<Instant>,
+    /// The slots' directories, identities and the receipt on disk.
+    last_slot_check: Option<Instant>,
+    /// The registry went back (same instance, lower revision, or the same
+    /// revision with other content): ignored until this run ends.
+    regressed: bool,
+}
+
+/// What a registry read changed.
+#[derive(Clone, Copy, Default)]
+struct Change {
+    revision: bool,
+    instance: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -408,6 +425,8 @@ impl Supervisor {
                 stamp: None,
                 last_full: None,
                 last_metadata: None,
+                last_slot_check: None,
+                regressed: false,
             },
             slots: BTreeMap::new(),
             unknown: Default::default(),
@@ -417,8 +436,12 @@ impl Supervisor {
         })
     }
 
-    /// Runs until `shutdown` completes, then stops every slot.
-    pub(crate) async fn serve(&mut self, shutdown: impl std::future::Future<Output = ()>) {
+    /// Runs until `shutdown` completes, then stops every slot; the stop
+    /// budget's deadline (for [`Self::finish`]).
+    pub(crate) async fn serve(
+        &mut self,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) -> Instant {
         let mut shutdown = std::pin::pin!(shutdown);
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -429,7 +452,9 @@ impl Supervisor {
                 _ = ticker.tick() => self.step(),
             }
         }
-        self.stop_all().await;
+        let deadline = Instant::now() + STOP_BUDGET;
+        self.stop_all(deadline).await;
+        deadline
     }
 
     /// One control step: observe the registry, reconcile the slots, write
@@ -444,45 +469,68 @@ impl Supervisor {
             .observed
             .last_metadata
             .is_none_or(|last| now.duration_since(last) >= METADATA_INTERVAL);
-        let mut revision_changed = false;
+        let mut change = Change::default();
         if full_due || metadata_due {
             self.observed.last_metadata = Some(now);
             let stamp = Stamp::read(&registry::registry_path(&self.root));
             if full_due || stamp != self.observed.stamp {
                 self.observed.last_full = Some(now);
                 self.observed.stamp = stamp;
-                revision_changed = self.observe_registry();
+                change = self.observe_registry();
             }
         }
-        self.reconcile(revision_changed, full_due);
+        let slot_check = self
+            .observed
+            .last_slot_check
+            .is_none_or(|last| now.duration_since(last) >= FULL_INTERVAL);
+        if slot_check {
+            self.observed.last_slot_check = Some(now);
+            // The receipt on disk is what commands read: rewritten when it
+            // is missing, damaged or not ours.
+            if registry::read_receipt(&self.root) != self.written {
+                self.written = None;
+            }
+        }
+        self.reconcile(change, slot_check);
         self.write_receipt();
     }
 
-    /// Reads the registry; `true` when a new revision was accepted.
-    fn observe_registry(&mut self) -> bool {
+    /// Reads the registry; what an accepted read changed.
+    fn observe_registry(&mut self) -> Change {
+        if self.observed.regressed {
+            return Change::default();
+        }
         match registry::read_registry(&self.root) {
             RegistryRead::Ok(read) => {
                 if let Some(previous) = &self.observed.registry
                     && previous.instance == read.instance
-                    && read.revision < previous.revision
+                    && (read.revision < previous.revision
+                        || (read.revision == previous.revision && read != *previous))
                 {
-                    if self.observed.status != Some(reason::REVISION_REGRESSED) {
-                        log(&format!(
-                            "{} went back from revision {} to {}; keeping the current state until the service restarts",
-                            registry::REGISTRY_FILENAME,
-                            previous.revision,
-                            read.revision
-                        ));
-                    }
+                    log(&format!(
+                        "{} went back (revision {} after {}, or other content at the same revision); keeping the current state until the service restarts",
+                        registry::REGISTRY_FILENAME,
+                        read.revision,
+                        previous.revision
+                    ));
+                    self.observed.regressed = true;
                     self.observed.status = Some(reason::REVISION_REGRESSED);
-                    return false;
+                    return Change::default();
                 }
-                let changed = self.observed.registry.as_ref().is_none_or(|previous| {
-                    previous.instance != read.instance || previous.revision != read.revision
-                });
+                let change = match &self.observed.registry {
+                    None => Change {
+                        revision: true,
+                        instance: false,
+                    },
+                    Some(previous) => Change {
+                        revision: previous.instance != read.instance
+                            || previous.revision != read.revision,
+                        instance: previous.instance != read.instance,
+                    },
+                };
                 self.observed.registry = Some(read);
                 self.observed.status = None;
-                changed
+                change
             }
             RegistryRead::FutureSchema(schema) => {
                 if self.observed.status != Some(reason::FUTURE_SCHEMA) {
@@ -492,7 +540,7 @@ impl Supervisor {
                     ));
                 }
                 self.observed.status = Some(reason::FUTURE_SCHEMA);
-                false
+                Change::default()
             }
             other => {
                 if self.observed.status != Some(reason::REGISTRY_UNREADABLE) {
@@ -502,12 +550,12 @@ impl Supervisor {
                     ));
                 }
                 self.observed.status = Some(reason::REGISTRY_UNREADABLE);
-                false
+                Change::default()
             }
         }
     }
 
-    fn reconcile(&mut self, revision_changed: bool, full_check: bool) {
+    fn reconcile(&mut self, change: Change, slot_check: bool) {
         let entries = self
             .observed
             .registry
@@ -532,7 +580,7 @@ impl Supervisor {
         let ids = self.slots.keys().copied().collect::<Vec<_>>();
         for id in ids {
             let entry = entries.get(&id.to_string()).cloned();
-            self.reconcile_slot(id, entry.as_ref(), revision_changed, full_check);
+            self.reconcile_slot(id, entry.as_ref(), change, slot_check);
         }
     }
 
@@ -540,10 +588,12 @@ impl Supervisor {
         &mut self,
         id: EnvId,
         entry: Option<&registry::Entry>,
-        revision_changed: bool,
-        full_check: bool,
+        change: Change,
+        slot_check: bool,
     ) {
         let key = id.to_string();
+        let root = self.root.clone();
+        let home = self.home.clone();
         let slot = self.slots.get_mut(&id).expect("slot exists");
         // Generations that ended.
         slot.draining.retain(|old| !old.task.is_finished());
@@ -576,6 +626,10 @@ impl Supervisor {
         let phase = slot.current.as_ref().map(|current| current.status().phase);
         if phase == Some(Phase::Running) {
             slot.failures = 0;
+            let status = slot.current.as_ref().expect("running").status();
+            if let (Some(listen), Some(ca)) = (status.listen, status.ca_pem) {
+                slot.served = Some((listen, ca));
+            }
         }
         if phase != slot.seen_phase {
             slot.seen_phase = phase;
@@ -606,17 +660,43 @@ impl Supervisor {
             slot.settle(SlotState::Failed, Some(reason::UNSUPPORTED_FAMILY));
             return;
         }
-        let config = id.dir(&self.root).join(crate::CONFIG_FILENAME.get());
+        let config = id.dir(&root).join(crate::CONFIG_FILENAME.get());
+        // Restart counts of another registry are not comparable: the new
+        // registry's value is this generation's baseline.
+        if change.instance && slot.current.is_some() {
+            slot.applied_restart = restart;
+        }
         if slot.current.is_some() {
             if restart > slot.applied_restart {
                 env_log(&key, "restart requested");
                 slot.retire_current();
                 slot.retry_at = None;
                 slot.failures = 0;
-            } else if full_check {
-                // The directory and its config.json, read-only: a removed
-                // environment stops; a damaged config keeps the generation
-                // running until a restart.
+            } else if slot_check {
+                // The identity, the directory and its config.json,
+                // read-only: an environment that is no longer confirmed
+                // (record changed, a link, another owner) or was removed
+                // stops; a damaged config keeps the generation running
+                // until a restart.
+                let identity = EnvIdentity::verify(&root, &home, id);
+                if identity.verified != Verified::Confirmed {
+                    env_log(
+                        &key,
+                        &format!(
+                            "its identity is no longer confirmed ({:?}); stopping",
+                            identity.verified
+                        ),
+                    );
+                    slot.retire_current();
+                    let why = if identity.verified == Verified::Missing {
+                        reason::MISSING
+                    } else {
+                        reason::IDENTITY_UNCONFIRMED
+                    };
+                    slot.settle(SlotState::Failed, Some(why));
+                    slot.retry_at = Some(Instant::now() + FULL_INTERVAL);
+                    return;
+                }
                 match crate::app_config::read_app_config_at_if_present(&config) {
                     Ok(Some(_)) => slot.config_unreadable = false,
                     Ok(None) => {
@@ -633,7 +713,7 @@ impl Supervisor {
         if slot.current.is_some() {
             return;
         }
-        if revision_changed {
+        if change.revision {
             slot.retry_at = None;
         }
         if slot.retry_at.is_some_and(|at| Instant::now() < at) || !slot.handoff_ready() {
@@ -664,6 +744,15 @@ impl Supervisor {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let known = others
+            .iter()
+            .map(|other| {
+                (
+                    *other,
+                    self.slots.get(other).and_then(|slot| slot.served.clone()),
+                )
+            })
+            .collect::<Vec<_>>();
         let slot = self.slots.get_mut(&id).expect("slot exists");
         slot.generation += 1;
         let number = slot.generation;
@@ -676,7 +765,8 @@ impl Supervisor {
             root: self.root.clone(),
             home: self.home.clone(),
             id,
-            others,
+            others: known,
+            retire: Arc::clone(&retire),
         };
         let spec_parts = (
             Arc::clone(&slot.shared),
@@ -693,10 +783,10 @@ impl Supervisor {
                     let ready = generation::spawn_blocking_env(move || prepared.prepare())
                         .await
                         .map_err(|error| anyhow::anyhow!("the start failed: {error}"))??;
-                    if retire.is_retired() {
-                        // Retired while starting: nothing was bound.
+                    // Retired while starting: nothing more is done.
+                    let Some(ready) = ready else {
                         return Ok(());
-                    }
+                    };
                     generation::serve(GenerationSpec {
                         cfg: ready.cfg,
                         profiles: ready.profiles,
@@ -758,10 +848,10 @@ impl Supervisor {
         }
     }
 
-    /// Retires every slot in parallel and waits (within the stop budget)
-    /// for their generations to end.
-    async fn stop_all(&mut self) {
-        let deadline = tokio::time::Instant::now() + STOP_BUDGET;
+    /// Retires every slot in parallel and waits (until `deadline`) for
+    /// their generations to end.
+    async fn stop_all(&mut self, deadline: Instant) {
+        let deadline = tokio::time::Instant::from_std(deadline);
         let mut tasks = Vec::new();
         for slot in self.slots.values_mut() {
             slot.retire_current();
@@ -783,7 +873,8 @@ impl Supervisor {
 
     /// After `serve`: the environments' runtime is shut down, and the
     /// receipt no longer names a run.
-    pub(crate) fn finish(self) {
+    /// Everything within `deadline` (the waits shrink to what is left).
+    pub(crate) fn finish(self, deadline: Instant) {
         let Self {
             root,
             environments,
@@ -791,8 +882,14 @@ impl Supervisor {
             slots,
             ..
         } = self;
-        environments.shutdown_timeout(Duration::from_secs(1));
-        if let Some(dropped) = generation::flush_trace()
+        // A little is kept for the receipt and the state file.
+        let reserve = Duration::from_millis(300);
+        environments.shutdown_timeout(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(reserve),
+        );
+        if let Some(dropped) = generation::flush_trace(deadline - reserve)
             && dropped > 0
         {
             log(&format!(
@@ -845,8 +942,12 @@ struct Prepare {
     root: PathBuf,
     home: PathBuf,
     id: EnvId,
-    /// The other registered environments.
-    others: Vec<EnvId>,
+    /// The other registered environments, with the listener and CA their
+    /// last running generation served with (if any).
+    others: Vec<(EnvId, Option<(String, String)>)>,
+    /// This generation's retirement: nothing with an effect is done once
+    /// it is retired.
+    retire: Arc<Retire>,
 }
 
 struct Ready {
@@ -854,7 +955,7 @@ struct Ready {
     profiles: Option<crate::provider_profiles::ProfileRuntime>,
     env: Arc<EnvContext>,
     managed: ManagedSet,
-    reserved_ports: Vec<u16>,
+    reserved_ports: Option<Vec<u16>>,
 }
 
 fn start_failure(reason: &'static str, error: anyhow::Error) -> anyhow::Error {
@@ -862,7 +963,11 @@ fn start_failure(reason: &'static str, error: anyhow::Error) -> anyhow::Error {
 }
 
 impl Prepare {
-    fn prepare(self) -> Result<Ready> {
+    /// `Ok(None)`: retired before it finished (nothing more was done).
+    fn prepare(self) -> Result<Option<Ready>> {
+        if self.retire.is_retired() {
+            return Ok(None);
+        }
         let identity = EnvIdentity::verify(&self.root, &self.home, self.id);
         if identity.verified != Verified::Confirmed {
             return Err(start_failure(
@@ -881,6 +986,9 @@ impl Prepare {
         let claude = matches!(identity.product_dir(FamilyKey::Claude), ProductDir::Dir(_));
         let codex = matches!(identity.product_dir(FamilyKey::Codex), ProductDir::Dir(_));
         let env = EnvContext::registered(self.root.clone(), identity);
+        if self.retire.is_retired() {
+            return Ok(None);
+        }
         // As the foreground start: store recovery comes first.
         let startup = (crate::policy().claude_routing == crate::ClaudeRouting::Store)
             .then(|| crate::provider_cli::proxy_startup(&env));
@@ -889,6 +997,9 @@ impl Prepare {
             .map_err(|error| start_failure(reason::CONFIG_UNREADABLE, error))?;
         let (ca_cert_pem, ca_key_pem) = crate::read_runtime_ca(&cfg)
             .map_err(|error| start_failure(reason::CONFIG_UNREADABLE, error))?;
+        if self.retire.is_retired() {
+            return Ok(None);
+        }
         if claude
             && let Err(error) = crate::claude_settings::migrate_legacy_claude_no_proxy_for_instance(
                 &env,
@@ -908,6 +1019,9 @@ impl Prepare {
                 &self.id.to_string(),
                 &format!("warning: could not update Codex respect_system_proxy: {error:#}"),
             );
+        }
+        if self.retire.is_retired() {
+            return Ok(None);
         }
         let (cfg, profiles) = match startup {
             Some(startup) => {
@@ -942,56 +1056,107 @@ impl Prepare {
             desktop_config_root: env.desktop_config_root()?,
             upstream_proxy: cfg.upstream_proxy,
         };
-        Ok(Ready {
+        Ok(Some(Ready {
             cfg: proxy,
             profiles,
             env,
             managed,
             reserved_ports,
-        })
+        }))
     }
 
-    /// The other registered environments' listeners and CAs, and every
-    /// configured main port under the root (registered or not).
-    fn managed(&self) -> (ManagedSet, Vec<u16>) {
+    /// The other registered environments' listeners and CAs (their
+    /// configuration, and what their running generation served with), and
+    /// every configured main port under the root (registered or not;
+    /// `None` when not all could be read).
+    fn managed(&self) -> (ManagedSet, Option<Vec<u16>>) {
         let mut managed = ManagedSet {
             env_tag: self.id.to_string(),
+            complete: true,
             ..ManagedSet::default()
         };
-        for other in &self.others {
-            let config = other.dir(&self.root).join(crate::CONFIG_FILENAME.get());
-            let Ok(Some(config)) = crate::app_config::read_app_config_at_if_present(&config) else {
-                continue;
-            };
-            if let Ok(address) = config.listen.parse() {
-                managed.listens.push(address);
+        let add_ca = |managed: &mut ManagedSet, pem: String| {
+            if ca_parses(&pem) {
+                managed.ca_pems.push(pem);
+                true
+            } else {
+                false
             }
-            match std::fs::read_to_string(&config.ca_cert_path) {
-                Ok(pem) => managed.ca_pems.push(pem),
-                Err(error) => env_log(
+        };
+        for (other, served) in &self.others {
+            let path = other.dir(&self.root).join(crate::CONFIG_FILENAME.get());
+            let config = crate::app_config::read_app_config_at_if_present(&path)
+                .ok()
+                .flatten();
+            let mut listen_known = false;
+            let mut ca_known = false;
+            if let Some(config) = &config {
+                if let Ok(address) = config.listen.parse() {
+                    managed.listens.push(address);
+                    listen_known = true;
+                }
+                if let Ok(pem) = std::fs::read_to_string(&config.ca_cert_path) {
+                    ca_known = add_ca(&mut managed, pem);
+                }
+            }
+            if let Some((listen, pem)) = served {
+                if let Ok(address) = listen.parse() {
+                    if !managed.listens.contains(&address) {
+                        managed.listens.push(address);
+                    }
+                    listen_known = true;
+                }
+                ca_known = add_ca(&mut managed, pem.clone()) || ca_known;
+            }
+            if !(listen_known && ca_known) {
+                env_log(
                     &self.id.to_string(),
                     &format!(
-                        "the CA of environment {other} cannot be read ({error}); it is not excluded upstream"
+                        "the listener or CA of environment {other} cannot be read; upstream TLS trusts the bundled roots only"
                     ),
-                ),
+                );
+                managed.complete = false;
             }
+        }
+        (managed, self.reserved_ports())
+    }
+
+    /// Every configured main port under the root; `None` when a
+    /// configuration exists that cannot be read (or the directory cannot
+    /// be listed).
+    fn reserved_ports(&self) -> Option<Vec<u16>> {
+        let mut configs = vec![self.root.join(crate::CONFIG_FILENAME.get())];
+        match std::fs::read_dir(self.root.join("environments")) {
+            Ok(entries) => {
+                for entry in entries {
+                    configs.push(entry.ok()?.path().join(crate::CONFIG_FILENAME.get()));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
         let mut reserved = Vec::new();
-        let mut configs = vec![self.root.join(crate::CONFIG_FILENAME.get())];
-        if let Ok(entries) = std::fs::read_dir(self.root.join("environments")) {
-            for entry in entries.flatten() {
-                configs.push(entry.path().join(crate::CONFIG_FILENAME.get()));
-            }
-        }
         for path in configs {
-            if let Ok(Some(config)) = crate::app_config::read_app_config_at_if_present(&path)
-                && let Ok(address) = config.listen.parse::<std::net::SocketAddr>()
-            {
-                reserved.push(address.port());
+            match crate::app_config::read_app_config_at_if_present(&path) {
+                Ok(None) => {}
+                Ok(Some(config)) => {
+                    reserved.push(config.listen.parse::<std::net::SocketAddr>().ok()?.port())
+                }
+                Err(_) => return None,
             }
         }
-        (managed, reserved)
+        Some(reserved)
     }
+}
+
+/// Whether `pem` holds at least one certificate and every one parses as a
+/// CA certificate on its own.
+fn ca_parses(pem: &str) -> bool {
+    let Ok(ders) = rustls_pemfile::certs(&mut pem.as_bytes()).collect::<Result<Vec<_>, _>>() else {
+        return false;
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    !ders.is_empty() && ders.into_iter().all(|der| roots.add(der).is_ok())
 }
 
 #[cfg(test)]

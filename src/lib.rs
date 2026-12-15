@@ -393,11 +393,25 @@ pub fn run_with(
     context: RuntimeContext,
     features: Features,
 ) -> Result<()> {
+    run_with_args(
+        distribution,
+        context,
+        features,
+        env::args().skip(1).collect(),
+    )
+}
+
+/// [`run_with`] with the command-line arguments (without the program).
+fn run_with_args(
+    distribution: &'static Brand,
+    context: RuntimeContext,
+    features: Features,
+    mut args: Vec<String>,
+) -> Result<()> {
     validate_features(&context, features)?;
     brand::install(distribution)?;
     runtime::install(context)?;
     provider_profiles::install(features)?;
-    let mut args = env::args().skip(1).collect::<Vec<_>>();
     // The single service's own entry (hidden; unknown in a distribution
     // with one service per environment, where it is parsed as before).
     if policy().service_topology == ServiceTopology::Single
@@ -10352,7 +10366,7 @@ fn migrate_legacy_codex_system_proxy(
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
     backup_if_exists(&path, &timestamp)?;
     write_bytes_atomic(&path, document.to_string().as_bytes(), 0o600)?;
-    eprintln!(
+    svc_log!(
         "Codex respect_system_proxy turned off ({} updated)",
         path.display()
     );

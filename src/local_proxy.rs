@@ -683,6 +683,7 @@ impl State {
                 cfg.upstream_proxy.as_deref(),
                 crate::upstream_proxy::Listen::managed(Some(listen_addr), managed.listens.clone()),
                 gateways,
+                managed.blocking.clone(),
             ),
         };
         // Providers whose egress is `system` need the system policy too.
@@ -1182,6 +1183,7 @@ async fn handle_client_on(
     } else {
         let upstream = state.http.upstream().snapshot();
         serve_direct_tunnel(
+            &state,
             stream,
             &upstream,
             &connect.host,
@@ -1356,6 +1358,7 @@ async fn serve_http_proxy_request(
 }
 
 async fn serve_direct_tunnel(
+    state: &State,
     mut client: TcpStream,
     upstream: &Arc<Snapshot>,
     host: &str,
@@ -1363,7 +1366,13 @@ async fn serve_direct_tunnel(
     peer: &str,
     verbose: bool,
 ) -> Result<()> {
-    let mut upstream = match connect_passthrough_target(upstream, host, port).await {
+    // A tunnel still connecting when its generation retires is dropped.
+    let Some(connected) =
+        until_retired(state, connect_passthrough_target(upstream, host, port)).await
+    else {
+        return Ok(());
+    };
+    let mut upstream = match connected {
         Ok(upstream) => upstream,
         Err(err) => {
             let _ = write_plain_error(&mut client, StatusCode::BAD_GATEWAY).await;

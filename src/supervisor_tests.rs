@@ -166,10 +166,10 @@ impl Running {
                 .enable_all()
                 .build()
                 .unwrap();
-            control.block_on(supervisor.serve(async {
+            let deadline = control.block_on(supervisor.serve(async {
                 let _ = stopped.await;
             }));
-            supervisor.finish();
+            supervisor.finish(deadline);
         });
         Self {
             stop: Some(stop),
@@ -474,7 +474,7 @@ fn a_full_environment_leaves_the_others_usable() {
 fn registry_and_config_damage_keep_the_last_good_state() {
     let root = Root::new();
     let a = root.environment(None, "127.0.0.1:0");
-    root.registry(5, &[(a, true, 0)]);
+    root.registry(5, &[(a, true, 3)]);
     let _running = Running::start(root.supervisor());
     root.wait("running", |receipt| {
         state_of(receipt, a) == Some(SlotState::Running)
@@ -494,19 +494,16 @@ fn registry_and_config_damage_keep_the_last_good_state() {
     });
     std::fs::write(&path, &good).unwrap();
     root.wait("readable again", |receipt| receipt.registry.status == "ok");
-    // A backup of revision 3: ignored, the current state stays.
-    root.registry(3, &[(a, false, 0)]);
-    let receipt = root.wait("regressed", |receipt| {
-        receipt.registry.reason.as_deref() == Some(reason::REVISION_REGRESSED)
-    });
-    assert_eq!(receipt.registry.observed_revision, Some(5));
-    assert_eq!(state_of(&receipt, a), Some(SlotState::Running));
-    // A new registry (another instance) is accepted whatever its revision.
+    // A new registry (another instance) is accepted whatever its revision;
+    // its restart counts are a new baseline (no restart from 0 < 5's).
+    let generation = slot(&root.receipt().unwrap(), a).unwrap().generation;
     root.registry_of("instance-2", 1, &[(a, true, 0)]);
-    root.wait("another registry", |receipt| {
+    let receipt = root.wait("another registry", |receipt| {
         receipt.registry.instance.as_deref() == Some("instance-2")
             && receipt.registry.status == "ok"
     });
+    assert_eq!(slot(&receipt, a).unwrap().generation, generation);
+    assert_eq!(slot(&receipt, a).unwrap().applied_restart, 0);
     // config.json damaged: still running, reported.
     let config = root.root.join(crate::CONFIG_FILENAME.get());
     let saved = std::fs::read(&config).unwrap();
@@ -617,7 +614,13 @@ fn a_late_start_result_is_only_cleaned_up() {
     root.registry(1, &[(a, true, 0)]);
     let mut supervisor = root.supervisor();
     supervisor.observe_registry();
-    supervisor.reconcile(true, false);
+    supervisor.reconcile(
+        Change {
+            revision: true,
+            instance: false,
+        },
+        false,
+    );
     let slot = supervisor.slots.get_mut(&a).unwrap();
     let first = slot.current.as_ref().unwrap().number;
     slot.retire_current();
@@ -632,7 +635,7 @@ fn a_late_start_result_is_only_cleaned_up() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(supervisor.slots[&a].current.is_none());
-    supervisor.reconcile(false, false);
+    supervisor.reconcile(Change::default(), false);
     let slot = &supervisor.slots[&a];
     let second = slot.current.as_ref().unwrap();
     assert_eq!(second.number, first + 1);
@@ -646,11 +649,10 @@ fn a_late_start_result_is_only_cleaned_up() {
 
 const LEAK_CHILD: &str = "SUPERVISOR_TEST_LEAK_CHILD";
 
-/// The open descriptors of this process (Linux).
-fn open_descriptors() -> Option<usize> {
-    std::fs::read_dir("/proc/self/fd")
-        .ok()
-        .map(|entries| entries.count())
+/// The open descriptors of this process.
+#[cfg(target_os = "linux")]
+fn open_descriptors() -> usize {
+    std::fs::read_dir("/proc/self/fd").unwrap().count()
 }
 
 /// 100 failed starts in a row (the address is taken) leave the task count
@@ -718,12 +720,15 @@ fn repeated_start_failures_release_their_tasks_and_descriptors() {
     }
     std::thread::sleep(Duration::from_millis(200));
     let tasks = supervisor.environments.metrics().num_alive_tasks();
+    #[cfg(target_os = "linux")]
     let descriptors = open_descriptors();
     for _ in 0..100 {
         attempt(&mut supervisor);
     }
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(supervisor.environments.metrics().num_alive_tasks(), tasks);
+    // Descriptors are counted on Linux only (no portable count).
+    #[cfg(target_os = "linux")]
     assert_eq!(open_descriptors(), descriptors);
     drop(taken);
 }
@@ -747,4 +752,252 @@ fn the_service_entry_is_an_unknown_command_with_one_service_per_environment() {
         refusal("__not-a-command").replace("__not-a-command", "__service")
     );
     assert!(refusal("__service").starts_with("Unknown command: __service"));
+}
+
+/// A registry that goes back (a lower revision of the same instance, or
+/// other content at the same revision) is ignored for the rest of the
+/// run, even if a later write looks fine; the state stays as it was.
+#[test]
+fn a_registry_that_went_back_is_ignored_until_the_service_restarts() {
+    for backwards in [
+        &[(3_u64, false)][..],
+        // Same revision, other content.
+        &[(5, false)],
+    ] {
+        let root = Root::new();
+        let a = root.environment(None, "127.0.0.1:0");
+        root.registry(5, &[(a, true, 0)]);
+        let _running = Running::start(root.supervisor());
+        root.wait("running", |receipt| {
+            state_of(receipt, a) == Some(SlotState::Running)
+        });
+        for (revision, enabled) in backwards {
+            root.registry(*revision, &[(a, *enabled, 0)]);
+        }
+        let receipt = root.wait("regressed", |receipt| {
+            receipt.registry.reason.as_deref() == Some(reason::REVISION_REGRESSED)
+        });
+        assert_eq!(receipt.registry.observed_revision, Some(5));
+        assert_eq!(state_of(&receipt, a), Some(SlotState::Running));
+        // A later revision (or another instance) is not taken either.
+        root.registry_of("instance-2", 9, &[(a, false, 0)]);
+        std::thread::sleep(FULL_INTERVAL + Duration::from_millis(500));
+        let receipt = root.receipt().unwrap();
+        assert_eq!(
+            receipt.registry.reason.as_deref(),
+            Some(reason::REVISION_REGRESSED)
+        );
+        assert_eq!(state_of(&receipt, a), Some(SlotState::Running));
+    }
+}
+
+/// An environment whose identity changes while it runs (its record now
+/// names another directory) is stopped; a receipt removed from disk is
+/// written again.
+#[test]
+fn a_running_environment_is_rechecked() {
+    let root = Root::new();
+    let b = root.environment(Some("claude"), "127.0.0.1:0");
+    root.registry(1, &[(b, true, 0)]);
+    let _running = Running::start(root.supervisor());
+    root.wait("running", |receipt| {
+        state_of(receipt, b) == Some(SlotState::Running)
+    });
+    std::fs::remove_file(registry::receipt_path(&root.root)).unwrap();
+    root.wait("rewritten", |receipt| {
+        state_of(receipt, b) == Some(SlotState::Running)
+    });
+    std::fs::write(
+        b.dir(&root.root)
+            .join(crate::environment_scope::PRODUCT_DIR_FILENAME),
+        root.home.to_str().unwrap(),
+    )
+    .unwrap();
+    root.wait("identity no longer confirmed", |receipt| {
+        slot(receipt, b).is_some_and(|slot| {
+            slot.state == SlotState::Failed
+                && slot.reason.as_deref() == Some(reason::IDENTITY_UNCONFIRMED)
+        })
+    });
+}
+
+/// A generation retired before its start: nothing is prepared (no file
+/// written), nothing bound, no status reported.
+#[test]
+fn a_retired_start_has_no_effect() {
+    let root = Root::new();
+    let a = root.environment(None, "127.0.0.1:0");
+    let before = tree(&root.root);
+    let retire = Retire::new();
+    retire.retire();
+    let prepared = Prepare {
+        root: root.root.clone(),
+        home: root.home.clone(),
+        id: a,
+        others: Vec::new(),
+        retire: Arc::clone(&retire),
+    };
+    assert!(prepared.prepare().unwrap().is_none());
+    assert_eq!(tree(&root.root), before);
+    // Prepared while still current, then retired before serving.
+    let live = Retire::new();
+    let ready = Prepare {
+        root: root.root.clone(),
+        home: root.home.clone(),
+        id: a,
+        others: Vec::new(),
+        retire: Arc::clone(&live),
+    }
+    .prepare()
+    .unwrap()
+    .unwrap();
+    let before = tree(&root.root);
+    let status: StatusCell = Arc::new(Mutex::new(GenStatus::starting()));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime
+        .block_on(generation::serve(GenerationSpec {
+            cfg: ready.cfg,
+            profiles: ready.profiles,
+            env: ready.env,
+            managed: ready.managed,
+            reserved_ports: ready.reserved_ports,
+            shared: EnvShared::with_limit(4),
+            generation: 1,
+            retire,
+            status: Arc::clone(&status),
+        }))
+        .unwrap();
+    let status = status.lock().unwrap().clone();
+    assert!(status.listen.is_none());
+    assert_eq!(status.phase, Phase::Starting);
+    assert_eq!(tree(&root.root), before);
+}
+
+/// Everything under `root` (sorted), with sizes.
+fn tree(root: &Path) -> Vec<(PathBuf, u64)> {
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() {
+                pending.push(path.clone());
+            }
+            entries.push((path, metadata.len()));
+        }
+    }
+    entries.sort();
+    entries
+}
+
+/// The managed set of a generation: complete only when every other
+/// environment's listener and CA are known, from its config or from what
+/// its running generation served with; a CA that does not parse on its own
+/// does not count. Unreadable configurations make the reserved ports
+/// unknown.
+#[test]
+fn the_managed_set_is_complete_only_with_every_listener_and_ca() {
+    let root = Root::new();
+    let a = root.environment(None, "127.0.0.1:41001");
+    let b = root.environment(Some("claude"), "127.0.0.1:41002");
+    let prepare = |served: Option<(String, String)>| Prepare {
+        root: root.root.clone(),
+        home: root.home.clone(),
+        id: a,
+        others: vec![(b, served)],
+        retire: Retire::new(),
+    };
+    let (managed, reserved) = prepare(None).managed();
+    assert!(managed.complete);
+    assert_eq!(managed.listens, ["127.0.0.1:41002".parse().unwrap()]);
+    assert_eq!(managed.ca_pems.len(), 1);
+    assert_eq!(reserved, Some(vec![41001, 41002]));
+    let b_ca = managed.ca_pems[0].clone();
+    // B's config damaged: incomplete, unless B's running generation is
+    // known; the reserved ports are not known any more.
+    let config = b.dir(&root.root).join(crate::CONFIG_FILENAME.get());
+    let saved = std::fs::read(&config).unwrap();
+    std::fs::write(&config, b"{damaged").unwrap();
+    let (managed, reserved) = prepare(None).managed();
+    assert!(!managed.complete);
+    assert_eq!(managed.excluded_ca_pem("own"), "");
+    assert_eq!(reserved, None);
+    let (managed, _) = prepare(Some(("127.0.0.1:41002".to_string(), b_ca.clone()))).managed();
+    assert!(managed.complete);
+    assert_eq!(managed.ca_pems, std::slice::from_ref(&b_ca));
+    // A CA file that is not a certificate.
+    std::fs::write(&config, saved).unwrap();
+    std::fs::write(b.dir(&root.root).join("ca.pem"), b"not a certificate").unwrap();
+    let (managed, _) = prepare(None).managed();
+    assert!(!managed.complete);
+    assert!(!ca_parses(
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+    ));
+    assert!(ca_parses(&b_ca));
+}
+
+const DISPATCH_CHILD: &str = "SUPERVISOR_TEST_DISPATCH_CHILD";
+const DISPATCH_MARKER: &str = "dispatch-result ";
+
+/// The real entry of a distribution with one service per environment
+/// (`Features::none()`, in one child process of its own): `__service`,
+/// `__service --detached` and an unknown word get the same refusal (the
+/// same error, no output) and nothing is written in the home.
+#[test]
+fn the_service_entry_is_dispatched_as_an_unknown_command_without_the_single_service() {
+    const CASES: [&str; 3] = ["__not-a-command", "__service", "__service --detached"];
+    if std::env::var_os(DISPATCH_CHILD).is_some() {
+        for case in CASES {
+            let result = crate::run_with_args(
+                &crate::brand_test::KTEST_BRAND,
+                crate::RuntimeContext {
+                    version: "9.9.9",
+                    gateway: &crate::NoGatewayExtension,
+                },
+                crate::Features::none(),
+                case.split(' ').map(str::to_string).collect(),
+            );
+            println!();
+            println!(
+                "{DISPATCH_MARKER}{}",
+                match result {
+                    Ok(()) => "ok".to_string(),
+                    Err(error) => format!("error {error:#}").replace('\n', "\\n"),
+                }
+            );
+        }
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "supervisor::tests::the_service_entry_is_dispatched_as_an_unknown_command_without_the_single_service",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(DISPATCH_CHILD, "1")
+        .env("HOME", home.path())
+        .env("KTEST_HOME", home.path().join(".ktest"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let results = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(DISPATCH_MARKER))
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), CASES.len(), "{stdout}");
+    assert!(
+        results[0].starts_with("error Unknown command: __not-a-command"),
+        "{}",
+        results[0]
+    );
+    for result in &results[1..] {
+        assert_eq!(*result, results[0].replace("__not-a-command", "__service"));
+    }
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }

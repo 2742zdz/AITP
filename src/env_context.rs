@@ -101,15 +101,18 @@ impl EnvContext {
     }
 
     /// Whether this environment does not serve Claude at all (a registered
-    /// Codex environment, or a default environment without a usable Claude
+    /// Codex environment, or a default environment without a Claude
     /// directory): the steps that need Claude settings are "not applicable"
-    /// rather than failing. Never for this process's environment.
+    /// rather than failing. A Claude directory that exists but is not the
+    /// user's alone is not: those steps fail (no "never enabled" proof).
+    /// Never for this process's environment.
     pub(crate) fn claude_not_applicable(&self) -> bool {
         match &self.source {
             Source::Process => false,
-            Source::Registered(registered) => !matches!(
+            // Unusable is not "not applicable": the proof fails instead.
+            Source::Registered(registered) => matches!(
                 registered.identity.product_dir(FamilyKey::Claude),
-                ProductDir::Dir(_)
+                ProductDir::NotApplicable
             ),
         }
     }
@@ -964,5 +967,27 @@ mod registered_tests {
         let env = EnvContext::registered(layout.root.clone(), identity);
         assert!(env.claude_not_applicable());
         assert!(env.claude_paths().is_err());
+    }
+
+    /// A Claude directory others may write is not "not applicable": the
+    /// settings proofs fail, so nothing counts as never enabled.
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_claude_directory_fails_the_proofs() {
+        use std::os::unix::fs::PermissionsExt;
+        let layout = layout();
+        fs::set_permissions(
+            layout.home.join(".claude"),
+            fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        let identity = EnvIdentity::verify(&layout.root, &layout.home, EnvId::Default);
+        assert_eq!(identity.verified, Verified::Confirmed);
+        let env = EnvContext::registered(layout.root.clone(), identity);
+        assert!(!env.claude_not_applicable());
+        assert!(env.claude_paths().is_err());
+        let paths = StoreCtx::new(Arc::clone(&env)).unwrap();
+        assert!(store::settings_local_token(&paths).is_err());
+        assert!(!store::never_enabled(&paths));
     }
 }

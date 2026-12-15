@@ -48,11 +48,37 @@ where
 {
     let tag = log_tag();
     tokio::task::spawn_blocking(move || {
-        let previous = BLOCKING_TAG.with(|cell| cell.replace(tag));
-        let result = work();
-        BLOCKING_TAG.with(|cell| *cell.borrow_mut() = previous);
-        result
+        let _tag = BlockingTag::set(tag);
+        work()
     })
+}
+
+/// The blocking log tag of this thread until dropped (also on a panic).
+struct BlockingTag(Option<Arc<str>>);
+
+impl BlockingTag {
+    fn set(tag: Option<Arc<str>>) -> Self {
+        Self(BLOCKING_TAG.with(|cell| cell.replace(tag)))
+    }
+}
+
+impl Drop for BlockingTag {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        BLOCKING_TAG.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+/// `tokio::spawn` that keeps the caller's log tag.
+pub(crate) fn spawn_env<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match log_tag() {
+        Some(tag) => tokio::spawn(LOG_TAG.scope(tag, future)),
+        None => tokio::spawn(future),
+    }
 }
 
 /// Runs `future` with the log tag `tag`.
@@ -83,6 +109,12 @@ pub(crate) fn process_inputs() -> Vec<String> {
         names.push(name.to_ascii_lowercase());
     }
     names.retain(|name| std::env::var_os(name).is_some());
+    // Windows variable names ignore case: one name each.
+    if cfg!(windows) {
+        for name in &mut names {
+            *name = name.to_ascii_uppercase();
+        }
+    }
     names.sort();
     names.dedup();
     names
@@ -91,15 +123,12 @@ pub(crate) fn process_inputs() -> Vec<String> {
 /// The trace queue's capacity (records); more are dropped and counted.
 const TRACE_QUEUE: usize = 4096;
 
-enum TraceMessage {
-    Record(Vec<u8>),
-    Flush(std::sync::mpsc::Sender<()>),
-}
-
 /// The process's one trace writer: a thread of its own fed through a
-/// bounded queue, so a slow disk never holds up a request.
+/// bounded queue, so a slow disk never holds up a request; flush requests
+/// travel apart from the records (they never wait for queue room).
 struct TraceWriter {
-    sender: std::sync::mpsc::SyncSender<TraceMessage>,
+    sender: std::sync::mpsc::SyncSender<Vec<u8>>,
+    flush: Mutex<std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>>,
     dropped: AtomicU64,
 }
 
@@ -136,19 +165,26 @@ fn trace_writer() -> Result<&'static TraceWriter> {
                 Ok(file)
             };
             let mut file = open().map_err(|error| format!("{error:#}"))?;
-            let (sender, receiver) = std::sync::mpsc::sync_channel(TRACE_QUEUE);
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(TRACE_QUEUE);
+            let (flush, flushes) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<()>>();
             std::thread::Builder::new()
                 .name(format!("{}-trace", BRAND.binary_name))
                 .spawn(move || {
-                    for message in receiver {
-                        match message {
-                            TraceMessage::Record(bytes) => {
+                    loop {
+                        match receiver.recv_timeout(Duration::from_millis(50)) {
+                            Ok(bytes) => {
                                 let _ = file.write_all(&bytes);
                             }
-                            TraceMessage::Flush(done) => {
-                                let _ = file.flush();
-                                let _ = done.send(());
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                        while let Ok(done) = flushes.try_recv() {
+                            // Everything queued so far, then the file.
+                            while let Ok(bytes) = receiver.try_recv() {
+                                let _ = file.write_all(&bytes);
                             }
+                            let _ = file.flush();
+                            let _ = done.send(());
                         }
                     }
                 })
@@ -156,6 +192,7 @@ fn trace_writer() -> Result<&'static TraceWriter> {
             eprintln!("OpenAI trace enabled path={}", path.display());
             Ok(TraceWriter {
                 sender,
+                flush: Mutex::new(flush),
                 dropped: AtomicU64::new(0),
             })
         })
@@ -163,13 +200,20 @@ fn trace_writer() -> Result<&'static TraceWriter> {
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-/// Writes out every queued trace record (at most 2 s); reports how many
-/// were dropped. Nothing when tracing never started.
-pub(crate) fn flush_trace() -> Option<u64> {
+/// Writes out every queued trace record, waiting at most until
+/// `deadline` (a writer stuck on its file is left behind); reports how
+/// many records were dropped. Nothing when tracing never started.
+pub(crate) fn flush_trace(deadline: Instant) -> Option<u64> {
     let writer = TRACE_WRITER.get()?.as_ref().ok()?;
     let (done, flushed) = std::sync::mpsc::channel();
-    if writer.sender.send(TraceMessage::Flush(done)).is_ok() {
-        let _ = flushed.recv_timeout(Duration::from_secs(2));
+    let sent = writer
+        .flush
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .send(done)
+        .is_ok();
+    if sent {
+        let _ = flushed.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
     Some(writer.dropped.load(Ordering::SeqCst))
 }
@@ -201,12 +245,7 @@ impl SharedTrace {
             return;
         };
         bytes.push(b'\n');
-        if self
-            .writer
-            .sender
-            .try_send(TraceMessage::Record(bytes))
-            .is_err()
-        {
+        if self.writer.sender.try_send(bytes).is_err() {
             self.writer.dropped.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -298,6 +337,18 @@ impl DesktopGuard {
     }
 }
 
+impl EnvShared {
+    /// Waits for a Desktop write under way (blocking): after a generation
+    /// was retired, this returns once none of its writes can still commit.
+    fn desktop_barrier(&self) {
+        drop(
+            self.desktop
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+    }
+}
+
 /// The single service's managed listeners and CAs when a generation starts
 /// (a snapshot: an environment added later is included from the next
 /// generation on).
@@ -307,14 +358,27 @@ pub(crate) struct ManagedSet {
     pub(crate) env_tag: String,
     /// Every other managed main listener.
     pub(crate) listens: Vec<SocketAddr>,
-    /// Every other managed environment's CA certificate (PEM).
+    /// Every other managed environment's CA certificate (PEM, each one
+    /// checked to parse on its own).
     pub(crate) ca_pems: Vec<String>,
+    /// The environment's blocking-work limit (proxy auto-configuration
+    /// and prewarming hold it too).
+    pub(crate) blocking: Option<Arc<Semaphore>>,
+    /// Every managed environment's listener and CA could be read. When not,
+    /// upstream TLS trusts only the bundled roots (no system root can be
+    /// a managed CA then).
+    pub(crate) complete: bool,
 }
 
 impl ManagedSet {
     /// The CA certificates never trusted upstream: this environment's and
     /// every other managed one's.
+    /// An incomplete set gives no certificate: upstream TLS then trusts
+    /// the bundled roots only.
     pub(crate) fn excluded_ca_pem(&self, own: &str) -> String {
+        if !self.complete {
+            return String::new();
+        }
         let mut pem = own.to_string();
         for other in &self.ca_pems {
             if !pem.ends_with('\n') {
@@ -350,9 +414,9 @@ pub(crate) struct GenStatus {
     pub(crate) desktop: Desktop,
     pub(crate) desktop_listen: Option<String>,
     pub(crate) profile_run_id: Option<String>,
-    /// Retirement step 3 is done (the provider writer lock is released):
-    /// the next generation may start.
-    pub(crate) released: bool,
+    /// The CA certificate this generation serves with (PEM), once bound:
+    /// the supervisor keeps it for the other environments' managed set.
+    pub(crate) ca_pem: Option<String>,
 }
 
 impl GenStatus {
@@ -364,7 +428,7 @@ impl GenStatus {
             desktop: Desktop::None,
             desktop_listen: None,
             profile_run_id: None,
-            released: false,
+            ca_pem: None,
         }
     }
 }
@@ -382,8 +446,9 @@ pub(crate) struct GenerationSpec {
     pub(crate) env: Arc<EnvContext>,
     pub(crate) managed: ManagedSet,
     /// Every environment's configured main port (the Desktop listener
-    /// never takes one).
-    pub(crate) reserved_ports: Vec<u16>,
+    /// never takes one); `None` when they could not all be read (Desktop
+    /// is then degraded rather than risk one).
+    pub(crate) reserved_ports: Option<Vec<u16>>,
     pub(crate) shared: Arc<EnvShared>,
     pub(crate) generation: u64,
     pub(crate) retire: Arc<Retire>,
@@ -419,11 +484,22 @@ pub(crate) fn failure_reason(error: &anyhow::Error) -> &'static str {
         })
 }
 
+/// What a generation runs besides its listeners.
+struct Tasks {
+    refresh: Option<tokio::task::JoinHandle<()>>,
+    poller: Option<tokio::task::JoinHandle<std::result::Result<(), String>>>,
+    connections: tokio::task::JoinSet<()>,
+}
+
 /// Serves one generation until it is retired, then retires it in the fixed
-/// order (§2.4) and returns once every one of its tasks ended. An error is
-/// a failure of the generation (its tasks and descriptors are released by
-/// the time it returns).
+/// order (§2.4) and returns once every one of its tasks ended (bounded by
+/// the grace). An error is a failure of the generation; its tasks and
+/// descriptors are released the same way by the time it returns.
 pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
+    // A generation retired before it started does nothing at all.
+    if spec.retire.is_retired() {
+        return Ok(());
+    }
     let GenerationSpec {
         cfg,
         profiles,
@@ -435,6 +511,16 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         retire,
         status,
     } = spec;
+    let managed = ManagedSet {
+        blocking: Some(Arc::clone(&shared.blocking)),
+        ..managed
+    };
+    if !managed.complete {
+        eprintln!(
+            "the other environments' listeners or CAs could not all be read; upstream TLS trusts the bundled root certificates only"
+        );
+    }
+    let ca_pem = cfg.ca_cert_pem.clone();
     let mut state = State::build(cfg, env, Some(&managed)).map_err(|error| {
         start_failure(crate::service_registry::reason::CONFIG_UNREADABLE, error)
     })?;
@@ -446,10 +532,105 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         retire: Arc::clone(&retire),
     });
     let state = Arc::new(state);
+    let mut tasks = Tasks {
+        refresh: None,
+        poller: None,
+        connections: tokio::task::JoinSet::new(),
+    };
+    let outcome = run(
+        &state,
+        &mut tasks,
+        reserved_ports.as_deref(),
+        &shared,
+        generation,
+        &retire,
+        &status,
+        ca_pem,
+    )
+    .await;
+    // Retirement (§2.4). 1: retired; the listeners closed with `run`, and
+    // the slot no longer counts it as running.
+    retire.retire();
+    update(&status, |status| status.phase = Phase::Draining);
+    let deadline = tokio::time::Instant::now() + DRAIN_GRACE;
+    // 3: the provider runtime never applies or writes again and releases
+    // its lock (the ledger lock may be held by a tick doing file I/O: off
+    // the async workers). 4: no Desktop write commits after this.
+    let profiles = state.profiles.clone();
+    let barrier = Arc::clone(&shared);
+    let retired = spawn_blocking_env(move || {
+        if let Some(profiles) = profiles {
+            profiles.retire();
+        }
+        barrier.desktop_barrier();
+    });
+    // 2, 3, 5 in parallel, all bounded by the same deadline: dispatched
+    // requests, the poller's last tick, the refresh task.
+    let poller = tasks.poller.take();
+    let refresh = tasks.refresh.take();
+    let mut connections = std::mem::take(&mut tasks.connections);
+    tokio::join!(
+        finish_by(deadline, Some(retired)),
+        finish_by(deadline, poller),
+        finish_by(deadline, refresh),
+        drain(deadline, &mut connections),
+    );
+    eprintln!(
+        "{brand_binary} local proxy generation {generation} stopped",
+        brand_binary = BRAND.binary_name
+    );
+    outcome
+}
+
+/// Waits for `task` until `deadline`, then stops waiting (and aborts it).
+async fn finish_by<T>(deadline: tokio::time::Instant, task: Option<tokio::task::JoinHandle<T>>) {
+    let Some(mut task) = task else {
+        return;
+    };
+    if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+        task.abort();
+    }
+}
+
+/// Lets dispatched connections finish until `deadline`, then aborts the
+/// rest; a connection that panicked is logged.
+async fn drain(deadline: tokio::time::Instant, connections: &mut tokio::task::JoinSet<()>) {
+    loop {
+        match tokio::time::timeout_at(deadline, connections.join_next()).await {
+            Ok(None) => return,
+            Ok(Some(Err(error))) if error.is_panic() => {
+                eprintln!("a local proxy connection panicked: {error}");
+            }
+            Ok(Some(_)) => {}
+            Err(_) => {
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
+                return;
+            }
+        }
+    }
+}
+
+/// The generation from the bind to its retirement (or failure); every
+/// step with an effect first checks it is not retired.
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    state: &Arc<State>,
+    tasks: &mut Tasks,
+    reserved_ports: Option<&[u16]>,
+    shared: &Arc<EnvShared>,
+    generation: u64,
+    retire: &Arc<Retire>,
+    status: &StatusCell,
+    ca_pem: String,
+) -> Result<()> {
     eprintln!(
         "upstream proxy: {}",
         state.http.upstream().snapshot().description()
     );
+    if retire.is_retired() {
+        return Ok(());
+    }
     state.start_gateway_session();
     let listener = match TcpListener::bind(&state.listen).await {
         Ok(listener) => listener,
@@ -466,20 +647,29 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
             ));
         }
     };
+    if retire.is_retired() {
+        return Ok(());
+    }
     let bound = listener
         .local_addr()
         .map(|address| address.to_string())
         .unwrap_or_else(|_| state.listen.clone());
-    update(&status, |status| status.listen = Some(bound.clone()));
+    update(status, |status| {
+        status.listen = Some(bound.clone());
+        status.ca_pem = Some(ca_pem);
+    });
     // Only after the bind (a failed start leaves no refresh task behind).
-    let mut refresh = Some(state.http.upstream().spawn_refresh_until(retire.receiver()));
+    tasks.refresh = Some(state.http.upstream().spawn_refresh_until(retire.receiver()));
     let first = match &state.profiles {
         Some(profiles) => {
-            update(&status, |status| {
+            update(status, |status| {
                 status.profile_run_id = Some(profiles.run_id().to_string())
             });
             let profiles = Arc::clone(profiles);
             let _permit = Arc::clone(&shared.blocking).acquire_owned().await?;
+            if retire.is_retired() {
+                return Ok(());
+            }
             let bound = bound.clone();
             spawn_blocking_env(move || profiles.bound(&bound))
                 .await
@@ -487,64 +677,75 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         }
         None => Bound::Active,
     };
+    if retire.is_retired() {
+        return Ok(());
+    }
     let mut waiting_for_writer = false;
     match first {
-        Bound::Active | Bound::Inactive => update(&status, |status| {
+        Bound::Active | Bound::Inactive => update(status, |status| {
             status.phase = Phase::Running;
             status.reason = None;
         }),
         Bound::WriterWait => {
             waiting_for_writer = true;
-            update(&status, |status| {
+            update(status, |status| {
                 status.reason = Some(crate::service_registry::reason::WRITER_WAIT.to_string())
             });
         }
-        Bound::Refused(reason) => {
-            retire.retire();
-            if let Some(refresh) = refresh.take() {
-                let _ = refresh.await;
-            }
-            bail!("provider store: {reason}");
-        }
+        Bound::Refused(reason) => bail!("provider store: {reason}"),
     }
-    let mut poller = state.profiles.as_ref().and_then(|profiles| {
+    tasks.poller = state.profiles.as_ref().and_then(|profiles| {
         profiles.spawn_poller_until(retire.receiver(), Arc::clone(&shared.blocking))
     });
-    let mut desktop_listener = match crate::claude_desktop::bind_if_initialized_avoiding(
-        state.desktop_config_root.as_deref(),
-        &state.listen,
-        &reserved_ports,
-    )
-    .await
-    {
-        Ok(Some(listener)) => {
-            let address = listener
-                .local_addr()
-                .ok()
-                .map(|address| address.to_string());
-            update(&status, |status| {
-                status.desktop = Desktop::Ok;
-                status.desktop_listen = address;
-            });
-            Some(listener)
-        }
-        Ok(None) => None,
-        Err(error) => {
-            eprintln!("Claude Desktop listener unavailable: {error:#}");
-            update(&status, |status| status.desktop = Desktop::Degraded);
+    if retire.is_retired() {
+        return Ok(());
+    }
+    let mut desktop_listener = match reserved_ports {
+        // The reserved ports are not all known: Desktop could take one.
+        None if state.desktop_config_root.is_some() => {
+            eprintln!(
+                "Claude Desktop listener unavailable: the configured ports of every environment could not be read"
+            );
+            update(status, |status| status.desktop = Desktop::Degraded);
             None
+        }
+        reserved => {
+            match crate::claude_desktop::bind_if_initialized_avoiding(
+                state.desktop_config_root.as_deref(),
+                &state.listen,
+                reserved.unwrap_or_default(),
+                &|path, bytes| state.desktop_write(path, bytes),
+            )
+            .await
+            {
+                Ok(Some(listener)) => {
+                    let address = listener
+                        .local_addr()
+                        .ok()
+                        .map(|address| address.to_string());
+                    update(status, |status| {
+                        status.desktop = Desktop::Ok;
+                        status.desktop_listen = address;
+                    });
+                    Some(listener)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("Claude Desktop listener unavailable: {error:#}");
+                    update(status, |status| status.desktop = Desktop::Degraded);
+                    None
+                }
+            }
         }
     };
     eprintln!(
         "{brand_binary} local proxy listening on http://{bound} (generation {generation})",
         brand_binary = BRAND.binary_name
     );
-    let mut connections = tokio::task::JoinSet::new();
     let mut writer_check = tokio::time::interval(WRITER_RECHECK);
     writer_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let tag = log_tag();
     let spawn_connection = |connections: &mut tokio::task::JoinSet<()>,
-                            state: &Arc<State>,
                             stream: TcpStream,
                             remote: SocketAddr,
                             entry: EntryPoint| {
@@ -572,16 +773,16 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
             None => connections.spawn(task),
         };
     };
-    let outcome: Result<()> = loop {
+    loop {
         tokio::select! {
             biased;
-            _ = retire.wait() => break Ok(()),
+            _ = retire.wait() => return Ok(()),
             accepted = listener.accept() => match accepted {
                 Ok((stream, remote)) => {
-                    spawn_connection(&mut connections, &state, stream, remote, EntryPoint::Main);
+                    spawn_connection(&mut tasks.connections, stream, remote, EntryPoint::Main);
                 }
                 Err(error) => {
-                    break Err(anyhow::Error::new(error).context("failed to accept local proxy connection"));
+                    return Err(anyhow::Error::new(error).context("failed to accept local proxy connection"));
                 }
             },
             accepted = async {
@@ -591,30 +792,30 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
                 }
             } => match accepted {
                 Ok((stream, remote)) => {
-                    spawn_connection(&mut connections, &state, stream, remote, EntryPoint::ClaudeDesktop);
+                    spawn_connection(&mut tasks.connections, stream, remote, EntryPoint::ClaudeDesktop);
                 }
                 Err(error) => {
                     // Desktop is degraded; the main listener goes on.
                     eprintln!("Claude Desktop listener stopped after accept error: {error}");
                     desktop_listener = None;
-                    update(&status, |status| status.desktop = Desktop::Degraded);
+                    update(status, |status| status.desktop = Desktop::Degraded);
                 }
             },
             ended = async {
-                match poller.as_mut() {
+                match tasks.poller.as_mut() {
                     Some(poller) => poller.await,
                     None => std::future::pending().await,
                 }
             } => {
-                poller = None;
-                break Err(match ended {
+                tasks.poller = None;
+                return Err(match ended {
                     Ok(Ok(())) => anyhow::anyhow!("the provider store poller stopped"),
                     Ok(Err(error)) => anyhow::anyhow!(error),
                     Err(error) => anyhow::anyhow!("the provider store poller failed: {error}"),
                 });
             }
             ended = async {
-                match refresh.as_mut() {
+                match tasks.refresh.as_mut() {
                     Some(refresh) => refresh.await,
                     None => std::future::pending().await,
                 }
@@ -623,60 +824,32 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
                 if let Err(error) = ended {
                     eprintln!("upstream proxy refresh failed: {error}; restarting it");
                 }
-                refresh = Some(state.http.upstream().spawn_refresh_until(retire.receiver()));
+                tasks.refresh = Some(state.http.upstream().spawn_refresh_until(retire.receiver()));
             }
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            Some(joined) = tasks.connections.join_next(), if !tasks.connections.is_empty() => {
+                if let Err(error) = joined
+                    && error.is_panic()
+                {
+                    eprintln!("a local proxy connection panicked: {error}");
+                }
+            }
             _ = writer_check.tick(), if waiting_for_writer => {
                 if let Some(profiles) = &state.profiles {
                     match profiles.bound_state() {
                         Bound::Active | Bound::Inactive => {
                             waiting_for_writer = false;
-                            update(&status, |status| {
+                            update(status, |status| {
                                 status.phase = Phase::Running;
                                 status.reason = None;
                             });
                         }
                         Bound::WriterWait => {}
-                        Bound::Refused(reason) => break Err(anyhow::anyhow!("provider store: {reason}")),
+                        Bound::Refused(reason) => bail!("provider store: {reason}"),
                     }
                 }
             }
         }
-    };
-    // Retirement, in order (§2.4). 1: retired, listeners closed.
-    retire.retire();
-    if outcome.is_ok() {
-        update(&status, |status| status.phase = Phase::Draining);
     }
-    drop(listener);
-    drop(desktop_listener);
-    // 3: the provider runtime never applies or writes again and releases
-    // its lock; the tick under way is awaited.
-    if let Some(profiles) = &state.profiles {
-        profiles.retire();
-    }
-    if let Some(poller) = poller.take() {
-        let _ = poller.await;
-    }
-    update(&status, |status| status.released = true);
-    // 5: the refresh task ends with the generation.
-    if let Some(refresh) = refresh.take() {
-        let _ = refresh.await;
-    }
-    // 2: dispatched requests get the grace, then are stopped.
-    let drained = tokio::time::timeout(DRAIN_GRACE, async {
-        while connections.join_next().await.is_some() {}
-    })
-    .await;
-    if drained.is_err() {
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
-    }
-    eprintln!(
-        "{brand_binary} local proxy generation {generation} stopped",
-        brand_binary = BRAND.binary_name
-    );
-    outcome
 }
 
 #[cfg(test)]
@@ -685,13 +858,17 @@ mod tests {
 
     #[test]
     fn excluded_cas_are_this_and_every_other_managed_one() {
-        let managed = ManagedSet {
+        let mut managed = ManagedSet {
             env_tag: String::new(),
             listens: Vec::new(),
             ca_pems: vec!["B".to_string(), "C\n".to_string()],
+            blocking: None,
+            complete: true,
         };
         assert_eq!(managed.excluded_ca_pem("A"), "A\nB\nC\n");
-        assert_eq!(ManagedSet::default().excluded_ca_pem("A"), "A");
+        // Not every CA known: none at all (bundled roots only upstream).
+        managed.complete = false;
+        assert_eq!(managed.excluded_ca_pem("A"), "");
     }
 
     #[test]
@@ -737,6 +914,31 @@ mod tests {
         assert_eq!(seen, (Some(Arc::clone(&tag)), Some(Arc::clone(&tag))));
         assert_eq!(spawn_blocking_env(log_tag).await.unwrap(), None);
         assert_eq!(log_tag(), None);
+        // Tasks spawned from a tagged task keep the tag (the poller, the
+        // refresh task); a blocking call that panicked leaves no tag behind
+        // on its thread.
+        let spawned = with_log_tag(Arc::clone(&tag), async {
+            spawn_env(async { log_tag() }).await.unwrap()
+        })
+        .await;
+        assert_eq!(spawned, Some(Arc::clone(&tag)));
+    }
+
+    #[test]
+    fn a_panicking_blocking_call_leaves_no_tag_behind() {
+        let tag: Arc<str> = Arc::from("codex-0123456789abcdef01234567");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let panicked = runtime.block_on(with_log_tag(Arc::clone(&tag), async {
+            spawn_blocking_env(|| panic!("a blocking call that panics")).await
+        }));
+        assert!(panicked.is_err());
+        let after = runtime.block_on(async { spawn_blocking_env(log_tag).await.unwrap() });
+        assert_eq!(after, None);
+        runtime.shutdown_background();
     }
 
     #[tokio::test]

@@ -1911,7 +1911,9 @@ fn wait_budget_exceeds_forced_recheck() {
     FAST_PATH_BLIND.store(true, std::sync::atomic::Ordering::SeqCst);
     struct Unblind;
     impl Drop for Unblind {
-        fn drop(&mut self) {}
+        fn drop(&mut self) {
+            FAST_PATH_BLIND.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
     let _unblind = Unblind;
     let started = std::time::Instant::now();
@@ -4449,4 +4451,43 @@ fn registered_environments_touch_only_their_own_directories() {
     let process = StoreCtx::for_dir(&a.dir);
     assert!(migrate_settings_token(&process, &store_a, &config).unwrap());
     assert_ne!(fs::read(sentinel_env.settings_path()).unwrap(), sentinel);
+}
+
+/// `Active` only once the store is applied and its receipt published:
+/// evidence of profiles without a store (Unknown), a store that cannot be
+/// applied (Broken) and a receipt that cannot be written are refused.
+#[test]
+fn only_a_published_apply_is_bound_active() {
+    use crate::provider_profiles::Bound;
+    let unknown = || StartupState {
+        routes: ActiveRoutes::with_status(StoreStatus::Unknown),
+        trusted: None,
+        last_refused: None,
+        pending_journal: false,
+    };
+    let source = |env: &Env| StoreSource {
+        paths: StoreCtx::for_dir(&env.paths.dir),
+        listen: env.listen(),
+        settings_path: Some(env.settings_path()),
+    };
+    // Evidence (a local secret in the settings), no store.
+    let env = Env::new();
+    env.write_settings(new_local_secret().expose());
+    let runtime = ProfileRuntime::started(unknown(), None, Some(source(&env)));
+    assert!(matches!(runtime.bound(LISTEN), Bound::Refused(_)));
+    // A corrupt store.
+    fs::write(&env.paths.store, b"{not json").unwrap();
+    runtime.poll_once();
+    assert!(matches!(runtime.bound_state(), Bound::Refused(_)));
+    drop(runtime);
+    // A good store whose receipt cannot be written.
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    fs::create_dir_all(env.paths.dir.join(APPLIED_FILE)).unwrap();
+    let runtime = ProfileRuntime::started(unknown(), None, Some(source(&env)));
+    assert!(matches!(runtime.bound(LISTEN), Bound::Refused(_)));
+    // Writable again: the next tick applies, publishes, and is Active.
+    fs::remove_dir_all(env.paths.dir.join(APPLIED_FILE)).unwrap();
+    assert_eq!(takes_writer_lock(&runtime), Bound::Active);
 }

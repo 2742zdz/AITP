@@ -95,7 +95,7 @@ pub(crate) fn migrate_legacy_claude_no_proxy(settings_path: &Path, listen: &str)
         backup_if_exists(settings_path, &timestamp)?;
         write_json_object(settings_path, Value::Object(settings))?;
     }
-    eprintln!(
+    svc_log!(
         "Claude updater downloads now follow the {brand_product} upstream proxy ({} updated)",
         settings_path.display(),
         brand_product = BRAND.product_name

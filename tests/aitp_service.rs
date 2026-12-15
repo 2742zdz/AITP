@@ -189,9 +189,17 @@ impl Sandbox {
 
     /// Starts the detached service; its output goes to `service.out`.
     fn service(&self) -> Service {
+        self.service_with(&[])
+    }
+
+    /// [`Self::service`] with extra variables.
+    fn service_with(&self, vars: &[(&str, &Path)]) -> Service {
         let log = self.root.join("service.out");
         let file = std::fs::File::create(&log).unwrap();
         let mut command = self.command(&["__service", "--detached"]);
+        for (name, value) in vars {
+            command.env(name, value);
+        }
         command
             .env_remove("AITP_SKIP_START")
             .stdout(file.try_clone().unwrap())
@@ -616,4 +624,78 @@ fn the_service_starts_only_once_and_only_for_a_registered_root() {
     // The first one is undisturbed.
     assert_eq!(state(&sandbox.receipt().unwrap(), "default"), "running");
     assert!(service.child.try_wait().unwrap().is_none());
+}
+
+/// The stop budget holds with everything slow at once: a dispatched
+/// stream that never ends, and a trace writer stuck on a file nobody reads
+/// (a FIFO whose buffer is full) with records still queued. SIGTERM to
+/// exit stays within the budget (8 s; the service manager allows 10 s).
+#[test]
+fn sigterm_stops_within_the_budget_with_a_stuck_stream_and_trace() {
+    let sandbox = Sandbox::new();
+    let gateway = slow_gateway();
+    sandbox.init("init-codex", &gateway.url, &[]);
+    sandbox.registry(1, &[("default", true, 0)]);
+    let fifo = sandbox.root.join("trace.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // A reader that never reads: the writer's opens succeed, its writes
+    // block once the pipe is full.
+    use std::os::unix::fs::OpenOptionsExt;
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let one = Path::new("1");
+    let mut service = sandbox.service_with(&[
+        ("AITP_OPENAI_TRACE", one),
+        ("AITP_OPENAI_TRACE_PATH", &fifo),
+    ]);
+    sandbox.wait(&mut service, "running", |receipt| {
+        state(receipt, "default") == "running"
+    });
+    let config = sandbox.config("default");
+    let listen = config["listen"].as_str().unwrap().to_string();
+    let ca = PathBuf::from(config["ca_cert_path"].as_str().unwrap());
+    // Requests whose trace records (a large body each) fill the pipe; the
+    // last one stays streaming.
+    let body = format!("{{\"input\":\"{}\"}}", "a".repeat(200 * 1024));
+    let request = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer local-placeholder\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut streams = Vec::new();
+    for _ in 0..3 {
+        let mut stream = through(&listen, &ca, "api.openai.com", &request).unwrap();
+        let mut seen = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !String::from_utf8_lossy(&seen).contains("data: one") {
+            stream.read_exact(&mut byte).unwrap();
+            seen.push(byte[0]);
+        }
+        streams.push(stream);
+    }
+    let (took, status) = service.terminate();
+    assert!(status.success(), "{status}\n{}", service.output());
+    assert!(
+        took < Duration::from_secs(10),
+        "{took:?}\n{}",
+        service.output()
+    );
+    // The dispatched streams kept it for the grace at least, and the trace
+    // writer was in play.
+    assert!(took >= Duration::from_secs(4), "{took:?}");
+    assert!(
+        service.output().contains("OpenAI trace enabled path="),
+        "{}",
+        service.output()
+    );
+    drop(streams);
+    gateway.release.store(true, Ordering::SeqCst);
 }

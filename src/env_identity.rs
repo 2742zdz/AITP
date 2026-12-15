@@ -302,13 +302,21 @@ enum DirProblem {
 }
 
 /// `path` is a real directory (not a link), owned by this user and not
-/// writable by others (Unix: by everyone, or by a group that is not this
-/// process's own group).
+/// writable by others. Unix: not writable by everyone, and writable by its
+/// group only when that group is the user's private group
+/// ([`private_group`]). Windows: owner and access list read from its
+/// security descriptor; anything unreadable is unusable.
 fn owned_dir(path: &Path) -> Result<(), DirProblem> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(DirProblem::Missing);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(DirProblem::Unusable(format!(
+                "{} cannot be inspected (permission denied)",
+                path.display()
+            )));
         }
         Err(error) => {
             return Err(DirProblem::Unusable(format!(
@@ -349,23 +357,89 @@ fn owned_dir(path: &Path) -> Result<(), DirProblem> {
                 path.display()
             )));
         }
-        // SAFETY: getegid has no preconditions.
-        let own_group = metadata.gid() == unsafe { libc::getegid() };
-        if metadata.mode() & 0o002 != 0 || (metadata.mode() & 0o020 != 0 && !own_group) {
+        if metadata.mode() & 0o002 != 0
+            || (metadata.mode() & 0o020 != 0 && !private_group(metadata.gid()))
+        {
             return Err(DirProblem::Unusable(format!(
                 "{} is writable by other users",
                 path.display()
             )));
         }
     }
-    #[cfg(not(unix))]
-    if crate::private_file::other_owner(path, None).is_some() {
-        return Err(DirProblem::Unusable(format!(
-            "{} is owned by another user",
-            path.display()
-        )));
+    #[cfg(windows)]
+    if let Err(error) = crate::private_file::windows::verify_directory_writers(path) {
+        return Err(DirProblem::Unusable(format!("{error:#}")));
     }
     Ok(())
+}
+
+/// Whether `gid` is this user's private group: the user's primary group,
+/// with no member but the user, and nobody else's primary group. Anything
+/// that cannot be read counts as not private.
+#[cfg(unix)]
+fn private_group(gid: u32) -> bool {
+    use std::ffi::CStr;
+    let uid = crate::private_file::effective_uid();
+    let mut buffer = vec![0_u8; 16 * 1024];
+    // SAFETY: the out parameters and the buffer outlive the calls; the
+    // results are only read when the calls report an entry.
+    unsafe {
+        let mut entry: libc::passwd = std::mem::zeroed();
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        if libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut found,
+        ) != 0
+            || found.is_null()
+            || entry.pw_gid != gid
+            || entry.pw_name.is_null()
+        {
+            return false;
+        }
+        let name = CStr::from_ptr(entry.pw_name).to_owned();
+        let mut group_buffer = vec![0_u8; 64 * 1024];
+        let mut group: libc::group = std::mem::zeroed();
+        let mut found_group: *mut libc::group = std::ptr::null_mut();
+        if libc::getgrgid_r(
+            gid,
+            &mut group,
+            group_buffer.as_mut_ptr().cast(),
+            group_buffer.len(),
+            &mut found_group,
+        ) != 0
+            || found_group.is_null()
+        {
+            return false;
+        }
+        let mut member = group.gr_mem;
+        while !member.is_null() && !(*member).is_null() {
+            if CStr::from_ptr(*member) != name.as_c_str() {
+                return false;
+            }
+            member = member.add(1);
+        }
+        // Nobody else has it as their primary group (the user database is
+        // walked under a lock: its cursor is process-wide).
+        static WALK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _walk = WALK.lock().unwrap_or_else(|error| error.into_inner());
+        libc::setpwent();
+        let mut others = false;
+        loop {
+            let next = libc::getpwent();
+            if next.is_null() {
+                break;
+            }
+            if (*next).pw_gid == gid && (*next).pw_uid != uid {
+                others = true;
+                break;
+            }
+        }
+        libc::endpwent();
+        !others
+    }
 }
 
 /// The `product-dir` record: a private regular file of this user, at most
@@ -617,6 +691,20 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(fixture.verify().verified, Verified::Unusable(_)));
+    }
+
+    /// Group-writable is accepted only for the user's private group: a
+    /// group that is not the user's primary one never is (and one that
+    /// cannot be looked up is not).
+    #[cfg(unix)]
+    #[test]
+    fn only_a_private_group_may_write() {
+        assert!(!private_group(u32::MAX - 7));
+        crate::private_file::TEST_OWNER.with(|owner| owner.set(Some(4_000_000)));
+        // SAFETY: getegid has no preconditions.
+        let unknown_user = private_group(unsafe { libc::getegid() });
+        crate::private_file::TEST_OWNER.with(|owner| owner.set(None));
+        assert!(!unknown_user);
     }
 
     #[cfg(unix)]

@@ -457,15 +457,16 @@ struct Ledger {
 /// service design): whether the environment may count as running.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Bound {
-    /// This process holds `providers.applied.lock` and applies the store
-    /// (its receipt follows the usual rules).
+    /// This process holds `providers.applied.lock`, applied the store and
+    /// published its receipt by the usual rules.
     Active,
     /// It holds the lock and profiles are lawfully not enabled here (never
     /// enabled, or nothing to route): no receipt is written for it.
     Inactive,
     /// Another process of this environment still holds the lock.
     WriterWait,
-    /// The lock cannot be taken (or the runtime was retired).
+    /// The lock cannot be taken, the store is unknown or broken, its
+    /// receipt could not be written, or the runtime was retired.
     Refused(String),
 }
 
@@ -778,11 +779,20 @@ impl ProfileRuntime {
                 None => Bound::WriterWait,
             };
         }
+        let published = ledger.published.is_some() && !ledger.publish_error;
         drop(ledger);
-        if self.snapshot().status == StoreStatus::Inactive {
-            Bound::Inactive
-        } else {
-            Bound::Active
+        let status = self.snapshot().status.clone();
+        match status {
+            // Lawfully not enabled: no receipt by design.
+            StoreStatus::Inactive => Bound::Inactive,
+            // Applied and recorded by the usual rules.
+            StoreStatus::Active | StoreStatus::NoActiveProfile if published => Bound::Active,
+            StoreStatus::Active | StoreStatus::NoActiveProfile => {
+                Bound::Refused("the provider receipt could not be written".to_string())
+            }
+            // Evidence of profiles but no store, a store that cannot be
+            // applied, a refused recovery: never counted as serving.
+            other => Bound::Refused(format!("provider store {}", other.label())),
         }
     }
 
@@ -1125,7 +1135,7 @@ impl ProfileRuntime {
     ) -> Option<tokio::task::JoinHandle<std::result::Result<(), String>>> {
         self.source.as_ref()?;
         let runtime = Arc::clone(self);
-        Some(tokio::spawn(async move {
+        Some(crate::local_proxy::generation::spawn_env(async move {
             let mut ticker = tokio::time::interval(POLL_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
