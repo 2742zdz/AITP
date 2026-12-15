@@ -33,24 +33,22 @@ Provider profiles (Claude Code):
   {bin} profile use <id|name> [--adopt-restored] [--yes]           # switch Claude Code to a profile
   {bin} profile edit <id|name> [--opus|--sonnet|--haiku|--fable|--default <model>|-|inherit]
                      [--passthrough on|off] [--reset] [--yes]      # model names a profile sends (- keeps the name)
-  {bin} ui [--no-open]                                             # open the local management page
+";
+
+/// The `ui` line of the usage tail (feature `ui`).
+#[cfg(feature = "ui")]
+const PROFILE_USAGE_UI: &str = "  {bin} ui [--no-open]                                             # open the local management page\n";
+#[cfg(not(feature = "ui"))]
+const PROFILE_USAGE_UI: &str = "";
+
+const PROFILE_USAGE_REST: &str = "\
   {bin} rotate-secret                                              # replace the local secret in Claude Code settings
                                                                    # (the old one works 30 s more once the proxy applies it;
                                                                    #  exit 0 rotated, 2 refused, 3 saved but not finished)";
 
 /// The usage tail printed after the unchanged usage text.
 pub(crate) fn usage_tail() -> String {
-    let tail: String = if cfg!(feature = "ui") {
-        PROFILE_USAGE_TAIL.to_string()
-    } else {
-        // Without the `ui` feature the command does not exist.
-        PROFILE_USAGE_TAIL
-            .lines()
-            .filter(|line| !line.starts_with("  {bin} ui "))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    tail.replace("{bin}", bin())
+    format!("{PROFILE_USAGE_TAIL}{PROFILE_USAGE_UI}{PROFILE_USAGE_REST}").replace("{bin}", bin())
 }
 
 #[derive(Debug)]
@@ -803,7 +801,8 @@ impl InitCommitted {
 pub(crate) fn report_init(committed: &InitCommitted, waited: &Waited) {
     let line = result_line(&committed.name, &committed.target, waited);
     println!("{}", line.text);
-    if cfg!(feature = "ui") && !brief_output() {
+    #[cfg(feature = "ui")]
+    if !brief_output() {
         println!("管理服务商：运行 {} ui", bin());
     }
 }

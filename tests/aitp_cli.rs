@@ -2660,7 +2660,15 @@ mod profiles {
             text.contains("已在磁盘选中 127.0.0.1:9（revision 1）；代理未运行"),
             "{text}"
         );
-        assert!(text.contains("管理服务商：运行 aitp ui"), "{text}");
+        // The management hint exists only with the `ui` feature.
+        assert_eq!(
+            text.contains("管理服务商：运行 aitp ui"),
+            cfg!(feature = "ui"),
+            "{text}"
+        );
+        if !cfg!(feature = "ui") {
+            assert!(!text.contains("管理服务商"), "{text}");
+        }
         let secret = sandbox.token();
         assert!(secret.starts_with("aitp-local-"), "{secret}");
         sandbox.init(URL_B, "TEST_ONLY_KEY_B1");
@@ -5660,5 +5668,23 @@ mod profiles {
         assert!(tail > usage_end, "{text}");
         assert!(text.contains("aitp profile use <id|name>"), "{text}");
         assert!(text.contains("aitp profile edit <id|name>"), "{text}");
+        assert!(text.contains("aitp rotate-secret"), "{text}");
+        assert_eq!(
+            text.contains("aitp ui [--no-open]"),
+            cfg!(feature = "ui"),
+            "{text}"
+        );
+    }
+
+    /// Without the `ui` feature the command does not exist.
+    #[cfg(not(feature = "ui"))]
+    #[test]
+    fn ui_is_an_unknown_command_without_the_feature() {
+        let sandbox = Sandbox::new();
+        for args in [&["ui"][..], &["ui", "--no-open"][..]] {
+            let (code, text) = sandbox.exit(args);
+            assert_ne!(code, Some(0), "{text}");
+            assert!(text.contains("Unknown command: ui"), "{text}");
+        }
     }
 }
