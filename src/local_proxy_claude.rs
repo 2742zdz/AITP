@@ -927,6 +927,86 @@ mod tests {
         }
     }
 
+    fn proxy_state() -> Arc<State> {
+        let (ca_cert_pem, ca_key_pem) = super::super::tests::test_ca();
+        Arc::new(
+            State::for_process(Config {
+                listen: "127.0.0.1:0".into(),
+                base_url: "http://127.0.0.1:1".into(),
+                api_key: "MOCK_ONLY".into(),
+                claude: None,
+                codex: None,
+                ca_cert_pem,
+                ca_key_pem,
+                verbose: false,
+                chatgpt_chat_passthrough: false,
+                desktop_browser_use: true,
+                gateway_state_dir: None,
+                desktop_config_root: None,
+                upstream_proxy: Some("direct".into()),
+            })
+            .unwrap(),
+        )
+    }
+
+    /// Authorization codes and model lists belong to one proxy: every
+    /// handle of its State shares them, another State never sees them.
+    #[tokio::test]
+    async fn desktop_caches_are_shared_by_one_proxy_and_isolated_between_proxies() {
+        let id = id();
+        let now = Instant::now();
+        let verifier = "a".repeat(43);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(verifier.as_bytes()));
+        let authorize = request(
+            json!({"organization_uuid":id.organization,"code_challenge_method":"S256","code_challenge":challenge,"state":"s","redirect_uri":"http://localhost:1234/callback"}),
+            &id,
+        );
+        let code = |state: &State| {
+            let (status, value) = oauth(
+                &state.claude_desktop,
+                &authorize,
+                &format!("/v1/oauth/{}/authorize", id.organization),
+                &id,
+                now,
+            );
+            assert_eq!(status, 200);
+            Url::parse(value["redirect_uri"].as_str().unwrap())
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        let redeem = |state: &State, code: &str| {
+            let token = request(
+                json!({"grant_type":"authorization_code","code":code,"code_verifier":verifier,"state":"s","redirect_uri":"http://localhost:1234/callback"}),
+                &id,
+            );
+            oauth(&state.claude_desktop, &token, "/v1/oauth/token", &id, now).0
+        };
+        let a = proxy_state();
+        let a2 = Arc::clone(&a);
+        let b = proxy_state();
+        // Issued by one handle, redeemed through another handle of it.
+        assert_eq!(redeem(&a2, &code(&a)), 200);
+        // Never through another proxy, and that attempt does not spend it.
+        let issued = code(&a);
+        assert_eq!(redeem(&b, &issued), 400);
+        assert_eq!(redeem(&a, &issued), 200);
+        // Model lists: cached in one proxy, absent from the other (whose
+        // Gateway is unreachable, so only the cache can answer).
+        let cached = vec![json!({"id":"cached-model"})];
+        a.claude_desktop
+            .models
+            .lock()
+            .unwrap()
+            .insert(id.access_token.clone(), (Instant::now(), cached.clone()));
+        assert_eq!(models(&a2, &id).await.unwrap(), cached);
+        assert!(models(&b, &id).await.is_err());
+    }
+
     #[test]
     fn oauth_verifier_requires_rfc7636_length_and_alphabet() {
         let caches = DesktopCaches::default();

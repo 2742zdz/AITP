@@ -160,6 +160,15 @@ impl EnvContext {
         }
     }
 
+    /// The initialization lock of this environment's root, waiting while
+    /// another process initializes.
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
+    pub(crate) fn lock_initialization(&self) -> Result<std::fs::File> {
+        match self.source {
+            Source::Process => crate::lock_initialization(),
+        }
+    }
+
     /// The initialization lock of this environment's root; `None` while
     /// another process initializes.
     pub(crate) fn try_lock_initialization(&self) -> Result<Option<std::fs::File>> {
@@ -225,7 +234,6 @@ mod tests {
 
     /// The report of one mode, in the order the proxy path reads them.
     fn report(original: bool) -> Vec<(&'static str, String)> {
-        let env = EnvContext::process();
         let mut lines = Vec::new();
         let mut line = |name, value| lines.push((name, value));
         if original {
@@ -311,6 +319,9 @@ mod tests {
                 text(crate::try_lock_initialization().map(|lock| lock.is_some())),
             );
         } else {
+            // Only this side builds a context: the original side runs no
+            // code of this module.
+            let env = EnvContext::process();
             line(
                 "read_app_config",
                 text(env.read_app_config().map(|c| c.listen)),

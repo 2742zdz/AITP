@@ -1459,7 +1459,7 @@ async fn a_failed_bind_writes_no_receipt() {
         config_with_ca(&default.url, None, test_ca(), &listen),
         Some(runtime),
         crate::env_context::EnvContext::process(),
-        tokio::signal::ctrl_c(),
+        tokio::signal::ctrl_c,
     )
     .await
     .unwrap_err();

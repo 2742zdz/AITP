@@ -2632,14 +2632,18 @@ pub(crate) enum Rotation {
 /// secret in `CLAUDE_CODE_OAUTH_TOKEN` (nothing else changes); anything
 /// else is never overwritten. `Err` only for a simulated crash or an
 /// unserializable value.
-pub(crate) fn complete_rotation(store: &Store, config: &AppConfig) -> Result<Rotation> {
+pub(crate) fn complete_rotation(
+    store_paths: &StoreCtx,
+    store: &Store,
+    config: &AppConfig,
+) -> Result<Rotation> {
     let (Some(secret), Some(from_sha256)) = (store.local_secret.as_ref(), &store.rotated_from)
     else {
         return Ok(Rotation::NotDone(
             "the store records no rotation".to_string(),
         ));
     };
-    let paths = match claude_paths() {
+    let paths = match store_paths.claude_paths() {
         Ok(paths) => paths,
         Err(error) => return Ok(Rotation::Unknown(format!("{error:#}"))),
     };
@@ -2750,11 +2754,12 @@ pub(crate) fn complete_rotation(store: &Store, config: &AppConfig) -> Result<Rot
 /// A rotation whose settings write is pending: the store records the
 /// secret it replaced and the Claude Code settings still hold exactly that
 /// one (derived from the store and the settings, never journaled).
-pub(crate) fn rotation_pending(store: &Store) -> bool {
+pub(crate) fn rotation_pending(store_paths: &StoreCtx, store: &Store) -> bool {
     let (Some(secret), Some(from)) = (store.local_secret.as_ref(), &store.rotated_from) else {
         return false;
     };
-    claude_paths()
+    store_paths
+        .claude_paths()
         .ok()
         .and_then(|paths| settings_token_sha256(&paths.settings_path))
         .is_some_and(|token| token == *from && token != secret_digest(secret))

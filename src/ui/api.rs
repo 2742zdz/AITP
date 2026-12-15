@@ -900,7 +900,7 @@ async fn write(
         // are held (opening them may create the lock files): a lock
         // failure is a definite refusal, never "unknown".
         let refused = |_| Failed::Response(lock_refused(&paths));
-        let initialization = crate::lock_initialization().map_err(refused)?;
+        let initialization = paths.env().lock_initialization().map_err(refused)?;
         let providers = store::lock_providers_inspect(&paths).map_err(refused)?;
         let classified = state::classify(&paths);
         if let Some(repair) = &classified.repair {

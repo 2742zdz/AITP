@@ -443,17 +443,22 @@ impl Drop for AbortOnDrop {
 
 #[cfg(test)]
 pub(crate) async fn run(cfg: Config) -> Result<()> {
-    run_with_profiles(cfg, None, EnvContext::process(), tokio::signal::ctrl_c()).await
+    run_with_profiles(cfg, None, EnvContext::process(), tokio::signal::ctrl_c).await
 }
 
-/// Serves `env` until `shutdown` completes (an error from it is the
-/// result, as a failed Ctrl-C listener was).
-pub(crate) async fn run_with_profiles(
+/// Serves `env` until a future from `shutdown` completes (an error from it
+/// is the result, as a failed Ctrl-C listener was). Like the Ctrl-C
+/// listener it replaces, a new one is made for every turn of the accept
+/// loop (`tokio::signal::ctrl_c` in production).
+pub(crate) async fn run_with_profiles<F>(
     cfg: Config,
     profiles: Option<crate::provider_profiles::ProfileRuntime>,
     env: Arc<EnvContext>,
-    shutdown: impl std::future::Future<Output = std::io::Result<()>>,
-) -> Result<()> {
+    mut shutdown: impl FnMut() -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
     let mut state = State::new(cfg, env)?;
     state.profiles = profiles.map(Arc::new);
     let state = Arc::new(state);
@@ -505,7 +510,6 @@ pub(crate) async fn run_with_profiles(
     );
     eprintln!("press Ctrl-C to stop");
 
-    let mut shutdown = std::pin::pin!(shutdown);
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -541,7 +545,7 @@ pub(crate) async fn run_with_profiles(
                     }
                 });
             }
-            signal = &mut shutdown => {
+            signal = shutdown() => {
                 signal.context("failed to listen for Ctrl-C")?;
                 eprintln!("{brand_binary} local proxy stopped", brand_binary = BRAND.binary_name);
                 return Ok(());

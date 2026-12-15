@@ -555,6 +555,90 @@ async fn run_without_desktop_identity_keeps_only_main_entry_and_creates_no_deskt
     assert!(task.await.unwrap_err().is_cancelled());
 }
 
+/// Like the Ctrl-C listener it replaces, a shutdown future is made anew for
+/// every turn of the accept loop, and the one that completes ends the run.
+#[tokio::test]
+async fn run_makes_a_shutdown_future_for_every_accept_turn() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reservation.local_addr().unwrap();
+    let (ca_cert_pem, ca_key_pem) = test_ca();
+    let cfg = Config {
+        listen: address.to_string(),
+        base_url: "http://127.0.0.1:1".into(),
+        api_key: "MOCK_ONLY".into(),
+        claude: None,
+        codex: None,
+        ca_cert_pem,
+        ca_key_pem,
+        verbose: false,
+        chatgpt_chat_passthrough: false,
+        desktop_browser_use: true,
+        gateway_state_dir: None,
+        desktop_config_root: None,
+        upstream_proxy: Some("direct".into()),
+    };
+    drop(reservation);
+    let made = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicBool::new(false));
+    let shutdown = {
+        let (made, release) = (Arc::clone(&made), Arc::clone(&release));
+        move || {
+            made.fetch_add(1, Ordering::SeqCst);
+            let stop = release.load(Ordering::SeqCst);
+            async move {
+                if stop {
+                    Ok(())
+                } else {
+                    std::future::pending().await
+                }
+            }
+        }
+    };
+    let task = tokio::spawn(run_with_profiles(
+        cfg,
+        None,
+        EnvContext::process(),
+        shutdown,
+    ));
+    // One answered connection is one more turn of the accept loop.
+    let answered = || async {
+        let mut stream = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(stream) = TcpStream::connect(address).await {
+                    break stream;
+                }
+                assert!(!task.is_finished(), "proxy exited early");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stream
+            .write_all(b"CONNECT certificate.ktest.local:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let response = timeout(Duration::from_secs(5), head(&mut stream))
+            .await
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+    };
+    for turn in 1..=3 {
+        answered().await;
+        // The first turn's future, then one per accepted connection.
+        assert_eq!(made.load(Ordering::SeqCst), turn + 1);
+    }
+    assert!(!task.is_finished());
+    release.store(true, Ordering::SeqCst);
+    answered().await;
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(made.load(Ordering::SeqCst), 5);
+}
+
 #[tokio::test]
 async fn main_openai_replace_drops_a_stray_x_api_key() {
     let (url, server) = capture_gateway_requests(1, 0).await;

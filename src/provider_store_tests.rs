@@ -3714,7 +3714,7 @@ fn rotate_store(env: &Env, store: &Store, digest: &str) -> (Store, String) {
 /// The whole rotation: store commit, then the settings write.
 fn rotate(env: &Env, store: &Store, digest: &str) -> (Store, String, Rotation) {
     let (rotated, rotated_digest) = rotate_store(env, store, digest);
-    let rotation = complete_rotation(&rotated, &env.config()).unwrap();
+    let rotation = complete_rotation(&process_store(), &rotated, &env.config()).unwrap();
     (rotated, rotated_digest, rotation)
 }
 
@@ -3766,21 +3766,21 @@ fn a_rotation_is_a_store_commit_then_a_settings_write() {
     assert!(!env.journal_exists());
     assert_eq!(rotated.rotated_from, Some(sha256_hex(old.as_bytes())));
     assert_eq!(env.settings_token(), old);
-    assert!(rotation_pending(&rotated));
+    assert!(rotation_pending(&process_store(), &rotated));
     assert_eq!(restored_kind(&env.paths, &rotated, &rotated_digest), None);
     let new = secret_of(&rotated);
     assert_eq!(
-        complete_rotation(&rotated, &env.config()).unwrap(),
+        complete_rotation(&process_store(), &rotated, &env.config()).unwrap(),
         Rotation::Done
     );
-    assert!(!rotation_pending(&rotated));
+    assert!(!rotation_pending(&process_store(), &rotated));
     let mut expected = settings_before;
     expected["env"]["CLAUDE_CODE_OAUTH_TOKEN"] = Value::String(new.clone());
     let settings_after: Value =
         serde_json::from_slice(&fs::read(env.settings_path()).unwrap()).unwrap();
     assert_eq!(settings_after, expected);
     assert_eq!(
-        complete_rotation(&rotated, &env.config()).unwrap(),
+        complete_rotation(&process_store(), &rotated, &env.config()).unwrap(),
         Rotation::Done
     );
     // An ordinary commit keeps the marker; an adoption drops it.
@@ -3859,9 +3859,9 @@ fn a_rotation_interrupted_with_its_commit_journal_is_pending_after_recovery() {
     assert_eq!(prepared.restored, None);
     assert!(!env.journal_exists());
     let (rotated, _) = env.loaded();
-    assert!(rotation_pending(&rotated));
+    assert!(rotation_pending(&process_store(), &rotated));
     assert_eq!(
-        complete_rotation(&rotated, &env.config()).unwrap(),
+        complete_rotation(&process_store(), &rotated, &env.config()).unwrap(),
         Rotation::Done
     );
     assert_eq!(env.settings_token(), secret_of(&rotated));
@@ -3891,7 +3891,7 @@ fn a_rotation_never_writes_settings_that_point_elsewhere() {
         let before = fs::read(env.settings_path()).unwrap();
         assert!(
             matches!(
-                complete_rotation(&rotated, &env.config()).unwrap(),
+                complete_rotation(&process_store(), &rotated, &env.config()).unwrap(),
                 Rotation::NotDone(_)
             ),
             "{key}"
@@ -3910,7 +3910,7 @@ fn a_restored_rotated_store_never_rewrites_newer_settings() {
     let (first, first_digest) = rotate_store(&env, &store, &digest);
     let old_store = fs::read(&env.paths.store).unwrap();
     assert_eq!(
-        complete_rotation(&first, &env.config()).unwrap(),
+        complete_rotation(&process_store(), &first, &env.config()).unwrap(),
         Rotation::Done
     );
     write_floor(&env, Trusted::of(&first, &first_digest));
@@ -3920,13 +3920,13 @@ fn a_restored_rotated_store_never_rewrites_newer_settings() {
     let settings = fs::read(env.settings_path()).unwrap();
     private_file::write(&env.paths.store, &old_store).unwrap();
     let (restored, _) = env.loaded();
-    assert!(!rotation_pending(&restored));
+    assert!(!rotation_pending(&process_store(), &restored));
     for preparer in [Preparer::Writer, Preparer::Init, Preparer::Proxy] {
         let prepared = prepare(&env.paths, preparer).unwrap();
         assert_eq!(prepared.restored, Some("revision_regressed"));
         assert_eq!(fs::read(env.settings_path()).unwrap(), settings);
     }
-    assert_eq!(complete_rotation(&restored, &env.config()).unwrap(), Rotation::NotDone(
+    assert_eq!(complete_rotation(&process_store(), &restored, &env.config()).unwrap(), Rotation::NotDone(
         "the Claude Code settings no longer hold the replaced secret (something else changed them)".to_string()
     ));
     assert_eq!(fs::read(env.settings_path()).unwrap(), settings);
@@ -3941,9 +3941,9 @@ fn a_rotation_never_overwrites_another_token_of_the_same_prefix() {
     let (rotated, _) = rotate_store(&env, &store, &digest);
     env.write_settings(new_local_secret().expose());
     let before = fs::read(env.settings_path()).unwrap();
-    assert!(!rotation_pending(&rotated));
+    assert!(!rotation_pending(&process_store(), &rotated));
     assert!(matches!(
-        complete_rotation(&rotated, &env.config()).unwrap(),
+        complete_rotation(&process_store(), &rotated, &env.config()).unwrap(),
         Rotation::NotDone(reason) if reason.contains("no longer hold the replaced secret")
     ));
     assert_eq!(fs::read(env.settings_path()).unwrap(), before);
@@ -3959,18 +3959,18 @@ fn a_pending_rotation_converges_after_unknown_and_crash() {
     let (rotated, _) = rotate_store(&env, &store, &digest);
     fs::write(env.settings_path(), b"{not json").unwrap();
     assert!(matches!(
-        complete_rotation(&rotated, &env.config()).unwrap(),
+        complete_rotation(&process_store(), &rotated, &env.config()).unwrap(),
         Rotation::Unknown(reason) if reason.contains("cannot be read")
     ));
     env.write_settings(&old);
-    assert!(rotation_pending(&rotated));
+    assert!(rotation_pending(&process_store(), &rotated));
     crash_after(Some(Step::SettingsFile));
-    assert!(complete_rotation(&rotated, &env.config()).is_err());
+    assert!(complete_rotation(&process_store(), &rotated, &env.config()).is_err());
     crash_after(None);
     assert_eq!(env.settings_token(), secret_of(&rotated));
-    assert!(!rotation_pending(&rotated));
+    assert!(!rotation_pending(&process_store(), &rotated));
     assert_eq!(
-        complete_rotation(&rotated, &env.config()).unwrap(),
+        complete_rotation(&process_store(), &rotated, &env.config()).unwrap(),
         Rotation::Done
     );
 }
@@ -3982,10 +3982,10 @@ fn init_settings_finish_a_pending_rotation() {
     let env = Env::new();
     let (store, digest) = confirmed(&env);
     let (rotated, _) = rotate_store(&env, &store, &digest);
-    assert!(rotation_pending(&rotated));
+    assert!(rotation_pending(&process_store(), &rotated));
     write_init_settings(&process_store(), &rotated, &env.config()).unwrap();
     assert_eq!(env.settings_token(), secret_of(&rotated));
-    assert!(!rotation_pending(&rotated));
+    assert!(!rotation_pending(&process_store(), &rotated));
 }
 
 /// A rotation with a recorded floor (the proxy confirmed the old secret)
@@ -4062,7 +4062,7 @@ fn a_rotation_keeps_the_schema_and_the_model_mapping() {
         Loaded::Ok(..)
     ));
     assert_eq!(
-        complete_rotation(&v1, &env.config()).unwrap(),
+        complete_rotation(&process_store(), &v1, &env.config()).unwrap(),
         Rotation::Done
     );
     // Map Opus (schema 2), then rotate.
@@ -4096,7 +4096,7 @@ fn a_rotation_keeps_the_schema_and_the_model_mapping() {
         Loaded::Ok(..)
     ));
     assert_eq!(
-        complete_rotation(&rotated, &env.config()).unwrap(),
+        complete_rotation(&process_store(), &rotated, &env.config()).unwrap(),
         Rotation::Done
     );
     assert_eq!(env.settings_token(), secret_of(&rotated));

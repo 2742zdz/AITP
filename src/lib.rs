@@ -4864,7 +4864,7 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
         },
         profiles,
         Arc::clone(&env),
-        tokio::signal::ctrl_c(),
+        tokio::signal::ctrl_c,
     ))
 }
 
