@@ -5,13 +5,15 @@
 //! import that would run, a corrupt receipt) puts the page in repair mode:
 //! the safe reason and the exact command, nothing else.
 
+use crate::env_context::EnvContext;
 use crate::provider_profiles::bin;
 use crate::provider_store::{
-    self as store, FloorCheck, Loaded, ProjectionCheck, Receipt, Store, StorePaths,
+    self as store, FloorCheck, Loaded, ProjectionCheck, Receipt, Store, StoreCtx,
 };
 use crate::{AppConfig, private_file};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 /// Why the page refuses writes and network actions.
 #[derive(Clone, Debug)]
@@ -68,6 +70,8 @@ pub(crate) struct Classified {
     /// A change made outside this version (shown, nothing imported).
     pub(crate) notice: Option<String>,
     pub(crate) receipt: ReceiptView,
+    /// The environment it was read from (the settings are read through it).
+    pub(crate) env: Arc<EnvContext>,
 }
 
 impl Classified {
@@ -308,8 +312,8 @@ fn present(path: &std::path::Path) -> bool {
 }
 
 /// The Claude settings object (`None` when missing or unreadable).
-fn settings_object() -> Option<serde_json::Map<String, Value>> {
-    let paths = store::claude_paths().ok()?;
+fn settings_object(store_paths: &StoreCtx) -> Option<serde_json::Map<String, Value>> {
+    let paths = store_paths.claude_paths().ok()?;
     let raw = private_file::read_owned(&paths.settings_path).ok()??;
     match serde_json::from_slice::<Value>(&raw).ok()? {
         Value::Object(settings) => Some(settings),
@@ -318,7 +322,7 @@ fn settings_object() -> Option<serde_json::Map<String, Value>> {
 }
 
 /// The store, config, receipt and their repair state, read once.
-pub(crate) fn classify(paths: &StorePaths) -> Classified {
+pub(crate) fn classify(paths: &StoreCtx) -> Classified {
     let receipt = match store::read_receipt_with(paths, private_file::Repair::Inspect) {
         Ok(None) => ReceiptView::Missing,
         Ok(Some(receipt)) => ReceiptView::Present(Box::new(receipt)),
@@ -330,6 +334,7 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
         repair: Some(repair),
         notice: None,
         receipt,
+        env: Arc::clone(paths.env()),
     };
     // Routing inputs others could change (the state directory,
     // config.json, providers.json), checked before any of them is read:
@@ -436,7 +441,8 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
         ReceiptView::Present(receipt) => receipt.trusted.clone(),
         _ => None,
     };
-    let settings_secret = store::claude_paths()
+    let settings_secret = paths
+        .claude_paths()
         .ok()
         .and_then(|claude| store::settings_secret_sha256(&claude.settings_path));
     // A store that looks restored first: its pending journal (if any) is
@@ -489,7 +495,7 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
     let (store_box, digest) = match loaded {
         Loaded::Ok(store, digest) => (store, digest),
         Loaded::Missing if store::never_enabled(paths) => {
-            if store::migrated_store(&config).0.is_some() {
+            if store::migrated_store(paths, &config).0.is_some() {
                 return refuse(
                     Some(config),
                     receipt,
@@ -509,6 +515,7 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
                 repair: None,
                 notice: None,
                 receipt,
+                env: Arc::clone(paths.env()),
             };
         }
         Loaded::Missing => {
@@ -582,7 +589,7 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
     // legacy grant): editing it would drop the grant. `restart` fixes it
     // only when the proxy's startup migration would take it (the same
     // predicate); otherwise init rewrites the settings.
-    let settings = settings_object();
+    let settings = settings_object(paths);
     if let Some(token) = settings
         .as_ref()
         .and_then(|settings| settings.get("env"))
@@ -644,6 +651,7 @@ pub(crate) fn classify(paths: &StorePaths) -> Classified {
         repair: None,
         notice,
         receipt,
+        env: Arc::clone(paths.env()),
     }
 }
 
@@ -900,7 +908,7 @@ pub(crate) fn settings_read(
     let Some(config) = &classified.config else {
         return (Settings::Unknown, None);
     };
-    let Ok(paths) = store::claude_paths() else {
+    let Ok(paths) = classified.env.claude_paths() else {
         return (Settings::Unknown, None);
     };
     let settings = match private_file::read_owned(&paths.settings_path) {
@@ -1357,8 +1365,10 @@ mod tests {
         let dir = root.path().join(".aitp");
         windows::create_directory_with_sddl(&dir, PYTHON_MKDIR_0700);
         assert!(super::untrusted_writers(&dir, true, false).is_none());
-        let paths =
-            super::super::launch::resolved_paths(crate::provider_store::StorePaths::for_dir(&dir));
+        let paths = crate::provider_store::StoreCtx::at(
+            crate::env_context::EnvContext::process(),
+            super::super::launch::resolved_paths(crate::provider_store::StorePaths::for_dir(&dir)),
+        );
         let repair = super::classify(&paths).repair.expect("nothing initialized");
         assert_eq!(repair.code, "not_initialized", "{}", repair.message);
     }

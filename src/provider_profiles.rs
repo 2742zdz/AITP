@@ -14,7 +14,7 @@ use crate::model_map::plan::{ModelPlan, Operation, RoutePlan, plan as model_plan
 use crate::model_map::{MappingProfile, Tier as MapTier};
 use crate::provider_store::{
     self as store, AppliedBlock, AuthStyle, FloorCheck, Loaded, Receipt, RefusedBlock, Store,
-    StorePaths, Template, Trusted, sha256_bytes, sha256_hex,
+    StoreCtx, Template, Trusted, sha256_bytes, sha256_hex,
 };
 use crate::upstream_proxy::EgressChoice;
 use anyhow::{Result, bail};
@@ -381,7 +381,8 @@ pub(crate) const FORCED_RECHECK: Duration = Duration::from_secs(5);
 
 /// Where the running proxy reads the store, and how it judges it.
 pub(crate) struct StoreSource {
-    pub(crate) paths: StorePaths,
+    /// The store and the environment it belongs to.
+    pub(crate) paths: StoreCtx,
     /// The listener (a provider egress may not point at it).
     pub(crate) listen: Option<SocketAddr>,
     /// This environment's Claude settings (`None` when it cannot be

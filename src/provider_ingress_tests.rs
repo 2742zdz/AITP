@@ -1440,7 +1440,7 @@ async fn a_failed_bind_writes_no_receipt() {
         EgressSetting::inherit(),
     );
     store.active.claude = Some(profile);
-    let paths = crate::provider_store::StorePaths::for_dir(dir.path());
+    let paths = crate::provider_store::StoreCtx::for_dir(dir.path());
     let runtime = ProfileRuntime::started(
         crate::provider_profiles::StartupState {
             routes: ActiveRoutes::from_store(&store, false).unwrap(),
@@ -1458,6 +1458,8 @@ async fn a_failed_bind_writes_no_receipt() {
     let error = run_with_profiles(
         config_with_ca(&default.url, None, test_ca(), &listen),
         Some(runtime),
+        crate::env_context::EnvContext::process(),
+        tokio::signal::ctrl_c(),
     )
     .await
     .unwrap_err();

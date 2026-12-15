@@ -45,6 +45,7 @@ mod coexistence;
 #[doc(hidden)]
 pub mod contract;
 mod desktop_product;
+mod env_context;
 mod environment_scope;
 mod gateway;
 // The kernel's test Gateway extension (unit-test runtime fallback).
@@ -4783,11 +4784,13 @@ fn unmanaged_owner_summary(owners: &[ListenPortOwner]) -> String {
 /// background worker), so this environment's proxy already serving the
 /// configured address is the requested state rather than a failure.
 fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
+    // Every read of this environment below goes through one context.
+    let env = env_context::EnvContext::process();
     // Provider profiles: recovery comes first; an interrupted first init may
     // still have to write config.json itself.
-    let startup =
-        (policy().claude_routing == ClaudeRouting::Store).then(provider_cli::proxy_startup);
-    let cfg = read_app_config()?;
+    let startup = (policy().claude_routing == ClaudeRouting::Store)
+        .then(|| provider_cli::proxy_startup(&env));
+    let cfg = env.read_app_config()?;
     let (ca_cert_pem, ca_key_pem) = read_runtime_ca(&cfg)?;
     if let Some((in_use, listener)) = listen_conflict(&cfg.listen)? {
         // One identity probe decides both the message and the exit status.
@@ -4800,11 +4803,11 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
         }
         return Err(listen_in_use_error(&in_use, listener.as_ref()));
     }
-    if let Err(error) = migrate_legacy_claude_no_proxy_for_instance(&cfg.listen) {
+    if let Err(error) = migrate_legacy_claude_no_proxy_for_instance(&env, &cfg.listen) {
         eprintln!("warning: could not update Claude no_proxy: {error:#}");
     }
     if cfg!(target_os = "linux")
-        && let Err(error) = migrate_legacy_codex_system_proxy_for_instance(&cfg)
+        && let Err(error) = migrate_legacy_codex_system_proxy_for_instance(&env, &cfg)
     {
         eprintln!("warning: could not update Codex respect_system_proxy: {error:#}");
     }
@@ -4813,7 +4816,7 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
     // change.
     let (cfg, profiles) = if let Some(startup) = startup {
         // The Desktop guard and the proxy state come from this one read.
-        let cfg = read_app_config()?;
+        let cfg = env.read_app_config()?;
         // A runtime that could not even locate its store would never
         // poll or publish a receipt: the start fails instead.
         let profiles = startup
@@ -4855,15 +4858,13 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
             verbose,
             chatgpt_chat_passthrough: cfg.chatgpt_chat_passthrough,
             desktop_browser_use: cfg.desktop_browser_use,
-            gateway_state_dir: app_config_dir().ok(),
-            desktop_config_root: if cfg!(target_os = "linux") {
-                Some(app_config_dir()?)
-            } else {
-                None
-            },
+            gateway_state_dir: env.gateway_state_dir(),
+            desktop_config_root: env.desktop_config_root()?,
             upstream_proxy: cfg.upstream_proxy,
         },
         profiles,
+        Arc::clone(&env),
+        tokio::signal::ctrl_c(),
     ))
 }
 
@@ -10234,14 +10235,14 @@ fn print_recent_logs(lines: usize) -> Result<()> {
     Ok(())
 }
 
-fn migrate_legacy_codex_system_proxy_for_instance(cfg: &AppConfig) -> Result<()> {
-    let Some(_initialization_lock) = try_lock_initialization()? else {
+fn migrate_legacy_codex_system_proxy_for_instance(
+    env: &env_context::EnvContext,
+    cfg: &AppConfig,
+) -> Result<()> {
+    let Some(_initialization_lock) = env.try_lock_initialization()? else {
         return Ok(());
     };
-    let codex_dir = match environment_scope::recorded_product_dir() {
-        Some(directory) => directory,
-        None => codex_config_dir()?,
-    };
+    let codex_dir = env.codex_migration_dir()?;
     migrate_legacy_codex_system_proxy(&codex_dir, &cfg.listen, &cfg.ca_cert_path)
 }
 

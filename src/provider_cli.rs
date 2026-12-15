@@ -13,12 +13,13 @@ use crate::model_map::Tier as MapTier;
 // A child module: it uses this file's locked writer and wait helpers.
 pub(crate) mod rotate_secret;
 
+use crate::env_context::EnvContext;
 use crate::provider_profiles::{
     ActiveRoutes, ProfileRuntime, StartupState, StoreSource, StoreStatus, bin,
 };
 use crate::provider_store::{
     self as store, AuthStyle, EgressSetting, FloorCheck, Loaded, Op, RefusedBlock, Secret,
-    SettingsStep, Source, Store, StorePaths, Template, Trusted,
+    SettingsStep, Source, Store, StoreCtx, StorePaths, Template, Trusted,
 };
 use crate::provider_tx as tx;
 
@@ -321,7 +322,7 @@ fn load_failure(loaded: &Loaded) -> Option<String> {
 /// Both locks held, recovery done, the store migrated if it can be and the
 /// import check run.
 struct Writer {
-    paths: StorePaths,
+    paths: StoreCtx,
     _providers_lock: fs::File,
     config: AppConfig,
     store: Box<Store>,
@@ -339,7 +340,7 @@ impl Writer {
 
     fn open_with(adopt_restored: bool) -> Result<Self> {
         let bin = bin();
-        let paths = StorePaths::current()?;
+        let paths = StoreCtx::current()?;
         let providers_lock = store::lock_providers(&paths)?;
         let prepared = store::prepare(&paths, store::Preparer::Writer)?;
         for notice in &prepared.notices {
@@ -522,7 +523,7 @@ fn report_settings_error(error: Option<&str>) {
 /// `config.json` writers that do not change the store (`init-codex`,
 /// `upstream-proxy`): the providers lock, recovery and the journal.
 pub(crate) struct ConfigWriter {
-    paths: StorePaths,
+    paths: StoreCtx,
     _providers_lock: fs::File,
     op: Op,
 }
@@ -533,7 +534,7 @@ impl ConfigWriter {
         if crate::policy().claude_routing == crate::ClaudeRouting::Preserve {
             return Ok(None);
         }
-        let paths = StorePaths::current()?;
+        let paths = StoreCtx::current()?;
         let providers_lock = store::lock_providers(&paths)?;
         let prepared = store::prepare(&paths, store::Preparer::Writer)?;
         for notice in &prepared.notices {
@@ -576,7 +577,7 @@ impl ConfigWriter {
 
 /// The profiles part of `init`: opened right after the initialization lock.
 pub(crate) struct InitSession {
-    paths: StorePaths,
+    paths: StoreCtx,
     _providers_lock: fs::File,
     current: Option<(Box<Store>, String)>,
     next: Store,
@@ -615,7 +616,7 @@ impl InitSession {
         if let Some(message) = crate::local_secret_key_refusal(api_key) {
             exit_with(2, &message);
         }
-        let paths = StorePaths::current()?;
+        let paths = StoreCtx::current()?;
         let providers_lock = store::lock_providers(&paths)?;
         let first_secret = !matches!(
             store::load(&paths.store, None),
@@ -872,7 +873,7 @@ fn saved_line(store: &Store, digest: &str, config: Option<&AppConfig>) -> String
 /// A store read by [`read_only_store`]; `digest` is `None` for a pending
 /// migration (not saved yet).
 struct ReadOnlyStore {
-    paths: StorePaths,
+    paths: StoreCtx,
     config: Option<AppConfig>,
     store: Box<Store>,
     digest: Option<String>,
@@ -884,7 +885,7 @@ struct ReadOnlyStore {
 /// digest; nothing is written here.
 fn read_only_store() -> Result<ReadOnlyStore> {
     let bin = bin();
-    let paths = StorePaths::current()?;
+    let paths = StoreCtx::current()?;
     let config = store::read_config(&paths).ok().flatten();
     let loaded = store::load(&paths.store, listen_of(config.as_ref()));
     if let Some(message) = load_failure(&loaded) {
@@ -1563,7 +1564,9 @@ fn adopt(
     yes: bool,
 ) -> Result<()> {
     let floor = store::read_floor(&writer.paths);
-    let settings = store::claude_paths()
+    let settings = writer
+        .paths
+        .claude_paths()
         .ok()
         .and_then(|paths| store::settings_secret_sha256(&paths.settings_path));
     // One representation: the hex SHA-256 of the secret (as recorded in the
@@ -1777,15 +1780,22 @@ const REFUSAL_SETTLE: Duration = Duration::from_secs(1);
 /// Probes the authenticated state path every 200 ms until the proxy shows
 /// `target`, a later revision, a refusal, or the budget ends.
 pub(crate) fn wait_applied(target: &Target) -> Waited {
+    wait_applied_in(&EnvContext::process(), target)
+}
+
+/// [`wait_applied`] for the proxy of `env`.
+pub(crate) fn wait_applied_in(env: &EnvContext, target: &Target) -> Waited {
     let deadline = std::time::Instant::now() + WAIT_BUDGET;
-    let config = StorePaths::current().and_then(|paths| store::read_config(&paths));
-    wait_applied_until(config, target, deadline, &write_in_progress)
+    let config = env
+        .store_paths()
+        .and_then(|paths| store::read_config(&paths));
+    wait_applied_until(config, target, deadline, &|| write_in_progress(env))
 }
 
 /// A refusal seen while a write may still be completing is not final: a
 /// journal is pending, or the Claude settings changed within the last
 /// seconds (an adopted store is refused until its new secret is there).
-fn write_in_progress() -> bool {
+fn write_in_progress(env: &EnvContext) -> bool {
     let recent = |path: &Path| {
         fs::metadata(path)
             .and_then(|metadata| metadata.modified())
@@ -1793,8 +1803,10 @@ fn write_in_progress() -> bool {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age < Duration::from_secs(3))
     };
-    StorePaths::current().is_ok_and(|paths| paths.journal.exists())
-        || store::claude_paths().is_ok_and(|paths| recent(&paths.settings_path))
+    env.store_paths().is_ok_and(|paths| paths.journal.exists())
+        || env
+            .claude_paths()
+            .is_ok_and(|paths| recent(&paths.settings_path))
 }
 
 /// [`wait_applied`] against one absolute deadline shared by the config
@@ -2268,8 +2280,8 @@ pub(crate) fn already_active_line(name: &str, target: &Target, waited: &Waited) 
 /// recovery, migration, import and the settings migration (only when both
 /// locks are free), then the store on disk is checked against the floor.
 /// Writes nothing when the locks are busy.
-pub(crate) fn proxy_startup() -> Result<StartupStore> {
-    let paths = StorePaths::current()?;
+pub(crate) fn proxy_startup(env: &Arc<EnvContext>) -> Result<StartupStore> {
+    let paths = StoreCtx::new(Arc::clone(env))?;
     // 1–2: trusted records, before anything is adopted or written.
     let floor = match store::read_receipt(&paths) {
         Ok(receipt) => receipt.and_then(|receipt| receipt.trusted),
@@ -2281,7 +2293,7 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
         }
     };
     let settings_path = store::identity_confirmed(&paths)
-        .then(|| store::claude_paths().ok().map(|paths| paths.settings_path))
+        .then(|| paths.claude_paths().ok().map(|paths| paths.settings_path))
         .flatten();
     let settings_secret = settings_path
         .as_deref()
@@ -2322,7 +2334,7 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
                 {
                     // A key imported (or migrated earlier) for the active
                     // provider: the settings follow it to the local secret.
-                    match store::migrate_settings_token(store, config) {
+                    match store::migrate_settings_token(&paths, store, config) {
                         Ok(true) => {
                             eprintln!(
                                 "provider store: Claude Code settings now use the local secret"
@@ -2443,7 +2455,7 @@ pub(crate) fn proxy_startup() -> Result<StartupStore> {
 /// Recovery (and migration) under both locks before a managed start reads
 /// config.json; nothing is written when the locks stay busy.
 pub(crate) fn recover_before_start() -> Result<()> {
-    let paths = StorePaths::current()?;
+    let paths = StoreCtx::current()?;
     let Some(_locks) = store::try_lock_bounded(&paths)? else {
         return Ok(());
     };
@@ -2494,7 +2506,7 @@ fn mismatch_notice(store: &Store, config: &AppConfig) -> Option<String> {
 /// The token the `claude` launcher hands its child: the local secret once
 /// profiles are enabled in this environment; `None` while never enabled.
 pub(crate) fn launcher_secret() -> Result<Option<String>> {
-    let paths = StorePaths::current()?;
+    let paths = StoreCtx::current()?;
     let listen = listen_of(store::read_config(&paths).ok().flatten().as_ref());
     match store::load(&paths.store, listen) {
         Loaded::Ok(store, _) => Ok(store.local_secret.as_ref().map(|s| s.expose().to_string())),
@@ -2510,7 +2522,7 @@ pub(crate) fn launcher_secret() -> Result<Option<String>> {
 /// Doctor lines with profiles on.
 pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
     let bin = bin();
-    let Ok(paths) = StorePaths::current() else {
+    let Ok(paths) = StoreCtx::current() else {
         return;
     };
     let config = store::read_config(&paths).ok().flatten();

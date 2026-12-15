@@ -27,18 +27,18 @@ pub(crate) fn apply_common_claude_env(env_obj: &mut Map<String, Value>, api_key:
     );
 }
 
-pub(crate) fn migrate_legacy_claude_no_proxy_for_instance(listen: &str) -> Result<()> {
+pub(crate) fn migrate_legacy_claude_no_proxy_for_instance(
+    env: &crate::env_context::EnvContext,
+    listen: &str,
+) -> Result<()> {
     // A running init rewrites the settings itself and may be waiting for
     // this service to start, so never wait for it.
-    let Some(_initialization_lock) = try_lock_initialization()? else {
+    let Some(_initialization_lock) = env.try_lock_initialization()? else {
         return Ok(());
     };
     // The background service does not inherit CLAUDE_CONFIG_DIR; an isolated
     // environment records its Claude directory instead.
-    let settings_path = match environment_scope::recorded_product_dir() {
-        Some(directory) => directory.join("settings.json"),
-        None => resolve_claude_config_paths()?.settings_path,
-    };
+    let settings_path = env.no_proxy_settings_path()?;
     migrate_legacy_claude_no_proxy(&settings_path, listen)
 }
 

@@ -443,16 +443,18 @@ pub mod desktop {
     ) -> Result<Option<Answer>> {
         installed(brand)?;
         let features = DesktopFeatures { browser_use };
-        Ok(
-            crate::local_proxy::chatgpt_account_sidecar_response_with(&incoming(request), features)
-                .map(|(status, body, reason, headers)| Answer {
-                    status: status.as_u16(),
-                    content_type: None,
-                    body,
-                    reason,
-                    headers: headers.to_vec(),
-                }),
+        Ok(crate::local_proxy::chatgpt_account_sidecar_response_with(
+            &incoming(request),
+            features,
+            &crate::env_context::EnvContext::process(),
         )
+        .map(|(status, body, reason, headers)| Answer {
+            status: status.as_u16(),
+            content_type: None,
+            body,
+            reason,
+            headers: headers.to_vec(),
+        }))
     }
 
     /// The Gateway target of an ordinary Chat request through the installed

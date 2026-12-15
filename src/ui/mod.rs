@@ -15,8 +15,9 @@ mod launch;
 mod net;
 mod state;
 
+use crate::env_context::EnvContext;
 use crate::provider_profiles::bin;
-use crate::provider_store::StorePaths;
+use crate::provider_store::{StoreCtx, StorePaths};
 use anyhow::{Context, Result};
 use std::io::IsTerminal;
 use std::net::SocketAddr;
@@ -33,6 +34,8 @@ const MAX_CONNECTIONS: usize = 32;
 /// The process's shared state.
 pub(crate) struct Ui {
     pub(crate) port: u16,
+    /// The environment this page manages (one per process).
+    pub(crate) env: Arc<EnvContext>,
     pub(crate) state_dir: PathBuf,
     pub(crate) auth: Mutex<auth::AuthState>,
     pub(crate) bucket: Mutex<auth::Bucket>,
@@ -57,8 +60,8 @@ pub(crate) struct Ui {
 }
 
 impl Ui {
-    pub(crate) fn paths(&self) -> StorePaths {
-        StorePaths::for_dir(&self.state_dir)
+    pub(crate) fn paths(&self) -> StoreCtx {
+        StoreCtx::at(Arc::clone(&self.env), StorePaths::for_dir(&self.state_dir))
     }
 
     /// An authenticated user action (not a status poll).
@@ -130,7 +133,8 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
     }
     // Resolved once: every read, lock and commit of this process goes
     // through the directory the walk checks (`state::classify`).
-    let paths = launch::resolved_paths(StorePaths::current()?);
+    let env = EnvContext::process();
+    let paths = StoreCtx::at(Arc::clone(&env), launch::resolved_paths(env.store_paths()?));
     // Classified first, with inspect semantics (nothing repaired or
     // replayed); the page re-reads it for every request.
     let repair = state::classify(&paths).repair;
@@ -196,6 +200,7 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
     let _ = std::io::stdout().flush();
     let ui = Arc::new(Ui {
         port,
+        env,
         state_dir: paths.dir.clone(),
         auth: Mutex::new(auth::AuthState::Waiting(code)),
         bucket: Mutex::new(auth::Bucket::new(10.0, 5.0)),

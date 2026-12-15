@@ -13,8 +13,14 @@ const KEY_B: &str = "sk-test-B-0001";
 
 struct Env {
     _dir: tempfile::TempDir,
-    paths: StorePaths,
+    paths: StoreCtx,
     claude: PathBuf,
+}
+
+/// This process's environment for a call that reads only its Claude
+/// settings (`TEST_CLAUDE_DIR`); the store directory is not used.
+fn process_store() -> StoreCtx {
+    StoreCtx::for_dir(Path::new("unused"))
 }
 
 impl Env {
@@ -26,7 +32,7 @@ impl Env {
         fs::create_dir_all(&claude).unwrap();
         TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = Some(claude.clone()));
         Self {
-            paths: StorePaths::for_dir(&home),
+            paths: StoreCtx::for_dir(&home),
             claude,
             _dir: dir,
         }
@@ -103,7 +109,7 @@ impl Env {
     fn migrated(&self) -> (Store, String) {
         let config = app_config(Some((URL_A, KEY_A)), None);
         self.write_config(&config);
-        let (store, warning) = migrated_store(&config);
+        let (store, warning) = migrated_store(&process_store(), &config);
         assert!(warning.is_none());
         let store = store.unwrap();
         let mut target = config.clone();
@@ -470,7 +476,7 @@ fn recovery_table_r0_to_r11() {
     let env = Env::new();
     let config = app_config(Some((URL_A, KEY_A)), None);
     env.write_config(&config);
-    let (store, _) = migrated_store(&config);
+    let (store, _) = migrated_store(&process_store(), &config);
     crash_after(Some(Step::Journal));
     assert!(
         commit(
@@ -702,7 +708,7 @@ fn config_only_op_recovery_by_config_digest() {
 fn migration_mapping_and_legacy_grant() {
     let env = Env::new();
     let config = app_config(Some(("https://gw.example:8443/v1/", KEY_A)), None);
-    let (store, warning) = migrated_store(&config);
+    let (store, warning) = migrated_store(&process_store(), &config);
     assert!(warning.is_none());
     let store = store.unwrap();
     let provider = &store.providers[0];
@@ -743,13 +749,16 @@ fn migration_mapping_and_legacy_grant() {
     legacy.base_url = URL_A.to_string();
     legacy.api_key = KEY_A.to_string();
     env.write_settings(KEY_A);
-    let (store, _) = migrated_store(&legacy);
+    let (store, _) = migrated_store(&process_store(), &legacy);
     let store = store.unwrap();
     assert!(store.last_projection.claude.is_none());
     assert_eq!(store.providers[0].base_url, URL_A);
 
     // An invalid URL is not migrated (warning).
-    let (store, warning) = migrated_store(&app_config(Some(("not a url", KEY_A)), None));
+    let (store, warning) = migrated_store(
+        &process_store(),
+        &app_config(Some(("not a url", KEY_A)), None),
+    );
     assert!(store.is_none() && warning.is_some());
 }
 
@@ -771,7 +780,8 @@ fn a_local_secret_of_any_program_is_never_a_provider_key() {
         // Migration from config.json: not migrated, with a warning.
         let env = Env::new();
         env.write_settings(KEY_A);
-        let (store, warning) = migrated_store(&app_config(Some((URL_A, key)), None));
+        let (store, warning) =
+            migrated_store(&process_store(), &app_config(Some((URL_A, key)), None));
         assert!(store.is_none());
         let warning = warning.unwrap();
         assert!(warning.contains("is a local secret"), "{warning}");
@@ -826,7 +836,7 @@ fn codex_only_never_enabled() {
     let env = Env::new();
     let config = app_config(None, Some(("https://codex.example", "sk-test-codex")));
     env.write_config(&config);
-    assert!(migrated_store(&config).0.is_none());
+    assert!(migrated_store(&process_store(), &config).0.is_none());
     assert!(never_enabled(&env.paths));
     // A store without a secret is Inactive only while settings lack one.
     let mut store = Store::new_empty();
@@ -947,7 +957,7 @@ fn mismatch_other_cases_not_imported() {
 #[test]
 fn grant_ambiguity_order_independent() {
     // Migration or import refuses a grant for a key another provider uses.
-    let (store, _) = migrated_store(&app_config(Some((URL_A, KEY_A)), None));
+    let (store, _) = migrated_store(&process_store(), &app_config(Some((URL_A, KEY_A)), None));
     let mut store = store.unwrap();
     let twin = store.new_provider(
         "twin",
@@ -968,7 +978,7 @@ fn grant_ambiguity_order_independent() {
     assert!(store.legacy_grants.is_empty());
 
     // A later provider with the granted key drops the grant (with a warning).
-    let (store, _) = migrated_store(&app_config(Some((URL_A, KEY_A)), None));
+    let (store, _) = migrated_store(&process_store(), &app_config(Some((URL_A, KEY_A)), None));
     let mut store = store.unwrap();
     store.revision = 1;
     let twin = store.new_provider(
@@ -1089,17 +1099,17 @@ fn settings_migration_only_with_a_valid_grant_of_the_active_provider() {
     env.write_settings(KEY_A);
     let mut other = config.clone();
     other.listen = "127.0.0.1:40002".into();
-    assert!(migrate_settings_token(&store, &other).is_err());
+    assert!(migrate_settings_token(&process_store(), &store, &other).is_err());
     assert_eq!(env.settings_token(), KEY_A);
     // An unknown token: kept.
     env.write_settings("sk-test-unknown");
-    assert!(migrate_settings_token(&store, &config).is_err());
+    assert!(migrate_settings_token(&process_store(), &store, &config).is_err());
     assert_eq!(env.settings_token(), "sk-test-unknown");
     // The granted key of the active provider: replaced, with a private backup.
     env.write_settings(KEY_A);
-    assert!(migrate_settings_token(&store, &config).unwrap());
+    assert!(migrate_settings_token(&process_store(), &store, &config).unwrap());
     assert_eq!(env.settings_token(), secret.expose());
-    assert!(!migrate_settings_token(&store, &config).unwrap());
+    assert!(!migrate_settings_token(&process_store(), &store, &config).unwrap());
 }
 
 #[cfg(unix)]
@@ -1125,8 +1135,13 @@ fn unix_private_files() {
     let quarantined = quarantine_store(&env.paths).unwrap();
     assert_eq!(mode(&quarantined), 0o600);
     // init's settings step writes private files.
-    let (store, _) = migrated_store(&app_config(Some((URL_A, KEY_A)), None));
-    write_init_settings(&store.unwrap(), &app_config(Some((URL_A, KEY_A)), None)).unwrap();
+    let (store, _) = migrated_store(&process_store(), &app_config(Some((URL_A, KEY_A)), None));
+    write_init_settings(
+        &process_store(),
+        &store.unwrap(),
+        &app_config(Some((URL_A, KEY_A)), None),
+    )
+    .unwrap();
     assert_eq!(mode(&env.settings_path()), 0o600);
     assert_eq!(mode(&env.claude.join(".claude.json")), 0o600);
 }
@@ -1148,7 +1163,7 @@ fn windows_private_files() {
     recover(&env.paths, Caller::Cli, env.listen()).unwrap();
     // The settings migration: a private backup and private settings.
     env.write_settings(KEY_A);
-    assert!(migrate_settings_token(&store, &config).unwrap());
+    assert!(migrate_settings_token(&process_store(), &store, &config).unwrap());
     assert_private(&env.settings_path());
     let backups: Vec<PathBuf> = fs::read_dir(&env.claude)
         .unwrap()
@@ -1158,7 +1173,7 @@ fn windows_private_files() {
     assert_eq!(backups.len(), 1);
     assert_private(&backups[0]);
     // init's settings step.
-    write_init_settings(&store, &config).unwrap();
+    write_init_settings(&process_store(), &store, &config).unwrap();
     assert_private(&env.settings_path());
     assert_private(&env.claude.join(".claude.json"));
     // A store backup and a quarantined store.
@@ -1290,14 +1305,14 @@ fn config_and_settings_owner_checked() {
     env.write_settings(KEY_A);
     // Owned: read.
     assert!(read_config(&env.paths).unwrap().is_some());
-    assert!(!settings_local_token().unwrap());
+    assert!(!settings_local_token(&process_store()).unwrap());
     // Pretend both belong to another user.
     crate::private_file::TEST_OWNER.with(|owner| owner.set(Some(4242)));
     let config_read = read_config(&env.paths);
     let digest = file_digest(&env.paths.config);
-    let token = settings_local_token();
-    let migrated = migrate_settings_token(&store, &config);
-    let init = write_init_settings(&store, &config);
+    let token = settings_local_token(&process_store());
+    let migrated = migrate_settings_token(&process_store(), &store, &config);
+    let init = write_init_settings(&process_store(), &store, &config);
     crate::private_file::TEST_OWNER.with(|owner| owner.set(None));
     // `config.json` names the manual fix (whichever read meets it first).
     for error in [config_read.as_ref().err(), digest.as_ref().err()] {
@@ -1475,7 +1490,7 @@ fn settings_that_bypass_the_proxy_are_not_migrated() {
         let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         settings["env"][key] = value.into();
         fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
-        let error = migrate_settings_token(&store, &config).unwrap_err();
+        let error = migrate_settings_token(&process_store(), &store, &config).unwrap_err();
         assert!(error.to_string().contains("init"), "{key}: {error}");
         assert_eq!(env.settings_token(), KEY_A, "{key}");
     }
@@ -1506,7 +1521,7 @@ fn recovery_writes_only_the_settings_the_operation_targeted() {
     let env = Env::new();
     let config = app_config(Some((URL_A, KEY_A)), None);
     env.write_config(&config);
-    let (store, _) = migrated_store(&config);
+    let (store, _) = migrated_store(&process_store(), &config);
     crash_after(Some(Step::Config));
     assert!(
         commit(
@@ -1555,7 +1570,7 @@ fn the_proxy_start_finishes_a_first_init_without_config() {
     // writes it from the journal.
     let env = Env::new();
     let config = app_config(Some((URL_A, KEY_A)), None);
-    let (store, _) = migrated_store(&config);
+    let (store, _) = migrated_store(&process_store(), &config);
     crash_after(Some(Step::Store));
     assert!(
         commit(
@@ -1668,7 +1683,7 @@ fn runtime(env: &Env) -> ProfileRuntime {
         },
         None,
         Some(StoreSource {
-            paths: StorePaths::for_dir(&env.paths.dir),
+            paths: StoreCtx::for_dir(&env.paths.dir),
             listen: env.listen(),
             settings_path: Some(env.settings_path()),
         }),
@@ -1966,9 +1981,9 @@ fn adopted_from_must_name_the_floor() {
 #[test]
 fn unknown_moves_when_a_store_appears() {
     let env = Env::new();
-    let paths = StorePaths::for_dir(&env.paths.dir);
+    let paths = StoreCtx::for_dir(&env.paths.dir);
     let source = || StoreSource {
-        paths: StorePaths::for_dir(&env.paths.dir),
+        paths: StoreCtx::for_dir(&env.paths.dir),
         listen: env.listen(),
         settings_path: Some(env.settings_path()),
     };
@@ -2015,7 +2030,7 @@ fn inactive_writes_no_receipt() {
         },
         None,
         Some(StoreSource {
-            paths: StorePaths::for_dir(&env.paths.dir),
+            paths: StoreCtx::for_dir(&env.paths.dir),
             listen: env.listen(),
             settings_path: Some(env.settings_path()),
         }),
@@ -2142,7 +2157,7 @@ fn init_settings_keep_the_users_model_choices() {
         "UNRELATED": "keep",
     }});
     fs::write(env.settings_path(), serde_json::to_vec(&settings).unwrap()).unwrap();
-    write_init_settings(&store, &env.config()).unwrap();
+    write_init_settings(&process_store(), &store, &env.config()).unwrap();
     let written: Value = serde_json::from_slice(&fs::read(env.settings_path()).unwrap()).unwrap();
     let written = &written["env"];
     assert_eq!(written["ANTHROPIC_MODEL"], "claude-user-choice");
@@ -2313,7 +2328,7 @@ fn never_enabled_is_rechecked_while_nothing_is_applied() {
             },
             None,
             Some(StoreSource {
-                paths: StorePaths::for_dir(&env.paths.dir),
+                paths: StoreCtx::for_dir(&env.paths.dir),
                 listen: env.listen(),
                 settings_path: Some(env.settings_path()),
             }),
@@ -2367,7 +2382,7 @@ fn a_settings_refusal_is_rechecked_every_tick() {
         },
         None,
         Some(StoreSource {
-            paths: StorePaths::for_dir(&env.paths.dir),
+            paths: StoreCtx::for_dir(&env.paths.dir),
             listen: env.listen(),
             settings_path: Some(env.settings_path()),
         }),
@@ -2406,7 +2421,7 @@ fn only_the_lock_holder_writes_the_receipt_and_enables_routes() {
         },
         None,
         Some(StoreSource {
-            paths: StorePaths::for_dir(&env.paths.dir),
+            paths: StoreCtx::for_dir(&env.paths.dir),
             listen: env.listen(),
             settings_path: Some(env.settings_path()),
         }),
@@ -2452,7 +2467,7 @@ fn startup_enables_routes_only_after_the_floor_is_written() {
         },
         None,
         Some(StoreSource {
-            paths: StorePaths::for_dir(&env.paths.dir),
+            paths: StoreCtx::for_dir(&env.paths.dir),
             listen: env.listen(),
             settings_path: Some(env.settings_path()),
         }),
@@ -2520,7 +2535,7 @@ fn a_store_that_cannot_be_applied_ends_preserve() {
         },
         None,
         Some(StoreSource {
-            paths: StorePaths::for_dir(&env.paths.dir),
+            paths: StoreCtx::for_dir(&env.paths.dir),
             listen: env.listen(),
             settings_path: Some(env.settings_path()),
         }),
@@ -2622,7 +2637,7 @@ fn a_fifo_journal_never_blocks_the_pre_check() {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = Some(claude));
-        let result = prepare(&StorePaths::for_dir(&dir), Preparer::Writer);
+        let result = prepare(&StoreCtx::for_dir(&dir), Preparer::Writer);
         let _ = sender.send(result.err().map(|error| format!("{error:#}")));
     });
     let outcome = receiver
@@ -2655,7 +2670,7 @@ fn leaving_preserve_follows_the_computed_state() {
         },
         None,
         Some(StoreSource {
-            paths: StorePaths::for_dir(&env.paths.dir),
+            paths: StoreCtx::for_dir(&env.paths.dir),
             listen: env.listen(),
             settings_path: Some(env.settings_path()),
         }),
@@ -3666,7 +3681,7 @@ fn the_models_destination_is_always_compared() {
 #[test]
 fn a_route_with_user_information_is_not_migrated() {
     let config = app_config(Some(("https://u:TEST_ONLY_PW@a.example", KEY_A)), None);
-    let (store, warning) = migrated_store(&config);
+    let (store, warning) = migrated_store(&process_store(), &config);
     assert!(store.is_none());
     let warning = warning.unwrap();
     assert!(warning.contains(&userinfo_message("Claude")), "{warning}");
@@ -3968,7 +3983,7 @@ fn init_settings_finish_a_pending_rotation() {
     let (store, digest) = confirmed(&env);
     let (rotated, _) = rotate_store(&env, &store, &digest);
     assert!(rotation_pending(&rotated));
-    write_init_settings(&rotated, &env.config()).unwrap();
+    write_init_settings(&process_store(), &rotated, &env.config()).unwrap();
     assert_eq!(env.settings_token(), secret_of(&rotated));
     assert!(!rotation_pending(&rotated));
 }
