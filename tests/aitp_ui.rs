@@ -135,6 +135,10 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("AITP_SKIP_START", "1")
             .env("AITP_UPSTREAM_PROXY", "direct")
+            // The page's back end serves the old layout (one service per
+            // environment): a first init in a debug build keeps it instead
+            // of creating the single service's registry.
+            .env("AITP_TEST_OLD_LAYOUT", "1")
             .env("UI_OPENED_LOG", self.root.join("opened.log"))
             .env("PATH", std::env::join_paths(paths).unwrap())
             .stdin(Stdio::null());
