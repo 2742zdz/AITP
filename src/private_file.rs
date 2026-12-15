@@ -241,7 +241,9 @@ pub(crate) fn other_owner(path: &Path) -> Option<OtherOwner> {
         match fs::metadata(path) {
             Ok(metadata) if metadata.uid() == uid => None,
             Ok(metadata) => Some(match directory {
-                Some(0) => directory_owner(0),
+                // Only when the file is root's as well: another account's
+                // file is never handed over, not even with its directory.
+                Some(0) if metadata.uid() == 0 => directory_owner(0),
                 Some(_) => OtherOwner {
                     owner: unix_account(metadata.uid()),
                     privileged: false,
@@ -2162,6 +2164,13 @@ mod tests {
         assert_eq!(pretend(4242), Some(expected(true, false)));
         chown(&home, 0);
         assert_eq!(pretend(4242), Some(expected(true, true)));
+        // Another (non-root) account's file in that root directory: the
+        // file's owner is named and nothing is offered.
+        chown(&path, 4343);
+        let other = pretend(4242).unwrap();
+        assert!(!other.privileged && !other.directory, "{other:?}");
+        assert_eq!(other.owner, "uid 4343");
+        chown(&path, 0);
         // A root directory not inside one of this user's: not offered.
         chown(dir.path(), 0);
         assert_eq!(pretend(4242), Some(expected(false, true)));
