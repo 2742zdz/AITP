@@ -1794,6 +1794,58 @@ async fn a_refusal_is_final_only_without_a_write_in_progress() {
     }
 }
 
+/// Review B2 blocker 6, timed from the call: against a listener that
+/// answers CONNECT after 1.5 s and then stalls the handshake, the wait ends
+/// at its one absolute deadline (4 s here), not yet a not-applied state.
+/// Probes that each ran their own bounds (1.5 s CONNECT, 2 s handshake)
+/// would end the second one at about 7.2 s.
+#[test]
+fn the_wait_ends_at_its_deadline_timed_from_the_call() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca();
+    let ca_path = dir.path().join("ca.crt");
+    std::fs::write(&ca_path, &ca.0).unwrap();
+    std::fs::write(ca_path.with_extension("key"), &ca.1).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&probes);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                std::thread::sleep(Duration::from_millis(1500));
+                let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                // Reads the ClientHello, never answers it.
+                let _ = stream.read(&mut buffer);
+                std::thread::sleep(Duration::from_secs(15));
+            });
+        }
+    });
+    let target = crate::provider_cli::Target {
+        store_id: "store".to_string(),
+        revision: 2,
+        digest: "d2".to_string(),
+        profile: None,
+    };
+    let started = std::time::Instant::now();
+    let waited = crate::provider_cli::wait_applied_until(
+        Ok(Some(probe_config(&address, &ca_path))),
+        &target,
+        started + Duration::from_secs(4),
+        &|| false,
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(waited, crate::provider_cli::Waited::TimedOut(None));
+    assert!(probes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
+}
+
 // ------------------------------------------------------------------ Model mapping (stage 3b)
 
 use crate::provider_store::Tier as StoreTier;
