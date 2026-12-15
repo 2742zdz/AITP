@@ -413,11 +413,13 @@ fn a_failed_intent_removal_or_reload_changes_nothing_else() {
     // A directory under the intent's name: removing it as a file fails.
     fs::create_dir(root.join(INTENT_FILENAME)).unwrap();
     fs::write(root.join(INTENT_FILENAME).join("x"), b"x").unwrap();
-    for first in [
-        Action::RemoveIntent(root.join(INTENT_FILENAME)),
-        // The service manager is off in tests: the reload fails.
-        Action::ReloadOldUnits,
-    ] {
+    let mut firsts = vec![Action::RemoveIntent(root.join(INTENT_FILENAME))];
+    // Linux (the only platform that reloads): the service manager is off
+    // in tests, so the reload fails.
+    if cfg!(target_os = "linux") {
+        firsts.push(Action::ReloadOldUnits);
+    }
+    for first in firsts {
         let mut plan = Plan::default();
         plan.act(Area::Services, "first", first);
         plan.remove_file(Area::Claude, root.join("notes"));
