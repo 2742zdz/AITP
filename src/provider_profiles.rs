@@ -1236,6 +1236,89 @@ fn bearer(value: &str) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
+/// A caller credential refused on the Claude Code entry: always 401 with an
+/// Anthropic error body. `kind` names the case in logs (never the value).
+pub(crate) struct CredentialRefusal {
+    pub(crate) kind: &'static str,
+    pub(crate) body: Vec<u8>,
+}
+
+impl From<CredentialRefusal> for MainDecision {
+    fn from(refusal: CredentialRefusal) -> Self {
+        MainDecision::Reply {
+            status: 401,
+            body: refusal.body,
+            kind: refusal.kind,
+        }
+    }
+}
+
+/// "The request carries <what> credentials", with the Claude Code variables
+/// that commonly cause it.
+fn environment_refusal(what: &str, kind: &'static str) -> CredentialRefusal {
+    let bin = bin();
+    CredentialRefusal {
+        kind,
+        body: anthropic_error(
+            "authentication_error",
+            &format!(
+                "{bin}：请求带了{what}凭证。可能被环境变量 ANTHROPIC_API_KEY、ANTHROPIC_AUTH_TOKEN 或 CLAUDE_CODE_OAUTH_TOKEN 覆盖，请检查启动 Claude Code 的环境后重启。"
+            ),
+        ),
+    }
+}
+
+/// The request's one credential (a Bearer token or an `x-api-key` value)
+/// when it carries exactly one usable credential header.
+fn single_credential(headers: &[(String, String)]) -> Option<(&str, bool)> {
+    match (
+        header_values(headers, "authorization").as_slice(),
+        header_values(headers, "x-api-key").as_slice(),
+    ) {
+        ([value], []) => bearer(value).map(|token| (token, false)),
+        ([], [value]) => Some((*value, true)),
+        _ => None,
+    }
+}
+
+/// The credential rules of the Claude Code entry that hold in every
+/// distribution, with or without provider profiles, wherever a caller's
+/// credential could be forwarded or accepted:
+/// - several `Authorization` or `x-api-key` headers, or both kinds: 401;
+/// - an `Authorization` that is not a Bearer token: 401;
+/// - another local proxy program's local secret (its exact shape): 401,
+///   never forwarded (a local secret only opens its own program's
+///   loopback proxy).
+///
+/// A request without any credential is not refused here.
+pub(crate) fn caller_credential_refusal(headers: &[(String, String)]) -> Option<CredentialRefusal> {
+    let authorization = header_values(headers, "authorization");
+    let api_keys = header_values(headers, "x-api-key");
+    if authorization.len() > 1
+        || api_keys.len() > 1
+        || (!authorization.is_empty() && !api_keys.is_empty())
+    {
+        return Some(environment_refusal("重复或冲突的", "ambiguous"));
+    }
+    if let [value] = authorization.as_slice()
+        && bearer(value).is_none()
+    {
+        return Some(environment_refusal("非 Bearer 的", "scheme"));
+    }
+    let (value, _) = single_credential(headers)?;
+    let name = crate::local_secret::foreign_issuer(value.trim())?;
+    let bin = bin();
+    Some(CredentialRefusal {
+        kind: "foreign_local_secret",
+        body: anthropic_error(
+            "authentication_error",
+            &format!(
+                "{bin}：请求带的是另一个本机代理程序（{name}）的本机密钥，已拒绝，没有转发。Claude Code 的设置可能已被 {name} 接管，而这个会话仍连着 {bin}：要改用 {name}，重启 Claude Code；要继续用 {bin}，重新运行 `{bin} init …` 后重启 Claude Code。"
+            ),
+        ),
+    })
+}
+
 impl ProfileRuntime {
     /// The decision for a forwarded path on the main entry
     /// (`api.anthropic.com`). The diagnosis text is chosen after the
@@ -1246,13 +1329,13 @@ impl ProfileRuntime {
         match &routes.status {
             StoreStatus::Inactive => {
                 // A proxy started before the store existed must not forward a
-                // local secret that settings published meanwhile.
-                let prefix = format!("{bin}-local-");
+                // local secret that settings published meanwhile (its exact
+                // shape; the Preserve forwarder applies the shared rules).
                 let carries_secret = header_values(headers, "authorization")
                     .iter()
                     .filter_map(|value| bearer(value))
                     .chain(header_values(headers, "x-api-key"))
-                    .any(|token| token.trim().starts_with(&prefix));
+                    .any(|token| crate::local_secret::is_own(token.trim()));
                 if carries_secret {
                     return unavailable(
                         format!(
@@ -1293,40 +1376,14 @@ impl ProfileRuntime {
             }
             StoreStatus::Active => {}
         }
-        let authorization = header_values(headers, "authorization");
-        let api_keys = header_values(headers, "x-api-key");
-        let ambiguous = || {
-            unauthorized(
-                format!(
-                    "{bin}：请求带了重复或冲突的凭证。可能被环境变量 ANTHROPIC_API_KEY、ANTHROPIC_AUTH_TOKEN 或 CLAUDE_CODE_OAUTH_TOKEN 覆盖，请检查启动 Claude Code 的环境后重启。"
-                ),
-                "ambiguous",
-            )
-        };
-        if authorization.len() > 1
-            || api_keys.len() > 1
-            || (authorization.len() == 1 && api_keys.len() == 1)
-        {
-            return ambiguous();
+        if let Some(refusal) = caller_credential_refusal(headers) {
+            return refusal.into();
         }
-        let generic = |what: &str, kind: &'static str| {
-            unauthorized(
-                format!(
-                    "{bin}：请求带了{what}凭证。可能被环境变量 ANTHROPIC_API_KEY、ANTHROPIC_AUTH_TOKEN 或 CLAUDE_CODE_OAUTH_TOKEN 覆盖，请检查启动 Claude Code 的环境后重启。"
-                ),
-                kind,
-            )
-        };
-        let (value, from_api_key) = match (authorization.first(), api_keys.first()) {
-            (Some(value), None) => match bearer(value) {
-                Some(token) => (token, false),
-                None => return generic("非 Bearer 的", "scheme"),
-            },
-            (None, Some(value)) => (*value, true),
-            _ => return generic("缺失的", "missing"),
+        let Some((value, from_api_key)) = single_credential(headers) else {
+            return environment_refusal("缺失的", "missing").into();
         };
         if value.len() > MAX_CREDENTIAL_BYTES {
-            return generic("过长的", "too_long");
+            return environment_refusal("过长的", "too_long").into();
         }
         let digest = sha256_bytes(value.as_bytes());
         // The local secret is accepted only as a Bearer token.

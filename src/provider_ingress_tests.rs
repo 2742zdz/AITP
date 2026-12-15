@@ -1069,10 +1069,12 @@ async fn a_proxy_without_profiles_never_forwards_a_local_secret() {
         ActiveRoutes::with_status(StoreStatus::Inactive),
         None,
     );
+    let own = crate::local_secret::issue();
     for headers in [
-        vec![("Authorization", "Bearer ktest-local-abc")],
-        vec![("x-api-key", "ktest-local-abc")],
+        vec![("Authorization", bearer(&own))],
+        vec![("x-api-key", own.clone())],
     ] {
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
         let response = send(
             Arc::clone(&state),
             EntryPoint::Main,
@@ -1080,8 +1082,119 @@ async fn a_proxy_without_profiles_never_forwards_a_local_secret() {
         )
         .await;
         assert_eq!(status(&response), 503, "{response}");
+        assert!(response.contains("restart"), "{response}");
     }
     assert!(default.requests().is_empty());
+    // The exact shape decides, not the prefix: values that only share it
+    // (a legacy Codex placeholder, a Desktop session) are Preserved as
+    // before.
+    for token in [
+        "ktest-local-abc".to_string(),
+        format!("ktest-local-proxy-placeholder-{}", "A".repeat(25)),
+        format!("ktest-local-{}", "0".repeat(64)),
+    ] {
+        let response = send(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            messages(&[("Authorization", &bearer(&token))], "{}"),
+        )
+        .await;
+        assert_eq!(status(&response), 200, "{token}: {response}");
+    }
+    let forwarded: Vec<String> = default
+        .requests()
+        .iter()
+        .map(|request| header(request, "authorization").join(","))
+        .collect();
+    assert_eq!(forwarded.len(), 3);
+    assert!(forwarded[0].ends_with("ktest-local-abc"));
+}
+
+/// The rules shared with every distribution, with profiles on: another
+/// program's local secret, several or mixed credentials and a non-Bearer
+/// scheme are refused (401) whether the store is active or not enabled yet
+/// (Preserve); nothing reaches any route.
+#[tokio::test]
+async fn shared_credential_rules_hold_active_and_inactive() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let mut store = new_store();
+    let (pa, profile) = provider(
+        &mut store,
+        "A",
+        &a.url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+    );
+    store.active.claude = Some(profile);
+    // Even a legacy grant equal to another program's secret is refused.
+    let other = format!("other-local-{}", "A".repeat(43));
+    grant(&mut store, &pa, &other);
+    let active = profile_state(&store, &default.url);
+    let inactive = with_routes(
+        base_state(&default.url, None),
+        ActiveRoutes::with_status(StoreStatus::Inactive),
+        None,
+    );
+    let aitp = format!("aitp-local-{}", "Zz09-_".repeat(7) + "w");
+    let cases: Vec<(Vec<(&str, String)>, &str)> = vec![
+        (vec![("Authorization", bearer(&other))], "other"),
+        (
+            vec![("authorization", format!("bearer  {other} "))],
+            "other",
+        ),
+        (vec![("x-api-key", other.clone())], "other"),
+        (vec![("Authorization", bearer(&aitp))], "aitp"),
+        (
+            vec![
+                ("Authorization", "Bearer sk-test-client".into()),
+                ("Authorization", "Bearer sk-test-client".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![
+                ("Authorization", "Bearer sk-test-client".into()),
+                ("x-api-key", "sk-test-client".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![
+                ("x-api-key", "sk-test-client".into()),
+                ("X-Api-Key", "sk-test-client".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![("Authorization", "Basic c2stdGVzdA==".into())],
+            "非 Bearer",
+        ),
+        (
+            vec![("Authorization", "sk-test-client".into())],
+            "非 Bearer",
+        ),
+    ];
+    for state in [&active, &inactive] {
+        for (headers, text) in &cases {
+            let headers: Vec<(&str, &str)> =
+                headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+            let response = send(
+                Arc::clone(state),
+                EntryPoint::Main,
+                messages(&headers, "{}"),
+            )
+            .await;
+            assert_eq!(status(&response), 401, "{headers:?}: {response}");
+            assert!(response.contains(text), "{headers:?}: {response}");
+            // The refused value is never echoed.
+            assert!(
+                !response.contains(&other) && !response.contains(&aitp),
+                "{response}"
+            );
+        }
+    }
+    assert!(a.requests().is_empty() && default.requests().is_empty());
 }
 
 #[tokio::test]

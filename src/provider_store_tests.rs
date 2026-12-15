@@ -751,6 +751,73 @@ fn migration_mapping_and_legacy_grant() {
     assert!(store.is_none() && warning.is_some());
 }
 
+/// Any program's local secret, this one's included, is never a provider key
+/// or route key: refused at load, migration, import and every write.
+#[test]
+fn a_local_secret_of_any_program_is_never_a_provider_key() {
+    let own = crate::local_secret::issue();
+    let other = format!("other-local-{}", "A".repeat(43));
+    let base: Store = serde_json::from_value(valid_store_json()).unwrap();
+    for key in [own.as_str(), other.as_str()] {
+        // Load: a store holding one is invalid (never sent to a provider).
+        let mut store = base.clone();
+        store.providers[0].credential = Secret::new(key.to_string());
+        let error = store.validate(None).unwrap_err().to_string();
+        assert!(error.contains("is a local secret"), "{error}");
+        assert!(!error.contains(key), "{error}");
+        // Migration from config.json: not migrated, with a warning.
+        let env = Env::new();
+        env.write_settings(KEY_A);
+        let (store, warning) = migrated_store(&app_config(Some((URL_A, key)), None));
+        assert!(store.is_none());
+        let warning = warning.unwrap();
+        assert!(warning.contains("is a local secret"), "{warning}");
+        assert!(!warning.contains(key), "{warning}");
+    }
+    // Store writes (add, edit, the management page) name whose secret it is.
+    assert!(matches!(
+        crate::provider_tx::check_key(&Secret::new(own.clone())),
+        Err(crate::provider_tx::TxError::LocalSecret)
+    ));
+    assert!(matches!(
+        crate::provider_tx::check_key(&Secret::new(other.clone())),
+        Err(crate::provider_tx::TxError::ForeignLocalSecret)
+    ));
+    // Values that only share the prefix stay usable keys.
+    for key in [
+        "ktest-local-abc".to_string(),
+        format!("other-local-proxy-placeholder-{}", "A".repeat(25)),
+    ] {
+        crate::provider_tx::check_key(&Secret::new(key.clone())).unwrap();
+        let mut store = base.clone();
+        store.providers[0].credential = Secret::new(key.clone());
+        store.validate(None).unwrap();
+    }
+}
+
+/// A key-only change in config.json to a local secret is never imported.
+#[test]
+fn a_local_secret_in_config_json_is_never_imported() {
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    let last = store.last_projection.claude.as_ref().unwrap();
+    for key in [
+        crate::local_secret::issue(),
+        format!("other-local-{}", "A".repeat(43)),
+    ] {
+        let config = app_config(Some((&last.base_url, &key)), None);
+        assert!(matches!(
+            projection_check(&store, &config),
+            ProjectionCheck::Notice(_)
+        ));
+    }
+    let config = app_config(Some((&last.base_url, KEY_B)), None);
+    assert!(matches!(
+        projection_check(&store, &config),
+        ProjectionCheck::Importable
+    ));
+}
+
 #[test]
 fn codex_only_never_enabled() {
     let env = Env::new();
@@ -989,8 +1056,19 @@ fn never_enabled_proof() {
         fs::remove_file(&path).unwrap();
     }
     assert!(never_enabled(&env.paths));
-    env.write_settings("ktest-local-abc");
+    env.write_settings(&crate::local_secret::issue());
     assert!(!never_enabled(&env.paths));
+    // Only this program's exact local-secret shape counts: not the prefix
+    // alone, a legacy Codex placeholder sharing it, or another program's
+    // secret.
+    for token in [
+        "ktest-local-abc".to_string(),
+        format!("ktest-local-proxy-placeholder-{}", "A".repeat(25)),
+        format!("other-local-{}", "A".repeat(43)),
+    ] {
+        env.write_settings(&token);
+        assert!(never_enabled(&env.paths), "{token}");
+    }
     env.write_settings(KEY_A);
     assert!(never_enabled(&env.paths));
     // Unreadable settings: not proven.
@@ -1344,7 +1422,7 @@ fn migration_only_with_proof_of_a_legacy_install() {
         let env = Env::new();
         env.write_config(&app_config(Some((URL_A, KEY_A)), None));
         match evidence {
-            "settings" => env.write_settings("ktest-local-abc"),
+            "settings" => env.write_settings(&crate::local_secret::issue()),
             _ => fs::write(env.paths.dir.join(format!("{STORE_FILE}.bak-1")), b"{}").unwrap(),
         }
         let prepared = prepare(&env.paths, Preparer::Proxy).unwrap();
@@ -4055,7 +4133,7 @@ fn pending_migration_is_what_prepare_migrates() {
             private_file::write(&env.paths.dir.join(RECONCILE_FILE), b"").unwrap();
         }
         if case == "local_token" {
-            env.write_settings("ktest-local-0000");
+            env.write_settings(&crate::local_secret::issue());
         }
         let current = read_config(&env.paths).unwrap();
         let settings = fs::read(env.settings_path()).unwrap();

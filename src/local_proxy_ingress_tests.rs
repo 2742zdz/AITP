@@ -230,7 +230,7 @@ async fn main_preserves_provider_and_reserved_bearers_and_does_not_inspect_email
     let tokens = ["sk-ant-MOCK_ONLY", "ktest-desktop-claude-FOREIGN"];
     for token in tokens {
         let raw = format!(
-            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {token}\r\nCookie: original-cookie\r\nx-api-key: original-key\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {token}\r\nCookie: original-cookie\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let response = tls_request(
@@ -252,11 +252,149 @@ async fn main_preserves_provider_and_reserved_bearers_and_does_not_inspect_email
             header_value(&request.headers, "cookie"),
             Some("original-cookie")
         );
-        assert_eq!(
-            header_value(&request.headers, "x-api-key"),
-            Some("original-key")
-        );
+        assert!(header_value(&request.headers, "x-api-key").is_none());
         assert_eq!(request.body, body.as_bytes());
+    }
+}
+
+/// The Preserve table without provider profiles. Refused in every
+/// distribution (401, nothing sent): several `Authorization` or `x-api-key`
+/// headers, both kinds together, a non-Bearer scheme, and another
+/// program's local secret in either header. Unchanged: one Bearer
+/// forwarded as it is and signed with it (also this program's own shape and
+/// look-alikes), only `x-api-key` forwarded together with the filled route
+/// Bearer, and no credential filled with the route Bearer.
+#[tokio::test]
+async fn main_preserve_refuses_ambiguous_and_foreign_credentials_and_keeps_the_rest() {
+    let other = format!("other-local-{}", "A".repeat(43));
+    let aitp = format!("aitp-local-{}", "Zz09-_".repeat(7) + "w");
+    let own = crate::local_secret::issue();
+    let placeholder = format!("ktest-local-proxy-placeholder-{}", "A".repeat(25));
+    // (extra request headers, forwarded Authorization values, forwarded
+    // x-api-key values, signed bearer)
+    type Row<'a> = (Vec<(&'a str, String)>, Vec<String>, Vec<&'a str>, String);
+    let allowed: Vec<Row> = vec![
+        (
+            vec![("Authorization", "Bearer sk-test-client".into())],
+            vec!["Bearer sk-test-client".into()],
+            vec![],
+            "sk-test-client".into(),
+        ),
+        (
+            vec![("x-api-key", "sk-test-only-key".into())],
+            vec!["Bearer MOCK_ONLY_GATEWAY".into()],
+            vec!["sk-test-only-key"],
+            "MOCK_ONLY_GATEWAY".into(),
+        ),
+        (
+            vec![],
+            vec!["Bearer MOCK_ONLY_GATEWAY".into()],
+            vec![],
+            "MOCK_ONLY_GATEWAY".into(),
+        ),
+        (
+            vec![("Authorization", format!("Bearer {own}"))],
+            vec![format!("Bearer {own}")],
+            vec![],
+            own.clone(),
+        ),
+        (
+            vec![("Authorization", format!("Bearer {placeholder}"))],
+            vec![format!("Bearer {placeholder}")],
+            vec![],
+            placeholder.clone(),
+        ),
+    ];
+    let refused: Vec<(Vec<(&str, String)>, &str)> = vec![
+        (
+            vec![
+                ("Authorization", "Bearer sk-test-client".into()),
+                ("Authorization", "Bearer sk-test-other".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![
+                ("Authorization", "Bearer sk-test-client".into()),
+                ("x-api-key", "sk-test-client".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![
+                ("x-api-key", "sk-test-a".into()),
+                ("X-API-Key", "sk-test-b".into()),
+            ],
+            "重复或冲突",
+        ),
+        (
+            vec![("Authorization", "Basic c2stdGVzdA==".into())],
+            "非 Bearer",
+        ),
+        (vec![("Authorization", format!("Bearer {other}"))], "other"),
+        (vec![("x-api-key", other.clone())], "other"),
+        (vec![("Authorization", format!("Bearer {aitp}"))], "aitp"),
+    ];
+    let (url, server) = capture_gateway_requests(allowed.len(), 0).await;
+    let (state, _root) = proof_test_state(&url);
+    let state = Arc::new(state);
+    let request = |headers: &[(&str, String)]| {
+        let mut raw = String::from("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n");
+        for (name, value) in headers {
+            raw.push_str(&format!("{name}: {value}\r\n"));
+        }
+        raw.push_str("Connection: close\r\nContent-Length: 2\r\n\r\n{}");
+        raw
+    };
+    for (headers, text) in &refused {
+        let response = tls_request(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            ANTHROPIC_HOST,
+            request(headers).as_bytes(),
+        )
+        .await;
+        let text_response = String::from_utf8_lossy(&response);
+        assert!(
+            text_response.starts_with("HTTP/1.1 401"),
+            "{headers:?}: {text_response}"
+        );
+        assert!(text_response.contains(text), "{headers:?}: {text_response}");
+        assert!(text_response.contains("authentication_error"));
+        assert!(
+            !text_response.contains(&other) && !text_response.contains(&aitp),
+            "the refused value is never echoed: {text_response}"
+        );
+    }
+    for (headers, ..) in &allowed {
+        let response = tls_request(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            ANTHROPIC_HOST,
+            request(headers).as_bytes(),
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 200"), "{headers:?}");
+    }
+    // Only the allowed requests arrived, in order, exactly as before.
+    let (captured, _) = server.await.unwrap();
+    assert_eq!(captured.len(), allowed.len());
+    for (request, (_, authorization, api_keys, signed)) in captured.iter().zip(&allowed) {
+        let values = |name: &str| -> Vec<&str> {
+            request
+                .headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .collect()
+        };
+        assert_eq!(&values("authorization"), authorization);
+        assert_eq!(&values("x-api-key"), api_keys);
+        assert_eq!(
+            values(crate::gateway_test::SIGNATURE_HEADER),
+            [super::tests::test_signature("POST", &url, "/v1/messages", signed).as_str()]
+        );
+        assert_eq!(request.body, b"{}");
     }
 }
 

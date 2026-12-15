@@ -611,6 +611,10 @@ pub(crate) struct InitCommitted {
 impl InitSession {
     pub(crate) fn open(base_url: &str, api_key: &str) -> Result<Self> {
         let bin = bin();
+        // Any program's local secret, before anything is opened or written.
+        if let Some(message) = crate::local_secret_key_refusal(api_key) {
+            exit_with(2, &message);
+        }
         let paths = StorePaths::current()?;
         let providers_lock = store::lock_providers(&paths)?;
         let first_secret = !matches!(

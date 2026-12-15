@@ -51,6 +51,7 @@ mod gateway;
 #[cfg(test)]
 mod gateway_test;
 mod local_proxy;
+mod local_secret;
 // Model mapping: classification, decision, body rewrite, per-request plan.
 mod model_map;
 // Provider profiles (opt-in through `run_with`).
@@ -880,6 +881,21 @@ fn validate_api_key(api_key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Why a key given to `init`/`init-codex` (or stored as a provider key) is
+/// refused when it is a local secret of any local proxy program, this one
+/// included: it only opens a loopback proxy, and as a key it would be sent
+/// upstream. The message never repeats the value.
+fn local_secret_key_refusal(api_key: &str) -> Option<String> {
+    let name = local_secret::issuer(api_key.trim())?;
+    Some(if name == BRAND.binary_name {
+        format!("that is {name}'s local secret (from Claude settings), not a provider key")
+    } else {
+        format!(
+            "that is the local secret of {name}, another local proxy program (from Claude settings), not a provider key"
+        )
+    })
+}
+
 fn ensure_installation_ca(cert_path: &Path, key_path: &Path, timestamp: &str) -> Result<bool> {
     // Never reuse another program's CA (also checked before any write).
     refuse_foreign_ca_file(cert_path)?;
@@ -1054,6 +1070,12 @@ fn open_initialization_lock() -> Result<fs::File> {
 
 fn init_claude(args: InitArgs) -> Result<()> {
     set_brief_output(args.brief);
+    // Provider profiles refuse it while opening the init session (exit 2).
+    if !provider_profiles::enabled()
+        && let Some(message) = local_secret_key_refusal(&args.api_key)
+    {
+        bail!("{message}");
+    }
     let _initialization_lock = lock_initialization()?;
     // Provider profiles: recovery, store classification and the one-click
     // slot, before anything is written.
@@ -1385,6 +1407,9 @@ fn refuse_foreign_ca_file(path: &Path) -> Result<()> {
 
 fn init_codex(args: InitArgs) -> Result<()> {
     set_brief_output(args.brief);
+    if let Some(message) = local_secret_key_refusal(&args.api_key) {
+        bail!("{message}");
+    }
     let _initialization_lock = lock_initialization()?;
     let codex_dir = codex_config_dir().context("failed to resolve Codex config directory")?;
     fs::create_dir_all(&codex_dir)
@@ -11528,6 +11553,32 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             &["uninstall", "--yes"],
         ] {
             refuse_macos_root(&parse(args), 0).unwrap();
+        }
+    }
+
+    /// `init` and `init-codex` refuse any program's local secret as the key,
+    /// naming whose it is, never the value; look-alikes stay keys.
+    #[test]
+    fn a_local_secret_is_never_an_init_key() {
+        let other = format!("other-local-{}", "A".repeat(43));
+        let own = local_secret::issue();
+        let text = local_secret_key_refusal(&format!(" {own} ")).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "that is {}'s local secret (from Claude settings), not a provider key",
+                BRAND.binary_name
+            )
+        );
+        let text = local_secret_key_refusal(&other).unwrap();
+        assert!(text.contains("the local secret of other, another local proxy program"));
+        assert!(!text.contains(&other), "{text}");
+        for key in [
+            "ktest-local-abc".to_string(),
+            format!("other-local-proxy-placeholder-{}", "A".repeat(25)),
+            "sk-test-key".to_string(),
+        ] {
+            assert_eq!(local_secret_key_refusal(&key), None, "{key}");
         }
     }
 

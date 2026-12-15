@@ -641,6 +641,11 @@ fn tx_error(failure: &TxError) -> Response {
             "credential_is_local_secret",
             "这是 AITP 的本机密钥，不是服务商的 Key",
         ),
+        TxError::ForeignLocalSecret => (
+            400,
+            "credential_is_local_secret",
+            "这是另一个本机代理程序的本机密钥，不是服务商的 Key",
+        ),
         TxError::NameTaken(_) => (400, "name_taken", "已有同名的服务商"),
         TxError::NameInvalid => (
             400,

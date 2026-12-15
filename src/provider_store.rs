@@ -845,17 +845,7 @@ fn random_hex_id(prefix: &str) -> String {
 }
 
 pub(crate) fn new_local_secret() -> Secret {
-    let bytes: [u8; 32] = rand::random();
-    Secret::new(format!(
-        "{}-local-{}",
-        bin(),
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-    ))
-}
-
-/// The prefix of this program's local secret.
-pub(crate) fn local_secret_prefix() -> String {
-    format!("{}-local-", bin())
+    Secret::new(local_secret::issue())
 }
 
 fn is_hex_id(value: &str, prefix: &str) -> bool {
@@ -1219,13 +1209,7 @@ impl Store {
             bail!("revision must be at least 1");
         }
         if let Some(secret) = &self.local_secret {
-            let rest = secret.expose().strip_prefix(&local_secret_prefix());
-            if !rest.is_some_and(|rest| {
-                rest.len() == 43
-                    && rest
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            }) {
+            if !local_secret::is_own(secret.expose()) {
                 bail!("local_secret has an invalid shape");
             }
         } else if !self.providers.is_empty() || self.active.claude.is_some() {
@@ -1269,6 +1253,12 @@ impl Store {
                 bail!("{label}: base_url is not normalized");
             }
             let credential = provider.credential.expose();
+            // Any program's local secret (also an earlier one of this
+            // program) is never a provider key: it would be sent to the
+            // provider.
+            if local_secret::issuer(credential.trim()).is_some() {
+                bail!("{label}: the credential is a local secret, not a provider key");
+            }
             if validate_api_key(credential).is_err()
                 || credential.trim() != credential
                 || credential.len() > MAX_CREDENTIAL_BYTES
@@ -1549,8 +1539,8 @@ pub(crate) fn never_enabled(paths: &StorePaths) -> bool {
     matches!(settings_local_token(), Ok(false))
 }
 
-/// Whether the Claude settings token carries the local-secret prefix; an
-/// unreadable settings file is an error ("not proven").
+/// Whether the Claude settings token is a local secret of this program (its
+/// exact shape); an unreadable settings file is an error ("not proven").
 pub(crate) fn settings_local_token() -> Result<bool> {
     settings_has_local_token(&claude_paths()?.settings_path)
 }
@@ -1565,7 +1555,7 @@ pub(crate) fn settings_has_local_token(settings_path: &Path) -> Result<bool> {
         .get("env")
         .and_then(|env| env.get("CLAUDE_CODE_OAUTH_TOKEN"))
         .and_then(Value::as_str)
-        .is_some_and(|token| token.starts_with(&local_secret_prefix())))
+        .is_some_and(local_secret::is_own))
 }
 
 /// The Claude settings this environment manages: the recorded directory of
@@ -1925,8 +1915,8 @@ pub(crate) fn secret_digest(secret: &Secret) -> String {
     sha256_hex(secret.expose().as_bytes())
 }
 
-/// The settings token's SHA-256 (hex, as [`secret_digest`]) when it carries
-/// the local-secret prefix.
+/// The settings token's SHA-256 (hex, as [`secret_digest`]) when it is a
+/// local secret of this program (its exact shape).
 pub(crate) fn settings_secret_sha256(settings_path: &Path) -> Option<String> {
     let raw = private_file::read_owned(settings_path).ok()??;
     let settings = parse_json_object_bytes(settings_path, &raw).ok()?;
@@ -1934,9 +1924,7 @@ pub(crate) fn settings_secret_sha256(settings_path: &Path) -> Option<String> {
         .get("env")?
         .get("CLAUDE_CODE_OAUTH_TOKEN")?
         .as_str()?;
-    token
-        .starts_with(&local_secret_prefix())
-        .then(|| sha256_hex(token.as_bytes()))
+    local_secret::is_own(token).then(|| sha256_hex(token.as_bytes()))
 }
 
 /// A store on disk compared with the trusted floor (§2.5).
@@ -2560,7 +2548,7 @@ fn adopt_settings(store: &Store, config: &AppConfig) -> Result<()> {
     if env.get("CLAUDE_CODE_OAUTH_TOKEN").and_then(Value::as_str) == Some(secret.expose()) {
         return Ok(());
     }
-    if !migrate_settings_token_for(store, config, TokenRule::LocalPrefix)? {
+    if !migrate_settings_token_for(store, config, TokenRule::LocalSecret)? {
         bail!("the Claude Code settings could not be updated");
     }
     Ok(())
@@ -2644,7 +2632,7 @@ pub(crate) fn complete_rotation(store: &Store, config: &AppConfig) -> Result<Rot
     // The same ownership and route guards as every settings token write:
     // not another program's, no other API origin, no bypass, pointing at
     // this proxy and its CA.
-    match settings_token_migratable(store, config, &settings, TokenRule::LocalPrefix) {
+    match settings_token_migratable(store, config, &settings, TokenRule::LocalSecret) {
         Ok(true) => {}
         Ok(false) => {
             return Ok(Rotation::NotDone(
@@ -2728,8 +2716,9 @@ fn settings_token_sha256(settings_path: &Path) -> Option<String> {
 pub(crate) enum TokenRule {
     /// The active provider's legacy-granted key (startup migration).
     GrantOfActive,
-    /// A local secret of this program (`--adopt-restored` re-issues it).
-    LocalPrefix,
+    /// A local secret of this program, by its exact shape (`--adopt-restored`
+    /// re-issues it).
+    LocalSecret,
 }
 
 /// The guards of [`migrate_settings_token_for`] on settings already read,
@@ -2812,8 +2801,8 @@ pub(crate) fn settings_token_migratable(
                 bail!("the Claude Code token is not the migrated key of the active provider");
             }
         }
-        TokenRule::LocalPrefix => {
-            if !token.starts_with(&local_secret_prefix()) {
+        TokenRule::LocalSecret => {
+            if !local_secret::is_own(token) {
                 bail!("the Claude Code token is not a local secret of {}", bin());
             }
         }
@@ -3145,6 +3134,15 @@ pub(crate) fn migrated_store(config: &AppConfig) -> (Option<Store>, Option<Strin
             )),
         );
     };
+    if local_secret::issuer(route.api_key.trim()).is_some() {
+        return (
+            None,
+            Some(
+                "warning: the Claude key in config.json is a local secret of a local proxy program, not a provider key; providers were not migrated"
+                    .to_string(),
+            ),
+        );
+    }
     if validate_api_key(&route.api_key).is_err()
         || route.api_key.trim() != route.api_key
         || route.api_key.len() > MAX_CREDENTIAL_BYTES
@@ -3244,6 +3242,7 @@ pub(crate) fn projection_check(store: &Store, config: &AppConfig) -> ProjectionC
         return notice();
     };
     let importable = current.base_url == last.base_url
+        && local_secret::issuer(current.api_key.trim()).is_none()
         && active.template == Template::Custom
         && active.source.slot() == Some(current.base_url.as_str())
         && active.credential.expose() == last.api_key.expose()

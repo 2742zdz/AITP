@@ -287,6 +287,16 @@ fn validate_route_with(name: &str, route: RouteConfig, profiles: bool) -> Result
             brand_product = BRAND.product_name
         );
     }
+    // Every distribution: a local secret (any program's) only opens a
+    // loopback proxy; as a route key, Gateway enrollment and every request
+    // of the route would send it upstream.
+    if let Some(issuer) = crate::local_secret::issuer(route.api_key.trim()) {
+        bail!(
+            "{name} {brand_product} API key is a local secret of {issuer}, not a provider key; run `{brand_binary} init` with the key your provider gave you",
+            brand_product = BRAND.product_name,
+            brand_binary = BRAND.binary_name
+        );
+    }
     Ok(UpstreamRoute {
         base_url: base,
         api_key: Zeroizing::new(route.api_key),
@@ -2189,6 +2199,30 @@ async fn forward_to_gateway_with_preferences_path<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    // Preserve is the only exit that forwards a caller's credential as it
+    // is (Claude Code without provider profiles, or before the store is
+    // enabled). The rules every distribution shares hold here, before
+    // anything is sent; every other policy drops the caller's credentials.
+    if credentials == CredentialPolicy::Preserve
+        && let Some(refusal) = crate::provider_profiles::caller_credential_refusal(&request.headers)
+    {
+        if state.verbose {
+            // The kind only, never a credential value.
+            eprintln!(
+                "inbound credential rejected path={} kind={} status=401",
+                request_path(&request.target).unwrap_or_else(|_| "<invalid>".to_string()),
+                refusal.kind
+            );
+        }
+        return write_static_response(
+            writer,
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            &refusal.body,
+            close_after,
+        )
+        .await;
+    }
     let route = state.route_for_host(match gateway {
         GatewayRoute::Anthropic => ANTHROPIC_HOST,
         GatewayRoute::OpenAI => OPENAI_HOST,
@@ -5295,6 +5329,20 @@ mod tests {
             .unwrap()
             .is_none()
         );
+        // Nor any program's local secret.
+        for secret in [
+            crate::local_secret::issue(),
+            format!("other-local-{}", "A".repeat(43)),
+        ] {
+            assert!(
+                chatgpt_device_cookie(
+                    &[("Cookie".into(), format!("_devicecheck={secret}"))],
+                    test_gateway_chat().unwrap().rejected_device_proofs
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
         assert!(!is_chatgpt_device_cookie_target("/v1/responses"));
         assert!(!is_chatgpt_device_cookie_target(
             "/chatgpt/backend-api/files"
@@ -8657,6 +8705,43 @@ mod tests {
                 assert!(validate_route_with(name, route(base_url), false).is_ok());
             }
             assert!(validate_route_with(name, route("https://gateway.example/v1"), true).is_ok());
+        }
+    }
+
+    /// In every distribution a route key that is any program's local secret
+    /// stops the start (enrollment and every request would send it), naming
+    /// the route and whose secret it is, never the value.
+    #[test]
+    fn a_route_key_that_is_a_local_secret_is_refused_at_load() {
+        let other = format!("other-local-{}", "A".repeat(43));
+        let own = crate::local_secret::issue();
+        for profiles in [false, true] {
+            for (key, issuer) in [(&other, "other"), (&own, BRAND.binary_name)] {
+                for name in ["default", "Claude", "Codex"] {
+                    let route = RouteConfig {
+                        base_url: "https://gateway.example".into(),
+                        api_key: format!(" {key} "),
+                    };
+                    let error = validate_route_with(name, route, profiles).err().unwrap();
+                    let text = format!("{error:#}");
+                    assert!(text.starts_with(name), "{text}");
+                    assert!(
+                        text.contains(&format!("a local secret of {issuer}")),
+                        "{text}"
+                    );
+                    assert!(!text.contains(key.as_str()), "{text}");
+                }
+            }
+            for key in [
+                "ktest-local-abc".to_string(),
+                format!("other-local-proxy-placeholder-{}", "A".repeat(25)),
+            ] {
+                let route = RouteConfig {
+                    base_url: "https://gateway.example".into(),
+                    api_key: key,
+                };
+                assert!(validate_route_with("Claude", route, profiles).is_ok());
+            }
         }
     }
 

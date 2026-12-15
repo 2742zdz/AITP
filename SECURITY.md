@@ -92,6 +92,18 @@ credentials on the proxy.
   `providers.json` (and `config.json`) directly. Another account on the
   same machine that obtains the secret can use the proxy, because loopback
   is shared between accounts.
+- Requests that carry several credentials (more than one `Authorization`
+  or `x-api-key` header, or both kinds), an `Authorization` that is not a
+  Bearer token, or another local proxy program's local secret (exactly
+  `<name>-local-` followed by 43 base64url characters) are refused (401)
+  and never forwarded. This holds in every distribution of the proxy,
+  also before provider profiles are enabled. A local secret of any
+  program, this one included, is refused as a provider or route key when
+  it is entered, migrated, imported or loaded.
+- These rules cover the API requests the proxy manages and their
+  credential headers. Plain HTTP requests to other hosts and CONNECT
+  tunnels to other hosts are relayed unchanged; the proxy does not read
+  them.
 - `aitp rotate-secret` replaces only the local secret: in `providers.json`
   and in `CLAUDE_CODE_OAUTH_TOKEN` of the Claude Code settings this proxy
   manages, and there only over exactly the secret it replaces. It refuses

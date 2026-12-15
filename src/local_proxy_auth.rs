@@ -60,8 +60,8 @@ pub(super) fn chatgpt_device_cookie(
             }
             seen = true;
             // Never replay a local placeholder (the Gateway's rejected
-            // values) as a provider proof.
-            if !rejected.contains(&value) {
+            // values) or any program's local secret as a provider proof.
+            if !rejected.contains(&value) && crate::local_secret::issuer(value).is_none() {
                 proof = Some(format!("_devicecheck={value}"));
             }
         }
