@@ -203,7 +203,7 @@ public static class Stub {{
                 string service = Path.Combine(state, "service-running");
                 if (File.Exists(service)) {{
                     File.Delete(service);
-                    byte[] bytes = new UTF8Encoding(false).GetBytes("stopped-service: " + Environment.GetEnvironmentVariable("AITP_STUB_ROOT") + "\n");
+                    byte[] bytes = new UTF8Encoding(false).GetBytes("stopped-service: " + Environment.GetEnvironmentVariable("AITP_STUB_ROOT") + "\\n");
                     output.Write(bytes, 0, bytes.Length);
                 }}
                 output.Flush();
