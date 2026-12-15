@@ -865,8 +865,20 @@ fn saved_line(store: &Store, digest: &str, config: Option<&AppConfig>) -> String
     format!("saved: revision {}; proxy: {proxy}", store.revision)
 }
 
+/// A store read by [`read_only_store`]; `digest` is `None` for a pending
+/// migration (not saved yet).
+struct ReadOnlyStore {
+    paths: StorePaths,
+    config: Option<AppConfig>,
+    store: Box<Store>,
+    digest: Option<String>,
+}
+
 /// Read-only: no lock, no recovery; a store that cannot be read is an error.
-fn read_only_store() -> Result<(StorePaths, Option<AppConfig>, Box<Store>, String)> {
+/// With no store yet, the store that the next proxy start or provider/profile
+/// change migrates from a legacy `config.json` route is returned without a
+/// digest; nothing is written here.
+fn read_only_store() -> Result<ReadOnlyStore> {
     let bin = bin();
     let paths = StorePaths::current()?;
     let config = store::read_config(&paths).ok().flatten();
@@ -875,19 +887,74 @@ fn read_only_store() -> Result<(StorePaths, Option<AppConfig>, Box<Store>, Strin
         bail!(message);
     }
     match loaded {
-        Loaded::Ok(store, digest) => Ok((paths, config, store, digest)),
-        _ => bail!("no providers are saved yet; run `{bin} init` first"),
+        Loaded::Ok(store, digest) => Ok(ReadOnlyStore {
+            paths,
+            config,
+            store,
+            digest: Some(digest),
+        }),
+        loaded => match store::pending_migration(&paths, &loaded, config.as_ref()) {
+            Some(pending) => Ok(ReadOnlyStore {
+                paths,
+                config,
+                store: Box::new(pending),
+                digest: None,
+            }),
+            None => bail!("no providers are saved yet; run `{bin} init` first"),
+        },
+    }
+}
+
+/// Why a legacy route is listed although no store is saved yet.
+fn pending_migration_text() -> String {
+    format!(
+        "the Claude route in config.json (saved by an earlier version) moves into the provider store when the proxy starts (`{}`) or on the next provider/profile change",
+        command_line(&["start"])
+    )
+}
+
+/// The lines after a list: saved vs applied and a config.json notice, or
+/// for a pending migration (nothing saved, no ids yet) why it is listed.
+fn list_footer(store: &Store, digest: Option<&str>, config: Option<&AppConfig>) {
+    let Some(digest) = digest else {
+        println!("not saved yet: {}", pending_migration_text());
+        return;
+    };
+    println!("{}", saved_line(store, digest, config));
+    if let Some(notice) = config.and_then(|config| mismatch_notice(store, config)) {
+        println!("{notice}");
     }
 }
 
 fn list(providers: bool, json: bool) -> Result<()> {
-    let (paths, config, store, digest) = read_only_store()?;
-    // §1.9: provider/profile commands refuse a store that looks restored
-    // (exit 1, also with --json); only `profile use --adopt-restored`
-    // accepts it.
-    if let Some(kind) = store::restored_kind(&paths, &store, &digest) {
-        exit_with(1, &store::restored_message(kind));
+    let ReadOnlyStore {
+        paths,
+        config,
+        store,
+        digest,
+    } = read_only_store()?;
+    match &digest {
+        // §1.9: provider/profile commands refuse a store that looks restored
+        // (exit 1, also with --json); only `profile use --adopt-restored`
+        // accepts it.
+        Some(digest) => {
+            if let Some(kind) = store::restored_kind(&paths, &store, digest) {
+                exit_with(1, &store::restored_message(kind));
+            }
+        }
+        // --json lists what is saved (ids and a revision a script can use);
+        // a pending migration has neither yet.
+        None if json => bail!(
+            "no providers are saved yet: {}; --json lists saved providers only",
+            pending_migration_text()
+        ),
+        None => {}
     }
+    // A pending migration's ids are drawn again when it is saved.
+    let id = |row: &Value| match digest {
+        Some(_) => row["id"].as_str().unwrap_or_default().to_string(),
+        None => "(pending)".to_string(),
+    };
     if providers {
         let rows: Vec<Value> = store
             .providers
@@ -930,7 +997,7 @@ fn list(providers: bool, json: bool) -> Result<()> {
             let text = |key: &str| row[key].as_str().unwrap_or_default().to_string();
             println!(
                 "{:<15} {:<20} {:<9} {:<36} {:<11} {:<11} {:<10} {:<9} {}",
-                text("id"),
+                id(row),
                 text("name"),
                 text("type"),
                 text("url"),
@@ -941,13 +1008,7 @@ fn list(providers: bool, json: bool) -> Result<()> {
                 text("key")
             );
         }
-        println!("{}", saved_line(&store, &digest, config.as_ref()));
-        if let Some(notice) = config
-            .as_ref()
-            .and_then(|config| mismatch_notice(&store, config))
-        {
-            println!("{notice}");
-        }
+        list_footer(&store, digest.as_deref(), config.as_ref());
         return Ok(());
     }
     let rows: Vec<Value> = store
@@ -982,7 +1043,7 @@ fn list(providers: bool, json: bool) -> Result<()> {
         println!(
             "{} {:<15} {:<20} {:<20} {}",
             if row["active"] == true { "*" } else { " " },
-            text("id"),
+            id(row),
             text("name"),
             text("provider"),
             text("url")
@@ -994,13 +1055,7 @@ fn list(providers: bool, json: bool) -> Result<()> {
             }
         }
     }
-    println!("{}", saved_line(&store, &digest, config.as_ref()));
-    if let Some(notice) = config
-        .as_ref()
-        .and_then(|config| mismatch_notice(&store, config))
-    {
-        println!("{notice}");
-    }
+    list_footer(&store, digest.as_deref(), config.as_ref());
     if let Some(config) = &config
         && let Ok(paths) = store::claude_paths()
         && let Ok(settings) = load_json_object(&paths.settings_path)

@@ -325,10 +325,13 @@ older proxy keeps serving the last store it applied; started, it answers
 
 **Upgrading.** The first start of the new proxy moves the Claude route of
 `config.json` into `providers.json` and replaces the key in Claude Code's
-settings with the local secret. Claude Code sessions that were already open
-keep working: until they read the new setting they hold the old key, which
-the proxy still accepts for the provider it belongs to (a legacy grant) until
-that provider's key changes. Claude Code 2.1.326 re-reads its settings a
+settings with the local secret (so does the first provider/profile change).
+Until then `aitp provider list` and `aitp profile list` show that route
+marked `(pending)`, without saving anything; with `--json`, which lists only
+what is saved, they exit 1 with the same explanation. Claude Code sessions
+that were already open keep working: until they read the new setting they
+hold the old key, which the proxy still accepts for the provider it belongs
+to (a legacy grant) until that provider's key changes. Claude Code 2.1.326 re-reads its settings a
 moment after they change (under 3 s in our tests), not at its next request:
 a request sent within that moment still carries the old key and reaches only
 the provider that key belongs to; later requests follow `aitp profile use`.
