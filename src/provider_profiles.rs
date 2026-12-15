@@ -1236,6 +1236,27 @@ fn bearer(value: &str) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
+/// What to do about a saved provider key that is a local secret (an earlier
+/// version could save one); `doctor` prints it.
+pub(crate) fn local_secret_key_hint() -> String {
+    let bin = bin();
+    format!(
+        "its saved key is a local secret, not a provider key; requests to it are refused, other providers keep working. Enter the provider's key in `{bin} ui`, or remove and add it again (`{bin} provider rm` / `{bin} provider add`)"
+    )
+}
+
+/// The answer (503, not retried) to a request whose provider's saved key is
+/// a local secret: the key is never sent, other providers are unaffected.
+pub(crate) fn local_secret_key_refusal(provider: &str) -> Vec<u8> {
+    let bin = bin();
+    anthropic_error(
+        "api_error",
+        &format!(
+            "{bin}：服务商「{provider}」保存的 Key 是本机代理程序的本机密钥，不是服务商的 Key，请求已拒绝，没有发送；其他服务商不受影响。请在 `{bin} ui` 里修改它的 Key，或删除后重新添加（`{bin} provider rm` / `{bin} provider add`），也可以先用 `{bin} profile use` 切换到其他服务商。"
+        ),
+    )
+}
+
 /// A caller credential refused on the Claude Code entry: always 401 with an
 /// Anthropic error body. `kind` names the case in logs (never the value).
 pub(crate) struct CredentialRefusal {

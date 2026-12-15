@@ -752,19 +752,20 @@ fn migration_mapping_and_legacy_grant() {
 }
 
 /// Any program's local secret, this one's included, is never a provider key
-/// or route key: refused at load, migration, import and every write.
+/// or route key: refused at migration, import and every write; a saved one
+/// does not invalidate the store.
 #[test]
 fn a_local_secret_of_any_program_is_never_a_provider_key() {
     let own = crate::local_secret::issue();
     let other = format!("other-local-{}", "A".repeat(43));
     let base: Store = serde_json::from_value(valid_store_json()).unwrap();
     for key in [own.as_str(), other.as_str()] {
-        // Load: a store holding one is invalid (never sent to a provider).
+        // Load: a store holding one (saved by an earlier version) stays
+        // valid, so the other providers keep working; the proxy refuses to
+        // send it (provider_ingress_tests).
         let mut store = base.clone();
         store.providers[0].credential = Secret::new(key.to_string());
-        let error = store.validate(None).unwrap_err().to_string();
-        assert!(error.contains("is a local secret"), "{error}");
-        assert!(!error.contains(key), "{error}");
+        store.validate(None).unwrap();
         // Migration from config.json: not migrated, with a warning.
         let env = Env::new();
         env.write_settings(KEY_A);

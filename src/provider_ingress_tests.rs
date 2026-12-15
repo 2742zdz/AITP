@@ -2440,3 +2440,80 @@ fn capabilities_path_is_204_fallback_when_off() {
         "/.well-known/ktest-local-proxy/capabilities"
     ));
 }
+
+/// A provider whose saved key is a local secret (an earlier version could
+/// save one) leaves the store usable: inactive, nothing changes for the
+/// others; active, or as a mapped tier, only the requests that would go to
+/// it are refused (503, not retried, naming it), and its key is never sent.
+#[tokio::test]
+async fn a_saved_local_secret_key_refuses_only_its_provider() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let bad = format!("other-local-{}", "A".repeat(43));
+    let (mut store, profile_a, profile_b) = mapping_store(&a.url, &b.url, true);
+    store.providers[1].credential = crate::provider_store::Secret::new(bad.clone());
+    // The load-time check accepts it: one bad record does not take down the
+    // store (every request would otherwise be 503 `broken`).
+    store.validate(None).unwrap();
+    let secret = secret(&store);
+    let refused = |response: &str| {
+        assert_eq!(status(response), 503, "{response}");
+        assert!(response.contains("「B」"), "{response}");
+        assert!(
+            response.contains("\r\nx-should-retry: false\r\n"),
+            "{response}"
+        );
+        assert!(!response.contains(&bad), "{response}");
+    };
+    let body = |model: &str| format!(r#"{{"model":"{model}","max_tokens":1}}"#);
+    // Active profile A: its default tier works, its haiku tier (on B) is
+    // refused.
+    let state = profile_state(&store, &default.url);
+    let response = send_bytes(
+        Arc::clone(&state),
+        mapped_request(
+            &secret,
+            "/v1/messages",
+            &[],
+            body("claude-sonnet-5-5").as_bytes(),
+        ),
+    )
+    .await;
+    assert_eq!(status(&response), 200, "{response}");
+    let response = send_bytes(
+        Arc::clone(&state),
+        mapped_request(
+            &secret,
+            "/v1/messages",
+            &[],
+            body("claude-haiku-4-5").as_bytes(),
+        ),
+    )
+    .await;
+    refused(&response);
+    // B active: every request to it is refused; switching back to A works.
+    store.active.claude = Some(profile_b);
+    let state = profile_state(&store, &default.url);
+    let response = send(
+        state,
+        EntryPoint::Main,
+        messages(&[("Authorization", &bearer(&secret))], "{}"),
+    )
+    .await;
+    refused(&response);
+    store.active.claude = Some(profile_a);
+    let state = profile_state(&store, &default.url);
+    let response = send_bytes(
+        state,
+        mapped_request(
+            &secret,
+            "/v1/messages",
+            &[],
+            body("claude-sonnet-5-5").as_bytes(),
+        ),
+    )
+    .await;
+    assert_eq!(status(&response), 200, "{response}");
+    assert!(b.requests().is_empty(), "B never received anything");
+    assert_eq!(a.requests().len(), 2);
+    assert!(default.requests().is_empty());
+}

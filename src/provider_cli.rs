@@ -2714,6 +2714,17 @@ pub(crate) fn doctor(report: &mut DoctorReport, token: Option<&str>) {
                 ),
                 None => {}
             }
+            // A saved key that is a local secret (written by an earlier
+            // version): requests to that provider are refused, the others
+            // work.
+            for provider in &store.providers {
+                if crate::local_secret::issuer(provider.credential.expose().trim()).is_some() {
+                    report.error(
+                        &format!("provider {}", provider.name),
+                        provider_profiles::local_secret_key_hint(),
+                    );
+                }
+            }
             if let Some(notice) = config
                 .as_ref()
                 .and_then(|config| mismatch_notice(store, config))

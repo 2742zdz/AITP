@@ -2118,3 +2118,127 @@ fn trace_redactor_records_metadata_only_for_a_short_credential_value() {
     assert_eq!(short.token("POST"), "POST");
     assert_eq!(short.token("x-SEVEN_7"), "<redacted>");
 }
+
+/// A route whose key is a local secret (an earlier version could save one)
+/// is refused on its own: its HTTP requests and WebSocket handshakes get a
+/// 503 that is not retried, nothing is sent; the other routes start and
+/// forward normally.
+#[tokio::test]
+async fn a_route_key_that_is_a_local_secret_refuses_only_that_route() {
+    let secret = format!("other-local-{}", "A".repeat(43));
+    let (url, server) = capture_gateway_requests(1, 0).await;
+    let (mut state, _root) = proof_test_state(&url);
+    state.codex_route = Some(
+        validate_route(
+            "Codex",
+            RouteConfig {
+                base_url: url.clone(),
+                api_key: secret.clone(),
+            },
+        )
+        .unwrap(),
+    );
+    let state = Arc::new(state);
+    for request in [
+        "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer MOCK_ONLY_CODEX\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+        "GET /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer MOCK_ONLY_CODEX\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_string(),
+    ] {
+        let response =
+            tls_request(Arc::clone(&state), EntryPoint::Main, OPENAI_HOST, request.as_bytes())
+                .await;
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 503"), "{text}");
+        assert!(text.contains("route_key_is_local_secret"), "{text}");
+        assert!(text.contains("init-codex"), "{text}");
+        assert!(!text.contains(&secret), "{text}");
+    }
+    // The Claude route (here the default route) is unaffected.
+    let response = tls_request(
+        Arc::clone(&state),
+        EntryPoint::Main,
+        ANTHROPIC_HOST,
+        b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    let (captured, _) = server.await.unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].target, "/v1/messages");
+    assert_eq!(
+        header_value(&captured[0].headers, "authorization"),
+        Some("Bearer MOCK_ONLY_GATEWAY")
+    );
+}
+
+/// Without provider profiles the three unchanged Preserve rows reach the
+/// Gateway exactly as before: request line and every header, in order, as
+/// the Gateway receives them.
+#[tokio::test]
+async fn main_preserve_unchanged_rows_are_pinned_on_the_wire() {
+    let cases: [(&str, &str); 3] = [
+        ("Authorization: Bearer sk-test-client\r\n", "sk-test-client"),
+        ("x-api-key: sk-test-only-key\r\n", "MOCK_ONLY_GATEWAY"),
+        ("", "MOCK_ONLY_GATEWAY"),
+    ];
+    let (url, server) = capture_gateway_requests(cases.len(), 0).await;
+    let (state, _root) = proof_test_state(&url);
+    let state = Arc::new(state);
+    for (credential, _) in cases {
+        let raw = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nUser-Agent: claude-cli/test\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: oauth-2025-04-20\r\n{credential}Content-Type: application/json\r\nx-claude-code-session-id: s-1\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let response = tls_request(
+            Arc::clone(&state),
+            EntryPoint::Main,
+            ANTHROPIC_HOST,
+            raw.as_bytes(),
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+    }
+    let (captured, _) = server.await.unwrap();
+    let authority = url.strip_prefix("http://").unwrap();
+    for (request, (credential, signed)) in captured.iter().zip(cases) {
+        let signature =
+            super::tests::test_signature("POST", &url, "/v1/messages?beta=true", signed);
+        let mut expected: Vec<(String, String)> = vec![
+            ("user-agent".into(), "claude-cli/test".into()),
+            ("anthropic-version".into(), "2023-06-01".into()),
+            ("anthropic-beta".into(), "oauth-2025-04-20".into()),
+        ];
+        match credential {
+            "" => {}
+            line => {
+                let (name, value) = line.trim_end().split_once(": ").unwrap();
+                expected.push((name.to_ascii_lowercase(), value.into()));
+            }
+        }
+        expected.extend([
+            ("content-type".into(), "application/json".into()),
+            ("x-claude-code-session-id".into(), "s-1".into()),
+        ]);
+        if !credential.starts_with("Authorization") {
+            expected.push(("authorization".into(), "Bearer MOCK_ONLY_GATEWAY".into()));
+        }
+        expected.extend([
+            (
+                crate::gateway_test::SIGNATURE_HEADER.to_ascii_lowercase(),
+                signature,
+            ),
+            ("accept".into(), "*/*".into()),
+            ("host".into(), authority.to_string()),
+            ("content-length".into(), "2".into()),
+        ]);
+        let actual: Vec<(String, String)> = request
+            .headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect();
+        assert_eq!(
+            (request.method.as_str(), request.target.as_str()),
+            ("POST", "/v1/messages?beta=true")
+        );
+        assert_eq!(actual, expected, "{credential:?}");
+        assert_eq!(request.body, b"{}");
+    }
+}

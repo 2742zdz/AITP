@@ -200,15 +200,22 @@ pub(crate) fn add_fields(input: &AddInput) -> Result<AddFields, TxError> {
 /// A provider key: one non-empty line without surrounding spaces, and no
 /// program's local secret.
 pub(crate) fn check_key(key: &Secret) -> Result<(), TxError> {
-    match crate::local_secret::issuer(key.expose().trim()) {
-        Some(name) if name == bin() => return Err(TxError::LocalSecret),
-        Some(_) => return Err(TxError::ForeignLocalSecret),
-        None => {}
+    if let Some(error) = local_secret_error(key.expose()) {
+        return Err(error);
     }
     if validate_api_key(key.expose()).is_err() || key.expose().trim() != key.expose() {
         return Err(TxError::KeyShape);
     }
     Ok(())
+}
+
+/// The refusal for a key that is a local secret: this program's or another
+/// local proxy program's.
+pub(crate) fn local_secret_error(key: &str) -> Option<TxError> {
+    match crate::local_secret::issuer(key.trim())? {
+        name if name == bin() => Some(TxError::LocalSecret),
+        _ => Some(TxError::ForeignLocalSecret),
+    }
 }
 
 /// The store after an add.

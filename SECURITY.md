@@ -99,7 +99,10 @@ credentials on the proxy.
   and never forwarded. This holds in every distribution of the proxy,
   also before provider profiles are enabled. A local secret of any
   program, this one included, is refused as a provider or route key when
-  it is entered, migrated, imported or loaded.
+  it is entered, migrated or imported. One saved by an earlier version is
+  never sent: requests to that provider or route are refused (503) and
+  `aitp doctor` names it, while the other providers and routes keep
+  working.
 - These rules cover the API requests the proxy manages and their
   credential headers. Plain HTTP requests to other hosts and CONNECT
   tunnels to other hosts are relayed unchanged; the proxy does not read

@@ -1565,6 +1565,10 @@ async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response 
                 .ok()
                 .and_then(|()| std::fs::read_to_string(&config.ca_cert_path).ok())
                 .unwrap_or_default();
+            // A saved key that is a local secret is never sent.
+            if let Some(refusal) = tx::local_secret_error(provider.credential.expose()) {
+                return Err(tx_error(&refusal));
+            }
             let base_url = if provider.template == store::Template::Official {
                 store::OFFICIAL_BASE_URL.to_string()
             } else {

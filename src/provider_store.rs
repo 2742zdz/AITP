@@ -1253,12 +1253,12 @@ impl Store {
                 bail!("{label}: base_url is not normalized");
             }
             let credential = provider.credential.expose();
-            // Any program's local secret (also an earlier one of this
-            // program) is never a provider key: it would be sent to the
-            // provider.
-            if local_secret::issuer(credential.trim()).is_some() {
-                bail!("{label}: the credential is a local secret, not a provider key");
-            }
+            // A credential that is a local secret is not refused here: one
+            // bad record must not make the whole store unusable. Writers
+            // refuse it (`provider_tx::check_key`, init, migration, import);
+            // a saved one is refused where it would be sent
+            // (`local_proxy::forward_to_provider`, the management page's
+            // probes) and reported by `doctor`.
             if validate_api_key(credential).is_err()
                 || credential.trim() != credential
                 || credential.len() > MAX_CREDENTIAL_BYTES
