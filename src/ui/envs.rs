@@ -1,18 +1,18 @@
 //! Environments on the management page (multi-environment spec §3.10).
 //!
 //! The page addresses every per-environment route as `/api/env/<id>/…`
-//! and lists environments with `GET /api/environments`. This build serves
-//! only the old layout (rev 6: `<root>/services.json` does not exist):
-//! the list holds the one environment this process was started in, marked
-//! `layout: "legacy"` with the hint to run `migrate`; `/api/env/<that id>/…`
-//! reaches the existing handlers, and every other id, adding a directory
-//! and start / stop answer 409 with the same hint. The unprefixed routes
-//! stay (older pages and tests).
+//! and lists environments with `GET /api/environments`. In the old layout
+//! (rev 6: `<root>/services.json` does not exist) the list holds the one
+//! environment this process was started in, marked `layout: "legacy"`
+//! with the hint to run `migrate`; `/api/env/<that id>/…` reaches the
+//! existing handlers, and every other id, adding a directory and start /
+//! stop answer 409 with the same hint. The unprefixed routes stay (older
+//! pages and tests).
 //!
-//! The new layout (registry, supervisor receipts, `init --create-only`)
-//! plugs in at [`layout`] and the handlers in `api.rs` once the service
-//! layer exists; until then a `services.json` that exists, or cannot be
-//! read, is refused rather than treated as the old layout.
+//! The new layout (`services.json` exists) is served by `single`: the
+//! registry, the supervisor's receipt, the service operation layer and
+//! `init --create-only`. A root whose `services.json` cannot even be
+//! examined is refused, never taken for either layout.
 
 use crate::env_context::EnvContext;
 use crate::environment_scope;
@@ -71,13 +71,15 @@ pub(crate) fn current(env: &EnvContext, state_dir: &Path) -> Current {
     }
 }
 
-/// The two layouts of rev 6 §2, as far as this build serves them.
+/// The two layouts of rev 6 §2.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Layout {
     /// `services.json` is exactly `NotFound`.
     Legacy,
-    /// It exists (the new layout, not served by this build) or could not be
-    /// examined: never taken for the old layout.
+    /// It exists (whether it can be read is decided per request).
+    Ready,
+    /// The root is not a directory, or whether `services.json` exists
+    /// could not be examined: neither layout.
     Unsupported,
 }
 
@@ -89,7 +91,8 @@ pub(crate) fn layout(service_root: &Path) -> Layout {
     }
     match std::fs::symlink_metadata(service_root.join("services.json")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Layout::Legacy,
-        _ => Layout::Unsupported,
+        Ok(_) => Layout::Ready,
+        Err(_) => Layout::Unsupported,
     }
 }
 
@@ -100,7 +103,7 @@ pub(crate) fn legacy_hint() -> String {
 
 pub(crate) fn unsupported_hint() -> String {
     format!(
-        "无法确认服务布局（services.json）；这个版本的管理页只能管理旧布局。运行 {} status 查看",
+        "无法确认服务布局（services.json）；运行 {} status 查看",
         bin()
     )
 }
@@ -161,7 +164,7 @@ pub(crate) struct EnvironmentsDto {
 
 /// One line, ≤ 4 KiB, one trailing newline removed, absolute; read as a
 /// private file without repairing anything (the page only looks).
-fn read_product_dir(dir: &Path) -> Option<PathBuf> {
+pub(super) fn read_product_dir(dir: &Path) -> Option<PathBuf> {
     const CAP: usize = 4096;
     let raw = match crate::private_file::read_with(
         &dir.join(environment_scope::PRODUCT_DIR_FILENAME),
@@ -193,7 +196,7 @@ fn is_dir(path: &Path) -> Option<bool> {
     }
 }
 
-fn product(family: &'static str, dir: Option<PathBuf>) -> ProductDto {
+pub(super) fn product(family: &'static str, dir: Option<PathBuf>) -> ProductDto {
     ProductDto {
         family,
         present: dir.as_ref().and_then(|dir| is_dir(dir)),
@@ -373,7 +376,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(layout(dir.path()), Layout::Legacy);
         std::fs::write(dir.path().join("services.json"), "{}").unwrap();
-        assert_eq!(layout(dir.path()), Layout::Unsupported);
+        assert_eq!(layout(dir.path()), Layout::Ready);
         // A root that is not a directory cannot prove "NotFound".
         let file = dir.path().join("file");
         std::fs::write(&file, "").unwrap();

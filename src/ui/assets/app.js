@@ -3157,8 +3157,9 @@
           if (error instanceof Dead) return;
           throw error;
         }
-        // 写后读：不论结果，都重新读取环境列表（POST 返回之前发出的列表读取已被丢弃）。
-        await refreshEnvs();
+        // 写后读：不论结果，都重新读取环境列表和当前环境的快照（POST 返回之前发出的
+        // 读取已被丢弃）。
+        await Promise.all([refreshEnvs(), refresh()]);
         if (my !== instance || S.dead) return;
         clearSecrets([key]);
         if (result.status === 200) {

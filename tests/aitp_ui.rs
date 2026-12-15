@@ -2681,7 +2681,7 @@ fn environment_routes_follow_the_layout_after_start() {
         let reply = ui.post(write, &json!({}));
         assert_ne!(reply.status, 409, "{}", reply.text());
     };
-    let assert_refused = |ui: &Ui, why: &str| {
+    let assert_refused = |ui: &Ui, why: &str, code: &str| {
         for path in [
             "/api/environments",
             "/api/env/default/snapshot",
@@ -2689,24 +2689,25 @@ fn environment_routes_follow_the_layout_after_start() {
         ] {
             let reply = ui.get(path);
             assert_eq!(reply.status, 409, "{why} {path}: {}", reply.text());
-            assert_eq!(reply.json()["error"], "layout_unsupported", "{why} {path}");
+            assert_eq!(reply.json()["error"], code, "{why} {path}");
         }
         let reply = ui.post(write, &json!({}));
         assert_eq!(reply.status, 409, "{why}: {}", reply.text());
-        assert_eq!(reply.json()["error"], "layout_unsupported", "{why}");
+        assert_eq!(reply.json()["error"], code, "{why}");
         // The unprefixed route is unchanged.
         assert_eq!(ui.get("/api/snapshot").status, 200, "{why}");
     };
     assert_served(&ui);
     let services = sandbox.aitp_dir().join("services.json");
-    // Created after the page started: the new layout.
+    // Created after the page started: the new layout, whose registry
+    // cannot be read here (never taken for the old layout).
     std::fs::write(&services, b"{}").unwrap();
-    assert_refused(&ui, "services.json exists");
+    assert_refused(&ui, "services.json exists", "registry_unreadable");
     std::fs::remove_file(&services).unwrap();
     assert_served(&ui);
     // A dangling link: present but unreadable, never the old layout.
     std::os::unix::fs::symlink(sandbox.root.join("nowhere"), &services).unwrap();
-    assert_refused(&ui, "dangling link");
+    assert_refused(&ui, "dangling link", "registry_unreadable");
     std::fs::remove_file(&services).unwrap();
     assert_served(&ui);
     // Cannot be examined at all (no search permission on the directory;

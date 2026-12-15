@@ -54,7 +54,9 @@
 // CODEX_HOME, TMPDIR) under the system temp directory; the platform opener
 // is a script on PATH that only records the launch file's path, and the
 // browsers run with throwaway profiles inside the same workspace. No
-// service is installed (AITP_SKIP_START=1). CHROME_BIN / FIREFOX_BIN pick
+// service is installed (AITP_SKIP_START=1). `--aitp` is a debug build: the
+// old-layout home (AITP_TEST_OLD_LAYOUT) and another user's data
+// (AITP_TEST_EUID) are debug-only hooks. CHROME_BIN / FIREFOX_BIN pick
 // the browser program to run (with that throwaway profile); nothing else
 // is taken from the environment. A browser that is not installed is SKIP.
 // Windows: refused (exit 0, SKIP): the opener is ShellExecuteW there and
@@ -151,7 +153,9 @@ function startGateway() {
 // ---------------------------------------------------------------- Workspace
 
 class Workspace {
-    constructor(aitp) {
+    /** `oldLayout`: `init` leaves the old layout (no services.json). */
+    constructor(aitp, oldLayout = true) {
+        this.oldLayout = oldLayout;
         this.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aitp-ui-browser-'));
         fs.chmodSync(this.dir, 0o700);
         this.home = path.join(this.dir, 'home');
@@ -187,6 +191,7 @@ class Workspace {
             CODEX_HOME: path.join(this.home, '.codex'),
             AITP_SKIP_START: '1',
             AITP_UPSTREAM_PROXY: 'direct',
+            ...(this.oldLayout ? {AITP_TEST_OLD_LAYOUT: '1'} : {}),
             UI_OPENED_LOG: this.opened,
             PATH: `${this.bin}${path.delimiter}${process.env.PATH}`,
         }, extra || {});
@@ -1151,8 +1156,59 @@ async function chromeSession(page, ws, results, gateway) {
             await ws.stopUi(ui);
         }
     });
+    await newLayoutSession(page, ws, results, gateway);
     await mockSession(page, ws, results);
-    void gateway;
+}
+
+// 12. The new layout on the real back end, read-only: a fresh home whose
+//     `init` (no service started) leaves services.json. The list, the
+//     per-environment read and the refusals; nothing is added, started or
+//     stopped here (that is covered by tests/aitp_ui_single.rs).
+async function newLayoutSession(page, ws, results, gateway) {
+    const fresh = new Workspace(ws.aitpSource, false);
+    try {
+        fresh.run('init', '--base-url', gateway.url, '--api-key', 'sk-browser-n-0123456789');
+        assert.ok(fs.existsSync(path.join(fresh.home, '.aitp', 'services.json')), 'init left the new layout');
+        const ui = await fresh.startUi();
+        try {
+            await check(results, 'chrome', 'new layout (real back end): listed, no migrate hint, add enabled; refusals are definite', async () => {
+                await login(page, ui);
+                await waitFor('the environment list', () => page.evaluate('document.getElementById("env-switch").options.length === 1 && document.getElementById("env-switch").value === "default"'));
+                assert.equal(await page.evaluate('Boolean(document.getElementById("layout-notice"))'), false, 'no migrate hint');
+                await waitFor('add enabled', () => page.evaluate('!document.querySelector("[data-key=env-add]").disabled'));
+                const session = page.lastSession();
+                const api = (method, apiPath, body) => fetch(`http://127.0.0.1:${ui.port}${apiPath}`, {
+                    method,
+                    headers: Object.assign({'X-AITP-Session': session}, body === undefined ? {} : {'Content-Type': 'application/json', Origin: `http://127.0.0.1:${ui.port}`}),
+                    body: body === undefined ? undefined : JSON.stringify(body),
+                });
+                const list = await (await api('GET', '/api/environments')).json();
+                assert.equal(list.layout, 'ready');
+                assert.equal(list.can_add, true);
+                assert.equal(list.notice, null);
+                assert.deepEqual(list.environments.map((env) => env.id), ['default']);
+                const env = list.environments[0];
+                assert.equal(env.service, true);
+                assert.equal(env.enabled, false);
+                assert.equal(env.providers, true);
+                const snapshot = await (await api('GET', '/api/env/default/snapshot')).json();
+                assert.equal(snapshot.ok, true);
+                const unknown = await api('GET', '/api/env/claude-0123456789abcdef01234567/snapshot');
+                assert.equal(unknown.status, 404);
+                assert.equal((await unknown.json()).error, 'unknown_environment');
+                const refused = await api('POST', '/api/environments/preflight', {dir: path.join(fresh.home, '.claude')});
+                assert.equal(refused.status, 409);
+                assert.equal((await refused.json()).error, 'default_product_dir');
+                return `default: ${env.state}/${env.reason}`;
+            });
+        } finally {
+            await fresh.stopUi(ui);
+        }
+    } catch (error) {
+        results.push(['FAIL', 'chrome', 'new layout (real back end)', error.stack || error.message]);
+    } finally {
+        await fresh.cleanup(false);
+    }
 }
 
 // ---------------------------------------------------------------- Mock multi-environment back end
@@ -1788,6 +1844,7 @@ async function main() {
             continue;
         }
         const ws = new Workspace(args.aitp);
+        ws.aitpSource = args.aitp;
         ws.screenshots = args.screenshots;
         try {
             const gateway = await startGateway();

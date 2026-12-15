@@ -24,6 +24,10 @@ path = "src/bin/aitp/main.rs"
 name = "aitp_ui"
 required-features = ["ui"]
 
+[[test]]
+name = "aitp_ui_single"
+required-features = ["ui"]
+
 [features]
 default = ["ui"]
 # The local management page (`aitp ui`): its HTTP server and embedded page.
