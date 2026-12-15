@@ -16,7 +16,7 @@ use super::crypto::{self, Sealed};
 use super::http::{self, Head, Response};
 use super::net;
 use super::state::{self, Classified, Settings, StoreView};
-use super::{Ui, dto, envs};
+use super::{Scoped, Ui, dto, envs, single};
 use crate::provider_cli::{self, Target, Waited};
 use crate::provider_store::{self as store, Op, Secret, SettingsStep};
 use crate::provider_tx::{self as tx, TxError};
@@ -29,7 +29,9 @@ use tokio::net::TcpStream;
 
 /// Runs `work` on its own thread (store reads, locks, probes and waits
 /// block; some build their own runtime).
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(super) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let _ = sender.send(work());
@@ -37,7 +39,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     receiver.await.ok()
 }
 
-fn error(status: u16, code: &str, message: &str) -> Response {
+pub(super) fn error(status: u16, code: &str, message: &str) -> Response {
     Response::json(
         status,
         &json!({"ok": false, "error": code, "message": message}),
@@ -165,8 +167,8 @@ enum Action {
     Mapping(String),
     /// `POST /api/environments` and `/api/environments/preflight`.
     AddEnvironment,
-    /// `POST /api/env/<id>/service/start|stop`.
-    Service,
+    /// `POST /api/env/<id>/service/start|stop` (`true`: start).
+    Service(bool),
 }
 
 fn post_action(path: &str) -> Option<Action> {
@@ -199,9 +201,10 @@ fn post_action(path: &str) -> Option<Action> {
 fn env_post_action(path: &str) -> Option<(&str, Action)> {
     let (id, rest) = envs::split(path)?;
     let action = match rest {
-        "service/start" | "service/stop" => Action::Service,
+        "service/start" => Action::Service(true),
+        "service/stop" => Action::Service(false),
         _ => match post_action(&format!("/api/{rest}"))? {
-            Action::Hello | Action::Session | Action::AddEnvironment | Action::Service => {
+            Action::Hello | Action::Session | Action::AddEnvironment | Action::Service(_) => {
                 return None;
             }
             action => action,
@@ -211,22 +214,44 @@ fn env_post_action(path: &str) -> Option<(&str, Action)> {
 }
 
 /// 409 with the hint of the layout this build serves: nothing was read,
-/// written or started.
+/// written or started (the old layout, or one that cannot be examined).
 fn environments_refused(ui: &Ui) -> Response {
     match envs::layout(&ui.current.service_root) {
         envs::Layout::Legacy => error(409, "legacy_layout", &envs::legacy_hint()),
-        envs::Layout::Unsupported => error(409, "layout_unsupported", &envs::unsupported_hint()),
+        envs::Layout::Ready | envs::Layout::Unsupported => {
+            error(409, "layout_unsupported", &envs::unsupported_hint())
+        }
     }
 }
 
-/// Another environment than the one this process serves, or any id once
-/// the layout is no longer exactly the old one (`services.json` exists or
-/// cannot be examined): refused, like `/api/environments`.
-fn env_gate(ui: &Ui, id: &str) -> Result<(), Response> {
-    if id == ui.current.id && envs::layout(&ui.current.service_root) == envs::Layout::Legacy {
-        Ok(())
-    } else {
-        Err(environments_refused(ui))
+/// The environment `/api/env/<id>/…` reads and writes. Old layout: only
+/// the one this process serves (another id, or a layout that is no longer
+/// exactly the old one, is refused like `/api/environments`). New layout:
+/// a known, confirmed environment that has a Claude part, through its own
+/// registered context (`single::scope`).
+async fn env_gate(ui: &Arc<Ui>, id: &str) -> Result<Scoped, Response> {
+    match envs::layout(&ui.current.service_root) {
+        envs::Layout::Legacy if id == ui.current.id => Ok(ui.process_scope()),
+        envs::Layout::Ready => {
+            let (ui, id) = (Arc::clone(ui), id.to_string());
+            blocking(move || single::scope(&ui.current, &id))
+                .await
+                .unwrap_or_else(|| Err(error(500, "unknown", "读取环境失败")))
+        }
+        _ => Err(environments_refused(ui)),
+    }
+}
+
+/// The environment of an unprefixed route (`/api/snapshot`, `/api/…`):
+/// in the new layout this process's environment through the same checks
+/// as `/api/env/<its id>/…` (registry, identity); in the confirmed old
+/// layout as before; otherwise refused.
+async fn process_gate(ui: &Arc<Ui>) -> Result<Scoped, Response> {
+    match envs::layout(&ui.current.service_root) {
+        envs::Layout::Ready => env_gate(ui, &ui.current.id.clone()).await,
+        envs::Layout::Legacy => Ok(ui.process_scope()),
+        // Neither layout confirmed: refused like the prefixed routes.
+        envs::Layout::Unsupported => Err(environments_refused(ui)),
     }
 }
 
@@ -260,27 +285,30 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             if let Err(response) = session(ui, head) {
                 return response;
             }
-            let read = match path.as_str() {
+            let (scope, read) = match path.as_str() {
                 "/api/environments" => return environments(ui).await,
-                "/api/snapshot" => "snapshot",
-                "/api/diagnostics" => "diagnostics",
+                unprefixed @ ("/api/snapshot" | "/api/diagnostics") => match process_gate(ui).await
+                {
+                    Ok(scope) => (scope, &unprefixed["/api/".len()..]),
+                    Err(response) => return response,
+                },
                 // The same reads under `/api/env/<id>/`.
                 other => match envs::split(other) {
                     Some((id, rest @ ("snapshot" | "diagnostics"))) => {
-                        if let Err(response) = env_gate(ui, id) {
-                            return response;
+                        match env_gate(ui, id).await {
+                            Ok(scope) => (scope, rest),
+                            Err(response) => return response,
                         }
-                        rest
                     }
                     _ => return Response::status(404),
                 },
             };
             match read {
-                "snapshot" => snapshot(ui).await,
+                "snapshot" => snapshot(scope).await,
                 "diagnostics" => {
                     // A user action (copying the diagnostics), unlike polling.
                     ui.touch();
-                    diagnostics(ui).await
+                    diagnostics(ui, scope).await
                 }
                 _ => Response::status(404),
             }
@@ -308,16 +336,44 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             let Some(action) = action else {
                 return Response::status(404);
             };
-            // Old layout: adding a directory and start / stop are refused,
-            // and so is any other environment (before the body is read).
-            if matches!(action, Action::AddEnvironment | Action::Service) {
-                return environments_refused(ui);
+            // Adding a directory and start / stop: only the new layout
+            // (refused before the body is read otherwise).
+            if matches!(action, Action::AddEnvironment | Action::Service(_)) {
+                if envs::layout(&ui.current.service_root) != envs::Layout::Ready {
+                    return environments_refused(ui);
+                }
+                let Some(body) = http::read_body(stream, started, length).await else {
+                    return Response::status(400);
+                };
+                // The session was checked above.
+                let Some(seal) = seal else {
+                    return Response::status(401);
+                };
+                return match action {
+                    Action::Service(start) => {
+                        single::service(ui, scoped.unwrap_or_default(), start, &body).await
+                    }
+                    _ if path == "/api/environments/preflight" => {
+                        single::preflight(ui, &body).await
+                    }
+                    _ => single::add(ui, &seal, &body).await,
+                };
             }
-            if let Some(id) = scoped
-                && let Err(response) = env_gate(ui, id)
-            {
-                return response;
-            }
+            // Any other environment than this process's in the old layout,
+            // or an unknown, unconfirmed or Codex one in the new layout:
+            // refused before the body is read.
+            let scope = match scoped {
+                Some(id) => match env_gate(ui, id).await {
+                    Ok(scope) => scope,
+                    Err(response) => return response,
+                },
+                // The session exchange touches no environment.
+                None if seal.is_none() => ui.process_scope(),
+                None => match process_gate(ui).await {
+                    Ok(scope) => scope,
+                    Err(response) => return response,
+                },
+            };
             let Some(body) = http::read_body(stream, started, length).await else {
                 return Response::status(400);
             };
@@ -332,14 +388,14 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
             // action only once it is valid.
             match action {
                 Action::Session | Action::Hello => unreachable!("handled above"),
-                Action::AddEnvironment | Action::Service => unreachable!("refused above"),
-                Action::AddProvider => add(ui, &path, &seal, &body).await,
-                Action::Edit(id) => edit(ui, &path, &seal, &id, &body).await,
-                Action::Delete(id) => delete(ui, &id, &body).await,
-                Action::Use(id) => use_profile(ui, &id, &body).await,
-                Action::Mapping(id) => mapping(ui, &id, &body).await,
-                Action::Test(id) => network(ui, &id, &body, false).await,
-                Action::Models(id) => network(ui, &id, &body, true).await,
+                Action::AddEnvironment | Action::Service(_) => unreachable!("handled above"),
+                Action::AddProvider => add(ui, scope, &path, &seal, &body).await,
+                Action::Edit(id) => edit(ui, scope, &path, &seal, &id, &body).await,
+                Action::Delete(id) => delete(ui, scope, &id, &body).await,
+                Action::Use(id) => use_profile(ui, scope, &id, &body).await,
+                Action::Mapping(id) => mapping(ui, scope, &id, &body).await,
+                Action::Test(id) => network(ui, scope, &id, &body, false).await,
+                Action::Models(id) => network(ui, scope, &id, &body, true).await,
             }
         }
         _ => Response::status(405),
@@ -475,10 +531,12 @@ fn observe(paths: &store::StoreCtx) -> Observed {
 /// with the `migrate` hint; its state and listen address come from the
 /// same observation as the snapshot.
 async fn environments(ui: &Arc<Ui>) -> Response {
-    if envs::layout(&ui.current.service_root) != envs::Layout::Legacy {
-        return environments_refused(ui);
+    match envs::layout(&ui.current.service_root) {
+        envs::Layout::Legacy => {}
+        envs::Layout::Ready => return single::environments(ui).await,
+        envs::Layout::Unsupported => return environments_refused(ui),
     }
-    let paths = ui.paths();
+    let paths = ui.process_scope().paths();
     let ui = Arc::clone(ui);
     let Some(value) = blocking(move || {
         let (classified, _, _, proxy) = observe(&paths);
@@ -501,8 +559,8 @@ async fn environments(ui: &Arc<Ui>) -> Response {
     }
 }
 
-async fn snapshot(ui: &Arc<Ui>) -> Response {
-    let paths = ui.paths();
+async fn snapshot(scope: Scoped) -> Response {
+    let paths = scope.paths();
     let Some(value) = blocking(move || {
         let (classified, settings, env, proxy) = observe(&paths);
         serde_json::to_value(dto::snapshot(&classified, settings, env.as_ref(), proxy))
@@ -520,13 +578,13 @@ async fn snapshot(ui: &Arc<Ui>) -> Response {
     }
 }
 
-async fn diagnostics(ui: &Arc<Ui>) -> Response {
-    let paths = ui.paths();
+async fn diagnostics(ui: &Arc<Ui>, scope: Scoped) -> Response {
+    let paths = scope.paths();
     let failure = ui
         .last_failure
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
+        .get(&scope.dir)
         .map(|(action, failure)| (*action, failure.stage.code(), failure.status));
     let code = ui.code.to_string();
     let session = ui
@@ -717,7 +775,7 @@ fn parse<T: serde::de::DeserializeOwned>(
 
 /// A body that is a JSON object (serde would also take a struct written
 /// as an array), parsed strictly into `T`.
-fn parse_object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ()> {
+pub(super) fn parse_object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ()> {
     let first = body.iter().find(|b| !b.is_ascii_whitespace());
     if first != Some(&b'{') {
         return Err(());
@@ -725,7 +783,7 @@ fn parse_object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ()> {
     serde_json::from_slice(body).map_err(|_| ())
 }
 
-fn tx_error(failure: &TxError) -> Response {
+pub(super) fn tx_error(failure: &TxError) -> Response {
     let (status, code, message) = match failure {
         TxError::UnknownTemplate => (400, "template_invalid", "模板无效"),
         TxError::OfficialBaseUrl | TxError::OfficialAuth => {
@@ -992,13 +1050,14 @@ enum Failed {
 /// released, the wait for the running proxy.
 async fn write(
     ui: &Arc<Ui>,
+    scope: Scoped,
     baseline: String,
     confirm: Option<String>,
     action: String,
     plan: impl FnOnce(&Classified) -> Result<Plan, Response> + Send + 'static,
 ) -> Response {
     let _serial = ui.writes.lock().await;
-    let paths = ui.paths();
+    let paths = scope.paths();
     // (target, disk, wait for the proxy, the proxy answered the
     // capabilities check before a first schema 2 save)
     type Done = (Target, &'static str, bool, bool);
@@ -1178,7 +1237,7 @@ async fn write(
     };
     let (proxy, observed) = if wait {
         let waited_target = target.clone();
-        let env = Arc::clone(&ui.env);
+        let env = Arc::clone(&scope.env);
         let Some(waited) =
             blocking(move || provider_cli::wait_applied_in(&env, &waited_target)).await
         else {
@@ -1263,7 +1322,7 @@ struct EgressBody {
     proxy: Option<Sealed>,
 }
 
-async fn add(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], body: &[u8]) -> Response {
+async fn add(ui: &Arc<Ui>, scope: Scoped, path: &str, seal: &[u8; 32], body: &[u8]) -> Response {
     let body: AddBody = match parse(body, |body: &AddBody| &body.baseline) {
         Ok(body) => body,
         Err(response) => return response,
@@ -1310,6 +1369,7 @@ async fn add(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], body: &[u8]) -> Response
     ui.touch();
     write(
         ui,
+        scope,
         body.baseline,
         None,
         path.to_string(),
@@ -1354,7 +1414,14 @@ struct EditBody {
     confirm: Option<String>,
 }
 
-async fn edit(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], id: &str, body: &[u8]) -> Response {
+async fn edit(
+    ui: &Arc<Ui>,
+    scope: Scoped,
+    path: &str,
+    seal: &[u8; 32],
+    id: &str,
+    body: &[u8],
+) -> Response {
     let body: EditBody = match parse(body, |body: &EditBody| &body.baseline) {
         Ok(body) => body,
         Err(response) => return response,
@@ -1391,6 +1458,7 @@ async fn edit(ui: &Arc<Ui>, path: &str, seal: &[u8; 32], id: &str, body: &[u8]) 
     let id = id.to_string();
     write(
         ui,
+        scope,
         body.baseline,
         body.confirm,
         path.to_string(),
@@ -1412,7 +1480,7 @@ fn only_baseline(body: &[u8]) -> Result<String, Response> {
     parse(body, |body: &BaselineBody| &body.baseline).map(|body| body.baseline)
 }
 
-async fn delete(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
+async fn delete(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8]) -> Response {
     let baseline = match only_baseline(body) {
         Ok(baseline) => baseline,
         Err(response) => return response,
@@ -1420,7 +1488,7 @@ async fn delete(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
     ui.touch();
     let id = id.to_string();
     let action = format!("/api/providers/{id}/delete");
-    write(ui, baseline, None, action, move |classified| {
+    write(ui, scope, baseline, None, action, move |classified| {
         let (current, _) = classified
             .current()
             .ok_or_else(|| tx_error(&TxError::ProviderMissing))?;
@@ -1471,7 +1539,7 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
-async fn use_profile(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
+async fn use_profile(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8]) -> Response {
     let body: UseBody = match parse(body, |body: &UseBody| &body.baseline) {
         Ok(body) => body,
         Err(response) => return response,
@@ -1479,27 +1547,34 @@ async fn use_profile(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
     ui.touch();
     let id = id.to_string();
     let action = format!("/api/profiles/{id}/use");
-    write(ui, body.baseline, body.confirm, action, move |classified| {
-        // Only when Claude Code already goes through this instance: the
-        // page never takes over or writes the settings.
-        if state::settings_status(classified) != Settings::ThisInstance {
-            return Err(error(
-                409,
-                "not_connected",
-                "Claude Code 未接入：运行一键命令或 aitp init",
-            ));
-        }
-        let (current, _) = classified
-            .current()
-            .ok_or_else(|| error(404, "profile_missing", "配置不存在"))?;
-        if current.profile(&id).is_none() {
-            return Err(error(404, "profile_missing", "配置不存在（可能已被删除）"));
-        }
-        Ok(match tx::use_profile(current, &id) {
-            tx::UsePlan::AlreadySelected => Plan::AlreadySelected(id),
-            tx::UsePlan::Switch(next) => Plan::Commit(Op::Switch, next),
-        })
-    })
+    write(
+        ui,
+        scope,
+        body.baseline,
+        body.confirm,
+        action,
+        move |classified| {
+            // Only when Claude Code already goes through this instance: the
+            // page never takes over or writes the settings.
+            if state::settings_status(classified) != Settings::ThisInstance {
+                return Err(error(
+                    409,
+                    "not_connected",
+                    "Claude Code 未接入：运行一键命令或 aitp init",
+                ));
+            }
+            let (current, _) = classified
+                .current()
+                .ok_or_else(|| error(404, "profile_missing", "配置不存在"))?;
+            if current.profile(&id).is_none() {
+                return Err(error(404, "profile_missing", "配置不存在（可能已被删除）"));
+            }
+            Ok(match tx::use_profile(current, &id) {
+                tx::UsePlan::AlreadySelected => Plan::AlreadySelected(id),
+                tx::UsePlan::Switch(next) => Plan::Commit(Op::Switch, next),
+            })
+        },
+    )
     .await
 }
 
@@ -1570,7 +1645,7 @@ fn mapping_input(body: &MappingBody) -> Result<tx::ProfileEditInput, Response> {
     Ok(input)
 }
 
-async fn mapping(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
+async fn mapping(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8]) -> Response {
     let body: MappingBody = match parse(body, |body: &MappingBody| &body.baseline) {
         Ok(body) => body,
         Err(response) => return response,
@@ -1582,16 +1657,23 @@ async fn mapping(ui: &Arc<Ui>, id: &str, body: &[u8]) -> Response {
     ui.touch();
     let id = id.to_string();
     let action = format!("/api/profiles/{id}");
-    write(ui, body.baseline, body.confirm, action, move |classified| {
-        let (current, _) = classified
-            .current()
-            .ok_or_else(|| tx_error(&TxError::ProfileMissing))?;
-        match tx::edit_profile(current, &id, &input) {
-            Ok(tx::ProfileEditPlan::Unchanged) => Ok(Plan::Unchanged),
-            Ok(tx::ProfileEditPlan::Commit(next)) => Ok(Plan::Mapping { profile: id, next }),
-            Err(failure) => Err(tx_error(&failure)),
-        }
-    })
+    write(
+        ui,
+        scope,
+        body.baseline,
+        body.confirm,
+        action,
+        move |classified| {
+            let (current, _) = classified
+                .current()
+                .ok_or_else(|| tx_error(&TxError::ProfileMissing))?;
+            match tx::edit_profile(current, &id, &input) {
+                Ok(tx::ProfileEditPlan::Unchanged) => Ok(Plan::Unchanged),
+                Ok(tx::ProfileEditPlan::Commit(next)) => Ok(Plan::Mapping { profile: id, next }),
+                Err(failure) => Err(tx_error(&failure)),
+            }
+        },
+    )
     .await
 }
 
@@ -1613,13 +1695,15 @@ fn network_stopped() -> Response {
 
 /// test / models: eligibility and the baseline checked on every request,
 /// and everything the request uses from that one snapshot.
-async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response {
+async fn network(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8], models: bool) -> Response {
     let baseline = match only_baseline(body) {
         Ok(baseline) => baseline,
         Err(response) => return response,
     };
     ui.touch();
     let action = if models { "models" } else { "test" };
+    // The last failure is kept per environment (its state directory).
+    let failure_key = scope.dir.clone();
     // One budget for the whole action, preparation included.
     let deadline = Instant::now() + net::BUDGET_TIME;
     let over_budget = |ui: &Arc<Ui>| {
@@ -1628,10 +1712,13 @@ async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response 
             status: None,
         };
         let response = failure_response(&failure);
-        *ui.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some((action, failure));
+        ui.last_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(failure_key.clone(), (action, failure));
         response
     };
-    let paths = ui.paths();
+    let paths = scope.paths();
     let id = id.to_string();
     type Prepared = (
         net::Target,
@@ -1758,7 +1845,10 @@ async fn network(ui: &Arc<Ui>, id: &str, body: &[u8], models: bool) -> Response 
         Ok(value) => Response::json(200, &value),
         Err(failure) => {
             let response = failure_response(&failure);
-            *ui.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some((action, failure));
+            ui.last_failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(failure_key, (action, failure));
             response
         }
     }
@@ -1841,11 +1931,11 @@ mod tests {
         ));
         assert!(matches!(
             scoped("/api/env/default/service/start"),
-            Some((_, Action::Service))
+            Some((_, Action::Service(true)))
         ));
         assert!(matches!(
             scoped("/api/env/default/service/stop"),
-            Some((_, Action::Service))
+            Some((_, Action::Service(false)))
         ));
         for refused in [
             "/api/env/default/session",

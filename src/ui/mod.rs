@@ -14,6 +14,7 @@ mod envs;
 mod http;
 mod launch;
 mod net;
+mod single;
 mod state;
 
 use crate::env_context::EnvContext;
@@ -48,8 +49,10 @@ pub(crate) struct Ui {
     /// (the watcher retries a removal that failed); never before, so a
     /// slow browser or opener still finds it.
     pub(crate) launch_doomed: std::sync::atomic::AtomicBool,
-    /// The last network-action failure of this session (diagnostics).
-    pub(crate) last_failure: Mutex<Option<(&'static str, net::Failure)>>,
+    /// The last network-action failure of this session (diagnostics), per
+    /// environment (its state directory).
+    pub(crate) last_failure:
+        Mutex<std::collections::HashMap<PathBuf, (&'static str, net::Failure)>>,
     /// The launch code as shown (scrubbed from diagnostics).
     pub(crate) code: Zeroizing<String>,
     /// This process's signing key (its public half is in every page).
@@ -59,12 +62,33 @@ pub(crate) struct Ui {
     /// UI writes run one at a time (the locks also serialize them with
     /// every other writer).
     pub(crate) writes: tokio::sync::Mutex<()>,
+    /// The preflights of "add a directory" not used yet (one-time ids).
+    pub(crate) adds: Mutex<single::Ops>,
     pub(crate) shutdown: tokio::sync::Notify,
 }
 
-impl Ui {
+/// The environment one request reads and writes: this process's (the
+/// unprefixed routes; the old layout) or a registered one (the new layout,
+/// `/api/env/<id>/…`).
+#[derive(Clone)]
+pub(crate) struct Scoped {
+    pub(crate) env: Arc<EnvContext>,
+    pub(crate) dir: PathBuf,
+}
+
+impl Scoped {
     pub(crate) fn paths(&self) -> StoreCtx {
-        StoreCtx::at(Arc::clone(&self.env), StorePaths::for_dir(&self.state_dir))
+        StoreCtx::at(Arc::clone(&self.env), StorePaths::for_dir(&self.dir))
+    }
+}
+
+impl Ui {
+    /// The environment this process was started in, as it resolved it.
+    pub(crate) fn process_scope(&self) -> Scoped {
+        Scoped {
+            env: Arc::clone(&self.env),
+            dir: self.state_dir.clone(),
+        }
     }
 
     /// An authenticated user action (not a status poll).
@@ -141,6 +165,18 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
     // Classified first, with inspect semantics (nothing repaired or
     // replayed); the page re-reads it for every request.
     let repair = state::classify(&paths).repair;
+    // The new layout: the service root and environment as every service
+    // command resolves them; the old layout (`Ok(None)`) as before. One
+    // that cannot be resolved stops here, before anything is created,
+    // opened or printed.
+    let current = match crate::service_ops::active_single()? {
+        Some((service_root, id)) => envs::Current {
+            id: id.to_string(),
+            service_root,
+            dir: paths.dir.clone(),
+        },
+        None => envs::current(&env, &paths.dir),
+    };
     // The port comes from the listener this process holds, before anything
     // is printed or opened.
     let listener = bind().context("failed to listen on 127.0.0.1")?;
@@ -201,7 +237,6 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
     }
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    let current = envs::current(&env, &paths.dir);
     let ui = Arc::new(Ui {
         port,
         env,
@@ -212,11 +247,12 @@ pub(crate) fn run(no_open: bool) -> Result<()> {
         last_action: Mutex::new(Instant::now()),
         launch: Mutex::new(launch_file),
         launch_doomed: std::sync::atomic::AtomicBool::new(false),
-        last_failure: Mutex::new(None),
+        last_failure: Mutex::new(std::collections::HashMap::new()),
         code: shown,
         server_key: auth::ServerKey::new(),
         challenges: auth::Challenges::new(),
         writes: tokio::sync::Mutex::new(()),
+        adds: Mutex::new(single::Ops::default()),
         shutdown: tokio::sync::Notify::new(),
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()

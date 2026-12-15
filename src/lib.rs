@@ -58,6 +58,7 @@ mod coexistence;
 pub mod contract;
 mod desktop_product;
 mod env_context;
+mod env_create;
 mod env_identity;
 mod environment_scope;
 mod gateway;
@@ -689,7 +690,29 @@ struct InitArgs {
     /// `--brief`: on success print only warnings (the setup scripts print
     /// their own short summary); errors are unchanged.
     brief: bool,
+    /// `--api-key-stdin` (provider profiles, `init` only): the key is read
+    /// from standard input before anything else happens.
+    api_key_stdin: bool,
+    /// `--create-only --expect-id --expect-dir --expect-root` (provider
+    /// profiles, `init` only): the management page adding a directory.
+    create_only: Option<CreateOnly>,
 }
+
+/// What the management page checked before it started `init
+/// --create-only` (§3.10, B17): init refuses unless it would create exactly
+/// this new environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CreateOnly {
+    id: String,
+    dir: PathBuf,
+    root: PathBuf,
+}
+
+/// `init --create-only`: the environment already has a `config.json`.
+pub(crate) const EXIT_CREATE_EXISTS: i32 = 5;
+/// `init --create-only`: the directory, its id or the root is not what the
+/// page checked (or no longer passes the checks).
+pub(crate) const EXIT_CREATE_CHANGED: i32 = 6;
 
 /// Set by `init`/`init-codex --brief` for the rest of the process: the
 /// informational lines of initialization and of the proxy start it triggers
@@ -914,10 +937,33 @@ fn parse_named_args(command: &str, args: &[String]) -> Result<InitArgs> {
     let mut configure_vscode_editor = false;
     let mut trust_vscode_ca = false;
     let mut brief = false;
+    let mut api_key_stdin = false;
+    let mut create_only = false;
+    let mut expect_id = None;
+    let mut expect_dir = None;
+    let mut expect_root = None;
+    // Only the provider-profiles `init` knows the page's options.
+    let page_options = command == "init" && policy().cli == Cli::Multi;
     let mut positionals = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--api-key-stdin" if page_options => api_key_stdin = true,
+            "--create-only" if page_options => create_only = true,
+            option @ ("--expect-id" | "--expect-dir" | "--expect-root") if page_options => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    bail!("Missing value for {option}");
+                };
+                let slot = match option {
+                    "--expect-id" => &mut expect_id,
+                    "--expect-dir" => &mut expect_dir,
+                    _ => &mut expect_root,
+                };
+                if slot.replace(value.clone()).is_some() {
+                    bail!("{option} given twice");
+                }
+            }
             "--base-url" => {
                 i += 1;
                 if i >= args.len() {
@@ -979,11 +1025,27 @@ fn parse_named_args(command: &str, args: &[String]) -> Result<InitArgs> {
         );
     }
 
-    if base_url.is_empty() || api_key.is_empty() {
+    if api_key_stdin && !api_key.is_empty() {
+        bail!("give exactly one of --api-key or --api-key-stdin");
+    }
+    if base_url.is_empty() || (api_key.is_empty() && !api_key_stdin) {
         bail!(USAGE);
     }
     let base_url = normalize_base_url(&base_url)?;
-    validate_api_key(&api_key)?;
+    if !api_key_stdin {
+        validate_api_key(&api_key)?;
+    }
+    let create_only = match (create_only, expect_id, expect_dir, expect_root) {
+        (false, None, None, None) => None,
+        (true, Some(id), Some(dir), Some(root)) => Some(CreateOnly {
+            id,
+            dir: PathBuf::from(dir),
+            root: PathBuf::from(root),
+        }),
+        _ => bail!(
+            "--create-only needs --expect-id, --expect-dir and --expect-root (and they need it)"
+        ),
+    };
     Ok(InitArgs {
         base_url,
         api_key,
@@ -991,10 +1053,32 @@ fn parse_named_args(command: &str, args: &[String]) -> Result<InitArgs> {
         configure_vscode_editor,
         trust_vscode_ca,
         brief,
+        api_key_stdin,
+        create_only,
     })
 }
 
-fn normalize_base_url(raw: &str) -> Result<String> {
+/// `--api-key-stdin`: at most 4 KiB of UTF-8 up to the end of input, one
+/// line (one trailing newline removed).
+fn read_api_key_stdin(mut input: impl std::io::Read) -> Result<String> {
+    const CAP: u64 = 4096;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut input, CAP + 1), &mut bytes)
+        .context("failed to read the API key from standard input")?;
+    if bytes.len() as u64 > CAP {
+        bail!("the API key on standard input is longer than 4 KiB");
+    }
+    let text = String::from_utf8(bytes).context("the API key on standard input is not UTF-8")?;
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text)
+        .to_string();
+    validate_api_key(&text)?;
+    Ok(text)
+}
+
+pub(crate) fn normalize_base_url(raw: &str) -> Result<String> {
     if raw.trim() != raw || raw.is_empty() {
         bail!("The base URL must be non-empty and contain no surrounding whitespace");
     }
@@ -1237,19 +1321,19 @@ fn try_lock_initialization() -> Result<Option<fs::File>> {
     }
 }
 
+/// The directory whose `initialization.lock` is L2 for this process.
+fn initialization_lock_root() -> Result<PathBuf> {
+    match environment_scope::active() {
+        // The single service: the resolved service root (a home variable
+        // naming `<R>/environments/<id>` locks `R`).
+        Some(scope) if service_ops::single() => Ok(service_ops::service_root_of(&scope.root).0),
+        Some(scope) => Ok(scope.root.clone()),
+        None => app_config_dir(),
+    }
+}
+
 fn open_initialization_lock() -> Result<fs::File> {
-    let directory = environment_scope::active()
-        .map(|s| {
-            // The single service: the resolved service root (a home
-            // variable naming `<R>/environments/<id>` locks `R`).
-            if service_ops::single() {
-                service_ops::service_root_of(&s.root).0
-            } else {
-                s.root.clone()
-            }
-        })
-        .unwrap_or(app_config_dir()?);
-    open_initialization_lock_in(&directory)
+    open_initialization_lock_in(&initialization_lock_root()?)
 }
 
 /// [`lock_initialization`] of the program root `directory` (the single
@@ -1294,8 +1378,294 @@ fn open_initialization_lock_in(directory: &Path) -> Result<fs::File> {
     Ok(options.open(directory.join("initialization.lock"))?)
 }
 
-fn init_claude(args: InitArgs) -> Result<()> {
+/// `init --create-only` with L2 held: the root, the environment and the
+/// product directory this process would create, checked again, and what
+/// this run has created so far.
+struct CreateOnlyChecked {
+    root: PathBuf,
+    candidate: env_create::Candidate,
+    /// The product directory existed before this init (read where this
+    /// run creates the environment itself: unix).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    product_existed: bool,
+    /// `<root>/environments` existed before this init.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    environments_existed: bool,
+    /// What this run created, as the object it created (removed only
+    /// while it is still that object), in creation order.
+    created: Vec<CreatedItem>,
+}
+
+/// A file or directory `init --create-only` created.
+struct CreatedItem {
+    path: PathBuf,
+    /// Device and inode, taken right after the call that created it
+    /// (`None` where not available: never removed).
+    key: Option<(u64, u64)>,
+    dir: bool,
+}
+
+#[cfg(unix)]
+fn object_key(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn object_key(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+impl CreateOnlyChecked {
+    /// Creates, before `SingleInit::begin`, what a brand-new environment
+    /// needs on disk: `<root>/environments` (when missing), the environment
+    /// directory, its product-directory record and the missing levels of
+    /// the product directory. Each is recorded (device, inode) right after
+    /// the call that created it succeeded; later steps find them in place
+    /// (the record has the same text, so it is not rewritten). Elsewhere
+    /// than unix nothing is created here (and nothing is ever removed).
+    fn create_environment(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+            let fail = |checked: &Self, message: String| -> ! {
+                checked.remove_created();
+                create_only_exit(EXIT_CREATE_CHANGED, &message)
+            };
+            let key = |metadata: &fs::Metadata| Some((metadata.dev(), metadata.ino()));
+            let make_dir = |checked: &mut Self, path: PathBuf| {
+                if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&path) {
+                    fail(
+                        checked,
+                        format!("cannot create {}: {error}", path.display()),
+                    );
+                }
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_dir() => checked.created.push(CreatedItem {
+                        key: key(&metadata),
+                        path,
+                        dir: true,
+                    }),
+                    _ => fail(
+                        checked,
+                        format!("{} changed while it was created", path.display()),
+                    ),
+                }
+            };
+            let environments = self.root.join("environments");
+            if !self.environments_existed {
+                make_dir(self, environments);
+            }
+            let env_dir = self.candidate.id.dir(&self.root);
+            make_dir(self, env_dir.clone());
+            let record = env_dir.join(environment_scope::PRODUCT_DIR_FILENAME);
+            let Some(text) = self.candidate.dir.to_str().map(str::to_string) else {
+                fail(self, "the directory is not valid UTF-8".into());
+            };
+            let written = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&record)
+                .and_then(|mut file| {
+                    let metadata = file.metadata()?;
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()?;
+                    Ok(metadata)
+                });
+            match written {
+                Ok(metadata) => self.created.push(CreatedItem {
+                    key: key(&metadata),
+                    path: record.clone(),
+                    dir: false,
+                }),
+                Err(error) => fail(self, format!("cannot write {}: {error}", record.display())),
+            }
+            if !self.product_existed {
+                let mut missing: Vec<PathBuf> = Vec::new();
+                for level in self.candidate.dir.ancestors() {
+                    match fs::symlink_metadata(level) {
+                        Ok(_) => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            missing.push(level.to_path_buf());
+                        }
+                        Err(error) => {
+                            fail(self, format!("cannot inspect {}: {error}", level.display()))
+                        }
+                    }
+                }
+                for level in missing.into_iter().rev() {
+                    make_dir(self, level);
+                }
+            }
+        }
+    }
+
+    /// Removes what this run created, newest first, each only while it is
+    /// still the same object (directories only when empty).
+    fn remove_created(&self) {
+        for item in self.created.iter().rev() {
+            if item.key.is_none() || object_key(&item.path) != item.key {
+                continue;
+            }
+            let _ = if item.dir {
+                fs::remove_dir(&item.path)
+            } else {
+                fs::remove_file(&item.path)
+            };
+        }
+    }
+}
+
+/// Ends `init --create-only` without writing anything (more).
+fn create_only_exit(code: i32, message: &str) -> ! {
+    eprintln!("{message}; nothing was written");
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(code)
+}
+
+/// `init --create-only` (§3.10, B17), L2 held, before anything is written:
+/// this process would create exactly the environment the page checked,
+/// and the directory still passes the page's checks. Otherwise exits
+/// [`EXIT_CREATE_EXISTS`] or [`EXIT_CREATE_CHANGED`].
+fn create_only_check(expected: &CreateOnly) -> CreateOnlyChecked {
+    fn changed(message: String) -> ! {
+        create_only_exit(EXIT_CREATE_CHANGED, &message)
+    }
+    // Resolved again now from the environment (not the scope cached at
+    // startup), and it must be the root whose L2 this process holds and
+    // the scope everything after this uses.
+    let (root, env) = match service_ops::resolve_claude_single_now() {
+        Ok(Some(found)) => found,
+        Ok(None) => changed("this program root does not use the single background service".into()),
+        Err(error) => changed(format!("{error:#}")),
+    };
+    match initialization_lock_root() {
+        Ok(locked) if locked == root => {}
+        Ok(locked) => changed(format!(
+            "the program root resolves to {} now, not {} whose initialization lock is held",
+            root.display(),
+            locked.display()
+        )),
+        Err(error) => changed(format!("{error:#}")),
+    }
+    match service_ops::active_single() {
+        Ok(Some(cached)) if cached == (root.clone(), env) => {}
+        _ => changed("the environment changed since this program started".into()),
+    }
+    // The page passes the root it resolved itself (already normalized):
+    // compared as it is.
+    if expected.root != root {
+        changed(format!(
+            "the program root is {}, not the expected {}",
+            root.display(),
+            expected.root.display()
+        ));
+    }
+    let dir = match environment_scope::product_override("claude") {
+        Ok(Some(dir)) => dir,
+        Ok(None) => changed("CLAUDE_CONFIG_DIR is not set".into()),
+        Err(error) => changed(format!("{error:#}")),
+    };
+    if dir != expected.dir {
+        changed(format!(
+            "the directory resolves to {}, not the expected {}",
+            dir.display(),
+            expected.dir.display()
+        ));
+    }
+    if env.to_string() != expected.id {
+        changed(format!(
+            "the directory is environment {env}, not the expected {}",
+            expected.id
+        ));
+    }
+    let home = match environment_scope::layout() {
+        Ok((home, _)) => home,
+        Err(error) => changed(format!("{error:#}")),
+    };
+    // A brand-new environment only: nothing of it may exist in any form.
+    match env_create::check(&root, &home, &dir, true) {
+        Ok(candidate) if candidate.id == env && candidate.dir == dir => {
+            let exists = |path: &Path| match fs::symlink_metadata(path) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => changed(format!("cannot inspect {}: {error}", path.display())),
+            };
+            CreateOnlyChecked {
+                product_existed: exists(&dir),
+                environments_existed: exists(&root.join("environments")),
+                root,
+                candidate,
+                created: Vec::new(),
+            }
+        }
+        Ok(candidate) => changed(format!(
+            "the directory is environment {} now, not {env}",
+            candidate.id
+        )),
+        Err(refusal @ env_create::Refusal::Exists { .. }) => {
+            create_only_exit(EXIT_CREATE_EXISTS, &refusal.to_string())
+        }
+        Err(refusal) => changed(refusal.to_string()),
+    }
+}
+
+/// `init --create-only` after `SingleInit::begin`: the new environment
+/// holds no provider journal (it cannot, it did not exist: checked anyway
+/// before the store is opened).
+fn create_only_begun(checked: &CreateOnlyChecked) {
+    let env_dir = checked.candidate.id.dir(&checked.root);
+    for name in [provider_store::JOURNAL_FILE, provider_store::RECONCILE_FILE] {
+        let path = env_dir.join(name);
+        if !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            checked.remove_created();
+            create_only_exit(
+                EXIT_CREATE_CHANGED,
+                &format!("{} exists in the new environment", path.display()),
+            );
+        }
+    }
+}
+
+/// `init --create-only` once the product directory and the environment's
+/// record exist (RS3): the same checks again and a confirmed identity.
+/// Otherwise what this init created is removed (empty directories and the
+/// record only) and it exits [`EXIT_CREATE_CHANGED`].
+fn create_only_recheck(checked: &CreateOnlyChecked) {
+    let candidate = &checked.candidate;
+    let failure = (|| -> std::result::Result<(), String> {
+        let (home, _) = environment_scope::layout().map_err(|error| format!("{error:#}"))?;
+        match env_create::check(&checked.root, &home, &candidate.dir, false) {
+            Ok(again) if again == *candidate => {}
+            Ok(again) => return Err(format!("the directory is environment {} now", again.id)),
+            Err(refusal) => return Err(refusal.to_string()),
+        }
+        let identity = env_identity::EnvIdentity::verify(&checked.root, &home, candidate.id);
+        if identity.verified != env_identity::Verified::Confirmed {
+            return Err(format!(
+                "environment {} is not confirmed after creating it ({:?})",
+                candidate.id, identity.verified
+            ));
+        }
+        Ok(())
+    })();
+    let Err(message) = failure else {
+        return;
+    };
+    checked.remove_created();
+    create_only_exit(EXIT_CREATE_CHANGED, &message)
+}
+
+fn init_claude(mut args: InitArgs) -> Result<()> {
     set_brief_output(args.brief);
+    if args.api_key_stdin {
+        args.api_key = read_api_key_stdin(std::io::stdin().lock())?;
+    }
     // Provider profiles refuse it while opening the init session (exit 2).
     if policy().claude_routing == ClaudeRouting::Preserve
         && let Some(message) = local_secret_key_refusal(&args.api_key)
@@ -1303,10 +1673,20 @@ fn init_claude(args: InitArgs) -> Result<()> {
         bail!("{message}");
     }
     let _initialization_lock = lock_initialization()?;
+    // The management page adding a directory: checked again under L2,
+    // before anything is written.
+    let mut create_only = args.create_only.as_ref().map(create_only_check);
+    if let Some(checked) = create_only.as_mut() {
+        checked.create_environment();
+    }
     // The single service (a root that switched to it, or a fresh
     // installation that does now): its registry entry, and a hold left by
     // a crashed initialization taken over, before anything is written.
-    let mut single = service_ops::SingleInit::begin(true)?;
+    // `--create-only` never creates the registry.
+    let mut single = service_ops::SingleInit::begin(create_only.is_none())?;
+    if let Some(checked) = &create_only {
+        create_only_begun(checked);
+    }
     // Provider profiles: recovery, store classification and the one-click
     // slot, before anything is written.
     let profiles = if policy().claude_routing == ClaudeRouting::Store {
@@ -1341,6 +1721,9 @@ fn init_claude(args: InitArgs) -> Result<()> {
             brand_product = BRAND.product_name
         )
     })?;
+    if let Some(checked) = &create_only {
+        create_only_recheck(checked);
+    }
 
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
     // Another local proxy program's settings are taken over (the last setup
@@ -12382,6 +12765,124 @@ HTTPS_PROXY="http://127.0.0.1:1111"
         assert!(error.contains("loopback-only"), "{error}");
     }
 
+    /// The management page's `init` options exist only with provider
+    /// profiles; the plain policy (the kernel's other distribution) keeps
+    /// refusing them as unknown, with the same text as any other option.
+    #[test]
+    fn create_only_options_are_unknown_without_provider_profiles() {
+        assert_eq!(policy().cli, Cli::Single);
+        for option in [
+            "--create-only",
+            "--expect-id",
+            "--expect-dir",
+            "--expect-root",
+            "--api-key-stdin",
+        ] {
+            let args: Vec<String> = [
+                "init",
+                "--base-url",
+                "https://x.example",
+                "--api-key",
+                "k",
+                option,
+                "v",
+            ]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+            let error = parse_command(&args).unwrap_err().to_string();
+            assert_eq!(error, format!("Unknown option for `init`: {option}"));
+        }
+    }
+
+    #[test]
+    fn the_api_key_on_standard_input_is_one_bounded_line() {
+        assert_eq!(read_api_key_stdin(&b"sk-abc\n"[..]).unwrap(), "sk-abc");
+        assert_eq!(read_api_key_stdin(&b"sk-abc\r\n"[..]).unwrap(), "sk-abc");
+        assert_eq!(read_api_key_stdin(&b"sk-abc"[..]).unwrap(), "sk-abc");
+        assert!(read_api_key_stdin(&b""[..]).is_err());
+        assert!(read_api_key_stdin(&b"\n"[..]).is_err());
+        assert!(read_api_key_stdin(&b"a\nb\n"[..]).is_err());
+        assert!(read_api_key_stdin(&[0xff_u8, 0xfe][..]).is_err());
+        assert!(read_api_key_stdin(&vec![b'k'; 4097][..]).is_err());
+        assert_eq!(
+            read_api_key_stdin(&vec![b'k'; 4096][..]).unwrap().len(),
+            4096
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_only_removes_only_what_it_created_while_it_is_the_same_object() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let dir = temporary.path().join("p").join("q").join(".claude");
+        let candidate = env_create::Candidate {
+            dir: dir.clone(),
+            id: env_identity::EnvId::parse("claude-0123456789abcdef01234567").unwrap(),
+        };
+        let checked = |environments_existed| CreateOnlyChecked {
+            root: root.clone(),
+            candidate: candidate.clone(),
+            product_existed: false,
+            environments_existed,
+            created: Vec::new(),
+        };
+        let env_dir = candidate.id.dir(&root);
+        let record = env_dir.join(environment_scope::PRODUCT_DIR_FILENAME);
+        // Everything is created and recorded at creation, in order.
+        let mut first = checked(false);
+        first.create_environment();
+        let paths: Vec<&Path> = first
+            .created
+            .iter()
+            .map(|item| item.path.as_path())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                root.join("environments").as_path(),
+                env_dir.as_path(),
+                record.as_path(),
+                temporary.path().join("p").as_path(),
+                temporary.path().join("p").join("q").as_path(),
+                dir.as_path(),
+            ]
+        );
+        assert!(first.created.iter().all(|item| item.key.is_some()));
+        assert_eq!(fs::read_to_string(&record).unwrap(), dir.to_str().unwrap());
+        // The product directory replaced by another object (made while the
+        // old one still exists: another inode): kept, so are its parents
+        // (not empty); everything else this run made is removed.
+        let replacement = temporary.path().join("replacement");
+        fs::create_dir(&replacement).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::rename(&replacement, &dir).unwrap();
+        first.remove_created();
+        assert!(dir.is_dir(), "a replaced directory is not this run's");
+        assert!(!env_dir.exists());
+        assert!(!root.join("environments").exists());
+        assert!(root.is_dir());
+        // `<root>/environments` that existed before: never recorded, never
+        // removed; something this run did not make keeps its directory.
+        fs::remove_dir_all(temporary.path().join("p")).unwrap();
+        fs::create_dir(root.join("environments")).unwrap();
+        let mut second = checked(true);
+        second.create_environment();
+        assert!(
+            second
+                .created
+                .iter()
+                .all(|item| item.path != root.join("environments"))
+        );
+        fs::write(env_dir.join("other"), b"").unwrap();
+        second.remove_created();
+        assert!(env_dir.join("other").exists());
+        assert!(!record.exists());
+        assert!(root.join("environments").is_dir());
+    }
+
     #[test]
     fn parses_doctor_and_version_commands() {
         match parse_command(&["doctor".to_string()]).unwrap() {
@@ -12872,6 +13373,8 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             configure_vscode_editor: false,
             trust_vscode_ca: false,
             brief: false,
+            api_key_stdin: false,
+            create_only: None,
         };
         let run = |backup: &dyn Fn(&Path, &str) -> Result<()>| {
             private_file::TEST_OWNER.with(|pretend| pretend.set(Some(4242)));
@@ -12938,6 +13441,8 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             configure_vscode_editor: false,
             trust_vscode_ca: false,
             brief: false,
+            api_key_stdin: false,
+            create_only: None,
         };
 
         let initialized =
@@ -12993,6 +13498,8 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             configure_vscode_editor: false,
             trust_vscode_ca: false,
             brief: false,
+            api_key_stdin: false,
+            create_only: None,
         };
         let first = initialize_codex_local_proxy_at(temporary.path(), &args, "test-first").unwrap();
         let mut config: AppConfig =
@@ -13020,6 +13527,8 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             configure_vscode_editor: false,
             trust_vscode_ca: false,
             brief: false,
+            api_key_stdin: false,
+            create_only: None,
         };
         let first =
             initialize_codex_local_proxy_at(temporary.path(), &first_args, "test-first").unwrap();
@@ -13043,6 +13552,8 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             configure_vscode_editor: false,
             trust_vscode_ca: false,
             brief: false,
+            api_key_stdin: false,
+            create_only: None,
         };
         let second =
             initialize_codex_local_proxy_at(temporary.path(), &second_args, "test-second").unwrap();

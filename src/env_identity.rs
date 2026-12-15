@@ -383,6 +383,39 @@ fn owned_dir(path: &Path) -> Result<(), DirProblem> {
     Ok(())
 }
 
+/// `Ok(true)`: `path` is a directory of this user that others cannot
+/// write (not a link); `Ok(false)`: it does not exist; otherwise why not.
+pub(crate) fn owned_if_present(path: &Path) -> Result<bool, String> {
+    match owned_dir(path) {
+        Ok(()) => Ok(true),
+        Err(DirProblem::Missing) => Ok(false),
+        Err(DirProblem::Unusable(reason)) => Err(reason),
+    }
+}
+
+/// Whether `path` may become a new environment's product directory
+/// (§2.1 checks before creation, §3.10 add): an existing one is a real
+/// directory of this user that others cannot write (`Ok(true)`); a missing
+/// one has such a directory as its nearest existing ancestor (`Ok(false)`).
+pub(crate) fn creatable_dir(path: &Path) -> Result<bool, String> {
+    match owned_dir(path) {
+        Ok(()) => return Ok(true),
+        Err(DirProblem::Unusable(reason)) => return Err(reason),
+        Err(DirProblem::Missing) => {}
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match owned_dir(ancestor) {
+            Ok(()) => return Ok(false),
+            Err(DirProblem::Missing) => {}
+            Err(DirProblem::Unusable(reason)) => return Err(reason),
+        }
+    }
+    Err(format!("no parent directory of {} exists", path.display()))
+}
+
 /// Whether `gid` is this user's private group: the user's primary group,
 /// with no member but the user, and nobody else's primary group. Anything
 /// that cannot be read counts as not private.
@@ -476,7 +509,7 @@ fn set_errno(value: i32) {
 /// The `product-dir` record: a private regular file of this user, at most
 /// 4 KiB of UTF-8, one line (one trailing newline is dropped, nothing else
 /// is trimmed), an absolute path. `Ok(None)` when there is none.
-fn read_product_dir(path: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn read_product_dir(path: &Path) -> Result<Option<PathBuf>, String> {
     let bytes = match crate::private_file::read_strict(path, MAX_PRODUCT_DIR_BYTES) {
         crate::private_file::PrivateRead::Missing => return Ok(None),
         crate::private_file::PrivateRead::Unreadable(reason) => {

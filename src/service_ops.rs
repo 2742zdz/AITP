@@ -150,6 +150,18 @@ pub(crate) fn active_single() -> Result<Option<(PathBuf, EnvId)>> {
     resolve_single(&scope.root, &scope.directory)
 }
 
+/// [`active_single`] for the Claude product, resolved again from the
+/// process environment now (not the scope cached at startup): what
+/// `init --create-only` checks once it holds the initialization lock.
+pub(crate) fn resolve_claude_single_now() -> Result<Option<(PathBuf, EnvId)>> {
+    if !single() {
+        return Ok(None);
+    }
+    let (home, root) = crate::environment_scope::layout()?;
+    let (directory, _) = crate::environment_scope::product_directory(&root, &home, "claude")?;
+    resolve_single(&root, &directory)
+}
+
 /// [`active_single`] for hints only (an error shows the old form).
 pub(crate) fn active_single_for_hint() -> Option<(PathBuf, EnvId)> {
     active_single().ok().flatten()

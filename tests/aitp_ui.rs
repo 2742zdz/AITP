@@ -2662,9 +2662,10 @@ fn a_page_mapping_edit_is_applied_by_the_running_proxy() {
 
 /// Multi-environment routes in the old layout: `/api/env/<current id>/…`
 /// is served only while `<root>/services.json` is exactly absent. Once it
-/// appears after the page started (a migration), or cannot be examined,
-/// current-environment reads and writes answer 409 like
-/// `/api/environments`; the unprefixed routes keep their behaviour.
+/// appears after the page started (a migration) and cannot be read, or
+/// cannot be examined, current-environment reads and writes answer 409
+/// like `/api/environments` (in the new layout the unprefixed routes too;
+/// in the old layout they keep their behaviour).
 #[test]
 fn environment_routes_follow_the_layout_after_start() {
     let sandbox = Sandbox::new();
@@ -2677,11 +2678,12 @@ fn environment_routes_follow_the_layout_after_start() {
         assert_eq!(ui.get("/api/environments").status, 200);
         assert_eq!(ui.get("/api/env/default/snapshot").status, 200);
         assert_eq!(ui.get("/api/env/default/diagnostics").status, 200);
+        assert_eq!(ui.get("/api/snapshot").status, 200);
         // Reaches the handler (strict body: refused there, not by the gate).
         let reply = ui.post(write, &json!({}));
         assert_ne!(reply.status, 409, "{}", reply.text());
     };
-    let assert_refused = |ui: &Ui, why: &str| {
+    let assert_refused = |ui: &Ui, why: &str, code: &str| {
         for path in [
             "/api/environments",
             "/api/env/default/snapshot",
@@ -2689,24 +2691,28 @@ fn environment_routes_follow_the_layout_after_start() {
         ] {
             let reply = ui.get(path);
             assert_eq!(reply.status, 409, "{why} {path}: {}", reply.text());
-            assert_eq!(reply.json()["error"], "layout_unsupported", "{why} {path}");
+            assert_eq!(reply.json()["error"], code, "{why} {path}");
         }
         let reply = ui.post(write, &json!({}));
         assert_eq!(reply.status, 409, "{why}: {}", reply.text());
-        assert_eq!(reply.json()["error"], "layout_unsupported", "{why}");
-        // The unprefixed route is unchanged.
-        assert_eq!(ui.get("/api/snapshot").status, 200, "{why}");
+        assert_eq!(reply.json()["error"], code, "{why}");
+        // The unprefixed routes of the new layout go through the same
+        // registry check.
+        let reply = ui.get("/api/snapshot");
+        assert_eq!(reply.status, 409, "{why}: {}", reply.text());
+        assert_eq!(reply.json()["error"], code, "{why}");
     };
     assert_served(&ui);
     let services = sandbox.aitp_dir().join("services.json");
-    // Created after the page started: the new layout.
+    // Created after the page started: the new layout, whose registry
+    // cannot be read here (never taken for the old layout).
     std::fs::write(&services, b"{}").unwrap();
-    assert_refused(&ui, "services.json exists");
+    assert_refused(&ui, "services.json exists", "registry_unreadable");
     std::fs::remove_file(&services).unwrap();
     assert_served(&ui);
     // A dangling link: present but unreadable, never the old layout.
     std::os::unix::fs::symlink(sandbox.root.join("nowhere"), &services).unwrap();
-    assert_refused(&ui, "dangling link");
+    assert_refused(&ui, "dangling link", "registry_unreadable");
     std::fs::remove_file(&services).unwrap();
     assert_served(&ui);
     // Cannot be examined at all (no search permission on the directory;
@@ -2717,10 +2723,14 @@ fn environment_routes_follow_the_layout_after_start() {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
         let reply = ui.get("/api/env/default/snapshot");
         let post = ui.post(write, &json!({}));
+        // The unprefixed route too: never served as the old layout.
+        let plain = ui.get("/api/snapshot");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
         assert_eq!(reply.status, 409, "{}", reply.text());
         assert_eq!(reply.json()["error"], "layout_unsupported");
         assert_eq!(post.status, 409, "{}", post.text());
+        assert_eq!(plain.status, 409, "{}", plain.text());
+        assert_eq!(plain.json()["error"], "layout_unsupported");
         assert_served(&ui);
     }
 }
