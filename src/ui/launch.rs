@@ -579,6 +579,17 @@ mod windows_tests {
         assert!(!launch.dir.exists());
     }
 
+    /// A state directory made by Python 3.12.4+ `os.mkdir(path, 0o700)`
+    /// (an OWNER RIGHTS entry) gets its launch file.
+    #[test]
+    fn accepts_a_python_made_state_directory() {
+        use crate::private_file::{windows, windows_tests::PYTHON_MKDIR_0700};
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        windows::create_directory_with_sddl(&state, PYTHON_MKDIR_0700);
+        assert!(create(&state, 1, "X").unwrap().remove());
+    }
+
     #[test]
     fn refuses_a_state_directory_another_account_may_change() {
         let root = tempfile::tempdir().unwrap();

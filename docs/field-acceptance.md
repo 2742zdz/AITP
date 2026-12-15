@@ -354,9 +354,10 @@ dead with inputs emptied and disabled once the process stops.
   runs in a pseudo console (ConPTY) and the launch file of the first
   scenario is written by the script with the same HTML `aitp ui` writes.
   The workspace is made in the user profile with an inherited ACL: under
-  `%TEMP%` (wider ACL on some PCs) or in a directory made by Python's
-  `mkdir(mode=0o700)` (3.12.4+: an `OWNER RIGHTS` entry) `aitp ui` shows
-  only its repair page.
+  `%TEMP%` (wider ACL on some PCs) `aitp ui` shows only its repair page.
+  (A directory made by Python's `mkdir(mode=0o700)`, 3.12.4+, with its
+  `OWNER RIGHTS` entry showed the repair page too before that entry was
+  checked as the owner; the script still resets the ACL.)
 - macOS, Safari: `--browser safari` (default driver `/usr/bin/safaridriver`;
   `aitp ui`'s own launch file through the opener shim). Needs a logged-in
   GUI session and remote automation turned on once: `sudo safaridriver
