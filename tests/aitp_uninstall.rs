@@ -92,6 +92,10 @@ impl Sandbox {
             // A debug build then never asks the host's `systemd --user`
             // about old services (uninstall, through `service_migration`).
             .env("AITP_TEST_NO_SERVICE_MANAGER", "1")
+            // Roots start in the old layout (a first init in a debug build
+            // does not create the registry); tests of the single service
+            // write theirs themselves.
+            .env("AITP_TEST_OLD_LAYOUT", "1")
             // This run's installation directory (the program lives outside
             // the sandbox home).
             .env("AITP_INSTALL_DIR", &self.bin)
