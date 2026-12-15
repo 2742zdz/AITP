@@ -66,6 +66,25 @@ impl Sandbox {
         )
     }
 
+    /// A Claude environment as 0.2.1 init makes it: its product directory
+    /// and `environments/claude-<sha256 of it>` recording that directory
+    /// (the identity check confirms it by that record).
+    fn named_claude(&self) -> (String, PathBuf) {
+        use sha2::Digest;
+        let product = self.home.join("projects").join("claude-a");
+        std::fs::create_dir_all(&product).unwrap();
+        let digest = sha2::Sha256::digest(product.as_os_str().as_encoded_bytes());
+        let hex = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let id = format!("claude-{}", &hex[..24]);
+        let dir = self.root.join("environments").join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("product-dir"), product.display().to_string()).unwrap();
+        (id, dir)
+    }
+
     fn config(&self, dir: &Path, listen: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
@@ -130,10 +149,7 @@ fn exited(child: &mut Child, within: Duration) -> bool {
 #[test]
 fn discovery_stop_and_port_check_of_background_workers() {
     let sandbox = Sandbox::new();
-    let claude_dir = sandbox
-        .root
-        .join("environments")
-        .join(format!("claude-{}", "a".repeat(24)));
+    let (claude_id, claude_dir) = sandbox.named_claude();
     sandbox.config(&sandbox.root, &free_address());
     sandbox.config(&claude_dir, &free_address());
     let mut default_worker = stand_in_worker();
@@ -166,7 +182,7 @@ fn discovery_stop_and_port_check_of_background_workers() {
         serde_json::from_slice(&std::fs::read(&intent).unwrap()).unwrap();
     assert_eq!(
         recorded["running"],
-        serde_json::json!(["claude-aaaaaaaaaaaaaaaaaaaaaaaa", "default"])
+        serde_json::json!([claude_id, "default"])
     );
     // Again: nothing left, nothing lost from the intent.
     let (ok, report, stderr) = sandbox.probe(&["stop"]);
@@ -214,4 +230,84 @@ fn a_record_of_unknown_shape_refuses_without_changes() {
     assert!(stderr.contains("cannot tell whether it runs"), "{stderr}");
     assert!(sandbox.root.join("aitp.pid").exists());
     assert!(!sandbox.root.join("migrate-intent.json").exists());
+}
+
+impl Sandbox {
+    /// `aitp <args>` in the sandbox: (exit code, stdout, stderr).
+    fn aitp(&self, args: &[&str], home_variable: &Path) -> (Option<i32>, String, String) {
+        let output = Command::new(BINARY)
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("AITP_HOME", home_variable)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.base.join("shim").display()),
+            )
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+}
+
+#[test]
+fn migrate_refuses_a_selector_and_an_unreadable_registry_without_changes() {
+    let sandbox = Sandbox::new();
+    sandbox.config(&sandbox.root, &free_address());
+    let (code, _, stderr) = sandbox.aitp(&["--environment", "claude", "migrate"], &sandbox.root);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("remove the environment selector"),
+        "{stderr}"
+    );
+    // A registry that cannot be read is never taken for the old layout.
+    std::fs::write(sandbox.root.join("services.json"), "not json").unwrap();
+    let (code, _, stderr) = sandbox.aitp(&["migrate"], &sandbox.root);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("nothing was changed"), "{stderr}");
+    assert!(!sandbox.root.join("migrate-intent.json").exists());
+    assert_eq!(
+        std::fs::read(sandbox.root.join("services.json")).unwrap(),
+        b"not json"
+    );
+    // A home variable naming an environment directory that is not
+    // confirmed: refused before anything is locked or created.
+    let named = sandbox
+        .root
+        .join("environments")
+        .join(format!("claude-{}", "e".repeat(24)));
+    std::fs::create_dir_all(&named).unwrap();
+    let (code, _, stderr) = sandbox.aitp(&["migrate"], &named);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("not confirmed"), "{stderr}");
+    assert!(!named.join("initialization.lock").exists());
+}
+
+#[test]
+fn check_replaced_exits_2_when_it_cannot_check() {
+    let sandbox = Sandbox::new();
+    let (code, _, _) = sandbox.aitp(&["__check-replaced"], &sandbox.root);
+    assert_eq!(code, Some(2));
+    let absent = sandbox.base.join("absent.exe");
+    let (code, _, _) = sandbox.aitp(
+        &[
+            "__check-replaced",
+            "--installed-exe",
+            absent.to_str().unwrap(),
+        ],
+        &sandbox.root,
+    );
+    assert_eq!(code, Some(2));
+    // Linux has no scan of the program's processes: never "nothing runs".
+    let (code, _, stderr) = sandbox.aitp(
+        &["__check-replaced", "--installed-exe", BINARY],
+        &sandbox.root,
+    );
+    assert_eq!(code, Some(2), "{stderr}");
 }

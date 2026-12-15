@@ -2,11 +2,11 @@
 //! (design rev 6.1 §3 steps 1-4, rev 6.2 §10; removed in 0.4 together with
 //! the old layout).
 //!
-//! This module only *finds*, *stops and deletes* the services 0.2.x left
-//! behind, records which environments were running, and checks afterwards
-//! that every configured listen address is free. It never creates the new
-//! registry or the supervisor; `aitp migrate` (a later change) puts these
-//! steps together under its locks.
+//! The steps *find*, *stop and delete* the services 0.2.x left behind,
+//! record which environments were running, and check afterwards that every
+//! configured listen address is free; [`migrate`] puts them together under
+//! the locks, writes the registry and starts the supervisor (`aitp
+//! migrate`, `--stop-for-update`, `__check-replaced`).
 //!
 //! The shapes it reads are documented in `docs/legacy-0.2.1-shapes.md`:
 //! - Linux: systemd user units `<prefix>[-<24hex>].service` and the
@@ -32,6 +32,8 @@ mod intent;
 mod judge;
 mod launchd;
 mod linux_worker;
+pub(crate) mod migrate;
+mod pause;
 mod ports;
 pub(crate) mod probe;
 mod stop;
@@ -63,54 +65,35 @@ use serde::Serialize;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-/// The verdict on one environment (design spec §2.1). The real check
-/// (`EnvIdentity::verify`) lands with the supervisor change; until then
-/// [`provisional_verdict`] stands in and callers inject the check.
+/// The verdict on one environment (design spec §2.1), as
+/// [`identity_check`] reads it from `EnvIdentity::verify`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", content = "reason", rename_all = "snake_case")]
 pub(crate) enum EnvVerdict {
     Confirmed,
     Missing,
     Unusable(String),
-    /// Produced by the real check (the recorded product directory hashes to
-    /// another name); the stand-in never does.
-    #[allow(dead_code)]
+    /// The recorded product directory hashes to another name.
     Mismatch,
 }
 
 /// `verify(root, id)`: the environment identity check.
 pub(crate) type IdentityCheck<'a> = &'a dyn Fn(&Path, &str) -> EnvVerdict;
 
-/// Stand-in for `EnvIdentity::verify` (spec §2.1).
-///
-/// TODO(single service, supervisor change): replace with the real
-/// `EnvIdentity::verify(root, home, id)` (product-dir record, ownership,
-/// permissions, recomputed name). This one only looks at the directory:
-/// the default environment is confirmed when `<root>/<config file>` is a
-/// file, a named one when `<root>/environments/<id>` is a real directory.
-pub(crate) fn provisional_verdict(root: &Path, id: &str) -> EnvVerdict {
-    use std::io::ErrorKind;
-    if id == DEFAULT_ID {
-        return match std::fs::symlink_metadata(root.join(crate::CONFIG_FILENAME.get())) {
-            Ok(meta) if meta.file_type().is_file() => EnvVerdict::Confirmed,
-            Ok(_) => EnvVerdict::Unusable("the configuration is not a regular file".into()),
-            Err(error) if error.kind() == ErrorKind::NotFound => EnvVerdict::Missing,
-            Err(error) => {
-                EnvVerdict::Unusable(format!("cannot inspect the configuration: {error}"))
-            }
+/// The identity check of the single service (`EnvIdentity::verify`, spec
+/// §2.1) for the user whose home is `home`: an id that is not an
+/// environment name is unusable, never a default.
+pub(crate) fn identity_check(home: &Path) -> impl Fn(&Path, &str) -> EnvVerdict + '_ {
+    move |root: &Path, id: &str| {
+        let Some(env) = crate::env_identity::EnvId::parse(id) else {
+            return EnvVerdict::Unusable(format!("{id} is not an environment name"));
         };
-    }
-    if crate::environment_scope::environment_product(id).is_none() {
-        return EnvVerdict::Unusable(format!("{id} is not an environment name"));
-    }
-    match std::fs::symlink_metadata(root.join(ENVIRONMENTS_DIR).join(id)) {
-        Ok(meta) if meta.file_type().is_dir() => EnvVerdict::Confirmed,
-        Ok(meta) if meta.file_type().is_symlink() => {
-            EnvVerdict::Unusable("the environment directory is a symbolic link".into())
+        match crate::env_identity::EnvIdentity::verify(root, home, env).verified {
+            crate::env_identity::Verified::Confirmed => EnvVerdict::Confirmed,
+            crate::env_identity::Verified::Missing => EnvVerdict::Missing,
+            crate::env_identity::Verified::Unusable(reason) => EnvVerdict::Unusable(reason),
+            crate::env_identity::Verified::Mismatch => EnvVerdict::Mismatch,
         }
-        Ok(_) => EnvVerdict::Unusable("the environment path is not a directory".into()),
-        Err(error) if error.kind() == ErrorKind::NotFound => EnvVerdict::Missing,
-        Err(error) => EnvVerdict::Unusable(format!("cannot inspect the environment: {error}")),
     }
 }
 

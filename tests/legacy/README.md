@@ -77,7 +77,22 @@ Evidence (`--evidence-dir`, must not exist):
 | `legacy-oneliner` | 6 (second half) | **implemented**: published 0.2.1 `setup.sh` with `--download-base` (local copy of the release files) installs exactly 0.2.1, configures and starts; over a program that reports a newer version it keeps that program and exits 0 |
 | `migrate-probe` | 10 (plain), steps 1-4 | **implemented**: 0.2.1 default + isolated Claude + isolated Codex; candidate's hidden `__migrate-probe` (`src/service_migration`): `discover` finds one unit (systemd) / worker (plain) per environment with its owner and pid and changes nothing; `ports` reports every listen held by its service pid; `stop` with a damaged `migrate-intent.json` exits 1 and changes nothing; `stop` records the running set, stops and deletes every definition, reloads systemd; plain: the Codex worker's `aitp.pid` is deleted first and the port check names that worker's pid (exit 1), after ending it a rerun exits 0 with the intent unchanged; afterwards no process, unit or pid file, every listen free, product files unchanged, a second `stop` has nothing to do |
 | `m6-old-layout`, `m6-new-layout`, `m6-mid-migration`, `m6-leftover-intent` | 6 | **implemented**: candidate `aitp uninstall --yes` over 0.2.1's three environments / environments on the single service (registry + `aitp-service.service` or detached `__service`) / an emulated interrupted migration (intent file, one old service already stopped and deleted) / a leftover intent and temporary registry file -> root, services, listeners and program gone; then the pinned 0.2.1 one-liner installs exactly 0.2.1 and serves (`--online`: from the GitHub release itself) |
+| `migrate` | 1 (Linux part), 3 | **implemented**: 0.2.1 default + isolated Claude + isolated Codex, Codex stopped with `aitp stop`; candidate `aitp migrate`: `stopped:` lines for the two that ran, `services.json` enables exactly those (Codex `enabled:false`, `origin:"migrated-unknown"`), no intent file, no old unit / wants link / pid file / worker, exactly one supervisor (candidate image) holding both running listens, a request through each with its own CA and key, Codex's address free, listen addresses, CA files (`config.json` `ca_cert_path`/`ca_key_path`) and protected product files unchanged; a second `aitp migrate` exits 0, stops nothing, leaves `services.json` byte-identical and the same supervisor running |
+| `migrate-killed` | 4 | **implemented**: same layout; `aitp migrate` paused and killed at `before-remove#1` (first old service stopped, its definition not yet deleted), then at `registry` (switch point written, intent not deleted), then run to the end: the environments that ran before the first attempt are enabled, Codex is not, nothing old left, one supervisor serving both |
 | `m1-update-migrate` ... `m13-probe-errors` (except 6) | 1-13 | pending (PR3b); `m8`, `m9`, `m11` real machine only |
+
+Until the service commands (the operation layer that installs and starts
+the supervisor) are part of the candidate, `aitp migrate` switches the
+layout and then exits 1 with "this build cannot start the AITP service";
+`migrate` and `migrate-killed` accept exactly that and start
+`aitp __service --detached` themselves, which step 6 will do. Once the
+candidate starts the supervisor, the same scenarios expect exit 0.
+
+Pause points: `AITP_TEST_MIGRATE_PAUSE=<point>` (or `<point>#<n>` for the
+n-th occurrence) makes `aitp migrate` print `paused at <point>` and wait
+until it is killed. Points in order: `discovered`, `intent`, per old
+definition `before-stop` / `before-remove` / `after-remove`, `reloaded`,
+`ports`, `registry`, `switched` (`src/service_migration/pause.rs`).
 
 ### Building blocks (`inside.py`, class `Ctx`)
 

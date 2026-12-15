@@ -197,6 +197,7 @@ pub(crate) fn stop_environment(
     };
     let mut in_intent: Vec<String> = Vec::new();
     for definition in definitions {
+        super::pause::point("before-stop");
         // One judgment decides both the intent and the stop; one that
         // cannot be made refuses this definition.
         let stop = match current(cx, definition) {
@@ -225,7 +226,12 @@ pub(crate) fn stop_environment(
         if matches!(stop, Ok(StepOutcome::Done)) {
             report.stopped = true;
         }
-        let remove = stop.is_ok().then(|| remove_locked(cx, definition));
+        let remove = stop.is_ok().then(|| {
+            super::pause::point("before-remove");
+            let removed = remove_locked(cx, definition);
+            super::pause::point("after-remove");
+            removed
+        });
         let step = StepReport {
             definition: definition.describe(),
             stop: stop.map_err(|error| format!("{error:#}")),

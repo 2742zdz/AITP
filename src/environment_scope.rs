@@ -292,7 +292,12 @@ pub(crate) fn initialize(
     // So does the migration probe (it works on the whole root).
     if matches!(
         command,
-        Command::Help | Command::Version | Command::Uninstall(_) | Command::MigrateProbe(_)
+        Command::Help
+            | Command::Version
+            | Command::Uninstall(_)
+            | Command::MigrateProbe(_)
+            | Command::Migrate(_)
+            | Command::CheckReplaced(_)
     ) {
         return Ok(Resolution::Single);
     }

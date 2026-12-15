@@ -75,7 +75,7 @@ struct Fake {
     /// Written with unparsable text when a Windows worker is stopped (a
     /// later step of the same run then cannot read it).
     damage_on_win_stop: RefCell<Option<PathBuf>>,
-    rows: Vec<ProcessRow>,
+    rows: RefCell<Vec<ProcessRow>>,
     clock: Cell<Duration>,
     base: Instant,
 }
@@ -102,7 +102,7 @@ impl Fake {
             win_fails: RefCell::default(),
             win_stopped: RefCell::default(),
             damage_on_win_stop: RefCell::default(),
-            rows: Vec::new(),
+            rows: RefCell::default(),
             clock: Cell::new(Duration::ZERO),
             base: Instant::now(),
         }
@@ -258,6 +258,7 @@ impl Host for Fake {
                 anyhow::bail!("running with higher privileges");
             }
             win.remove(&pid);
+            self.rows.borrow_mut().retain(|row| row.pid != pid);
             self.win_stopped.borrow_mut().push(pid);
             if let Some(path) = self.damage_on_win_stop.borrow().as_ref() {
                 fs::write(path, "{").unwrap();
@@ -266,13 +267,46 @@ impl Host for Fake {
         Ok(())
     }
     fn windows_program_processes(&self) -> anyhow::Result<Vec<ProcessRow>> {
-        Ok(self.rows.clone())
+        Ok(self.rows.borrow().clone())
     }
     fn sleep(&self, duration: Duration) {
         self.clock.set(self.clock.get() + duration);
     }
     fn now(&self) -> Instant {
         self.base + self.clock.get()
+    }
+}
+
+// ------------------------------------------------------------ identity stand-in
+
+/// The identity check these tests inject: only the directory decides (the
+/// default environment is confirmed when `<root>/<config file>` is a file,
+/// a named one when `<root>/environments/<id>` is a real directory). The
+/// real check ([`identity_check`]) needs a recorded product directory whose
+/// hash is the name; `identity_check_reads_env_identity` covers it.
+fn directory_verdict(root: &Path, id: &str) -> EnvVerdict {
+    use std::io::ErrorKind;
+    if id == DEFAULT_ID {
+        return match fs::symlink_metadata(root.join(crate::CONFIG_FILENAME.get())) {
+            Ok(meta) if meta.file_type().is_file() => EnvVerdict::Confirmed,
+            Ok(_) => EnvVerdict::Unusable("the configuration is not a regular file".into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => EnvVerdict::Missing,
+            Err(error) => {
+                EnvVerdict::Unusable(format!("cannot inspect the configuration: {error}"))
+            }
+        };
+    }
+    if crate::environment_scope::environment_product(id).is_none() {
+        return EnvVerdict::Unusable(format!("{id} is not an environment name"));
+    }
+    match fs::symlink_metadata(root.join(ENVIRONMENTS_DIR).join(id)) {
+        Ok(meta) if meta.file_type().is_dir() => EnvVerdict::Confirmed,
+        Ok(meta) if meta.file_type().is_symlink() => {
+            EnvVerdict::Unusable("the environment directory is a symbolic link".into())
+        }
+        Ok(_) => EnvVerdict::Unusable("the environment path is not a directory".into()),
+        Err(error) if error.kind() == ErrorKind::NotFound => EnvVerdict::Missing,
+        Err(error) => EnvVerdict::Unusable(format!("cannot inspect the environment: {error}")),
     }
 }
 
@@ -336,7 +370,7 @@ impl Fixture {
     }
 
     fn discover(&self, host: &dyn Host) -> Discovery {
-        discover(&self.root, host, &provisional_verdict)
+        discover(&self.root, host, &directory_verdict)
     }
 }
 
@@ -730,7 +764,7 @@ fn listing_and_configuration_errors_block() {
 fn a_missing_root_has_nothing() {
     let fixture = Fixture::new();
     let host = Fake::new(Platform::Linux, &fixture.home);
-    let discovery = discover(&fixture.home.join("absent"), &host, &provisional_verdict);
+    let discovery = discover(&fixture.home.join("absent"), &host, &directory_verdict);
     assert!(discovery.environments.is_empty());
     assert!(discovery.blockers().is_empty());
 }
@@ -803,7 +837,7 @@ fn a_unit_with_spaces_in_its_paths_is_read() {
     let host = Fake::new(Platform::Linux, &home);
     let name = format!("{}.service", BRAND.service.systemd_unit_prefix);
     host.units.borrow_mut().insert(name, loaded(&root, true, 5));
-    let discovery = discover(&root, &host, &provisional_verdict);
+    let discovery = discover(&root, &host, &directory_verdict);
     assert_eq!(owners(&discovery), vec![env_owner("default")]);
 }
 
@@ -1489,7 +1523,7 @@ fn the_process_scan_separates_workers_from_other_occupants() {
     assert!(!quiet.blocks_stop_for_update());
     assert!(quiet.blocks_after_replace());
     let host = Fake {
-        rows,
+        rows: rows.into(),
         ..Fake::new(Platform::Windows, Path::new("/h"))
     };
     // The installed path does not resolve here (it is not on this disk):
@@ -1606,28 +1640,28 @@ fn a_linux_worker_is_stopped_then_its_record_deleted_each_step_idempotent() {
     let definition = &discovery.definitions[0];
     let pid_file = fixture.root.join(BRAND.service.pid_filename);
     // Deleting first is refused while it runs: the record is the only handle.
-    assert!(remove_definition(&fixture.root, definition, &host, &provisional_verdict).is_err());
+    assert!(remove_definition(&fixture.root, definition, &host, &directory_verdict).is_err());
     assert!(pid_file.exists());
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::Done
     );
     assert_eq!(*host.signals.borrow(), [(500, LinuxSignal::Term)]);
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::AlreadyDone
     );
     assert_eq!(
-        remove_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        remove_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::Done
     );
     assert!(!pid_file.exists());
     assert_eq!(
-        remove_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        remove_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::AlreadyDone
     );
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::AlreadyDone
     );
 }
@@ -1641,7 +1675,7 @@ fn a_linux_worker_that_ignores_sigterm_is_killed_and_one_that_survives_fails() {
             &fixture.root,
             &discovery.definitions[0],
             &host,
-            &provisional_verdict
+            &directory_verdict
         )
         .unwrap(),
         StepOutcome::Done
@@ -1657,7 +1691,7 @@ fn a_linux_worker_that_ignores_sigterm_is_killed_and_one_that_survives_fails() {
         &fixture.root,
         &discovery.definitions[0],
         &host,
-        &provisional_verdict,
+        &directory_verdict,
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("does not stop"), "{error:#}");
@@ -1675,7 +1709,7 @@ fn a_replaced_record_is_not_signalled() {
             &fixture.root,
             &discovery.definitions[0],
             &host,
-            &provisional_verdict
+            &directory_verdict
         )
         .is_err()
     );
@@ -1695,10 +1729,8 @@ fn definitions_of_other_roots_or_unknown_owners_are_never_touched() {
             owner,
             ..discovery.definitions[0].clone()
         };
-        assert!(stop_definition(&fixture.root, &definition, &host, &provisional_verdict).is_err());
-        assert!(
-            remove_definition(&fixture.root, &definition, &host, &provisional_verdict).is_err()
-        );
+        assert!(stop_definition(&fixture.root, &definition, &host, &directory_verdict).is_err());
+        assert!(remove_definition(&fixture.root, &definition, &host, &directory_verdict).is_err());
     }
     assert!(host.signals.borrow().is_empty());
     assert!(fixture.root.join(BRAND.service.pid_filename).exists());
@@ -1719,7 +1751,7 @@ fn a_held_environment_lock_fails_the_stop_after_the_deadline() {
         &fixture.root,
         &discovery.definitions[0],
         &host,
-        &provisional_verdict,
+        &directory_verdict,
     )
     .unwrap_err();
     assert!(
@@ -1734,7 +1766,7 @@ fn a_held_environment_lock_fails_the_stop_after_the_deadline() {
             &fixture.root,
             &discovery.definitions[0],
             &host,
-            &provisional_verdict
+            &directory_verdict
         )
         .unwrap(),
         StepOutcome::Done
@@ -1762,11 +1794,11 @@ fn systemd_units_are_disabled_then_deleted_then_reloaded() {
     let discovery = fixture.discover(&host);
     let definition = &discovery.definitions[0];
     assert!(
-        remove_definition(&fixture.root, definition, &host, &provisional_verdict).is_err(),
+        remove_definition(&fixture.root, definition, &host, &directory_verdict).is_err(),
         "still active"
     );
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::Done
     );
     assert_eq!(*host.disabled.borrow(), std::slice::from_ref(&name));
@@ -1775,7 +1807,7 @@ fn systemd_units_are_disabled_then_deleted_then_reloaded() {
         Some(default.clone())
     );
     assert_eq!(
-        remove_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        remove_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::Done
     );
     assert!(!host.unit_dir.join(&name).exists() && !wants.join(&name).exists());
@@ -1783,11 +1815,11 @@ fn systemd_units_are_disabled_then_deleted_then_reloaded() {
     assert_eq!(host.reloads.get(), 1);
     // After the reload the manager no longer knows it: both steps are done.
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::AlreadyDone
     );
     assert_eq!(
-        remove_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        remove_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::AlreadyDone
     );
     assert!(fixture.discover(&host).definitions.is_empty());
@@ -1811,25 +1843,25 @@ fn launch_agents_are_booted_out_then_their_plist_deleted() {
     let discovery = fixture.discover(&host);
     let definition = &discovery.definitions[0];
     assert!(
-        remove_definition(&fixture.root, definition, &host, &provisional_verdict).is_err(),
+        remove_definition(&fixture.root, definition, &host, &directory_verdict).is_err(),
         "still loaded"
     );
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::Done
     );
     assert_eq!(*host.bootouts.borrow(), [target]);
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::AlreadyDone
     );
     assert_eq!(
-        remove_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        remove_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::Done
     );
     assert!(!plist.exists());
     assert_eq!(
-        remove_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        remove_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::AlreadyDone
     );
 }
@@ -1855,9 +1887,9 @@ fn windows_workers_are_terminated_then_the_record_deleted_and_followers_left_alo
     fs::write(followers.join("99.json"), "{}").unwrap();
     let discovery = fixture.discover(&host);
     let definition = &discovery.definitions[0];
-    assert!(remove_definition(&fixture.root, definition, &host, &provisional_verdict).is_err());
+    assert!(remove_definition(&fixture.root, definition, &host, &directory_verdict).is_err());
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::Done
     );
     assert_eq!(*host.win_stopped.borrow(), [70]);
@@ -1868,11 +1900,11 @@ fn windows_workers_are_terminated_then_the_record_deleted_and_followers_left_alo
         Some(default.clone())
     );
     assert_eq!(
-        remove_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        remove_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::Done
     );
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::AlreadyDone
     );
 
@@ -1892,7 +1924,7 @@ fn windows_workers_are_terminated_then_the_record_deleted_and_followers_left_alo
             &fixture.root,
             &discovery.definitions[0],
             &host,
-            &provisional_verdict
+            &directory_verdict
         )
         .is_err()
     );
@@ -1901,7 +1933,7 @@ fn windows_workers_are_terminated_then_the_record_deleted_and_followers_left_alo
             &fixture.root,
             &discovery.definitions[0],
             &host,
-            &provisional_verdict
+            &directory_verdict
         )
         .is_err()
     );
@@ -2117,7 +2149,7 @@ fn an_interrupted_removal_leaves_the_unit_file_for_the_next_run() {
     let discovery = fixture.discover(&host);
     let definition = &discovery.definitions[0];
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::Done
     );
     // The run is interrupted right after the first delete (the link goes
@@ -2143,11 +2175,11 @@ fn an_interrupted_removal_leaves_the_unit_file_for_the_next_run() {
         }
     ));
     assert_eq!(
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::AlreadyDone
     );
     assert_eq!(
-        remove_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap(),
+        remove_definition(&fixture.root, definition, &host, &directory_verdict).unwrap(),
         StepOutcome::Done
     );
     assert!(!unit.exists());
@@ -2160,7 +2192,7 @@ fn an_interrupted_removal_leaves_the_unit_file_for_the_next_run() {
         &fixture.root,
         &discovery.definitions[0],
         &host,
-        &provisional_verdict,
+        &directory_verdict,
     )
     .unwrap_err();
     assert!(
@@ -2191,7 +2223,7 @@ fn an_owner_that_changed_since_discovery_is_not_stopped() {
         &fixture.root,
         &discovery.definitions[0],
         &host,
-        &provisional_verdict,
+        &directory_verdict,
     )
     .unwrap_err();
     assert!(
@@ -2226,7 +2258,7 @@ fn an_environment_that_starts_meanwhile_is_added_to_the_intent_first() {
         dir,
         definitions,
         &host,
-        &provisional_verdict,
+        &directory_verdict,
         host.now() + LOCK_WAIT,
     );
     assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -2265,7 +2297,7 @@ fn an_environment_whose_worker_stopped_counts_as_stopped_even_if_a_later_step_fa
         dir,
         definitions,
         &host,
-        &provisional_verdict,
+        &directory_verdict,
         host.now() + LOCK_WAIT,
     );
     assert!(report.stopped, "the worker was stopped by this run");
@@ -2538,7 +2570,7 @@ fn a_signal_sent_without_a_pidfd_is_reported() {
         dir,
         definitions,
         &host,
-        &provisional_verdict,
+        &directory_verdict,
         host.now() + LOCK_WAIT,
     );
     assert!(
@@ -2599,7 +2631,7 @@ fn a_confirmed_windows_stop_counts_even_if_a_later_step_fails() {
         dir,
         definitions,
         &host,
-        &provisional_verdict,
+        &directory_verdict,
         host.now() + LOCK_WAIT,
     );
     assert_eq!(*host.win_stopped.borrow(), [70]);
@@ -2625,13 +2657,12 @@ fn a_user_manager_that_stops_answering_is_never_gone() {
     let discovery = fixture.discover(&host);
     let definition = &discovery.definitions[0];
     host.availability = SystemdAvailability::QueryFailed("Failed to connect to bus".into());
-    let error =
-        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap_err();
+    let error = stop_definition(&fixture.root, definition, &host, &directory_verdict).unwrap_err();
     assert!(
         format!("{error:#}").contains("does not answer"),
         "{error:#}"
     );
-    assert!(remove_definition(&fixture.root, definition, &host, &provisional_verdict).is_err());
+    assert!(remove_definition(&fixture.root, definition, &host, &directory_verdict).is_err());
     assert!(host.disabled.borrow().is_empty());
 }
 
@@ -2645,7 +2676,7 @@ fn a_worker_that_is_no_longer_verified_is_not_signalled() {
         &fixture.root,
         &discovery.definitions[0],
         &host,
-        &provisional_verdict,
+        &directory_verdict,
     )
     .unwrap_err();
     assert!(!format!("{error:#}").is_empty());
@@ -2664,7 +2695,7 @@ fn a_running_environment_is_in_the_intent_before_it_is_stopped() {
         dir,
         definitions,
         &host,
-        &provisional_verdict,
+        &directory_verdict,
         host.now() + LOCK_WAIT,
     );
     assert!(
@@ -2698,7 +2729,7 @@ fn a_failed_judgment_under_the_lock_refuses_and_records_nothing() {
         dir,
         definitions,
         &host,
-        &provisional_verdict,
+        &directory_verdict,
         host.now() + LOCK_WAIT,
     );
     assert!(!report.stopped);
@@ -2706,3 +2737,5 @@ fn a_failed_judgment_under_the_lock_refuses_and_records_nothing() {
     assert!(host.disabled.borrow().is_empty());
     assert!(read_intent(&fixture.root).unwrap().is_none());
 }
+
+mod migrate_command;
