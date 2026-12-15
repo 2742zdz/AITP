@@ -128,7 +128,7 @@ the same variables, then delete the directory. Never touch the account's own
 AITP or other proxies. Record `ps`/`launchctl print`/`Get-CimInstance
 Win32_Process` output before and after each step as evidence.
 
-### macOS (#8, and #1 on macOS) - `stoa@192.168.1.8`
+### macOS (#8, and #1 on macOS) - a test Mac
 
 LaunchAgent labels are per user, not per `HOME`: first check that
 `launchctl print gui/$(id -u)/io.github.2742zdz.aitp.local-proxy` fails (no
@@ -154,7 +154,7 @@ next login).
 7. `aitp uninstall --yes`; `launchctl list | grep 2742zdz` empty; `rm -rf
    "$HOME"`.
 
-### Windows (#9, #11, #12 Windows part, #1 single worker) - `ASUS@192.168.1.199`
+### Windows (#9, #11, #12 Windows part, #1 single worker) - a test Windows machine
 
 A real proxy of another product runs there: never stop it, never run an
 uninstall outside the throwaway profile. Use a throwaway `USERPROFILE`,
