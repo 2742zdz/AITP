@@ -29,6 +29,7 @@ Auth method / 认证方式:
 | 2.1.347 | main `625b01e` (unreleased) | Linux x86_64 | Local secret; Bearer provider | 2026-12-14 | real `claude` sessions through AITP to Volcengine Ark coding plan (Anthropic-compatible) behind a logging relay: a switch between two providers while an answer streams (by `aitp profile use` and through the `aitp ui` page's API), the streaming answer finished from the first provider and the next turn and a new session went to the second; model mapping verified (every tier renamed, passthrough, strict refusal as a local 400 with no retry, `count_tokens` from `/context`, `--resume`, cancel, tools, two turns, SSE); `claude -p` after the 0.1.7 → new → 0.1.7 → new round trip (mock Gateway) |
 | 2.1.347 | main `625b01e` (unreleased) | macOS 15.8 arm64 | Local secret; Bearer provider | 2026-12-14 | real `claude` (native program, no Node.js) through AITP to Volcengine Ark coding plan behind a logging relay: switch while streaming, by `aitp profile use` and through the `aitp ui` page's API; `claude -p` after the round trip (mock Gateway). Model mapping not checked on this system |
 | 2.1.347 | main `625b01e` (unreleased) | Windows 11 x64 | Local secret; Bearer provider | 2026-12-14 | real `claude` (with Git Bash) through AITP to Volcengine Ark coding plan behind a logging relay: switch while streaming by `aitp profile use`; `claude -p` after the round trip (mock Gateway). The page and model mapping not checked on this system |
+| 2.1.347 | main `ebb7754` (unreleased) | Linux x86_64 | Official template (setup-token), **simulated**; Bearer provider | 2026-12-14 | real `claude` session against a mock of the official API (synthetic `sk-ant-oat01-…` token; the mock behind the official provider's egress proxy, which terminates TLS for `api.anthropic.com` with a test CA trusted only by the AITP proxy): official → custom and custom → official while an answer streams (each finished from the provider it started on, the next turn went to the new one), the token sent as `Authorization: Bearer` with `oauth-2025-04-20` in `anthropic-beta`, the custom key only to the custom provider, raw `count_tokens` and `/v1/models` on official; a wrong token: the mock's 401 reached a raw request unchanged and Claude Code showed an error after about 2 s. Not the real API |
 | 2.1.326 | main `df41bb5` (unreleased) | Linux x86_64 | Local secret | 2026-12-14 | real `claude -p` (one turn) through the background proxy (no system service) to the mock Gateway of `scripts/e2e`, in a throwaway `HOME`/`CLAUDE_CONFIG_DIR`; once after `aitp init`, once after rolling back to v0.1.7 (with 0.1.7 serving) and once after upgrading again. Nothing else (tools, `count_tokens`, cancel, a real Gateway) was checked with this version |
 
 ## Model mapping targets / 模型映射目标
@@ -49,8 +50,8 @@ Code 还是直接请求。
 
 Everything else is **未验证 / not verified** with a real Claude Code:
 Linux aarch64; macOS x86_64; Windows arm64; model mapping on macOS and
-Windows; the `x-api-key` provider and the official template on every
-system.
+Windows; the `x-api-key` provider on every system; the official template
+against the real API on every system (only simulated, on Linux).
 
 What CI covers instead, on every pull request: the installers and the
 program's tests on Linux x86_64, on macOS x86_64 and arm64, and on Windows
@@ -59,8 +60,9 @@ aarch64 programs are built and checked by the release workflow, not by
 pull-request CI. None of this uses a real Claude Code.
 
 除上表外，其他组合都**未验证**（没有用真实 Claude Code 跑过）：Linux aarch64；
-macOS x86_64；Windows arm64；macOS 和 Windows 上的模型映射；以及所有系统上的
-`x-api-key` 服务商和官方模板。
+macOS x86_64；Windows arm64；macOS 和 Windows 上的模型映射；所有系统上的
+`x-api-key` 服务商；所有系统上对接真实官方 API 的官方模板（只在 Linux 上用模拟的
+官方 API 跑过）。
 
 CI 在每个 PR 上做的是：在 Linux x86_64、macOS x86_64 和 arm64、Windows x64
 （Windows PowerShell 5.1 和 PowerShell 7）上运行安装程序和程序本身的测试。Windows

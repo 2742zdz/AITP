@@ -168,7 +168,7 @@ try {
     Probe @("refusals", "--config", $Config, "--settings", $Settings, "--gateway-log", $GwLog,
         "--secret-source", $Settings, "--secret-source", $Store, "--secret-source", $Config)
     if ($Hold) {
-        "Run as the other account (for example: runas /user:<other> powershell), one line at a time:"
+        "Run as the other account (for example: runas /user:<other> powershell; over ssh: run_as_other.ps1 with other_user_probes.ps1, see docs/field-acceptance.md gate 1c), one line at a time:"
         foreach ($f in $files) { "  Get-Content -LiteralPath '$f'      # expected: access denied" }
         "  New-Item -ItemType File '$(Join-Path $H '.aitp\field-probe')'      # expected: access denied"
         "  curl.exe -s -k -o NUL -w '%{http_code}' -x http://$listen https://api.anthropic.com/v1/models      # expected: 401"
