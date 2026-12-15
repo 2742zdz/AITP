@@ -266,8 +266,9 @@ impl EnvContext {
     /// another process initializes.
     #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
     pub(crate) fn lock_initialization(&self) -> Result<std::fs::File> {
-        match self.source {
+        match &self.source {
             Source::Process => crate::lock_initialization(),
+            Source::Registered(registered) => crate::lock_initialization_in(&registered.root),
         }
     }
 

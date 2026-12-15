@@ -1140,6 +1140,20 @@ fn open_initialization_lock() -> Result<fs::File> {
     open_initialization_lock_in(&directory)
 }
 
+/// [`lock_initialization`] of the program root `directory` (the single
+/// service names its root; it has no process scope).
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
+fn lock_initialization_in(directory: &Path) -> Result<fs::File> {
+    let file = open_initialization_lock_in(directory)?;
+    file.lock().with_context(|| {
+        format!(
+            "failed to lock {brand_product} initialization",
+            brand_product = BRAND.product_name
+        )
+    })?;
+    Ok(file)
+}
+
 /// [`try_lock_initialization`] of the program root `directory` (the single
 /// service names its root; it has no process scope).
 fn try_lock_initialization_in(directory: &Path) -> Result<Option<fs::File>> {
