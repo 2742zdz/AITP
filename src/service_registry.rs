@@ -1,0 +1,1186 @@
+//! The single service's files (§2.2, §3.2 of the single-service design):
+//! the registry `<root>/services.json` (desired state, written by the
+//! commands), the receipt `<root>/services.state.json` (observed state,
+//! written only by the running supervisor), the detached supervisor's
+//! `<root>/service.pid`, the locks, whether a receipt belongs to the
+//! supervisor that is running now, and how a command judges the receipt
+//! after a write.
+//!
+//! Used by `ServiceTopology::Single` only. The registry writes, the locks
+//! the commands take and the judging of a write belong to the service
+//! operations, which use them from a later change on.
+#![allow(dead_code)]
+use crate::brand::BRAND;
+use crate::env_identity::EnvId;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub(crate) const REGISTRY_FILENAME: &str = "services.json";
+pub(crate) const RECEIPT_FILENAME: &str = "services.state.json";
+pub(crate) const SERVICE_PID_FILENAME: &str = "service.pid";
+pub(crate) const SERVICE_LOG_FILENAME: &str = "service.log";
+/// L4: every service-control write.
+pub(crate) const SERVICE_CONTROL_LOCK: &str = "service-control.lock";
+/// L5: the registry's read-modify-write (only while holding L4).
+pub(crate) const SERVICES_LOCK: &str = "services.lock";
+/// L7: held by the running supervisor for its whole life.
+pub(crate) const SUPERVISOR_LOCK: &str = "supervisor.lock";
+pub(crate) const SCHEMA: u64 = 1;
+/// The supervisor's command (hidden).
+pub(crate) const SERVICE_COMMAND: &str = "__service";
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+
+// ------------------------------------------------------------------ Registry
+
+/// `<root>/services.json`: only desired state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Registry {
+    pub(crate) schema: u64,
+    /// Set when the file is first created; a restored backup of another
+    /// registry is told apart by it.
+    pub(crate) instance: String,
+    pub(crate) revision: u64,
+    pub(crate) environments: BTreeMap<String, Entry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Entry {
+    pub(crate) enabled: bool,
+    /// Raised by `restart <id>`; the supervisor starts a new generation
+    /// whenever it exceeds the value it applied.
+    pub(crate) restart: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<String>,
+    /// A first local secret is being written: the slot must not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hold: Option<Hold>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Hold {
+    pub(crate) pid: u32,
+    pub(crate) started: String,
+}
+
+impl Registry {
+    pub(crate) fn new() -> Self {
+        Self {
+            schema: SCHEMA,
+            instance: uuid::Uuid::new_v4().to_string(),
+            revision: 0,
+            environments: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+}
+
+/// What reading the registry found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RegistryRead {
+    /// No file: the root has not switched to the single service.
+    Missing,
+    Unreadable(String),
+    /// A schema this version does not know: never downgraded or rewritten.
+    FutureSchema(u64),
+    /// Not a registry (unknown fields, duplicate keys, overflow, bad JSON).
+    Corrupt(String),
+    Ok(Registry),
+}
+
+pub(crate) fn registry_path(root: &Path) -> PathBuf {
+    root.join(REGISTRY_FILENAME)
+}
+
+pub(crate) fn read_registry(root: &Path) -> RegistryRead {
+    let bytes = match crate::private_file::read_with(
+        &registry_path(root),
+        MAX_FILE_BYTES,
+        crate::private_file::Repair::Inspect,
+    ) {
+        crate::private_file::PrivateRead::Missing => return RegistryRead::Missing,
+        crate::private_file::PrivateRead::Unreadable(reason) => {
+            return RegistryRead::Unreadable(reason);
+        }
+        crate::private_file::PrivateRead::Bytes { bytes, .. } => bytes,
+    };
+    if bytes.len() > MAX_FILE_BYTES {
+        return RegistryRead::Corrupt("too large".to_string());
+    }
+    parse_registry(&bytes)
+}
+
+/// Strict: unknown fields, duplicate keys and numbers out of range are
+/// refused; a later schema is reported as such.
+pub(crate) fn parse_registry(bytes: &[u8]) -> RegistryRead {
+    if let Err(error) = reject_duplicate_keys(bytes) {
+        return RegistryRead::Corrupt(error);
+    }
+    #[derive(Deserialize)]
+    struct Schema {
+        schema: u64,
+    }
+    match serde_json::from_slice::<Schema>(bytes) {
+        Ok(Schema { schema }) if schema > SCHEMA => return RegistryRead::FutureSchema(schema),
+        Ok(Schema { schema: SCHEMA }) => {}
+        Ok(Schema { schema }) => return RegistryRead::Corrupt(format!("schema {schema}")),
+        Err(error) => return RegistryRead::Corrupt(error.to_string()),
+    }
+    match serde_json::from_slice::<Registry>(bytes) {
+        Ok(registry) => RegistryRead::Ok(registry),
+        Err(error) => RegistryRead::Corrupt(error.to_string()),
+    }
+}
+
+/// Writes `registry` atomically as a private file (the caller holds L4 and
+/// L5).
+pub(crate) fn write_registry(root: &Path, registry: &Registry) -> Result<()> {
+    crate::private_file::write(&registry_path(root), &registry.to_bytes()?)
+}
+
+/// Fails on any object with a repeated key, at any depth.
+fn reject_duplicate_keys(bytes: &[u8]) -> std::result::Result<(), String> {
+    use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
+    struct Unique;
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(UniqueVisitor)
+        }
+    }
+    struct UniqueVisitor;
+    impl<'de> Visitor<'de> for UniqueVisitor {
+        type Value = Unique;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("JSON")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_unit<E>(self) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+            while seq.next_element::<Unique>()?.is_some() {}
+            Ok(Unique)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
+                }
+                map.next_value::<Unique>()?;
+            }
+            Ok(Unique)
+        }
+    }
+    serde_json::from_slice::<Unique>(bytes)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+// ------------------------------------------------------------------ Receipt
+
+/// `<root>/services.state.json`, written only by the supervisor (holding
+/// L7), atomically.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServiceReceipt {
+    pub(crate) schema: u64,
+    /// The running supervisor; `None` once it stopped cleanly.
+    pub(crate) run: Option<RunInfo>,
+    pub(crate) registry: RegistryState,
+    pub(crate) environments: BTreeMap<String, EnvReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunInfo {
+    pub(crate) id: String,
+    pub(crate) pid: u32,
+    /// The process creation time ([`process_start`]).
+    pub(crate) started: String,
+    pub(crate) program: String,
+    pub(crate) version: String,
+    /// The process-level inputs present when the supervisor started (names
+    /// only, never values): changing them needs a restart of the service.
+    pub(crate) inputs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RegistryState {
+    pub(crate) instance: Option<String>,
+    pub(crate) observed_revision: Option<u64>,
+    /// `ok` or `error`.
+    pub(crate) status: String,
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnvReceipt {
+    pub(crate) generation: u64,
+    pub(crate) profile_run_id: Option<String>,
+    pub(crate) enabled_seen: bool,
+    pub(crate) applied_restart: u64,
+    pub(crate) state: SlotState,
+    pub(crate) reason: Option<String>,
+    pub(crate) listen: Option<String>,
+    pub(crate) desktop: DesktopState,
+    pub(crate) desktop_listen: Option<String>,
+    pub(crate) since: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SlotState {
+    Starting,
+    Running,
+    Draining,
+    Stopped,
+    Failed,
+    Held,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DesktopState {
+    Ok,
+    Degraded,
+    None,
+}
+
+/// Reason codes of the receipt (§2.2).
+pub(crate) mod reason {
+    pub(crate) const PORT_IN_USE: &str = "port_in_use";
+    pub(crate) const IDENTITY_UNCONFIRMED: &str = "identity_unconfirmed";
+    pub(crate) const CONFIG_UNREADABLE: &str = "config_unreadable";
+    pub(crate) const FUTURE_SCHEMA: &str = "future_schema";
+    pub(crate) const MISSING: &str = "missing";
+    pub(crate) const UNREGISTERED: &str = "unregistered";
+    pub(crate) const UNSUPPORTED_FAMILY: &str = "unsupported_family";
+    pub(crate) const REVISION_REGRESSED: &str = "revision_regressed";
+    pub(crate) const WRITER_WAIT: &str = "writer_wait";
+    pub(crate) const REGISTRY_UNREADABLE: &str = "registry_unreadable";
+    /// Any other start failure (the log has the detail).
+    pub(crate) const START_FAILED: &str = "start_failed";
+}
+
+pub(crate) fn receipt_path(root: &Path) -> PathBuf {
+    root.join(RECEIPT_FILENAME)
+}
+
+impl ServiceReceipt {
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+}
+
+pub(crate) fn write_receipt(root: &Path, receipt: &ServiceReceipt) -> Result<()> {
+    crate::private_file::write(&receipt_path(root), &receipt.to_bytes()?)
+}
+
+/// The receipt, or `None` when it is missing or cannot be read as one (an
+/// unreadable receipt means "not confirmed").
+pub(crate) fn read_receipt(root: &Path) -> Option<ServiceReceipt> {
+    match crate::private_file::read_with(
+        &receipt_path(root),
+        MAX_FILE_BYTES,
+        crate::private_file::Repair::Inspect,
+    ) {
+        crate::private_file::PrivateRead::Bytes { bytes, .. } => {
+            reject_duplicate_keys(&bytes).ok()?;
+            serde_json::from_slice::<ServiceReceipt>(&bytes)
+                .ok()
+                .filter(|receipt| receipt.schema == SCHEMA)
+        }
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------ Detached state file
+
+/// `<root>/service.pid` of a detached supervisor (no service manager:
+/// Linux without systemd, Windows).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServicePid {
+    pub(crate) schema: u64,
+    pub(crate) pid: u32,
+    pub(crate) started: String,
+    pub(crate) root: String,
+}
+
+pub(crate) fn service_pid_path(root: &Path) -> PathBuf {
+    root.join(SERVICE_PID_FILENAME)
+}
+
+pub(crate) fn read_service_pid(root: &Path) -> Option<ServicePid> {
+    match crate::private_file::read_with(
+        &service_pid_path(root),
+        4096,
+        crate::private_file::Repair::Inspect,
+    ) {
+        crate::private_file::PrivateRead::Bytes { bytes, .. } => {
+            serde_json::from_slice::<ServicePid>(&bytes)
+                .ok()
+                .filter(|record| record.schema == SCHEMA)
+        }
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------ Locks
+
+/// Opens (creating, private) the lock file `name` in `root`.
+fn open_root_lock(root: &Path, name: &str) -> Result<fs::File> {
+    crate::private_file::create_state_dir(root)
+        .with_context(|| format!("failed to create {}", root.display()))?;
+    crate::private_file::open_lock(&root.join(name))
+}
+
+/// L7: the supervisor's lock; `None` while another supervisor of this root
+/// holds it.
+pub(crate) fn try_lock_supervisor(root: &Path) -> Result<Option<fs::File>> {
+    let file = open_root_lock(root, SUPERVISOR_LOCK)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("failed to lock {SUPERVISOR_LOCK}"))
+        }
+    }
+}
+
+/// L4, waited for until `deadline`.
+pub(crate) fn lock_service_control(root: &Path, deadline: std::time::Instant) -> Result<fs::File> {
+    lock_until(root, SERVICE_CONTROL_LOCK, deadline)
+}
+
+/// L5 (the caller holds L4), waited for until `deadline`.
+pub(crate) fn lock_services(root: &Path, deadline: std::time::Instant) -> Result<fs::File> {
+    lock_until(root, SERVICES_LOCK, deadline)
+}
+
+fn lock_until(root: &Path, name: &str, deadline: std::time::Instant) -> Result<fs::File> {
+    let file = open_root_lock(root, name)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    bail!("{name} is busy");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("failed to lock {name}"));
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Process identity
+
+/// A process's creation time, as text: Linux start ticks, Windows creation
+/// time, macOS the start time `ps` reports. `None` when no such process
+/// runs (a Linux zombie counts as gone).
+pub(crate) fn process_start(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close = raw.rfind(')')?;
+        let fields = raw[close + 1..].split_whitespace().collect::<Vec<_>>();
+        if fields.first() == Some(&"Z") {
+            return None;
+        }
+        let ticks = fields.get(19)?.parse::<u64>().ok()?;
+        Some(format!("ticks:{ticks}"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let process = crate::windows_background::Process::open(pid, false).ok()??;
+        process
+            .running()
+            .then(|| format!("filetime:{}", process.created))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !text.is_empty()).then(|| format!("lstart:{text}"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Linux: whether `pid`'s command line has the argument `arg`.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_cmdline_has(pid: u32, arg: &str) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|bytes| {
+        bytes
+            .split(|byte| *byte == 0)
+            .any(|part| part == arg.as_bytes())
+    })
+}
+
+/// The supervisor's systemd user unit.
+pub(crate) fn systemd_unit() -> String {
+    format!("{}-service.service", BRAND.service.systemd_unit_prefix)
+}
+
+/// The supervisor's launchd label.
+pub(crate) fn launchd_label() -> String {
+    format!("{}.service", BRAND.service.launchd_label)
+}
+
+/// `MainPID=<n>` of `systemctl show -p MainPID`.
+pub(crate) fn parse_systemd_main_pid(text: &str) -> Option<u32> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("MainPID="))
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+}
+
+/// The `pid = <n>` line of `launchctl print`'s top-level service block.
+pub(crate) fn parse_launchctl_pid(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("pid")?;
+        let value = rest.trim_start().strip_prefix('=')?;
+        value.trim().parse::<u32>().ok()
+    })
+}
+
+/// Whether `run` is the supervisor of `root` running now: that process
+/// exists with the recorded creation time, and it is the process the
+/// service manager (or the detached state file) names (§2.2). Anything
+/// that cannot be confirmed is not.
+pub(crate) fn run_is_current(root: &Path, run: &RunInfo) -> bool {
+    if process_start(run.pid).as_deref() != Some(run.started.as_str()) {
+        return false;
+    }
+    if let Some(record) = read_service_pid(root)
+        && record.pid == run.pid
+        && record.started == run.started
+        && Path::new(&record.root) == root
+    {
+        #[cfg(target_os = "linux")]
+        return linux_cmdline_has(run.pid, SERVICE_COMMAND);
+        #[cfg(not(target_os = "linux"))]
+        return true;
+    }
+    manager_main_pid() == Some(run.pid)
+}
+
+/// The main process of the supervisor's service as its manager reports it.
+fn manager_main_pid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let output = crate::systemctl_user_command()
+            .args(["show", "-p", "MainPID", &systemd_unit()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| parse_systemd_main_pid(&String::from_utf8_lossy(&output.stdout)))
+            .flatten()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let uid = crate::command_output(crate::MACOS_ID_COMMAND, &["-u"]).ok()?;
+        let output = std::process::Command::new(crate::macos_launchctl_command())
+            .args(["print", &format!("gui/{}/{}", uid.trim(), launchd_label())])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| parse_launchctl_pid(&String::from_utf8_lossy(&output.stdout)))
+            .flatten()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
+/// The receipt when it is valid now (its run is the current supervisor).
+pub(crate) fn valid_receipt(root: &Path) -> Option<ServiceReceipt> {
+    read_receipt(root).filter(|receipt| {
+        receipt
+            .run
+            .as_ref()
+            .is_some_and(|run| run_is_current(root, run))
+    })
+}
+
+// ------------------------------------------------------------------ Judging a write
+
+/// What a command wrote, and what it saw before writing (§2.2).
+#[derive(Clone, Debug)]
+pub(crate) struct Written {
+    /// `I`: the registry instance.
+    pub(crate) instance: String,
+    /// `R`: the revision written.
+    pub(crate) revision: u64,
+    /// `N`: the restart value written (restart only).
+    pub(crate) restart: u64,
+    /// `run0`, `G0`: the receipt's run id and the environment's generation
+    /// before the write.
+    pub(crate) run0: Option<String>,
+    pub(crate) generation0: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Operation {
+    Start(EnvId),
+    Restart(EnvId),
+    Stop(EnvId),
+    StartAll,
+    RestartAll,
+}
+
+/// What a probe of an environment's listener found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    /// This environment's proxy (its CA) answered with this profile run id.
+    Serving(String),
+    NotRunning,
+    /// Anything else (another program, no answer, the connection limit).
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Keep waiting (unconfirmed at the deadline: exit 3).
+    Wait,
+    /// A later write changed this environment's `enabled` (exit 4).
+    Superseded,
+    Succeeded,
+    /// The slot failed or is held (exit 1).
+    Failed(String),
+}
+
+/// Judges the receipt after `written` for `operation`, in the fixed order:
+/// not yet valid or not yet seen → superseded → succeeded → failed.
+/// `receipt` is `None` unless it is valid ([`valid_receipt`]); `registry`
+/// is the registry re-read now; `probe` asks an address (the receipt's
+/// `listen` for start / restart, `stop_listen` for stop); `version` is
+/// this program's.
+pub(crate) fn judge(
+    operation: Operation,
+    written: &Written,
+    receipt: Option<&ServiceReceipt>,
+    registry: Option<&Registry>,
+    stop_listen: Option<&str>,
+    version: &str,
+    probe: &dyn Fn(&str) -> Probe,
+) -> Verdict {
+    // 1. Valid, same registry, seen our revision.
+    let Some(receipt) = receipt else {
+        return Verdict::Wait;
+    };
+    let Some(run) = &receipt.run else {
+        return Verdict::Wait;
+    };
+    if receipt.registry.instance.as_deref() != Some(written.instance.as_str())
+        || receipt
+            .registry
+            .observed_revision
+            .is_none_or(|seen| seen < written.revision)
+    {
+        return Verdict::Wait;
+    }
+    let env = match operation {
+        Operation::Start(env) | Operation::Restart(env) | Operation::Stop(env) => Some(env),
+        Operation::StartAll | Operation::RestartAll => None,
+    };
+    // 2. Superseded: a later revision set another `enabled`.
+    if let (Some(env), Some(registry)) = (env, registry) {
+        let wrote_enabled = !matches!(operation, Operation::Stop(_));
+        let entry = registry.environments.get(&env.to_string());
+        if registry.instance == written.instance
+            && registry.revision > written.revision
+            && entry.map(|entry| entry.enabled) != Some(wrote_enabled)
+        {
+            return Verdict::Superseded;
+        }
+    }
+    // 3. Succeeded.
+    let Some(env) = env else {
+        let restarted =
+            operation != Operation::RestartAll || written.run0.as_deref() != Some(run.id.as_str());
+        return if restarted && run.version == version {
+            Verdict::Succeeded
+        } else {
+            Verdict::Wait
+        };
+    };
+    let Some(slot) = receipt.environments.get(&env.to_string()) else {
+        return Verdict::Wait;
+    };
+    let serving = |slot: &EnvReceipt| {
+        slot.enabled_seen
+            && slot.state == SlotState::Running
+            && slot.listen.as_deref().is_some_and(|listen| {
+                matches!(
+                    probe(listen),
+                    Probe::Serving(id) if slot.profile_run_id.as_ref().is_none_or(|run| *run == id)
+                )
+            })
+    };
+    let succeeded = match operation {
+        Operation::Start(_) => serving(slot),
+        Operation::Restart(_) => {
+            slot.applied_restart >= written.restart
+                && (written.run0.as_deref() != Some(run.id.as_str())
+                    || written
+                        .generation0
+                        .is_none_or(|before| slot.generation > before))
+                && serving(slot)
+        }
+        Operation::Stop(_) => {
+            !slot.enabled_seen
+                && slot.state == SlotState::Stopped
+                && stop_listen.is_none_or(|listen| probe(listen) == Probe::NotRunning)
+        }
+        Operation::StartAll | Operation::RestartAll => unreachable!("handled above"),
+    };
+    if succeeded {
+        return Verdict::Succeeded;
+    }
+    // 4. Failed.
+    match slot.state {
+        SlotState::Failed | SlotState::Held => Verdict::Failed(
+            slot.reason
+                .clone()
+                .unwrap_or_else(|| reason::START_FAILED.to_string()),
+        ),
+        _ => Verdict::Wait,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry(entries: &[(&str, bool, u64)]) -> Registry {
+        Registry {
+            schema: 1,
+            instance: "instance-1".to_string(),
+            revision: 5,
+            environments: entries
+                .iter()
+                .map(|(id, enabled, restart)| {
+                    (
+                        id.to_string(),
+                        Entry {
+                            enabled: *enabled,
+                            restart: *restart,
+                            origin: None,
+                            hold: None,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_registry_is_parsed_strictly() {
+        let good = br#"{"schema":1,"instance":"i","revision":3,"environments":{"default":{"enabled":true,"restart":0},"claude-0123456789abcdef01234567":{"enabled":false,"restart":2,"origin":"migrated-unknown","hold":{"pid":7,"started":"ticks:9"}}}}"#;
+        let RegistryRead::Ok(parsed) = parse_registry(good) else {
+            panic!("{:?}", parse_registry(good));
+        };
+        assert_eq!(parsed.revision, 3);
+        assert_eq!(
+            parsed.environments["claude-0123456789abcdef01234567"]
+                .hold
+                .as_ref()
+                .unwrap()
+                .pid,
+            7
+        );
+        // Round trip.
+        assert_eq!(
+            parse_registry(&parsed.to_bytes().unwrap()),
+            RegistryRead::Ok(parsed.clone())
+        );
+        for bad in [
+            // unknown fields, at the top and in an entry (no layout field)
+            &br#"{"schema":1,"instance":"i","revision":3,"environments":{},"layout":"ready"}"#[..],
+            br#"{"schema":1,"instance":"i","revision":3,"environments":{"default":{"enabled":true,"restart":0,"x":1}}}"#,
+            // duplicate keys, at the top and among environments
+            br#"{"schema":1,"instance":"i","revision":3,"revision":4,"environments":{}}"#,
+            br#"{"schema":1,"instance":"i","revision":3,"environments":{"default":{"enabled":true,"restart":0},"default":{"enabled":false,"restart":0}}}"#,
+            // overflow and negative counters
+            br#"{"schema":1,"instance":"i","revision":18446744073709551616,"environments":{}}"#,
+            br#"{"schema":1,"instance":"i","revision":3,"environments":{"default":{"enabled":true,"restart":-1}}}"#,
+            br#"{"schema":0,"instance":"i","revision":3,"environments":{}}"#,
+            b"not json",
+        ] {
+            assert!(
+                matches!(parse_registry(bad), RegistryRead::Corrupt(_)),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert_eq!(
+            parse_registry(br#"{"schema":2,"whatever":true}"#),
+            RegistryRead::FutureSchema(2)
+        );
+    }
+
+    #[test]
+    fn systemd_and_launchd_reports_name_the_main_process() {
+        assert_eq!(parse_systemd_main_pid("MainPID=4242\n"), Some(4242));
+        assert_eq!(parse_systemd_main_pid("MainPID=0\n"), None);
+        assert_eq!(parse_systemd_main_pid(""), None);
+        let print = "gui/501/x.service = {\n\tactive count = 1\n\tpath = /x.plist\n\tstate = running\n\tpid = 977\n\tprogram = /bin/aitp\n}\n";
+        assert_eq!(parse_launchctl_pid(print), Some(977));
+        assert_eq!(
+            parse_launchctl_pid("gui/501/x.service = {\n\tstate = waiting\n}\n"),
+            None
+        );
+        assert!(systemd_unit().ends_with("-service.service"));
+        assert!(launchd_label().ends_with(".service"));
+    }
+
+    #[test]
+    fn a_running_process_has_a_start_time_and_a_finished_one_has_none() {
+        let own = process_start(std::process::id());
+        assert!(own.is_some());
+        assert_eq!(own, process_start(std::process::id()));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert_eq!(process_start(pid), None);
+    }
+
+    /// A receipt naming a process that is not this root's supervisor (a
+    /// stale one after a forced stop, or another process) is never valid.
+    #[test]
+    fn a_receipt_is_valid_only_for_the_recorded_running_supervisor() {
+        let root = tempfile::tempdir().unwrap();
+        let run = RunInfo {
+            id: "run".to_string(),
+            pid: std::process::id(),
+            started: process_start(std::process::id()).unwrap(),
+            program: String::new(),
+            version: String::new(),
+            inputs: Vec::new(),
+        };
+        // No state file, no manager naming it.
+        assert!(!run_is_current(root.path(), &run));
+        // A wrong creation time.
+        let stale = RunInfo {
+            started: "ticks:1".to_string(),
+            ..run.clone()
+        };
+        let record = ServicePid {
+            schema: 1,
+            pid: run.pid,
+            started: run.started.clone(),
+            root: root.path().to_string_lossy().into_owned(),
+        };
+        fs::write(
+            service_pid_path(root.path()),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert!(!run_is_current(root.path(), &stale));
+        // The state file names it, but (Linux) its command line is not the
+        // supervisor's: still not valid there.
+        #[cfg(target_os = "linux")]
+        assert!(!run_is_current(root.path(), &run));
+        #[cfg(not(target_os = "linux"))]
+        assert!(run_is_current(root.path(), &run));
+        // The state file of another root.
+        let other = ServicePid {
+            root: "/elsewhere".to_string(),
+            ..record
+        };
+        fs::write(
+            service_pid_path(root.path()),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .unwrap();
+        assert!(!run_is_current(root.path(), &run));
+    }
+
+    const CLAUDE: &str = "claude-0123456789abcdef01234567";
+
+    fn env() -> EnvId {
+        EnvId::parse(CLAUDE).unwrap()
+    }
+
+    fn receipt(slot: EnvReceipt, revision: u64) -> ServiceReceipt {
+        ServiceReceipt {
+            schema: 1,
+            run: Some(RunInfo {
+                id: "run-1".to_string(),
+                pid: 1,
+                started: String::new(),
+                program: String::new(),
+                version: "0.3.0".to_string(),
+                inputs: Vec::new(),
+            }),
+            registry: RegistryState {
+                instance: Some("instance-1".to_string()),
+                observed_revision: Some(revision),
+                status: "ok".to_string(),
+                reason: None,
+            },
+            environments: BTreeMap::from([(CLAUDE.to_string(), slot)]),
+        }
+    }
+
+    fn slot(state: SlotState, enabled_seen: bool, generation: u64) -> EnvReceipt {
+        EnvReceipt {
+            generation,
+            profile_run_id: Some("profile-7".to_string()),
+            enabled_seen,
+            applied_restart: 1,
+            state,
+            reason: (state == SlotState::Failed).then(|| reason::PORT_IN_USE.to_string()),
+            listen: Some("127.0.0.1:41001".to_string()),
+            desktop: DesktopState::None,
+            desktop_listen: None,
+            since: String::new(),
+        }
+    }
+
+    fn written(revision: u64) -> Written {
+        Written {
+            instance: "instance-1".to_string(),
+            revision,
+            restart: 1,
+            run0: Some("run-1".to_string()),
+            generation0: Some(4),
+        }
+    }
+
+    fn serving(_: &str) -> Probe {
+        Probe::Serving("profile-7".to_string())
+    }
+
+    fn not_running(_: &str) -> Probe {
+        Probe::NotRunning
+    }
+
+    /// A stop (revision 17) and a start (revision 18) of the same
+    /// environment race: the stop never reports success from the start's
+    /// later revision, it reports being superseded; the start succeeds.
+    #[test]
+    fn concurrent_stop_and_start_are_told_apart() {
+        let now = registry(&[(CLAUDE, true, 1)]);
+        let now = Registry {
+            revision: 18,
+            ..now
+        };
+        let running = receipt(slot(SlotState::Running, true, 5), 18);
+        assert_eq!(
+            judge(
+                Operation::Stop(env()),
+                &written(17),
+                Some(&running),
+                Some(&now),
+                Some("127.0.0.1:41001"),
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Superseded
+        );
+        assert_eq!(
+            judge(
+                Operation::Start(env()),
+                &written(18),
+                Some(&running),
+                Some(&now),
+                None,
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Succeeded
+        );
+        // The reverse order: the start is superseded by the later stop.
+        let stopped_now = Registry {
+            revision: 18,
+            ..registry(&[(CLAUDE, false, 1)])
+        };
+        let stopped = receipt(slot(SlotState::Stopped, false, 5), 18);
+        assert_eq!(
+            judge(
+                Operation::Start(env()),
+                &written(17),
+                Some(&stopped),
+                Some(&stopped_now),
+                None,
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Superseded
+        );
+        assert_eq!(
+            judge(
+                Operation::Stop(env()),
+                &written(18),
+                Some(&stopped),
+                Some(&stopped_now),
+                Some("127.0.0.1:41001"),
+                "0.3.0",
+                &not_running
+            ),
+            Verdict::Succeeded
+        );
+        // A stop whose old listener still answers is not done yet.
+        assert_eq!(
+            judge(
+                Operation::Stop(env()),
+                &written(18),
+                Some(&stopped),
+                Some(&stopped_now),
+                Some("127.0.0.1:41001"),
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Wait
+        );
+    }
+
+    #[test]
+    fn nothing_is_judged_before_the_supervisor_saw_the_write() {
+        let now = Registry {
+            revision: 18,
+            ..registry(&[(CLAUDE, true, 1)])
+        };
+        let running = receipt(slot(SlotState::Running, true, 5), 17);
+        for operation in [
+            Operation::Start(env()),
+            Operation::Stop(env()),
+            Operation::Restart(env()),
+        ] {
+            assert_eq!(
+                judge(
+                    operation,
+                    &written(18),
+                    Some(&running),
+                    Some(&now),
+                    None,
+                    "0.3.0",
+                    &serving
+                ),
+                Verdict::Wait
+            );
+            // No valid receipt.
+            assert_eq!(
+                judge(
+                    operation,
+                    &written(18),
+                    None,
+                    Some(&now),
+                    None,
+                    "0.3.0",
+                    &serving
+                ),
+                Verdict::Wait
+            );
+        }
+        // A receipt of another registry (rebuilt with a lower revision).
+        let mut other = receipt(slot(SlotState::Running, true, 5), 100);
+        other.registry.instance = Some("instance-0".to_string());
+        assert_eq!(
+            judge(
+                Operation::Start(env()),
+                &written(2),
+                Some(&other),
+                Some(&now),
+                None,
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Wait
+        );
+    }
+
+    #[test]
+    fn a_restart_needs_a_new_generation_within_the_same_run() {
+        let now = Registry {
+            revision: 18,
+            ..registry(&[(CLAUDE, true, 1)])
+        };
+        // Same run, same generation as before the write: not yet.
+        let same = receipt(slot(SlotState::Running, true, 4), 18);
+        assert_eq!(
+            judge(
+                Operation::Restart(env()),
+                &written(18),
+                Some(&same),
+                Some(&now),
+                None,
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Wait
+        );
+        let newer = receipt(slot(SlotState::Running, true, 5), 18);
+        assert_eq!(
+            judge(
+                Operation::Restart(env()),
+                &written(18),
+                Some(&newer),
+                Some(&now),
+                None,
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Succeeded
+        );
+        // Another supervisor run: any running generation is new.
+        let mut other_run = receipt(slot(SlotState::Running, true, 1), 18);
+        other_run.run.as_mut().unwrap().id = "run-2".to_string();
+        assert_eq!(
+            judge(
+                Operation::Restart(env()),
+                &written(18),
+                Some(&other_run),
+                Some(&now),
+                None,
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Succeeded
+        );
+        // A proxy answering with another profile run is not this slot.
+        assert_eq!(
+            judge(
+                Operation::Restart(env()),
+                &written(18),
+                Some(&newer),
+                Some(&now),
+                None,
+                "0.3.0",
+                &|_| Probe::Serving("profile-other".to_string())
+            ),
+            Verdict::Wait
+        );
+        // A restart superseded by a later stop.
+        let stopped_now = Registry {
+            revision: 19,
+            ..registry(&[(CLAUDE, false, 1)])
+        };
+        assert_eq!(
+            judge(
+                Operation::Restart(env()),
+                &written(18),
+                Some(&newer),
+                Some(&stopped_now),
+                None,
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Superseded
+        );
+    }
+
+    #[test]
+    fn a_failed_or_held_slot_fails_the_command() {
+        let now = Registry {
+            revision: 18,
+            ..registry(&[(CLAUDE, true, 1)])
+        };
+        let failed = receipt(slot(SlotState::Failed, true, 5), 18);
+        assert_eq!(
+            judge(
+                Operation::Start(env()),
+                &written(18),
+                Some(&failed),
+                Some(&now),
+                None,
+                "0.3.0",
+                &not_running
+            ),
+            Verdict::Failed(reason::PORT_IN_USE.to_string())
+        );
+    }
+
+    #[test]
+    fn whole_service_restart_needs_a_new_run_of_this_version() {
+        let running = receipt(slot(SlotState::Running, true, 5), 18);
+        let written = written(18);
+        assert_eq!(
+            judge(
+                Operation::RestartAll,
+                &written,
+                Some(&running),
+                None,
+                None,
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Wait
+        );
+        let mut renewed = running.clone();
+        renewed.run.as_mut().unwrap().id = "run-2".to_string();
+        assert_eq!(
+            judge(
+                Operation::RestartAll,
+                &written,
+                Some(&renewed),
+                None,
+                None,
+                "0.3.0",
+                &serving
+            ),
+            Verdict::Succeeded
+        );
+        assert_eq!(
+            judge(
+                Operation::StartAll,
+                &written,
+                Some(&running),
+                None,
+                None,
+                "0.3.1",
+                &serving
+            ),
+            Verdict::Wait
+        );
+    }
+}

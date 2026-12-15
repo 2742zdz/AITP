@@ -46,6 +46,7 @@ mod coexistence;
 pub mod contract;
 mod desktop_product;
 mod env_context;
+mod env_identity;
 mod environment_scope;
 mod gateway;
 // The kernel's test Gateway extension (unit-test runtime fallback).
@@ -65,6 +66,7 @@ mod provider_tx;
 mod redact;
 mod runtime;
 mod script_brand;
+mod service_registry;
 // The local management page (`ui`, provider profiles only; feature `ui`).
 #[cfg(feature = "ui")]
 mod ui;
@@ -83,6 +85,7 @@ mod update_signature_tests;
 ))]
 mod update_fixed_tests;
 // The same over real HTTPS, with a test CA only the test client trusts.
+mod supervisor;
 #[cfg(all(
     test,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -108,7 +111,9 @@ pub use gateway::{
     ConfiguredRoute, GatewayExtension, GatewayHttp, GatewaySession, GatewayStart,
     NativeChatProtocol, NoGatewayExtension, SignInput, StateFile, Transport, wire_target,
 };
-use product_policy::{ClaudeRouting, Cli, Health, ModelEnv, PrivateFiles, RouteUserinfo, policy};
+use product_policy::{
+    ClaudeRouting, Cli, Health, ModelEnv, PrivateFiles, RouteUserinfo, ServiceTopology, policy,
+};
 pub use provider_profiles::Features;
 pub use runtime::RuntimeContext;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -381,6 +386,23 @@ pub fn run_with(
     runtime::install(context)?;
     provider_profiles::install(features)?;
     let mut args = env::args().skip(1).collect::<Vec<_>>();
+    // The single service's own entry (hidden; unknown in a distribution
+    // with one service per environment, where it is parsed as before).
+    if policy().service_topology == ServiceTopology::Single
+        && args.first().map(String::as_str) == Some(service_registry::SERVICE_COMMAND)
+    {
+        // The checks every proxy start passes, before anything is written.
+        private_state_gate(
+            &Command::RunProxy { verbose: false },
+            policy().private_files == PrivateFiles::Strict,
+            private_file::windows_build(),
+        )?;
+        #[cfg(target_os = "macos")]
+        refuse_macos_root(&Command::RunProxy { verbose: false }, unsafe {
+            libc::geteuid()
+        })?;
+        return supervisor::run(&args[1..]);
+    }
     let selector = environment_scope::parse_selector(&mut args)?;
     let command = parse_command(&args)?;
     // Before the environment is resolved or anything is written (locks,
@@ -1103,7 +1125,27 @@ fn open_initialization_lock() -> Result<fs::File> {
     let directory = environment_scope::active()
         .map(|s| s.root.clone())
         .unwrap_or(app_config_dir()?);
-    create_state_dir(&directory)?;
+    open_initialization_lock_in(&directory)
+}
+
+/// [`try_lock_initialization`] of the program root `directory` (the single
+/// service names its root; it has no process scope).
+fn try_lock_initialization_in(directory: &Path) -> Result<Option<fs::File>> {
+    let file = open_initialization_lock_in(directory)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error).with_context(|| {
+            format!(
+                "failed to lock {brand_product} initialization",
+                brand_product = BRAND.product_name
+            )
+        }),
+    }
+}
+
+fn open_initialization_lock_in(directory: &Path) -> Result<fs::File> {
+    create_state_dir(directory)?;
     let mut options = OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]

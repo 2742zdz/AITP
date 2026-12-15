@@ -1592,6 +1592,11 @@ pub(crate) fn never_enabled(paths: &StoreCtx) -> bool {
 /// Whether the Claude settings token is a local secret of this program (its
 /// exact shape); an unreadable settings file is an error ("not proven").
 pub(crate) fn settings_local_token(paths: &StoreCtx) -> Result<bool> {
+    // A registered environment without Claude: no Claude settings exist to
+    // hold one (never the default directory instead).
+    if paths.env.claude_not_applicable() {
+        return Ok(false);
+    }
     settings_has_local_token(&paths.claude_paths()?.settings_path)
 }
 
@@ -2884,7 +2889,7 @@ pub(crate) fn migrate_settings_token_for(
     let Some(secret) = store.local_secret.as_ref() else {
         return Ok(false);
     };
-    if store.active_provider().is_none() {
+    if store.active_provider().is_none() || store_paths.env.claude_not_applicable() {
         return Ok(false);
     }
     let paths = store_paths.claude_paths()?;

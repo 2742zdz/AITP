@@ -158,9 +158,26 @@ fn request_read_error_status(error: &anyhow::Error) -> StatusCode {
 // manager does not add journal timestamps.
 macro_rules! eprintln {
     ($($arg:tt)*) => {
-        ::std::eprintln!("[{}] {}", chrono::Utc::now().to_rfc3339(), format_args!($($arg)*));
+        match crate::local_proxy::generation::log_tag() {
+            // The single service: which environment's line.
+            Some(tag) => ::std::eprintln!(
+                "[{}] [env={tag}] {}",
+                chrono::Utc::now().to_rfc3339(),
+                format_args!($($arg)*)
+            ),
+            None => ::std::eprintln!(
+                "[{}] {}",
+                chrono::Utc::now().to_rfc3339(),
+                format_args!($($arg)*)
+            ),
+        }
     };
 }
+
+/// One environment's proxy generation in the single service (declared
+/// after the log macro, which it uses).
+#[path = "local_proxy_generation.rs"]
+pub(crate) mod generation;
 
 #[derive(Clone)]
 pub struct Config {
@@ -236,6 +253,9 @@ struct State {
     websocket_tls: rustls::ClientConfig,
     certs: Mutex<HashMap<String, ManagedCertificate>>,
     openai_trace: Option<Arc<OpenAITrace>>,
+    /// The single service: the process's one trace writer, records marked
+    /// with this environment (`openai_trace` is then `None`).
+    shared_trace: Option<generation::SharedTrace>,
     gateway_state_dir: Option<std::path::PathBuf>,
     desktop_config_root: Option<std::path::PathBuf>,
     gateway: &'static dyn GatewayExtension,
@@ -248,6 +268,11 @@ struct State {
     env: Arc<EnvContext>,
     /// Claude Desktop authorization codes and model lists of this proxy.
     claude_desktop: claude_desktop::DesktopCaches,
+    /// The single service: the generation's retirement (`None` for a
+    /// per-environment proxy, which runs until it exits).
+    retire: Option<Arc<generation::Retire>>,
+    /// The single service: Desktop state writes of this generation.
+    desktop_guard: Option<generation::DesktopGuard>,
 }
 
 struct UpstreamRoute {
@@ -412,6 +437,21 @@ impl OpenAITrace {
     }
 }
 
+/// A trace destination of one proxy.
+enum TraceSink<'a> {
+    File(&'a OpenAITrace),
+    Shared(&'a generation::SharedTrace),
+}
+
+impl TraceSink<'_> {
+    fn write(&self, record: Value) {
+        match self {
+            Self::File(trace) => trace.write(record),
+            Self::Shared(trace) => trace.write(record),
+        }
+    }
+}
+
 struct UpstreamResponseOutcome {
     status: StatusCode,
     response_bytes: u64,
@@ -562,6 +602,17 @@ impl State {
     }
 
     fn new(cfg: Config, env: Arc<EnvContext>) -> Result<Self> {
+        Self::build(cfg, env, None)
+    }
+
+    /// `managed`: the single service's snapshot of every managed listener
+    /// and CA (never an upstream proxy, never trusted upstream); `None`
+    /// for this listener and CA only.
+    fn build(
+        cfg: Config,
+        env: Arc<EnvContext>,
+        managed: Option<&generation::ManagedSet>,
+    ) -> Result<Self> {
         ensure_rustls_crypto_provider();
 
         if cfg.listen.trim().is_empty() {
@@ -626,8 +677,14 @@ impl State {
             Some((url.host_str()?.to_string(), url.port_or_known_default()?))
         })
         .collect();
-        let upstream =
-            UpstreamProxy::new(cfg.upstream_proxy.as_deref(), Some(listen_addr), gateways);
+        let upstream = match managed {
+            None => UpstreamProxy::new(cfg.upstream_proxy.as_deref(), Some(listen_addr), gateways),
+            Some(managed) => UpstreamProxy::new_with(
+                cfg.upstream_proxy.as_deref(),
+                crate::upstream_proxy::Listen::managed(Some(listen_addr), managed.listens.clone()),
+                gateways,
+            ),
+        };
         // Providers whose egress is `system` need the system policy too.
         let upstream = Arc::new(
             if crate::policy().claude_routing == crate::ClaudeRouting::Store {
@@ -636,7 +693,11 @@ impl State {
                 upstream
             },
         );
-        let installation_ca = cfg.ca_cert_pem.clone();
+        let installation_ca = match managed {
+            None => cfg.ca_cert_pem.clone(),
+            Some(managed) => managed.excluded_ca_pem(&cfg.ca_cert_pem),
+        };
+        let websocket_ca = installation_ca.clone();
         let http = Arc::new(HttpClients::new(upstream, move || {
             upstream_tls::upstream_http_client_builder(&installation_ca)
                 .redirect(reqwest::redirect::Policy::none())
@@ -645,8 +706,11 @@ impl State {
                 // streamed response.
                 .connect_timeout(Duration::from_secs(30))
         }));
-        let websocket_tls = upstream_tls::upstream_websocket_tls_config(&cfg.ca_cert_pem);
-        let openai_trace = OpenAITrace::from_env()?;
+        let websocket_tls = upstream_tls::upstream_websocket_tls_config(&websocket_ca);
+        let (openai_trace, shared_trace) = match managed {
+            None => (OpenAITrace::from_env()?, None),
+            Some(managed) => (None, generation::SharedTrace::from_env(&managed.env_tag)?),
+        };
         let chatgpt_chat_passthrough =
             match env::var(CHATGPT_CHAT_PASSTHROUGH_ENV.get()).ok().as_deref() {
                 Some("0") => false,
@@ -676,6 +740,7 @@ impl State {
             websocket_tls,
             certs: Mutex::new(HashMap::new()),
             openai_trace,
+            shared_trace,
             gateway_state_dir: cfg.gateway_state_dir,
             desktop_config_root: cfg.desktop_config_root,
             gateway: crate::runtime::gateway(),
@@ -683,7 +748,36 @@ impl State {
             profiles: None,
             env,
             claude_desktop: claude_desktop::DesktopCaches::default(),
+            retire: None,
+            desktop_guard: None,
         })
+    }
+
+    /// Where trace records go, if tracing is on.
+    fn trace_sink(&self) -> Option<TraceSink<'_>> {
+        match (&self.openai_trace, &self.shared_trace) {
+            (Some(trace), _) => Some(TraceSink::File(trace)),
+            (None, Some(shared)) => Some(TraceSink::Shared(shared)),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether this generation was retired (never for a per-environment
+    /// proxy).
+    fn is_retired(&self) -> bool {
+        self.retire
+            .as_ref()
+            .is_some_and(|retire| retire.is_retired())
+    }
+
+    /// Writes a Claude Desktop state file; in the single service only while
+    /// this generation is the slot's current one and not retired (under the
+    /// environment's Desktop lock, shared across generations).
+    fn desktop_write(&self, path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+        match &self.desktop_guard {
+            None => crate::claude_desktop::private_write(path, bytes),
+            Some(guard) => guard.write(path, bytes),
+        }
     }
 
     /// Starts this run's Gateway extension session for the effective Claude
@@ -802,7 +896,7 @@ impl State {
     }
 
     fn trace_openai_request(&self, event: &str, direction: &str, request: &IncomingRequest) {
-        let Some(trace) = &self.openai_trace else {
+        let Some(trace) = self.trace_sink() else {
             return;
         };
         // Credential headers are redacted whole, and their values wherever
@@ -842,7 +936,7 @@ impl State {
     /// Records one relayed WebSocket frame. Text and close reasons go
     /// through the redactor built from the connection's handshake headers.
     fn trace_openai_frame(&self, direction: &str, message: &Message, redactor: &TraceRedactor) {
-        let Some(trace) = &self.openai_trace else {
+        let Some(trace) = self.trace_sink() else {
             return;
         };
         let (kind, body) = match message {
@@ -957,6 +1051,19 @@ impl EntryPoint {
     }
 }
 
+/// `future`, or `None` once this generation is retired first (a
+/// per-environment proxy: always `future`).
+async fn until_retired<F: std::future::Future>(state: &State, future: F) -> Option<F::Output> {
+    match &state.retire {
+        None => Some(future.await),
+        Some(retire) => tokio::select! {
+            biased;
+            _ = retire.wait() => None,
+            output = future => Some(output),
+        },
+    }
+}
+
 async fn handle_client(
     state: Arc<State>,
     stream: TcpStream,
@@ -976,13 +1083,21 @@ async fn handle_client_on(
         .map(|addr| addr.to_string())
         .unwrap_or_else(|_| remote_addr.to_string());
     let mut reader = BufReader::new(stream);
-    let request = match read_initial_proxy_request(&mut reader).await {
+    // Retired while waiting for the first request: the connection closes.
+    let Some(read) = until_retired(&state, read_initial_proxy_request(&mut reader)).await else {
+        return Ok(());
+    };
+    let request = match read {
         Ok(request) => request,
         Err(err) => {
             let _ = write_plain_error(reader.get_mut(), request_read_error_status(&err)).await;
             return Err(err);
         }
     };
+    // Read, but not dispatched yet.
+    if state.is_retired() {
+        return Ok(());
+    }
 
     if let InitialProxyRequest::Http(request) = request {
         let mut stream = reader.into_inner();
@@ -1283,10 +1398,10 @@ async fn serve_managed_tls_on(
 ) -> Result<()> {
     let tls_config = state.tls_config_for_host(host)?;
     let acceptor = TlsAcceptor::from(tls_config);
-    let tls_stream = acceptor
-        .accept(stream)
-        .await
-        .with_context(|| format!("client TLS handshake failed for {host}"))?;
+    let Some(accepted) = until_retired(&state, acceptor.accept(stream)).await else {
+        return Ok(());
+    };
+    let tls_stream = accepted.with_context(|| format!("client TLS handshake failed for {host}"))?;
     // Do not log request contents here.  The Desktop compatibility boundary is
     // negotiated before HTTP begins, so the host and ALPN alone identify a
     // browser transport change without exposing credentials or prompts.
@@ -1300,7 +1415,12 @@ async fn serve_managed_tls_on(
     let mut handled_requests = 0usize;
 
     loop {
-        let mut request = match read_http_request(&mut reader).await {
+        // An idle keep-alive connection of a retired generation closes; a
+        // request read meanwhile is never dispatched.
+        let Some(read) = until_retired(&state, read_http_request(&mut reader)).await else {
+            return Ok(());
+        };
+        let mut request = match read {
             Ok(request) => request,
             Err(err) => {
                 if is_idle_http_connection_end(&err) {
@@ -1314,6 +1434,9 @@ async fn serve_managed_tls_on(
                 });
             }
         };
+        if state.is_retired() {
+            return Ok(());
+        }
         handled_requests += 1;
         let close_after = request_wants_close(&request);
 

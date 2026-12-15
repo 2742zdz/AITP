@@ -1911,9 +1911,7 @@ fn wait_budget_exceeds_forced_recheck() {
     FAST_PATH_BLIND.store(true, std::sync::atomic::Ordering::SeqCst);
     struct Unblind;
     impl Drop for Unblind {
-        fn drop(&mut self) {
-            FAST_PATH_BLIND.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
+        fn drop(&mut self) {}
     }
     let _unblind = Unblind;
     let started = std::time::Instant::now();
@@ -4183,4 +4181,135 @@ fn pending_migration_is_what_prepare_migrates() {
             assert_eq!(pending.profiles[0].name, migrated.profiles[0].name);
         }
     }
+}
+
+// ------------------------------------------------------------------ Generation handoff (single service)
+
+/// A retired runtime (an old generation) never takes the writer lock again,
+/// applies or writes a receipt, even from a poller tick submitted before
+/// the retirement and run after it; the next generation takes the lock at
+/// once and reports `Active`.
+#[test]
+fn a_retired_runtime_hands_the_writer_lock_to_the_next_generation() {
+    use crate::provider_profiles::Bound;
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let old = runtime(&env);
+    assert_eq!(old.bound_state(), Bound::Active);
+    let old_run = receipt(&env).run_id;
+    // The next generation waits while the old one holds the lock.
+    let new = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::with_status(StoreStatus::Unknown),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StoreCtx::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    assert_eq!(new.bound(LISTEN), Bound::WriterWait);
+    old.retire();
+    // A late tick of the old generation: nothing taken, nothing written.
+    old.poll_once();
+    assert_eq!(old.bound_state(), Bound::Refused("retired".to_string()));
+    new.poll_once();
+    assert_eq!(new.bound_state(), Bound::Active);
+    let taken = receipt(&env);
+    assert_ne!(taken.run_id, old_run);
+    // A newer store: only the new generation applies and records it.
+    let mut next = store.clone();
+    next.revision += 1;
+    commit_next(&env, next);
+    old.poll_once();
+    assert_ne!(receipt(&env).run_id, old_run);
+    new.poll_once();
+    let after = receipt(&env);
+    assert_eq!(after.run_id, taken.run_id);
+    assert_eq!(after.applied.revision, env.loaded().0.revision);
+}
+
+/// The old generation's poller ticks keep running on another thread while
+/// it is retired: whatever the interleaving, once `retire` returns no tick
+/// of it holds or takes the lock (the next generation gets it on its first
+/// try) and none writes the receipt.
+#[test]
+fn retirement_is_a_barrier_for_ticks_under_way() {
+    use crate::provider_profiles::Bound;
+    let env = Env::new();
+    let (store, _) = env.migrated();
+    env.write_settings(store.local_secret.as_ref().unwrap().expose());
+    let claude = env.claude.clone();
+    for _ in 0..20 {
+        let old = std::sync::Arc::new(runtime(&env));
+        let old_run = receipt(&env).run_id;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ticking = {
+            let old = std::sync::Arc::clone(&old);
+            let stop = std::sync::Arc::clone(&stop);
+            let claude = claude.clone();
+            std::thread::spawn(move || {
+                TEST_CLAUDE_DIR.with(|cell| *cell.borrow_mut() = Some(claude));
+                // Each tick republishes a receipt that names another run.
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    old.poll_once();
+                }
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        old.retire();
+        let new = ProfileRuntime::started(
+            StartupState {
+                routes: ActiveRoutes::with_status(StoreStatus::Unknown),
+                trusted: None,
+                last_refused: None,
+                pending_journal: false,
+            },
+            None,
+            Some(StoreSource {
+                paths: StoreCtx::for_dir(&env.paths.dir),
+                listen: env.listen(),
+                settings_path: Some(env.settings_path()),
+            }),
+        );
+        assert_eq!(new.bound(LISTEN), Bound::Active);
+        let new_run = receipt(&env).run_id;
+        assert_ne!(new_run, old_run);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        ticking.join().unwrap();
+        assert_eq!(receipt(&env).run_id, new_run);
+        drop(new);
+    }
+}
+
+/// Profiles lawfully not enabled here (no store, no local secret in the
+/// settings): bound but `Inactive`, and no receipt is written for it.
+#[test]
+fn a_never_enabled_environment_is_bound_inactive_without_a_receipt() {
+    use crate::provider_profiles::Bound;
+    let env = Env::new();
+    let runtime = ProfileRuntime::started(
+        StartupState {
+            routes: ActiveRoutes::with_status(StoreStatus::Inactive),
+            trusted: None,
+            last_refused: None,
+            pending_journal: false,
+        },
+        None,
+        Some(StoreSource {
+            paths: StoreCtx::for_dir(&env.paths.dir),
+            listen: env.listen(),
+            settings_path: Some(env.settings_path()),
+        }),
+    );
+    assert_eq!(runtime.bound(LISTEN), Bound::Inactive);
+    runtime.poll_once();
+    assert_eq!(runtime.bound_state(), Bound::Inactive);
+    assert!(!env.paths.dir.join(APPLIED_FILE).exists());
 }
