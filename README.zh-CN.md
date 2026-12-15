@@ -57,7 +57,7 @@ Gateway。
 | `--codex` | `-Codex` | 同时配置 Codex（`aitp init-codex`） |
 | `--install-only` | `-InstallOnly` | 只安装或更新程序 |
 | `--verbose` | `-Verbose` | 显示每一步和完整的 `aitp init` 输出（默认只显示简短摘要；警告和错误总会显示） |
-| `--proxy URL` | `-Proxy URL` | 通过这个 HTTP 代理下载，`http://host:port` 或 `http://user:password@host:port`（0.1.7 之后的安装程序） |
+| `--proxy URL` | `-Proxy URL` | 通过这个 HTTP 代理下载，`http://host:port` 或 `http://user:password@host:port`（0.2.0 起的安装程序） |
 
 `--proxy` / `-Proxy` 只用于安装程序自己的下载。它不会传给 `aitp init`（`aitp init`
 没有代理选项），也不会被保存；安装程序从不打印它，setup.sh 通过标准输入把它交给
@@ -135,7 +135,7 @@ aitp --help                         # 全部命令和选项
 Windows 上还有 `--trust-vscode-ca`，它会把本地 CA 加入当前用户的根证书存储），否则
 不改动编辑器设置。
 
-### 多个 Claude Code 服务商（0.1.7 之后加入，尚未发布）
+### 多个 Claude Code 服务商（0.2.0 起）
 
 AITP 把 Claude Code 的服务商（兼容 Anthropic 接口的 Gateway）列表保存在
 `config.json` 旁边的 `providers.json` 里，只有当前用户可读（Windows 上是只授权给你

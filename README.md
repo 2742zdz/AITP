@@ -62,7 +62,7 @@ Gateway again.
 | `--codex` | `-Codex` | also configure Codex (`aitp init-codex`) |
 | `--install-only` | `-InstallOnly` | only install or update the program |
 | `--verbose` | `-Verbose` | show every step and the full `aitp init` output (default: a short summary; warnings and errors always show) |
-| `--proxy URL` | `-Proxy URL` | download through this HTTP proxy, `http://host:port` or `http://user:password@host:port` (installers after 0.1.7) |
+| `--proxy URL` | `-Proxy URL` | download through this HTTP proxy, `http://host:port` or `http://user:password@host:port` (installers since 0.2.0) |
 
 `--proxy` / `-Proxy` is used only for the installer's own downloads. It is
 not passed to `aitp init` (which has no proxy option) and not stored; the
@@ -155,7 +155,7 @@ Initialization uses provider-specific CA files and leaves editor settings
 alone unless you opt in (`--configure-vscode-editor`; on Windows also
 `--trust-vscode-ca`, which adds the local CA to the CurrentUser Root store).
 
-### Several Claude Code providers (added after 0.1.7, not yet released)
+### Several Claude Code providers (since 0.2.0)
 
 AITP keeps a list of Claude Code providers (Anthropic-compatible gateways)
 in `providers.json` next to `config.json`, readable by the current user only
