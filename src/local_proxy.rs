@@ -291,8 +291,13 @@ fn validate_route_with(name: &str, route: RouteConfig, profiles: bool) -> Result
     // loopback proxy; as a route key, Gateway enrollment and every request
     // of the route would send it upstream.
     if let Some(issuer) = crate::local_secret::issuer(route.api_key.trim()) {
+        let command = if name == "Codex" {
+            "init-codex"
+        } else {
+            "init"
+        };
         bail!(
-            "{name} {brand_product} API key is a local secret of {issuer}, not a provider key; run `{brand_binary} init` with the key your provider gave you",
+            "{name} {brand_product} API key is a local secret of {issuer}, not a provider key; run `{brand_binary} {command}` with the key your provider gave you",
             brand_product = BRAND.product_name,
             brand_binary = BRAND.binary_name
         );
@@ -8730,6 +8735,15 @@ mod tests {
                         "{text}"
                     );
                     assert!(!text.contains(key.as_str()), "{text}");
+                    let command = if name == "Codex" {
+                        "init-codex"
+                    } else {
+                        "init"
+                    };
+                    assert!(
+                        text.contains(&format!("`{} {command}`", BRAND.binary_name)),
+                        "{text}"
+                    );
                 }
             }
             for key in [

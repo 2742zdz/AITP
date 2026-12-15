@@ -376,7 +376,9 @@ async fn main_preserve_refuses_ambiguous_and_foreign_credentials_and_keeps_the_r
         .await;
         assert!(response.starts_with(b"HTTP/1.1 200"), "{headers:?}");
     }
-    // Only the allowed requests arrived, in order, exactly as before.
+    // Only the allowed requests arrived, in order, with the credential
+    // headers and signature the unchanged forwarder gives them (values and
+    // count per header; the forwarder itself is not changed).
     let (captured, _) = server.await.unwrap();
     assert_eq!(captured.len(), allowed.len());
     for (request, (_, authorization, api_keys, signed)) in captured.iter().zip(&allowed) {
