@@ -454,7 +454,7 @@ pub(crate) async fn run_with_profiles(
     env: Arc<EnvContext>,
     shutdown: impl std::future::Future<Output = std::io::Result<()>>,
 ) -> Result<()> {
-    let mut state = State::with_env(cfg, env)?;
+    let mut state = State::new(cfg, env)?;
     state.profiles = profiles.map(Arc::new);
     let state = Arc::new(state);
     eprintln!(
@@ -551,12 +551,13 @@ pub(crate) async fn run_with_profiles(
 }
 
 impl State {
+    /// Tests: a proxy of this process's environment.
     #[cfg(test)]
-    fn new(cfg: Config) -> Result<Self> {
-        Self::with_env(cfg, EnvContext::process())
+    fn for_process(cfg: Config) -> Result<Self> {
+        Self::new(cfg, EnvContext::process())
     }
 
-    fn with_env(cfg: Config, env: Arc<EnvContext>) -> Result<Self> {
+    fn new(cfg: Config, env: Arc<EnvContext>) -> Result<Self> {
         ensure_rustls_crypto_provider();
 
         if cfg.listen.trim().is_empty() {
@@ -4841,7 +4842,7 @@ mod tests {
         ));
         let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state = Arc::new(
-            State::new(Config {
+            State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url: format!("http://{}", gateway.local_addr().unwrap()),
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -5596,7 +5597,7 @@ mod tests {
             });
             let trace_dir = tempfile::tempdir().unwrap();
             let trace_path = trace_dir.path().join("trace.jsonl");
-            let mut state = State::new(Config {
+            let mut state = State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url,
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -6135,7 +6136,7 @@ mod tests {
         ));
         let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state = Arc::new(
-            State::new(Config {
+            State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url: format!("http://{}", gateway.local_addr().unwrap()),
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -7152,7 +7153,7 @@ mod tests {
             captured
         });
         let (ca_cert_pem, ca_key_pem) = test_ca();
-        let state = State::new(Config {
+        let state = State::for_process(Config {
             listen: "127.0.0.1:0".into(),
             base_url,
             api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -7264,7 +7265,7 @@ mod tests {
                 codex: Some(codex.path().to_path_buf()),
                 ..Default::default()
             });
-            let state = State::with_env(
+            let state = State::new(
                 Config {
                     listen: "127.0.0.1:0".into(),
                     base_url,
@@ -7333,7 +7334,7 @@ mod tests {
             request
         });
         let (ca_cert_pem, ca_key_pem) = test_ca();
-        let state = State::new(Config {
+        let state = State::for_process(Config {
             listen: "127.0.0.1:0".into(),
             base_url,
             api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -7435,7 +7436,7 @@ mod tests {
                 request
             });
             let (ca_cert_pem, ca_key_pem) = test_ca();
-            let mut state = State::new(Config {
+            let mut state = State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url,
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -7572,7 +7573,7 @@ mod tests {
                 request
             });
             let (ca_cert_pem, ca_key_pem) = test_ca();
-            let state = State::new(Config {
+            let state = State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url,
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -7737,7 +7738,7 @@ mod tests {
             desktop_config_root: None,
             upstream_proxy: None,
         };
-        let state = State::new(cfg.clone()).unwrap();
+        let state = State::for_process(cfg.clone()).unwrap();
 
         let config = state.tls_config_for_host(ANTHROPIC_HOST).unwrap();
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
@@ -7769,7 +7770,7 @@ mod tests {
                 .len(),
             4
         );
-        let restarted = State::new(cfg.clone()).unwrap();
+        let restarted = State::for_process(cfg.clone()).unwrap();
         assert_eq!(desktop_pins, restarted.desktop_tls_spki_list().unwrap());
         for host in [
             OPENAI_HOST,
@@ -7783,7 +7784,7 @@ mod tests {
             );
         }
         let (rotated_cert, rotated_key) = test_ca();
-        let rotated = State::new(Config {
+        let rotated = State::for_process(Config {
             ca_cert_pem: rotated_cert,
             ca_key_pem: rotated_key,
             ..cfg
@@ -8114,7 +8115,7 @@ mod tests {
         });
 
         let (ca_cert_pem, ca_key_pem) = test_ca();
-        let mut state = State::new(Config {
+        let mut state = State::for_process(Config {
             listen: "127.0.0.1:0".to_string(),
             base_url: "https://gateway.example.test".to_string(),
             api_key: "test-key".to_string(),
@@ -8276,7 +8277,7 @@ mod tests {
         ));
         let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state = Arc::new(
-            State::new(Config {
+            State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url: format!("http://{}", gateway.local_addr().unwrap()),
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -8397,7 +8398,7 @@ mod tests {
     fn telemetry_test_state() -> Arc<State> {
         let (ca_cert_pem, ca_key_pem) = test_ca();
         Arc::new(
-            State::new(Config {
+            State::for_process(Config {
                 listen: "127.0.0.1:0".to_string(),
                 base_url: "https://gateway.example.test".to_string(),
                 api_key: "test-key".to_string(),
@@ -8656,7 +8657,7 @@ mod tests {
     #[test]
     fn rejects_non_loopback_proxy_listener() {
         let (ca_cert_pem, ca_key_pem) = test_ca();
-        let error = State::new(Config {
+        let error = State::for_process(Config {
             listen: "0.0.0.0:19908".to_string(),
             base_url: "https://api.ktest.test".to_string(),
             api_key: "sk-test".to_string(),
@@ -8784,7 +8785,7 @@ mod tests {
         }
         let (ca_cert_pem, ca_key_pem) = test_ca();
         let directory = tempfile::tempdir().unwrap();
-        let mut state = State::new(Config {
+        let mut state = State::for_process(Config {
             listen: "127.0.0.1:0".into(),
             base_url: "http://127.0.0.1:9/gateway".into(),
             api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -8825,7 +8826,7 @@ mod tests {
     pub(super) fn proof_test_state(base_url: &str) -> (State, tempfile::TempDir) {
         let (ca_cert_pem, ca_key_pem) = test_ca();
         let directory = tempfile::tempdir().unwrap();
-        let state = State::new(Config {
+        let state = State::for_process(Config {
             listen: "127.0.0.1:0".into(),
             base_url: base_url.to_string(),
             api_key: "MOCK_ONLY_GATEWAY".into(),

@@ -5,7 +5,7 @@ use super::*;
 fn state(root: Option<&std::path::Path>, upstream: Option<String>) -> Arc<State> {
     let (ca_cert_pem, ca_key_pem) = test_ca();
     Arc::new(
-        State::new(Config {
+        State::for_process(Config {
             listen: "127.0.0.1:0".into(),
             base_url: "http://127.0.0.1:1".into(),
             api_key: "MOCK_GATEWAY".into(),
