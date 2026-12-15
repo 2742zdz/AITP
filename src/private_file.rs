@@ -2119,8 +2119,9 @@ pub(crate) mod windows_tests {
         assert!(check_writers(&security, &user, dir).is_err());
         check_not_replaceable(&security, &user, dir).unwrap();
         // A trusted owner's OWNER RIGHTS with GENERIC_ALL / GENERIC_WRITE /
-        // WRITE_OWNER: fine; the same rights for Everyone next to it are
-        // still refused by all three checks.
+        // WRITE_OWNER / WRITE_DAC: fine; the same rights for Everyone next
+        // to it are still refused (by the not-replaceable check too, except
+        // GENERIC_WRITE, see below).
         for mask in ["GA", "GW", "WO", "WD"] {
             let security =
                 Security::from_sddl(&format!("O:{user}D:P(A;OICI;FA;;;OW)(A;;{mask};;;OW)"));
