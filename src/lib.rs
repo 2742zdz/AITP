@@ -107,6 +107,7 @@ pub use gateway::{
     ConfiguredRoute, GatewayExtension, GatewayHttp, GatewaySession, GatewayStart,
     NativeChatProtocol, NoGatewayExtension, SignInput, StateFile, Transport, wire_target,
 };
+use product_policy::{ClaudeRouting, Cli, Health, ModelEnv, PrivateFiles, RouteUserinfo, policy};
 pub use provider_profiles::Features;
 pub use runtime::RuntimeContext;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -385,7 +386,7 @@ pub fn run_with(
     // CA, a stopped proxy): provider keys need private files.
     private_state_gate(
         &command,
-        provider_profiles::enabled(),
+        policy().private_files == PrivateFiles::Strict,
         private_file::windows_build(),
     )?;
     // Before the environment is resolved or anything is written.
@@ -421,7 +422,7 @@ pub fn run_with(
     match command {
         Command::Help => {
             println!("{USAGE}");
-            if provider_profiles::enabled() {
+            if policy().cli == Cli::Multi {
                 println!("{}", provider_cli::usage_tail());
             }
             Ok(())
@@ -653,14 +654,14 @@ fn parse_command(args: &[String]) -> Result<Command> {
             return Ok(Command::Codex(codex_args));
         }
         "vscode" => return parse_no_arg_command("vscode", &args[1..], Command::VSCode),
-        group @ ("provider" | "profile") if provider_profiles::enabled() => {
+        group @ ("provider" | "profile") if policy().cli == Cli::Multi => {
             return provider_cli::parse(group, &args[1..]).map(Command::Profiles);
         }
         #[cfg(feature = "ui")]
-        "ui" if provider_profiles::enabled() => {
+        "ui" if policy().cli == Cli::Multi => {
             return provider_cli::parse_ui(&args[1..]).map(Command::Profiles);
         }
-        "rotate-secret" if provider_profiles::enabled() => {
+        "rotate-secret" if policy().cli == Cli::Multi => {
             return parse_no_arg_command(
                 "rotate-secret",
                 &args[1..],
@@ -734,7 +735,11 @@ enum DoctorTarget {
 /// Windows build without private files before their first side effect.
 /// `restart` recovers the store before starting, so it is refused before
 /// it stops the running service.
-fn private_state_gate(command: &Command, profiles: bool, windows_build: Option<u32>) -> Result<()> {
+fn private_state_gate(
+    command: &Command,
+    strict_private_files: bool,
+    windows_build: Option<u32>,
+) -> Result<()> {
     let writes_private_state = matches!(
         command,
         Command::Init(_)
@@ -744,7 +749,7 @@ fn private_state_gate(command: &Command, profiles: bool, windows_build: Option<u
             | Command::Restart
     );
     match windows_build {
-        Some(build) if profiles && writes_private_state => {
+        Some(build) if strict_private_files && writes_private_state => {
             private_file::require_windows_build(build)
         }
         _ => Ok(()),
@@ -935,12 +940,16 @@ fn ensure_installation_ca(cert_path: &Path, key_path: &Path, timestamp: &str) ->
         (fs::read_to_string(cert_path), fs::read_to_string(key_path))
         && local_proxy::validate_tls_config(&cert_pem, &key_pem).is_ok()
     {
-        protect_existing_ca_key(key_path, &key_pem, provider_profiles::enabled())?;
+        protect_existing_ca_key(
+            key_path,
+            &key_pem,
+            policy().private_files == PrivateFiles::Strict,
+        )?;
         return Ok(false);
     }
 
     backup_if_exists(cert_path, timestamp)?;
-    if provider_profiles::enabled() {
+    if policy().private_files == PrivateFiles::Strict {
         private_file::backup(key_path, timestamp)?;
     } else {
         backup_if_exists(key_path, timestamp)?;
@@ -954,7 +963,11 @@ fn ensure_installation_ca(cert_path: &Path, key_path: &Path, timestamp: &str) ->
     })?;
     write_bytes_atomic(cert_path, cert_pem.as_bytes(), 0o644)
         .with_context(|| format!("failed to write {}", cert_path.display()))?;
-    write_ca_key(key_path, &key_pem, provider_profiles::enabled())?;
+    write_ca_key(
+        key_path,
+        &key_pem,
+        policy().private_files == PrivateFiles::Strict,
+    )?;
     Ok(true)
 }
 
@@ -1103,7 +1116,7 @@ fn open_initialization_lock() -> Result<fs::File> {
 fn init_claude(args: InitArgs) -> Result<()> {
     set_brief_output(args.brief);
     // Provider profiles refuse it while opening the init session (exit 2).
-    if !provider_profiles::enabled()
+    if policy().claude_routing == ClaudeRouting::Preserve
         && let Some(message) = local_secret_key_refusal(&args.api_key)
     {
         bail!("{message}");
@@ -1111,7 +1124,7 @@ fn init_claude(args: InitArgs) -> Result<()> {
     let _initialization_lock = lock_initialization()?;
     // Provider profiles: recovery, store classification and the one-click
     // slot, before anything is written.
-    let profiles = if provider_profiles::enabled() {
+    let profiles = if policy().claude_routing == ClaudeRouting::Store {
         Some(provider_cli::InitSession::open(
             &args.base_url,
             &args.api_key,
@@ -1595,7 +1608,7 @@ fn initialize_codex_local_proxy_at_with(
         protect_existing_ca_key(
             Path::new(&existing.ca_key_path),
             &key_pem,
-            provider_profiles::enabled(),
+            policy().private_files == PrivateFiles::Strict,
         )?;
         let mut migrated_legacy = false;
         if existing.providers.claude.is_none()
@@ -4772,7 +4785,8 @@ fn unmanaged_owner_summary(owners: &[ListenPortOwner]) -> String {
 fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
     // Provider profiles: recovery comes first; an interrupted first init may
     // still have to write config.json itself.
-    let startup = provider_profiles::enabled().then(provider_cli::proxy_startup);
+    let startup =
+        (policy().claude_routing == ClaudeRouting::Store).then(provider_cli::proxy_startup);
     let cfg = read_app_config()?;
     let (ca_cert_pem, ca_key_pem) = read_runtime_ca(&cfg)?;
     if let Some((in_use, listener)) = listen_conflict(&cfg.listen)? {
@@ -4857,7 +4871,7 @@ fn run_local_proxy(verbose: bool, already_running_ok: bool) -> Result<()> {
 /// store before it reads config.json, as the foreground start does; an
 /// interrupted first init may still have to write config.json.
 fn recover_store_before_managed_start() {
-    if provider_profiles::enabled()
+    if policy().claude_routing == ClaudeRouting::Store
         && let Err(error) = provider_cli::recover_before_start()
     {
         eprintln!("provider store: {error:#}");
@@ -6127,7 +6141,7 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
         match runtime.block_on(check_gateway_health(
             health_base,
             &egress,
-            provider_profiles::enabled(),
+            policy().health == Health::Lenient,
         )) {
             Ok(status) => report.ok(
                 &format!("{brand_product} health", brand_product = BRAND.product_name),
@@ -6328,7 +6342,7 @@ fn claude_settings_override_locations(settings: &Map<String, Value>) -> Vec<Stri
     if let Some(env) = settings.get("env").and_then(Value::as_object) {
         for key in CLAUDE_SETTINGS_LEGACY_ENV_OVERRIDES {
             // Provider profiles keep the user's model choices on purpose.
-            if provider_profiles::enabled() && provider_store::is_user_model_env(key) {
+            if policy().model_env == ModelEnv::Keep && provider_store::is_user_model_env(key) {
                 continue;
             }
             if json_value_is_set(env.get(key)) {
@@ -6960,7 +6974,7 @@ fn check_claude_config(
         None => report.error("NODE_EXTRA_CA_CERTS", "missing or not a string"),
     }
 
-    if provider_profiles::enabled() {
+    if policy().claude_routing == ClaudeRouting::Store {
         provider_cli::doctor(report, env_string(env, "CLAUDE_CODE_OAUTH_TOKEN"));
     } else {
         check_claude_token(report, cfg, env);

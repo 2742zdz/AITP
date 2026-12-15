@@ -530,7 +530,7 @@ pub(crate) struct ConfigWriter {
 impl ConfigWriter {
     /// `None` with profiles off. The caller holds the initialization lock.
     pub(crate) fn open(op: Op) -> Result<Option<Self>> {
-        if !provider_profiles::enabled() {
+        if crate::policy().claude_routing == crate::ClaudeRouting::Preserve {
             return Ok(None);
         }
         let paths = StorePaths::current()?;

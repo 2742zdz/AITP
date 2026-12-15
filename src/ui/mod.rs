@@ -300,7 +300,7 @@ mod tests {
     /// `ui` is not a command at all.
     #[test]
     fn ui_is_unknown_without_provider_profiles() {
-        assert!(!crate::provider_profiles::enabled());
+        assert_eq!(crate::policy().cli, crate::Cli::Single);
         let error = crate::parse_command(&["ui".to_string()]).unwrap_err();
         assert!(
             error.to_string().starts_with("Unknown command: ui"),

@@ -268,12 +268,20 @@ impl UpstreamRoute {
 }
 
 fn validate_route(name: &str, route: RouteConfig) -> Result<UpstreamRoute> {
-    validate_route_with(name, route, crate::provider_profiles::enabled())
+    validate_route_with(
+        name,
+        route,
+        crate::policy().route_userinfo == crate::RouteUserinfo::Refuse,
+    )
 }
 
-/// `profiles`: provider profiles are on. Only then is a base URL with user
-/// information refused (with the feature off the behavior is unchanged).
-fn validate_route_with(name: &str, route: RouteConfig, profiles: bool) -> Result<UpstreamRoute> {
+/// `refuse_userinfo`: a base URL with user information is refused
+/// (`RouteUserinfo::Refuse`; otherwise the behavior is unchanged).
+fn validate_route_with(
+    name: &str,
+    route: RouteConfig,
+    refuse_userinfo: bool,
+) -> Result<UpstreamRoute> {
     let base = route.base_url.trim().trim_end_matches('/').to_string();
     let parsed = Url::parse(&base).with_context(|| {
         format!(
@@ -296,7 +304,7 @@ fn validate_route_with(name: &str, route: RouteConfig, profiles: bool) -> Result
     }
     // As `init` writes it: credentials travel only as the route key, never
     // as URL user information (the URL itself is not repeated here).
-    if profiles && (!parsed.username().is_empty() || parsed.password().is_some()) {
+    if refuse_userinfo && (!parsed.username().is_empty() || parsed.password().is_some()) {
         bail!("{}", crate::provider_store::userinfo_message(name));
     }
     if route.api_key.trim().is_empty() {
@@ -600,11 +608,13 @@ impl State {
         let upstream =
             UpstreamProxy::new(cfg.upstream_proxy.as_deref(), Some(listen_addr), gateways);
         // Providers whose egress is `system` need the system policy too.
-        let upstream = Arc::new(if crate::provider_profiles::enabled() {
-            upstream.track_system()
-        } else {
-            upstream
-        });
+        let upstream = Arc::new(
+            if crate::policy().claude_routing == crate::ClaudeRouting::Store {
+                upstream.track_system()
+            } else {
+                upstream
+            },
+        );
         let installation_ca = cfg.ca_cert_pem.clone();
         let http = Arc::new(HttpClients::new(upstream, move || {
             upstream_tls::upstream_http_client_builder(&installation_ca)

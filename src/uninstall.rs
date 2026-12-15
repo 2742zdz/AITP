@@ -765,7 +765,7 @@ fn read_instance(
         Some(claude) => instance.claude_keys.extend(text(&claude["api_key"])),
         None => instance.claude_keys.extend(text(&config["api_key"])),
     }
-    if crate::provider_profiles::enabled() {
+    if crate::policy().claude_routing == crate::ClaudeRouting::Store {
         instance
             .claude_keys
             .extend(crate::provider_cli::instance_claude_keys(&instance.dir));
@@ -1094,7 +1094,7 @@ fn plan_claude(discovery: &Discovery, product: &ProductDir, plan: &mut Plan) {
     // With provider profiles the settings may hold the local secret or a
     // provider key: only a file this user owns is read, and it is replaced
     // privately (never with an inherited, wider ACL).
-    let private = crate::provider_profiles::enabled();
+    let private = crate::policy().private_files == crate::PrivateFiles::Strict;
     match read_settings(&path, private) {
         Ok(None) => {}
         Err(error) => plan.note(
@@ -1706,7 +1706,8 @@ pub(crate) fn is_app_home_file(name: &str) -> bool {
         .owned_state_files()
         .iter()
         .any(|file| file.owns(name, infix))
-        || (crate::provider_profiles::enabled() && crate::provider_store::is_store_file(name))
+        || (crate::policy().claude_routing == crate::ClaudeRouting::Store
+            && crate::provider_store::is_store_file(name))
 }
 
 pub(crate) fn is_claude_ca_file(name: &str) -> bool {
