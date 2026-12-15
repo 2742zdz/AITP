@@ -10,6 +10,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod common;
+use common::loopback_listener;
+
 const BINARY: &str = env!("CARGO_BIN_EXE_aitp");
 const MANIFEST_URL: &str =
     "https://github.com/2742zdz/AITP/releases/latest/download/aitp-manifest.json";
@@ -484,7 +487,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// A local "proxy" that records each request head and refuses it, so the
 /// program's update request is observed and never leaves the machine.
 fn refusing_proxy() -> (u16, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback_listener();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
@@ -1510,7 +1513,7 @@ fn release_proxy(
     config: std::sync::Arc<rustls::ServerConfig>,
     routes: std::collections::HashMap<String, (u16, String, Vec<u8>)>,
 ) -> (u16, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback_listener();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
@@ -3344,8 +3347,11 @@ mod profiles {
         let mut proxy = sandbox.command(&[]);
         proxy.stdout(Stdio::null()).stderr(Stdio::null());
         let mut proxy = proxy.spawn().unwrap();
+        // Recovery writes config.json, then removes the journal: the proxy
+        // is stopped only once both are done (or at the deadline).
+        let journal_path = dir.join("providers.journal.json");
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !config_path.exists() && Instant::now() < deadline {
+        while (!config_path.exists() || journal_path.exists()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = proxy.kill();
@@ -3721,7 +3727,7 @@ mod profiles {
 
     #[cfg(target_os = "linux")]
     fn gateway(name: &'static str) -> Gateway {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = loopback_listener();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
@@ -3894,6 +3900,17 @@ mod profiles {
         fn run_managed(&self, args: &[&str]) -> String {
             let (success, text) = self.output(&mut self.managed(args));
             assert!(success, "aitp {args:?} failed:\n{text}");
+            // init exits 0 even when its proxy did not start or confirm
+            // (installers depend on it); these tests go on to use that
+            // proxy and its receipt (written before it reports anything
+            // applied), so a start that failed stops here, with its log.
+            if args.first() == Some(&"init") {
+                assert!(
+                    text.contains("代理已生效"),
+                    "aitp {args:?} did not confirm its proxy:\n{text}\nlog:\n{}",
+                    std::fs::read_to_string(self.aitp_dir().join("aitp.log")).unwrap_or_default()
+                );
+            }
             text
         }
     }
@@ -5026,9 +5043,15 @@ mod profiles {
         ]);
         let listen = sandbox.config()["listen"].as_str().unwrap().to_string();
         let listener = TcpListener::bind(&listen).unwrap();
+        // The wait's clock starts just before its first probe connects;
+        // the time it takes the program to start and save the switch
+        // before that is not part of the wait.
+        let first_probe = Arc::new(std::sync::OnceLock::new());
+        let first = Arc::clone(&first_probe);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
+                first.get_or_init(Instant::now);
                 std::thread::spawn(move || {
                     let mut buffer = [0u8; 4096];
                     let _ = stream.read(&mut buffer);
@@ -5040,12 +5063,17 @@ mod profiles {
                 });
             }
         });
-        let started = Instant::now();
         let (code, text) = sandbox.exit(&["profile", "use", "B"]);
-        let elapsed = started.elapsed();
+        let waited = first_probe
+            .get()
+            .expect("the wait never probed the listener")
+            .elapsed();
         assert_eq!(code, Some(3), "{text}");
         assert!(text.contains("did not apply it within 8 s"), "{text}");
-        assert!(elapsed < Duration::from_millis(9500), "{elapsed:?}");
+        // 8 s and the program's exit. Probes that each ran their own
+        // bounds (1.5 s CONNECT, then a 2 s handshake) would end the third
+        // one at about 10.9 s.
+        assert!(waited < Duration::from_millis(9500), "{waited:?}");
     }
 
     /// Review B2 (should): a startup whose recovery fails (a journal that
@@ -5161,7 +5189,11 @@ mod profiles {
                 let status = child.wait().unwrap();
                 let text = std::fs::read_to_string(&log).unwrap();
                 let applied = text.contains("代理已生效");
-                let superseded = text.contains("已被后续操作取代");
+                // A writer that found its profile already selected on disk
+                // (another racer committed it first) words a later
+                // revision as "the proxy now applies revision N".
+                let superseded = text.contains("已被后续操作取代")
+                    || text.contains("，但代理当前生效的是 revision ");
                 assert!(applied || superseded, "{text}");
                 assert_eq!(status.code(), Some(if applied { 0 } else { 3 }), "{text}");
             }
@@ -5233,7 +5265,7 @@ mod profiles {
         let first_listen = sandbox.config()["listen"].as_str().unwrap().to_string();
         let first_run = sandbox.receipt()["run_id"].clone();
         // A second proxy of the same environment on another port.
-        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = loopback_listener();
         let second_listen = free.local_addr().unwrap().to_string();
         drop(free);
         let config_path = sandbox.aitp_dir().join("config.json");

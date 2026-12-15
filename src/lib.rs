@@ -10599,7 +10599,39 @@ mod tests {
         let candidate = dir.path().join("candidate");
         fs::copy("/bin/sleep", &program).unwrap();
         fs::copy("/bin/sleep", &candidate).unwrap();
-        let mut running = ProcessCommand::new(&program).arg("30").spawn().unwrap();
+        // Another test's fork may still hold the copy open for writing
+        // ("text file busy") for a moment.
+        let mut attempts = 0;
+        let mut running = loop {
+            match ProcessCommand::new(&program).arg("30").spawn() {
+                Ok(child) => break child,
+                Err(error) if error.kind() == ErrorKind::ExecutableFileBusy && attempts < 50 => {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("{}: {error}", program.display()),
+            }
+        };
+        // `spawn` can return while the kernel is still switching the child
+        // to the new program (glibc's vfork parent is woken before the new
+        // memory map, and with it `/proc/<pid>/exe`, is in place). The
+        // command name is set after that switch: once it is the program's,
+        // the link names the running program.
+        let comm = format!("/proc/{}/comm", running.id());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let name = fs::read_to_string(&comm);
+            if matches!(name.as_deref().map(str::trim_end), Ok("prog")) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let exited = running.try_wait();
+                let _ = running.kill();
+                let _ = running.wait();
+                panic!("the child never ran the program (comm {name:?}, exited {exited:?})");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         fs::rename(&candidate, &program).unwrap();
         let reported = fs::read_link(format!("/proc/{}/exe", running.id())).unwrap();
         let _ = running.kill();

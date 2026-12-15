@@ -9,12 +9,15 @@ use base64::Engine;
 use ring::{aead, hkdf};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod common;
+use common::{listener_on, loopback_listener};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_aitp");
 
@@ -465,7 +468,7 @@ struct Gateway {
 }
 
 fn gateway() -> Gateway {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback_listener();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let count = Arc::new(Mutex::new(0));
     let seen = Arc::clone(&count);
@@ -2094,7 +2097,7 @@ fn untrusted_inputs_are_refused_and_the_receipt_is_not_repaired() {
     // S2: a non-loopback listen address is a repair state and is never
     // connected to.
     let original = std::fs::read(&config).unwrap();
-    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let listener = listener_on(std::net::Ipv4Addr::UNSPECIFIED);
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut edited: Value = serde_json::from_slice(&original).unwrap();
@@ -2636,6 +2639,7 @@ fn a_page_mapping_edit_is_applied_by_the_running_proxy() {
     let _background = Background(&sandbox);
     let (code, text) = sandbox.managed(&["init", "--base-url", &gw.url, "--api-key", STORED_KEY]);
     assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("代理已生效"), "{text}");
     let mut ui = sandbox.ui();
     ui.login();
     let snapshot = ui.snapshot();
