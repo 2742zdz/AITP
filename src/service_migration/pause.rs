@@ -7,20 +7,22 @@
 //! `paused at <point>` on standard error when it reaches that point and
 //! wait there until it is killed; `<point>#<n>` pauses at its n-th
 //! occurrence (points inside the per-definition loop repeat). Unset, a
-//! point does nothing. Unit tests use [`kill_at`] instead: the run panics
-//! at the point, which drops what it holds the way a kill does.
+//! point does nothing. Only a build with the `migrate-test-hooks` feature
+//! (the 0.2.1 harness's candidate) reads the variable; in a release build
+//! a point does nothing at all. Unit tests use [`kill_at`] instead: the
+//! run panics at the point, which drops what it holds the way a kill does.
 //!
 //! The points, in order: `discovered`; `intent`; per old definition
 //! `before-stop`, `before-remove`, `after-remove`; `reloaded`; `ports`;
 //! `registry` (services.json written, the intent not yet deleted);
 //! `switched` (before the supervisor is started).
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
-
-static SEEN: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
+#[cfg(feature = "migrate-test-hooks")]
+static SEEN: std::sync::Mutex<std::collections::BTreeMap<String, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The variable that names the pause point.
+#[cfg(any(test, feature = "migrate-test-hooks"))]
 pub(crate) fn variable() -> String {
     let home = crate::BRAND.env.home;
     format!(
@@ -31,12 +33,6 @@ pub(crate) fn variable() -> String {
 
 /// Reached `name`: pauses (or, in a unit test, panics) when asked to.
 pub(crate) fn point(name: &str) {
-    let count = {
-        let mut seen = SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
-        let count = seen.entry(name.to_string()).or_insert(0);
-        *count += 1;
-        *count
-    };
     #[cfg(test)]
     {
         let kill = KILL_AT.with(|kill| {
@@ -57,6 +53,21 @@ pub(crate) fn point(name: &str) {
             panic!("killed at {name}");
         }
     }
+    #[cfg(feature = "migrate-test-hooks")]
+    pause_if_asked(name);
+    #[cfg(not(any(test, feature = "migrate-test-hooks")))]
+    let _ = name;
+}
+
+/// The harness's pause: waits at `name` forever when the variable names it.
+#[cfg(feature = "migrate-test-hooks")]
+fn pause_if_asked(name: &str) {
+    let count = {
+        let mut seen = SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
+        let count = seen.entry(name.to_string()).or_insert(0);
+        *count += 1;
+        *count
+    };
     let Some(wanted) = std::env::var_os(variable()) else {
         return;
     };

@@ -2260,6 +2260,7 @@ fn an_environment_that_starts_meanwhile_is_added_to_the_intent_first() {
         &host,
         &directory_verdict,
         host.now() + LOCK_WAIT,
+        &mut || Ok(()),
     );
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.intent_added, std::slice::from_ref(&claude));
@@ -2299,6 +2300,7 @@ fn an_environment_whose_worker_stopped_counts_as_stopped_even_if_a_later_step_fa
         &host,
         &directory_verdict,
         host.now() + LOCK_WAIT,
+        &mut || Ok(()),
     );
     assert!(report.stopped, "the worker was stopped by this run");
     assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
@@ -2572,6 +2574,7 @@ fn a_signal_sent_without_a_pidfd_is_reported() {
         &host,
         &directory_verdict,
         host.now() + LOCK_WAIT,
+        &mut || Ok(()),
     );
     assert!(
         report.stopped && report.errors.is_empty(),
@@ -2633,6 +2636,7 @@ fn a_confirmed_windows_stop_counts_even_if_a_later_step_fails() {
         &host,
         &directory_verdict,
         host.now() + LOCK_WAIT,
+        &mut || Ok(()),
     );
     assert_eq!(*host.win_stopped.borrow(), [70]);
     assert!(report.stopped, "confirmed exited: stopped");
@@ -2697,6 +2701,7 @@ fn a_running_environment_is_in_the_intent_before_it_is_stopped() {
         &host,
         &directory_verdict,
         host.now() + LOCK_WAIT,
+        &mut || Ok(()),
     );
     assert!(
         report.stopped && report.errors.is_empty(),
@@ -2731,6 +2736,7 @@ fn a_failed_judgment_under_the_lock_refuses_and_records_nothing() {
         &host,
         &directory_verdict,
         host.now() + LOCK_WAIT,
+        &mut || Ok(()),
     );
     assert!(!report.stopped);
     assert_eq!(report.errors.len(), 1, "{:?}", report.errors);

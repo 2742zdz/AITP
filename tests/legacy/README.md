@@ -31,7 +31,7 @@ the steps at the end. What 0.2.1 leaves on disk and runs is documented in
 
 ```bash
 # 1. The program under test (any Linux x86_64 build of this branch), e.g.
-cargo build --locked --release --bin aitp        # or the container build in scripts/e2e/README.md
+cargo build --locked --release --features migrate-test-hooks --bin aitp        # or the container build in scripts/e2e/README.md
 # 2. Published 0.2.1 program, manifest and setup.sh (default: ~/.cache/aitp-legacy/v0.2.1)
 python3 tests/legacy/harness.py fetch
 # 3. The image (tag = hash of the Dockerfile)
@@ -92,7 +92,9 @@ Pause points: `AITP_TEST_MIGRATE_PAUSE=<point>` (or `<point>#<n>` for the
 n-th occurrence) makes `aitp migrate` print `paused at <point>` and wait
 until it is killed. Points in order: `discovered`, `intent`, per old
 definition `before-stop` / `before-remove` / `after-remove`, `reloaded`,
-`ports`, `registry`, `switched` (`src/service_migration/pause.rs`).
+`ports`, `registry`, `switched` (`src/service_migration/pause.rs`). Only a
+candidate built with `--features migrate-test-hooks` reads the variable; a
+release build ignores it, so `migrate-killed` needs that build.
 
 ### Building blocks (`inside.py`, class `Ctx`)
 

@@ -180,7 +180,15 @@ fn stop_all(
     let mut environments = Vec::new();
     let mut units_changed = false;
     for (dir, definitions) in discovery.owned_by_environment() {
-        let report = stop_environment(root, &dir, &definitions, host, verify, deadline);
+        let report = stop_environment(
+            root,
+            &dir,
+            &definitions,
+            host,
+            verify,
+            deadline,
+            &mut || Ok(()),
+        );
         units_changed |= definitions
             .iter()
             .any(|definition| matches!(definition.kind, Kind::SystemdUnit { .. }));

@@ -4,32 +4,57 @@
 //! that converges.
 
 use super::*;
-use crate::service_migration::migrate::{Machine, Mode, ORIGIN_MIGRATED_UNKNOWN, Service, migrate};
+use crate::service_migration::migrate::{
+    Machine, Mode, ORIGIN_MIGRATED_UNKNOWN, Service, Supervisor, migrate,
+};
 use crate::service_registry::{self as registry, Registry, RegistryRead};
 use std::net::TcpListener;
 
-/// The operation layer: starts and stops on request, or fails.
+/// The operation layer: starts and stops on request, or fails. A started
+/// supervisor serves the registry it finds.
 #[derive(Default)]
 struct FakeService {
     pid: Cell<Option<u32>>,
+    instance: RefCell<Option<String>>,
     starts: Cell<u32>,
     stops: Cell<u32>,
     start_fails: Cell<bool>,
     stop_fails: Cell<bool>,
+    owner_fails: Cell<bool>,
+}
+
+impl FakeService {
+    /// A supervisor runs as `pid`, serving registry `instance`.
+    fn runs(&self, pid: u32, instance: Option<&str>) {
+        self.pid.set(Some(pid));
+        *self.instance.borrow_mut() = instance.map(str::to_string);
+    }
 }
 
 const SUPERVISOR: u32 = 4242;
 
 impl Service for FakeService {
-    fn running(&self, _root: &Path) -> Option<u32> {
-        self.pid.get()
+    fn running(&self, _root: &Path) -> Option<Supervisor> {
+        Some(Supervisor {
+            pid: self.pid.get()?,
+            instance: self.instance.borrow().clone(),
+        })
     }
-    fn start(&self, _root: &Path) -> anyhow::Result<Vec<String>> {
+    fn check_owner(&self, _root: &Path) -> anyhow::Result<()> {
+        if self.owner_fails.get() {
+            anyhow::bail!("the service definition belongs to another root");
+        }
+        Ok(())
+    }
+    fn start(&self, root: &Path) -> anyhow::Result<Vec<String>> {
         if self.start_fails.get() {
             anyhow::bail!("the service did not start");
         }
         self.starts.set(self.starts.get() + 1);
-        self.pid.set(Some(SUPERVISOR));
+        let RegistryRead::Ok(registry) = registry::read_registry(root) else {
+            anyhow::bail!("no registry to serve");
+        };
+        self.runs(SUPERVISOR, Some(&registry.instance));
         Ok(vec![format!("service: running (pid {SUPERVISOR})")])
     }
     fn stop(&self, _root: &Path) -> anyhow::Result<bool> {
@@ -59,6 +84,8 @@ struct Legacy {
     service: FakeService,
     /// An environment id the identity check calls unusable.
     unusable: RefCell<Option<String>>,
+    /// The program a plain run runs as (Windows aside cleanup).
+    program: RefCell<Option<PathBuf>>,
     claude: (String, PathBuf),
     codex: (String, PathBuf),
 }
@@ -75,6 +102,7 @@ impl Legacy {
             host,
             service: FakeService::default(),
             unusable: RefCell::default(),
+            program: RefCell::default(),
             claude,
             codex,
         };
@@ -120,6 +148,20 @@ impl Legacy {
         ports: &dyn Fn(&Discovery) -> Vec<PortCheck>,
     ) -> (anyhow::Result<()>, Vec<String>) {
         let lines = RefCell::new(Vec::new());
+        let result = self.run_printing(mode, ports, &|line: &str| {
+            lines.borrow_mut().push(line.to_string());
+            Ok(())
+        });
+        (result, lines.into_inner())
+    }
+
+    /// A run whose output goes to `print`.
+    fn run_printing(
+        &self,
+        mode: &Mode,
+        ports: &dyn Fn(&Discovery) -> Vec<PortCheck>,
+        print: &dyn Fn(&str) -> std::io::Result<()>,
+    ) -> anyhow::Result<()> {
         let verify = |root: &Path, id: &str| {
             if self.unusable.borrow().as_deref() == Some(id) {
                 EnvVerdict::Unusable("its product directory is not this user's".into())
@@ -127,16 +169,15 @@ impl Legacy {
                 directory_verdict(root, id)
             }
         };
+        let program = self.program.borrow();
         let machine = Machine {
             host: &self.host,
             verify: &verify,
             service: &self.service,
             ports,
+            program: program.as_deref(),
         };
-        let result = migrate(&machine, self.root(), mode, &|line: &str| {
-            lines.borrow_mut().push(line.to_string())
-        });
-        (result, lines.into_inner())
+        migrate(&machine, self.root(), mode, print)
     }
 
     fn run(&self) -> (anyhow::Result<()>, Vec<String>) {
@@ -320,13 +361,58 @@ fn the_supervisor_holding_a_listen_passes_only_in_the_new_layout() {
     let (result, _) = legacy.run_with(&Mode::Migrate, &held_by(SUPERVISOR));
     assert!(result.is_err());
     assert!(legacy.registry().is_none());
-    // The running supervisor of this root holds them: passes.
-    legacy.service.pid.set(Some(SUPERVISOR));
+    // The old layout has no supervisor of its own: a process that claims
+    // to be one (whatever registry it names) is refused all the same.
+    for instance in [None, Some("some-instance")] {
+        legacy.service.runs(SUPERVISOR, instance);
+        let (result, _) = legacy.run_with(&Mode::Migrate, &held_by(SUPERVISOR));
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("did not finish"), "{error}");
+        assert!(legacy.registry().is_none());
+        assert_eq!(legacy.service.starts.get(), 0);
+    }
+    // Migrated for real: the new layout, a real registry, and the
+    // supervisor that serves it.
+    legacy.service.pid.set(None);
+    ok(&legacy.run().0, &[]);
+    let instance = legacy.registry().unwrap().instance;
+    assert_eq!(
+        legacy.service.instance.borrow().as_deref(),
+        Some(instance.as_str())
+    );
     let (result, lines) = legacy.run_with(&Mode::Migrate, &held_by(SUPERVISOR));
     ok(&result, &lines);
     // Some other pid as well: refused.
     let (result, _) = legacy.run_with(&Mode::Migrate, &held_by(7));
     assert!(result.is_err());
+}
+
+#[test]
+fn a_supervisor_of_another_registry_instance_does_not_pass_the_port_check() {
+    let legacy = Legacy::new(Platform::Linux);
+    ok(&legacy.run().0, &[]);
+    let held = |discovery: &Discovery| {
+        check_listens(discovery)
+            .into_iter()
+            .map(|mut check| {
+                check.outcome = PortOutcome::Held {
+                    holders: vec![ports::Holder {
+                        pid: SUPERVISOR,
+                        name: "prog".into(),
+                    }],
+                    holders_error: None,
+                };
+                check
+            })
+            .collect::<Vec<_>>()
+    };
+    // The same pid, serving a registry that was replaced (or none yet).
+    for instance in [Some("a-replaced-registry"), None] {
+        legacy.service.runs(SUPERVISOR, instance);
+        let (result, _) = legacy.run_with(&Mode::Migrate, &held);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("did not finish"), "{error}");
+    }
 }
 
 #[test]
@@ -342,8 +428,9 @@ fn only_isolated_environments_leave_the_default_unregistered() {
         verify: &directory_verdict,
         service: &service,
         ports: &check_listens,
+        program: None,
     };
-    migrate(&machine, &fixture.root, &Mode::Migrate, &|_: &str| {}).unwrap();
+    migrate(&machine, &fixture.root, &Mode::Migrate, &|_: &str| Ok(())).unwrap();
     let RegistryRead::Ok(written) = registry::read_registry(&fixture.root) else {
         panic!("no registry");
     };
@@ -404,8 +491,9 @@ fn doubts_change_nothing() {
         verify: &directory_verdict,
         service: &service,
         ports: &check_listens,
+        program: None,
     };
-    assert!(migrate(&machine, &missing, &Mode::Migrate, &|_: &str| {}).is_err());
+    assert!(migrate(&machine, &missing, &Mode::Migrate, &|_: &str| Ok(())).is_err());
     assert!(!missing.exists());
 }
 
@@ -516,10 +604,12 @@ fn systemd_units_are_stopped_deleted_and_reloaded() {
         verify: &directory_verdict,
         service: &service,
         ports: &check_listens,
+        program: None,
     };
     let lines = RefCell::new(Vec::new());
     let result = migrate(&machine, &fixture.root, &Mode::Migrate, &|line: &str| {
-        lines.borrow_mut().push(line.to_string())
+        lines.borrow_mut().push(line.to_string());
+        Ok(())
     });
     ok(&result, &lines.borrow());
     assert_eq!(host.disabled.borrow().len(), 2);
@@ -625,6 +715,14 @@ fn installed_program(fixture: &Fixture) -> PathBuf {
     program
 }
 
+/// The name the setup script renames the program aside to.
+fn aside_name() -> String {
+    format!(
+        ".{}.replace.0123456789abcdef0123456789abcdef.bak",
+        BRAND.binary_name.to_lowercase()
+    )
+}
+
 fn worker_row(pid: u32, program: &Path) -> ProcessRow {
     let path = program.display().to_string();
     ProcessRow {
@@ -644,11 +742,7 @@ fn stop_for_update_stops_records_and_writes_no_registry() {
         .rows
         .borrow_mut()
         .extend([worker_row(101, &installed), worker_row(102, &installed)]);
-    fs::write(
-        installed.with_file_name(format!(".{}.replace.0123.bak", BRAND.binary_name)),
-        "old",
-    )
-    .unwrap();
+    fs::write(installed.with_file_name(aside_name()), "old").unwrap();
     legacy.service.pid.set(Some(SUPERVISOR));
     let mode = Mode::StopForUpdate {
         installed: installed.clone(),
@@ -674,11 +768,7 @@ fn stop_for_update_stops_records_and_writes_no_registry() {
         legacy.was_running()
     );
     // Leftover renamed-aside programs that nothing runs are deleted.
-    assert!(
-        !installed
-            .with_file_name(format!(".{}.replace.0123.bak", BRAND.binary_name))
-            .exists()
-    );
+    assert!(!installed.with_file_name(aside_name()).exists());
     // After the replacement, `aitp migrate` registers what ran.
     let (result, lines) = legacy.run();
     ok(&result, &lines);
@@ -713,11 +803,11 @@ fn stop_for_update_fails_when_something_still_runs_the_program() {
     let legacy = Legacy::new(Platform::Windows);
     let installed = installed_program(&legacy.fixture);
     // A worker without a record (of no environment here): never stopped.
-    legacy
-        .host
-        .rows
-        .borrow_mut()
-        .extend([worker_row(101, &installed), worker_row(555, &installed)]);
+    legacy.host.rows.borrow_mut().extend([
+        worker_row(101, &installed),
+        worker_row(102, &installed),
+        worker_row(555, &installed),
+    ]);
     let mode = Mode::StopForUpdate { installed };
     let (result, lines) = legacy.run_with(&mode, &check_listens);
     let error = format!("{:#}", result.unwrap_err());
@@ -748,7 +838,7 @@ fn check_replaced_lists_every_process_of_the_program() {
             .unwrap()
             .is_empty()
     );
-    let aside = installed.with_file_name(format!(".{}.replace.ab.bak", BRAND.binary_name));
+    let aside = installed.with_file_name(aside_name());
     host.rows
         .borrow_mut()
         .extend([worker_row(9, &aside), worker_row(10, &installed)]);
@@ -858,19 +948,403 @@ fn stop_for_update_without_a_root_only_checks_the_program() {
         verify: &directory_verdict,
         service: &service,
         ports: &check_listens,
+        program: None,
     };
     let mode = Mode::StopForUpdate {
         installed: installed.clone(),
     };
-    migrate(&machine, &missing, &mode, &|_: &str| {}).unwrap();
+    migrate(&machine, &missing, &mode, &|_: &str| Ok(())).unwrap();
     assert!(!missing.exists());
     // Something still runs the program: refused.
     host.rows.borrow_mut().push(worker_row(31, &installed));
     let error = format!(
         "{:#}",
-        migrate(&machine, &missing, &mode, &|_: &str| {}).unwrap_err()
+        migrate(&machine, &missing, &mode, &|_: &str| Ok(())).unwrap_err()
     );
     assert!(error.contains("pid 31"), "{error}");
     // `aitp migrate` itself has nothing to migrate.
-    assert!(migrate(&machine, &missing, &Mode::Migrate, &|_: &str| {}).is_err());
+    assert!(migrate(&machine, &missing, &Mode::Migrate, &|_: &str| Ok(())).is_err());
+}
+
+// ------------------------------------------------------------ review round 1
+
+#[test]
+fn an_owner_check_that_fails_changes_nothing() {
+    let legacy = Legacy::new(Platform::Linux);
+    legacy.service.owner_fails.set(true);
+    let error = format!("{:#}", legacy.run().0.unwrap_err());
+    assert!(error.contains("another root"), "{error}");
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert!(legacy.host.signals.borrow().is_empty());
+    assert_eq!(legacy.pid_files().len(), 3);
+    assert!(!legacy.intent_path().exists());
+    assert!(legacy.registry().is_none());
+}
+
+/// With the real identity check: an environment that ran is dropped as
+/// gone only when its directory is gone; an incomplete one refuses and
+/// keeps the intent.
+#[test]
+fn an_incomplete_environment_that_ran_keeps_the_intent() {
+    let fixture = Fixture::new();
+    fixture.default_env(&free_address());
+    let product = fixture.home.join("projects/a");
+    fs::create_dir_all(&product).unwrap();
+    let product = crate::environment_scope::normalize(&product).unwrap();
+    let id = crate::environment_scope::environment_name("claude", &product);
+    let dir = fixture.root.join(ENVIRONMENTS_DIR).join(&id);
+    Fixture::config(&dir, &free_address());
+    let record = dir.join(crate::environment_scope::PRODUCT_DIR_FILENAME);
+    fs::write(&record, product.display().to_string()).unwrap();
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    for (state_dir, pid) in [(&fixture.root, 101), (&dir, 102)] {
+        linux_state(state_dir, pid, 1000 + u64::from(pid), Some(state_dir));
+        host.procs
+            .borrow_mut()
+            .insert(pid, FakeProc::worker(1000 + u64::from(pid)));
+    }
+    let service = FakeService::default();
+    let verify = identity_check(&fixture.home);
+    let machine = Machine {
+        host: &host,
+        verify: &verify,
+        service: &service,
+        ports: &check_listens,
+        program: None,
+    };
+    let run = || migrate(&machine, &fixture.root, &Mode::Migrate, &|_: &str| Ok(()));
+    // Killed once both are stopped and their definitions deleted.
+    pause::kill_at("after-remove", 2);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    assert!(!pause::kill_pending());
+    pause::clear_kill();
+    assert!(outcome.is_err());
+    let both = BTreeSet::from([DEFAULT_ID.to_string(), id.clone()]);
+    assert_eq!(read_intent(&fixture.root).unwrap().unwrap(), both);
+    // Its product-directory record is gone, the directory is not.
+    fs::remove_file(&record).unwrap();
+    let error = format!("{:#}", run().unwrap_err());
+    assert!(error.contains(&id), "{error}");
+    assert!(matches!(
+        registry::read_registry(&fixture.root),
+        RegistryRead::Missing
+    ));
+    assert_eq!(read_intent(&fixture.root).unwrap().unwrap(), both);
+    // The directory is gone for good: reported and left out.
+    fs::remove_dir_all(&dir).unwrap();
+    run().unwrap();
+    let RegistryRead::Ok(written) = registry::read_registry(&fixture.root) else {
+        panic!("no registry");
+    };
+    assert_eq!(
+        written.environments.keys().cloned().collect::<Vec<_>>(),
+        vec![DEFAULT_ID.to_string()]
+    );
+    assert!(!fixture.root.join(INTENT_FILENAME).exists());
+}
+
+#[test]
+fn stop_for_update_refuses_a_recorded_worker_of_another_program() {
+    let bin = BRAND.binary_name.to_lowercase();
+    let cases = [
+        // Another installation's program.
+        PathBuf::from("elsewhere").join(format!("{}.exe", BRAND.binary_name)),
+        // Next to it, but not a name the setup script gives.
+        PathBuf::from("bin").join(format!(".{bin}.replace.0123.bak")),
+    ];
+    for image in cases {
+        let legacy = Legacy::new(Platform::Windows);
+        let installed = installed_program(&legacy.fixture);
+        let image = legacy.fixture.home.join(image);
+        legacy
+            .host
+            .rows
+            .borrow_mut()
+            .extend([worker_row(101, &installed), worker_row(102, &image)]);
+        let mode = Mode::StopForUpdate { installed };
+        let (result, lines) = legacy.run_with(&mode, &check_listens);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("pid 102"), "{error}");
+        assert!(error.contains("nothing was stopped"), "{error}");
+        assert!(legacy.host.win_stopped.borrow().is_empty());
+        assert!(!lines.iter().any(|line| line.starts_with("stopped: ")));
+        assert!(!legacy.intent_path().exists());
+        assert_eq!(legacy.pid_files().len(), 3);
+    }
+}
+
+#[test]
+fn stop_for_update_stops_a_worker_of_the_renamed_aside_program() {
+    let legacy = Legacy::new(Platform::Windows);
+    let installed = installed_program(&legacy.fixture);
+    let aside = installed.with_file_name(aside_name());
+    fs::write(&aside, "old").unwrap();
+    legacy
+        .host
+        .rows
+        .borrow_mut()
+        .extend([worker_row(101, &installed), worker_row(102, &aside)]);
+    let (result, lines) = legacy.run_with(&Mode::StopForUpdate { installed }, &check_listens);
+    ok(&result, &lines);
+    assert_eq!(*legacy.host.win_stopped.borrow(), vec![101, 102]);
+    assert!(!aside.exists());
+}
+
+#[test]
+fn the_receipt_report_confirms_the_supervisor_of_this_registry() {
+    use crate::service_migration::migrate::{Report, judge_receipt};
+    use crate::service_registry::{RegistryState, RunInfo, ServiceReceipt};
+    let registry = Registry::new();
+    let receipt = |pid: u32, instance: Option<&str>, observed: Option<u64>| ServiceReceipt {
+        schema: 1,
+        run: Some(RunInfo {
+            id: "run".into(),
+            pid,
+            started: "1".into(),
+            program: "prog".into(),
+            version: "0".into(),
+            inputs: Vec::new(),
+        }),
+        registry: RegistryState {
+            instance: instance.map(str::to_string),
+            observed_revision: observed,
+            status: "ok".into(),
+            reason: None,
+        },
+        environments: Default::default(),
+    };
+    let current = || RegistryRead::Ok(registry.clone());
+    let mine = Some(registry.instance.as_str());
+    // Applied: the pid of the receipt as it is now.
+    let Report::Applied(lines) = judge_receipt(current(), Some(receipt(777, mine, Some(0)))) else {
+        panic!("not applied");
+    };
+    assert!(lines[0].contains("pid 777"), "{lines:?}");
+    // Behind.
+    let mut ahead = registry.clone();
+    ahead.revision = 3;
+    assert_eq!(
+        judge_receipt(RegistryRead::Ok(ahead), Some(receipt(777, mine, Some(2)))),
+        Report::Behind(777)
+    );
+    // Gone, stopped, another registry, no registry: never success.
+    assert!(matches!(
+        judge_receipt(current(), None),
+        Report::Unconfirmed(_)
+    ));
+    let mut stopped = receipt(777, mine, Some(0));
+    stopped.run = None;
+    assert!(matches!(
+        judge_receipt(current(), Some(stopped)),
+        Report::Unconfirmed(_)
+    ));
+    assert!(matches!(
+        judge_receipt(current(), Some(receipt(777, Some("other"), Some(0)))),
+        Report::Unconfirmed(_)
+    ));
+    assert!(matches!(
+        judge_receipt(current(), Some(receipt(777, None, Some(0)))),
+        Report::Unconfirmed(_)
+    ));
+    assert!(matches!(
+        judge_receipt(RegistryRead::Missing, Some(receipt(777, mine, Some(0)))),
+        Report::Unconfirmed(_)
+    ));
+}
+
+#[test]
+fn a_plain_migrate_deletes_only_unused_legal_aside_copies() {
+    let bin = BRAND.binary_name.to_lowercase();
+    let legacy = Legacy::new(Platform::Windows);
+    let installed = installed_program(&legacy.fixture);
+    *legacy.program.borrow_mut() = Some(installed.clone());
+    let legal = installed.with_file_name(aside_name());
+    let busy = installed.with_file_name(format!(".{bin}.replace.{}.bak", "f".repeat(32)));
+    let kept = [
+        format!(".{bin}.replace.0123.bak"),
+        format!(".{bin}.replace.ab.bak"),
+        format!(".{bin}.replace.{}.bak", "A".repeat(32)),
+        format!(".{bin}.replace.{}.bak.txt", "a".repeat(32)),
+    ]
+    .map(|name| installed.with_file_name(name));
+    for path in kept.iter().chain([&legal, &busy]) {
+        fs::write(path, "old").unwrap();
+    }
+    let folder = installed.with_file_name(format!(".{bin}.replace.{}.bak", "e".repeat(32)));
+    fs::create_dir(&folder).unwrap();
+    // `ui` of the old program still runs from `busy`.
+    let path = busy.display().to_string();
+    legacy.host.rows.borrow_mut().push(ProcessRow {
+        pid: 900,
+        executable: Some(path.clone()),
+        resolved: Some(path.clone()),
+        command_line: Some(format!("\"{path}\" ui")),
+    });
+    let (result, lines) = legacy.run();
+    ok(&result, &lines);
+    assert!(!legal.exists());
+    assert!(busy.exists());
+    assert!(folder.is_dir());
+    for path in &kept {
+        assert!(path.exists(), "{}", path.display());
+    }
+}
+
+#[test]
+fn aside_copies_stay_while_the_installed_program_is_missing() {
+    let legacy = Legacy::new(Platform::Windows);
+    let installed = installed_program(&legacy.fixture);
+    let legal = installed.with_file_name(aside_name());
+    fs::write(&legal, "old").unwrap();
+    fs::remove_file(&installed).unwrap();
+    *legacy.program.borrow_mut() = Some(installed.clone());
+    let (result, lines) = legacy.run();
+    ok(&result, &lines);
+    assert!(legal.exists());
+    // Nor does `--stop-for-update` delete them.
+    let legacy = Legacy::new(Platform::Windows);
+    let installed = installed_program(&legacy.fixture);
+    let legal = installed.with_file_name(aside_name());
+    fs::write(&legal, "old").unwrap();
+    legacy
+        .host
+        .rows
+        .borrow_mut()
+        .extend([worker_row(101, &installed), worker_row(102, &installed)]);
+    fs::remove_file(&installed).unwrap();
+    let (result, lines) = legacy.run_with(&Mode::StopForUpdate { installed }, &check_listens);
+    ok(&result, &lines);
+    assert!(legal.exists());
+}
+
+#[test]
+fn check_replaced_cannot_tell_about_an_unidentified_process() {
+    let fixture = Fixture::new();
+    let installed = installed_program(&fixture);
+    let host = Fake::new(Platform::Windows, &fixture.home);
+    host.rows.borrow_mut().push(ProcessRow {
+        pid: 12,
+        executable: None,
+        resolved: None,
+        command_line: None,
+    });
+    let args = vec![
+        "--installed-exe".to_string(),
+        installed.display().to_string(),
+    ];
+    let error = format!("{:#}", migrate::check_replaced(&args, &host).unwrap_err());
+    assert!(error.contains("pid 12"), "{error}");
+    assert!(error.contains("cannot be identified"), "{error}");
+}
+
+#[test]
+fn stopped_is_reported_before_the_definition_is_deleted() {
+    let legacy = Legacy::new(Platform::Linux);
+    let seen = RefCell::new(Vec::new());
+    let result = legacy.run_printing(&Mode::Migrate, &check_listens, &|line: &str| {
+        if let Some(dir) = line.strip_prefix("stopped: ") {
+            let record = Path::new(dir).join(BRAND.service.pid_filename);
+            seen.borrow_mut().push((dir.to_string(), record.exists()));
+        }
+        Ok(())
+    });
+    ok(&result, &[]);
+    let seen = seen.into_inner();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|(_, record)| *record), "{seen:?}");
+}
+
+#[test]
+fn stop_for_update_stops_nothing_more_when_stopped_cannot_be_reported() {
+    let legacy = Legacy::new(Platform::Windows);
+    let installed = installed_program(&legacy.fixture);
+    legacy
+        .host
+        .rows
+        .borrow_mut()
+        .extend([worker_row(101, &installed), worker_row(102, &installed)]);
+    let result = legacy.run_printing(
+        &Mode::StopForUpdate { installed },
+        &check_listens,
+        &|line: &str| {
+            if line.starts_with("stopped: ") {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("cannot report"), "{error}");
+    assert_eq!(legacy.host.win_stopped.borrow().len(), 1);
+    // The stopped environment's record is still there for the next run.
+    assert_eq!(legacy.pid_files().len(), 3);
+    assert_eq!(legacy.service.stops.get(), 0);
+}
+
+#[test]
+fn a_failed_migrate_says_to_run_it_again() {
+    let again = format!("`{} migrate` again", BRAND.binary_name);
+    let wrapped = migrate::rerun_hint(anyhow::anyhow!("the root is not a directory"), true);
+    let text = format!("{wrapped:#}");
+    assert!(
+        text.starts_with(&format!("Fix this, then run {again}")),
+        "{text}"
+    );
+    assert!(text.contains("the root is not a directory"), "{text}");
+    // Said already: not twice.
+    let said = migrate::rerun_hint(anyhow::anyhow!("x; run {again}"), true);
+    assert_eq!(format!("{said:#}").matches(&again).count(), 1);
+    // `--stop-for-update`: the setup script's to handle.
+    let update = migrate::rerun_hint(anyhow::anyhow!("busy"), false);
+    assert_eq!(format!("{update:#}"), "busy");
+}
+
+/// A release build ignores the pause variable; only a build with the
+/// `migrate-test-hooks` feature pauses. Checked in a child test process
+/// (the variable is never set in this one).
+#[test]
+fn the_pause_variable_works_only_with_the_test_hooks() {
+    const CHILD: &str = "MIGRATE_PAUSE_CHILD";
+    const POINT: &str = "pause-probe";
+    if std::env::var_os(CHILD).is_some() {
+        pause::point(POINT);
+        return;
+    }
+    let name = concat!(
+        module_path!(),
+        "::the_pause_variable_works_only_with_the_test_hooks"
+    );
+    let name = name.split_once("::").unwrap().1;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--test-threads=1"])
+        .env(CHILD, "1")
+        .env(pause::variable(), POINT)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(if cfg!(feature = "migrate-test-hooks") {
+            5
+        } else {
+            120
+        });
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().ok();
+            child.wait().ok();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    if cfg!(feature = "migrate-test-hooks") {
+        assert!(status.is_none(), "did not pause: {status:?}");
+    } else {
+        assert!(status.is_some_and(|status| status.success()), "{status:?}");
+    }
 }

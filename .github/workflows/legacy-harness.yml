@@ -44,7 +44,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the candidate
-        run: cargo build --locked --release --bin aitp
+        run: cargo build --locked --release --features migrate-test-hooks --bin aitp
 
       - name: Fetch 0.2.1 and build the image
         run: |

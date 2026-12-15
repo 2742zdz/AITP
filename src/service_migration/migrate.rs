@@ -17,7 +17,8 @@
 
 use super::{
     Discovery, EnvVerdict, Host, IdentityCheck, Kind, OccupantRole, Owner, PortCheck, PortOutcome,
-    discover, finish_removals, pause, read_intent, record_intent, scan_installed, stop_environment,
+    ProcessState, discover, finish_removals, pause, read_intent, record_intent, scan_installed,
+    stop_environment,
 };
 use crate::brand::BRAND;
 use crate::service_registry::{self as registry, Entry, Registry, RegistryRead};
@@ -72,13 +73,25 @@ pub(crate) fn parse(args: &[String]) -> Result<Args> {
 
 // ------------------------------------------------------------------ the service seam
 
+/// A running supervisor as its valid receipt names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Supervisor {
+    pub(crate) pid: u32,
+    /// The registry instance it serves (`None`: none yet).
+    pub(crate) instance: Option<String>,
+}
+
 /// What the migration needs from the single service's operation layer:
-/// whether the supervisor of a root runs, starting it (step 6) and
-/// stopping it (`--stop-for-update`).
+/// whether the supervisor of a root runs, whose its service definition is,
+/// starting it (step 6) and stopping it (`--stop-for-update`).
 pub(crate) trait Service {
-    /// The pid of the supervisor of `root` when it runs now (its receipt
-    /// is valid, §2.2).
-    fn running(&self, root: &Path) -> Option<u32>;
+    /// The supervisor of `root` when it runs now (its receipt is valid,
+    /// §2.2).
+    fn running(&self, root: &Path) -> Option<Supervisor>;
+    /// Step 1 (rev 6 B4.3): the single service's definition on this
+    /// machine, if any, belongs to `root`; an error refuses the run before
+    /// anything changes.
+    fn check_owner(&self, root: &Path) -> Result<()>;
     /// Step 6, holding no lock: make the supervisor of `root` run and
     /// report each environment. The lines are printed as they are.
     fn start(&self, root: &Path) -> Result<Vec<String>>;
@@ -91,90 +104,134 @@ pub(crate) trait Service {
 /// (`service_registry`). Installing the supervisor's definition and
 /// starting or stopping it belong to the service commands; until they are
 /// part of the build, a supervisor that does not run already is reported
-/// as not started, and a running one as not stoppable.
+/// as not started, a running one as not stoppable, and no definition of
+/// the single service is installed for another root to own.
 pub(crate) struct ServiceLayer;
 
 impl Service for ServiceLayer {
-    fn running(&self, root: &Path) -> Option<u32> {
-        registry::valid_receipt(root)
-            .and_then(|receipt| receipt.run)
-            .map(|run| run.pid)
+    fn running(&self, root: &Path) -> Option<Supervisor> {
+        let receipt = registry::valid_receipt(root)?;
+        Some(Supervisor {
+            pid: receipt.run?.pid,
+            instance: receipt.registry.instance,
+        })
+    }
+
+    fn check_owner(&self, _root: &Path) -> Result<()> {
+        Ok(())
     }
 
     fn start(&self, root: &Path) -> Result<Vec<String>> {
-        let Some(pid) = self.running(root) else {
+        if self.running(root).is_none() {
             bail!(
                 "{} is written, but this build cannot start the {} service; start it with the service commands, then run `{} {COMMAND}` again",
                 registry::registry_path(root).display(),
                 BRAND.product_name,
                 BRAND.binary_name
             );
-        };
-        Ok(receipt_report(root, pid, Duration::from_secs(15)))
+        }
+        receipt_report(root, Duration::from_secs(15))
     }
 
     fn stop(&self, root: &Path) -> Result<bool> {
         match self.running(root) {
             None => Ok(false),
-            Some(pid) => bail!(
-                "the {} service of {} runs (pid {pid}) and this build cannot stop it; end it, then retry",
+            Some(supervisor) => bail!(
+                "the {} service of {} runs (pid {}) and this build cannot stop it; end it, then retry",
                 BRAND.product_name,
-                root.display()
+                root.display(),
+                supervisor.pid
             ),
         }
     }
 }
 
+/// What the receipt says about the registry as it is now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Report {
+    /// The supervisor serves this registry and has applied it.
+    Applied(Vec<String>),
+    /// The supervisor serves this registry, not yet at its revision.
+    Behind(u32),
+    /// No supervisor can be confirmed to serve this registry.
+    Unconfirmed(String),
+}
+
+pub(crate) fn judge_receipt(
+    current: RegistryRead,
+    receipt: Option<registry::ServiceReceipt>,
+) -> Report {
+    let registry = match current {
+        RegistryRead::Ok(registry) => registry,
+        other => {
+            return Report::Unconfirmed(format!("the registry cannot be read now: {other:?}"));
+        }
+    };
+    let Some(receipt) = receipt else {
+        return Report::Unconfirmed(format!("the {} service no longer runs", BRAND.product_name));
+    };
+    let Some(run) = &receipt.run else {
+        return Report::Unconfirmed(format!("the {} service has stopped", BRAND.product_name));
+    };
+    if receipt.registry.instance.as_deref() != Some(registry.instance.as_str()) {
+        return Report::Unconfirmed(format!(
+            "the running {} service (pid {}) serves another registry",
+            BRAND.product_name, run.pid
+        ));
+    }
+    if !(receipt.registry.observed_revision).is_some_and(|seen| seen >= registry.revision) {
+        return Report::Behind(run.pid);
+    }
+    let mut lines = vec![format!(
+        "service: running (pid {}); {} environment(s) registered",
+        run.pid,
+        registry.environments.len()
+    )];
+    for (id, entry) in &registry.environments {
+        let text = match receipt.environments.get(id) {
+            Some(state) => {
+                let mut text = format!("{:?}", state.state).to_lowercase();
+                if let Some(listen) = &state.listen {
+                    text.push_str(&format!(" on {listen}"));
+                }
+                if let Some(reason) = &state.reason {
+                    text.push_str(&format!(" ({reason})"));
+                }
+                text
+            }
+            None => "not reported".to_string(),
+        };
+        let enabled = if entry.enabled {
+            "enabled"
+        } else {
+            "not enabled"
+        };
+        lines.push(format!("environment {id}: {enabled}, {text}"));
+    }
+    Report::Applied(lines)
+}
+
 /// Waits up to `wait` until the running supervisor reports the registry
-/// as it is now, then one line per environment from its receipt.
-fn receipt_report(root: &Path, pid: u32, wait: Duration) -> Vec<String> {
+/// as it is now, then one line per environment from its receipt. Success
+/// only while the registry exists and a valid receipt of its instance
+/// names a running supervisor (its pid as of now).
+fn receipt_report(root: &Path, wait: Duration) -> Result<Vec<String>> {
     let deadline = Instant::now() + wait;
     loop {
-        let current = match registry::read_registry(root) {
-            RegistryRead::Ok(registry) => Some(registry),
-            _ => None,
-        };
-        let receipt = registry::valid_receipt(root);
-        if let (Some(registry), Some(receipt)) = (&current, &receipt)
-            && receipt.registry.instance.as_deref() == Some(registry.instance.as_str())
-            && receipt
-                .registry
-                .observed_revision
-                .is_some_and(|seen| seen >= registry.revision)
-        {
-            let mut lines = vec![format!(
-                "service: running (pid {pid}); {} environment(s) registered",
-                registry.environments.len()
-            )];
-            for (id, entry) in &registry.environments {
-                let state = receipt.environments.get(id);
-                let text = match state {
-                    Some(state) => {
-                        let mut text = format!("{:?}", state.state).to_lowercase();
-                        if let Some(listen) = &state.listen {
-                            text.push_str(&format!(" on {listen}"));
-                        }
-                        if let Some(reason) = &state.reason {
-                            text.push_str(&format!(" ({reason})"));
-                        }
-                        text
-                    }
-                    None => "not reported".to_string(),
-                };
-                let enabled = if entry.enabled {
-                    "enabled"
-                } else {
-                    "not enabled"
-                };
-                lines.push(format!("environment {id}: {enabled}, {text}"));
+        let report = judge_receipt(registry::read_registry(root), registry::valid_receipt(root));
+        match report {
+            Report::Applied(lines) => return Ok(lines),
+            _ if Instant::now() < deadline => {}
+            Report::Behind(pid) => {
+                return Ok(vec![format!(
+                    "service: running (pid {pid}); it has not reported the new registry yet, see `{} status`",
+                    BRAND.binary_name
+                )]);
             }
-            return lines;
-        }
-        if Instant::now() >= deadline {
-            return vec![format!(
-                "service: running (pid {pid}); it has not reported the new registry yet, see `{} status`",
+            Report::Unconfirmed(reason) => bail!(
+                "{reason}; start it with the service commands, then run `{} {COMMAND}` again",
                 BRAND.binary_name
-            )];
+            ),
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -189,6 +246,9 @@ pub(crate) struct Machine<'a> {
     pub(crate) service: &'a dyn Service,
     /// Step 4's probe of every listen address.
     pub(crate) ports: &'a dyn Fn(&Discovery) -> Vec<PortCheck>,
+    /// The installed program a plain `migrate` runs as (Windows): its
+    /// renamed-aside copies that nothing runs are deleted after the switch.
+    pub(crate) program: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,29 +262,38 @@ pub(crate) enum Mode {
 
 /// `aitp migrate` and `--stop-for-update` in this process.
 pub(crate) fn run(args: Args) -> Result<()> {
+    let migrating = !args.stop_for_update;
+    run_mode(args).map_err(|error| rerun_hint(error, migrating))
+}
+
+fn run_mode(args: Args) -> Result<()> {
     let (home, given) = crate::environment_scope::layout()?;
     let root = service_root(&home, &given)?;
     let verify = super::identity_check(&home);
     let host = super::RealHost {
         service_manager: true,
     };
+    let program = cfg!(windows)
+        .then(std::env::current_exe)
+        .and_then(Result::ok);
     let machine = Machine {
         host: &host,
         verify: &verify,
         service: &ServiceLayer,
         ports: &super::check_listens,
+        program: program.as_deref(),
     };
     let mode = match args.installed_exe {
         Some(installed) if args.stop_for_update => Mode::StopForUpdate { installed },
         _ => Mode::Migrate,
     };
-    let say = |line: &str| {
+    let print = |line: &str| {
         use std::io::Write;
         let mut stdout = std::io::stdout().lock();
         // The one-liner reads `stopped:` lines as they come; a line it
         // misses is an environment it does not start again on failure.
-        let _ = writeln!(stdout, "{line}");
-        let _ = stdout.flush();
+        writeln!(stdout, "{line}")?;
+        stdout.flush()
     };
     // L1 (rev 6.1 §4): no update or uninstall replaces the program while
     // its services are being stopped.
@@ -239,7 +308,18 @@ pub(crate) fn run(args: Args) -> Result<()> {
         }
         _ => None,
     };
-    migrate(&machine, &root, &mode, &say)
+    migrate(&machine, &root, &mode, &print)
+}
+
+/// A failed `migrate` ends with what to do next: fix the cause and run it
+/// again (unless the error says so already). `--stop-for-update` errors
+/// are the setup script's to handle.
+pub(crate) fn rerun_hint(error: anyhow::Error, migrating: bool) -> anyhow::Error {
+    let again = format!("`{} {COMMAND}` again", BRAND.binary_name);
+    if !migrating || format!("{error:#}").contains(&again) {
+        return error;
+    }
+    error.context(format!("Fix this, then run {again}"))
 }
 
 /// The service root of the directory the user named (`AITP_HOME` or the
@@ -323,13 +403,18 @@ fn lock_initialization(root: &Path, deadline: Instant) -> Result<std::fs::File> 
 }
 
 /// One run: steps 1-6 (`Migrate`) or steps 1-4 plus the supervisor's stop
-/// (`StopForUpdate`). `say` prints one line at once.
+/// (`StopForUpdate`). `print` prints one line at once.
 pub(crate) fn migrate(
     machine: &Machine,
     root: &Path,
     mode: &Mode,
-    say: &dyn Fn(&str),
+    print: &dyn Fn(&str) -> std::io::Result<()>,
 ) -> Result<()> {
+    // Only a `stopped:` line must reach the caller (step 3); the rest is
+    // best effort.
+    let say = |line: &str| {
+        let _ = print(line);
+    };
     let root_exists = match std::fs::symlink_metadata(root) {
         Ok(meta) if meta.file_type().is_dir() => true,
         Ok(_) => bail!("{} is not a directory", root.display()),
@@ -372,7 +457,7 @@ pub(crate) fn migrate(
         // An installed program without a root (installed only): no old
         // service to stop, but nothing may run the program either.
         if let Mode::StopForUpdate { installed } = mode {
-            nothing_runs(machine.host, installed, say)?;
+            nothing_runs(machine.host, installed, &say)?;
         }
         return Ok(());
     }
@@ -398,6 +483,17 @@ pub(crate) fn migrate(
             BRAND.binary_name
         );
     }
+    machine.service.check_owner(root).with_context(|| {
+        format!(
+            "nothing was changed; fix this, then run `{} {COMMAND}` again",
+            BRAND.binary_name
+        )
+    })?;
+    if let Mode::StopForUpdate { installed } = mode
+        && machine.host.platform() == super::Platform::Windows
+    {
+        workers_run_the_program(machine.host, &discovery, installed)?;
+    }
     for note in &discovery.notes {
         say(&format!("note: {note}"));
     }
@@ -417,6 +513,14 @@ pub(crate) fn migrate(
     let mut failures = Vec::new();
     let mut units_changed = false;
     for (dir, definitions) in discovery.owned_by_environment() {
+        // Only an environment the old program can start again: the
+        // one-liner restores these with `<old program> --instance-dir
+        // <dir> start` when the update fails, so it reads the line as soon
+        // as the stop is confirmed, before the definition is deleted.
+        let serves_environment = definitions
+            .iter()
+            .any(|definition| matches!(definition.owner, Owner::Environment { .. }));
+        let mut unreported = false;
         let report = stop_environment(
             root,
             &dir,
@@ -424,19 +528,27 @@ pub(crate) fn migrate(
             machine.host,
             machine.verify,
             Instant::now() + super::stop::LOCK_WAIT,
+            &mut || {
+                if !serves_environment {
+                    return Ok(());
+                }
+                match print(&format!("stopped: {}", dir.display())) {
+                    Err(error) if matches!(mode, Mode::StopForUpdate { .. }) => {
+                        unreported = true;
+                        Err(error).with_context(|| {
+                            format!("cannot report that {} was stopped", dir.display())
+                        })
+                    }
+                    _ => Ok(()),
+                }
+            },
         );
+        if unreported {
+            bail!("the update cannot go on:\n  {}", report.errors.join("\n  "));
+        }
         units_changed |= definitions
             .iter()
             .any(|definition| matches!(definition.kind, Kind::SystemdUnit { .. }));
-        // Only an environment the old program can start again: the
-        // one-liner restores these with `<old program> --instance-dir
-        // <dir> start` when the update fails.
-        let serves_environment = definitions
-            .iter()
-            .any(|definition| matches!(definition.owner, Owner::Environment { .. }));
-        if report.stopped && serves_environment {
-            say(&format!("stopped: {}", dir.display()));
-        }
         for id in &report.intent_added {
             say(&format!(
                 "note: environment {id} started after discovery; recorded as running"
@@ -462,7 +574,12 @@ pub(crate) fn migrate(
             }
             None
         }
-        Mode::Migrate => machine.service.running(root),
+        // Only the supervisor that serves this very registry may hold the
+        // addresses; in the old layout there is none yet.
+        Mode::Migrate => match layout {
+            Layout::Old => None,
+            Layout::New => own_supervisor(machine.service, root),
+        },
     };
 
     // Step 4: every configured listen address is free (or, in the new
@@ -483,14 +600,14 @@ pub(crate) fn migrate(
     }
 
     if let Mode::StopForUpdate { installed } = mode {
-        nothing_runs(machine.host, installed, say)?;
+        nothing_runs(machine.host, installed, &say)?;
         drop(control);
         drop(initialization);
         return Ok(());
     }
 
     // Step 5, the switch point: the registry, then the intent is gone.
-    let written = write_registry(root, &discovery, layout, say)?;
+    let written = write_registry(root, &discovery, layout, &say)?;
     pause::point("registry");
     match std::fs::remove_file(root.join(super::INTENT_FILENAME)) {
         Ok(()) => {}
@@ -508,6 +625,13 @@ pub(crate) fn migrate(
     drop(control);
     drop(initialization);
     pause::point("switched");
+    if let Some(program) = machine.program
+        && machine.host.platform() == super::Platform::Windows
+    {
+        for note in remove_unused_aside_copies(machine.host, program) {
+            say(&format!("note: {note}"));
+        }
+    }
 
     // Step 6: no lock held; the operation layer takes L4 itself.
     say(&format!(
@@ -518,6 +642,50 @@ pub(crate) fn migrate(
     ));
     for line in machine.service.start(root)? {
         say(&line);
+    }
+    Ok(())
+}
+
+/// The pid of the running supervisor that serves the registry of `root`
+/// as it is now (its receipt names that registry's instance).
+fn own_supervisor(service: &dyn Service, root: &Path) -> Option<u32> {
+    let RegistryRead::Ok(registry) = registry::read_registry(root) else {
+        return None;
+    };
+    service
+        .running(root)
+        .filter(|supervisor| supervisor.instance.as_deref() == Some(registry.instance.as_str()))
+        .map(|supervisor| supervisor.pid)
+}
+
+/// `--stop-for-update` (Windows), before anything is stopped: every old
+/// worker discovery found running runs the installed program (or a legal
+/// renamed-aside copy of it) by its current image; a record naming
+/// another program's process is not this update's to stop.
+fn workers_run_the_program(host: &dyn Host, discovery: &Discovery, installed: &Path) -> Result<()> {
+    let scan = scan_installed(host, installed)?;
+    let unproven = discovery
+        .definitions
+        .iter()
+        .filter_map(|definition| match (&definition.kind, &definition.process) {
+            (Kind::WindowsWorker { .. }, ProcessState::Running { pid, .. }) => {
+                let proven = pid.is_some_and(|pid| {
+                    (scan.workers.iter()).any(|worker| worker.pid == pid && worker.legal_image)
+                });
+                (!proven).then(|| match pid {
+                    Some(pid) => format!("{} (pid {pid})", definition.describe()),
+                    None => format!("{} (pid unknown)", definition.describe()),
+                })
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if !unproven.is_empty() {
+        bail!(
+            "nothing was stopped: these background proxies are not running {} (or a copy the setup script renamed aside):\n  {}\nEnd them, then retry",
+            installed.display(),
+            unproven.join("\n  ")
+        );
     }
     Ok(())
 }
@@ -588,26 +756,38 @@ fn describe_occupant(occupant: &super::windows::Occupant) -> String {
     )
 }
 
-/// Deletes the renamed-aside programs (`.<binary>.replace.*.bak`) next to
-/// `installed` that nothing runs any more (rev 6.2 §10); one that cannot
-/// be deleted is left and named.
+/// Deletes the renamed-aside programs next to `installed` (exactly
+/// `.<binary>.replace.<32 lowercase hex>.bak`, regular files) that nothing
+/// runs any more (rev 6.2 §10), and only while `installed` itself exists;
+/// one that cannot be deleted is left and named.
 fn remove_aside_copies(installed: &Path) -> Vec<String> {
+    remove_aside_copies_except(installed, &BTreeSet::new())
+}
+
+/// `remove_aside_copies`, keeping the copies named in `running` (file
+/// names, lower case).
+fn remove_aside_copies_except(installed: &Path, running: &BTreeSet<String>) -> Vec<String> {
     let Some(directory) = installed.parent() else {
         return Vec::new();
     };
-    let prefix = format!(".{}.replace.", BRAND.binary_name.to_lowercase());
+    if !installed.is_file() {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
     };
     let mut notes = Vec::new();
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        if !(name.starts_with(&prefix) && name.ends_with(".bak")) {
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(super::windows::is_legal_aside_name)
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+            || running.contains(&name.to_string_lossy().to_lowercase())
+        {
             continue;
         }
-        if entry.file_type().is_ok_and(|kind| kind.is_file())
-            && let Err(error) = std::fs::remove_file(entry.path())
-        {
+        if let Err(error) = std::fs::remove_file(entry.path()) {
             notes.push(format!(
                 "could not delete the previous program {}: {error}",
                 entry.path().display()
@@ -615,6 +795,32 @@ fn remove_aside_copies(installed: &Path) -> Vec<String> {
         }
     }
     notes
+}
+
+/// A plain `migrate` (Windows), after the switch: the renamed-aside copies
+/// of `program` whose image no process runs are deleted. A process of the
+/// program that cannot be identified keeps every copy.
+fn remove_unused_aside_copies(host: &dyn Host, program: &Path) -> Vec<String> {
+    let Ok(scan) = scan_installed(host, program) else {
+        return Vec::new();
+    };
+    let occupants = scan.workers.iter().chain(&scan.others);
+    if occupants
+        .clone()
+        .any(|occupant| occupant.executable.is_none())
+    {
+        return Vec::new();
+    }
+    // The scan holds only processes of `program` or of a copy next to it:
+    // the file name tells which copy.
+    let running = occupants
+        .filter_map(|occupant| occupant.executable.as_deref())
+        .filter_map(|path| {
+            let path = super::windows::normalize_path(path);
+            path.rsplit('\\').next().map(str::to_string)
+        })
+        .collect::<BTreeSet<_>>();
+    remove_aside_copies_except(program, &running)
 }
 
 /// Step 5 under L5: creates the registry (old layout) with every
@@ -665,9 +871,13 @@ fn write_registry(
             .map(|environment| environment.verdict.clone())
             .unwrap_or(EnvVerdict::Missing);
         match verdict {
-            EnvVerdict::Missing => say(&format!(
+            EnvVerdict::Missing if environment_gone(root, id)? => say(&format!(
                 "note: environment {id} was running but no longer exists; not registered"
             )),
+            EnvVerdict::Missing => bail!(
+                "environment {id} was running and its directory is still there, but it is not complete (its product-directory record is missing?); nothing was registered. Fix it, then run `{} {COMMAND}` again",
+                BRAND.binary_name
+            ),
             other => bail!(
                 "environment {id} was running but is not confirmed now ({}); nothing was registered. Fix it, then run `{} {COMMAND}` again",
                 super::judge::verdict_text(&other),
@@ -738,6 +948,27 @@ fn write_registry(
     Ok(next)
 }
 
+/// A missing environment that ran is dropped only when its directory is
+/// gone for sure; the default environment (the root itself) when its
+/// identity check says it is missing.
+fn environment_gone(root: &Path, id: &str) -> Result<bool> {
+    if id == super::DEFAULT_ID {
+        return Ok(true);
+    }
+    let dir = root.join(super::ENVIRONMENTS_DIR).join(id);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "environment {id} was running and {} cannot be inspected; nothing was registered. Fix it, then run `{} {COMMAND}` again",
+                dir.display(),
+                BRAND.binary_name
+            )
+        }),
+    }
+}
+
 // ------------------------------------------------------------------ __check-replaced
 
 /// `__check-replaced --installed-exe <program>` (the setup-script
@@ -781,6 +1012,17 @@ pub(crate) fn check_replaced(args: &[String], host: &dyn Host) -> Result<Vec<Str
         bail!("{} is not a file", installed.display());
     }
     let scan = scan_installed(host, &installed)?;
+    // A process that may be the program but cannot be identified: not
+    // known to run it, not known not to (exit 2).
+    if let Some(unknown) =
+        (scan.others.iter()).find(|occupant| occupant.role == OccupantRole::Unidentified)
+    {
+        bail!(
+            "cannot tell whether {} still runs it: {}",
+            installed.display(),
+            describe_occupant(unknown)
+        );
+    }
     Ok(scan
         .workers
         .iter()

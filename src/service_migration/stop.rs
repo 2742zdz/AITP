@@ -171,6 +171,9 @@ pub(crate) struct EnvironmentStop {
 /// L4′, taken by `deadline` (the time left of the whole run). An
 /// environment whose service did not run at discovery but runs now is
 /// added to the intent first (rev 6.1 B1: never lose a running one).
+/// `on_stopped` runs once, as soon as a stop of this environment's service
+/// is confirmed and before its definition is deleted; when it fails,
+/// nothing more is stopped or deleted.
 pub(crate) fn stop_environment(
     root: &Path,
     dir: &Path,
@@ -178,6 +181,7 @@ pub(crate) fn stop_environment(
     host: &dyn Host,
     verify: IdentityCheck,
     deadline: Instant,
+    on_stopped: &mut dyn FnMut() -> Result<()>,
 ) -> EnvironmentStop {
     let cx = Context { root, host, verify };
     let mut report = EnvironmentStop {
@@ -223,8 +227,15 @@ pub(crate) fn stop_environment(
                 stop_judged(cx, definition, fresh, &mut report.notes)
             }
         };
-        if matches!(stop, Ok(StepOutcome::Done)) {
+        if matches!(stop, Ok(StepOutcome::Done)) && !report.stopped {
             report.stopped = true;
+            if let Err(error) = on_stopped() {
+                report.errors.push(format!(
+                    "{}: {error:#}; nothing more was stopped",
+                    definition.describe()
+                ));
+                return report;
+            }
         }
         let remove = stop.is_ok().then(|| {
             super::pause::point("before-remove");

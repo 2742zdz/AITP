@@ -78,6 +78,11 @@ pub(crate) struct Occupant {
     pub(crate) pid: u32,
     pub(crate) role: OccupantRole,
     pub(crate) executable: Option<String>,
+    /// Its image is the installed program itself or a legal renamed-aside
+    /// copy of it ([`is_legal_aside_name`]) in the same directory: the
+    /// evidence `--stop-for-update` needs before it stops a recorded worker.
+    #[serde(skip)]
+    pub(crate) legal_image: bool,
 }
 
 /// The processes that keep the installed program busy, split the way the
@@ -176,6 +181,7 @@ pub(crate) fn classify(
     let mut scan = ExeScan::default();
     let installed = normalize_path(installed);
     for row in rows.iter().filter(|row| row.pid != own_pid) {
+        let mut image = None;
         let role = match (&row.executable, &row.resolved) {
             (None, _) => OccupantRole::Unidentified,
             (Some(path), resolved) if !installed_resolved => {
@@ -187,6 +193,7 @@ pub(crate) fn classify(
                 }
             }
             (Some(_), Some(resolved)) if same_program(&normalize_path(resolved), &installed) => {
+                image = Some(normalize_path(resolved));
                 role_of(row.command_line.as_deref())
             }
             (Some(_), Some(_)) => continue,
@@ -195,6 +202,7 @@ pub(crate) fn classify(
             (Some(path), None) => {
                 let path = normalize_path(path);
                 if same_program(&path, &installed) {
+                    image = Some(path);
                     role_of(row.command_line.as_deref())
                 } else if same_file_name(&path, &installed) {
                     OccupantRole::Unidentified
@@ -207,6 +215,7 @@ pub(crate) fn classify(
             pid: row.pid,
             role,
             executable: row.executable.clone(),
+            legal_image: image.is_some_and(|image| legal_image(&image, &installed)),
         };
         if occupant.role == OccupantRole::Worker {
             scan.workers.push(occupant);
@@ -229,6 +238,34 @@ fn same_program(path: &str, installed: &str) -> bool {
         return false;
     };
     dir == installed_dir && is_aside_name(name)
+}
+
+/// Both normalized: `image` is the installed program or a legal
+/// renamed-aside copy of it in the same directory.
+fn legal_image(image: &str, installed: &str) -> bool {
+    if image == installed {
+        return true;
+    }
+    match (image.rsplit_once('\\'), installed.rsplit_once('\\')) {
+        (Some((dir, name)), Some((installed_dir, _))) => {
+            dir == installed_dir && is_legal_aside_name(name)
+        }
+        _ => false,
+    }
+}
+
+/// The exact name the setup script gives the program it renames aside:
+/// `.<binary>.replace.<32 lowercase hex>.bak` (a GUID without dashes).
+pub(crate) fn is_legal_aside_name(name: &str) -> bool {
+    let prefix = format!(".{}.replace.", crate::BRAND.binary_name.to_lowercase());
+    name.strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix(".bak"))
+        .is_some_and(|guid| {
+            guid.len() == 32
+                && guid
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 fn is_aside_name(name: &str) -> bool {
