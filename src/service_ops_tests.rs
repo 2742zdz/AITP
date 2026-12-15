@@ -167,6 +167,9 @@ fn entries_without_configuration_are_dropped_unless_held() {
     );
 }
 
+// Unix only: Windows reports a path below a regular file as NotFound (and
+// a file there cannot hold a configuration anyway).
+#[cfg(unix)]
 #[test]
 fn an_entry_whose_directory_cannot_be_inspected_is_kept() {
     let temp = tempfile::tempdir().unwrap();
@@ -266,11 +269,15 @@ fn only_a_root_proven_empty_is_exempt_from_the_0_4_gate() {
     std::fs::create_dir_all(root.join("environments")).unwrap();
     assert!(refuse_update_of(&root, "0.4.0").is_err());
     refuse_update_of(&root, "0.3.9").unwrap();
-    // Not readable as a directory: an error, never "nothing set up".
-    let file = temp.path().join("b");
-    std::fs::write(&file, "x").unwrap();
-    assert!(refuse_update_of(&file, "0.4.0").is_err());
-    assert!(refuse_update_of(&file, "0.3.9").is_err());
+    // Not readable as a directory: an error, never "nothing set up"
+    // (Unix: Windows reports a path below a regular file as NotFound).
+    #[cfg(unix)]
+    {
+        let file = temp.path().join("b");
+        std::fs::write(&file, "x").unwrap();
+        assert!(refuse_update_of(&file, "0.4.0").is_err());
+        assert!(refuse_update_of(&file, "0.3.9").is_err());
+    }
 }
 
 #[test]
