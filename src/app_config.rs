@@ -137,6 +137,33 @@ fn selected_service_owns_listener(addr: SocketAddr) -> bool {
 
 pub(crate) fn select_local_proxy_listen(existing: Option<&str>) -> Result<String> {
     let reserved = other_environment_listeners()?;
+    // The single service (§3.5): a configured port is kept while the
+    // service serves it for this environment or it can be bound; otherwise
+    // it is a conflict, never silently replaced. Only an environment
+    // without a port gets a random one.
+    if let Some((root, env)) = crate::service_ops::init_target()
+        && let Some(listen) = existing.filter(|value| !value.trim().is_empty())
+    {
+        if reserved.iter().any(|r| r == listen) {
+            bail!(
+                "this environment's port {listen} is also configured for another environment; give one of them another port, then rerun initialization"
+            );
+        }
+        let addr = match listen.parse::<SocketAddr>() {
+            Ok(addr) if addr.ip().is_loopback() => addr,
+            _ => bail!(
+                "this environment's listen address {listen} is not a loopback address; fix `listen` in its config.json, then rerun initialization"
+            ),
+        };
+        if crate::service_ops::serves_listen(root, *env, listen)
+            || StdTcpListener::bind(addr).is_ok()
+        {
+            return Ok(listen.to_string());
+        }
+        bail!(
+            "this environment's port {listen} is used by another program (not this environment's proxy); stop that program, then rerun initialization"
+        );
+    }
     if let Some(listen) =
         existing.filter(|value| !value.trim().is_empty() && !reserved.iter().any(|r| r == value))
         && let Ok(addr) = listen.parse::<SocketAddr>()

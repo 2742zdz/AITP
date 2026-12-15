@@ -21,6 +21,10 @@ Scenarios (see README.md):
 5. upgrade with a running Claude Code session: the session started on the old
    binary follows ``aitp profile use`` after the upgrade (needs ``--old-aitp``
    and ``--claude``).
+6. several environments in one background service (background mode): the
+   default environment on Gateway A and a project environment on Gateway B,
+   both streaming; stopping the project environment leaves the default
+   environment's stream to finish; started again, it answers from B.
 
 ``--claude <path>`` adds the real Claude Code binary as a second driver for
 scenarios 1 and 2.
@@ -59,7 +63,7 @@ ANTHROPIC_HOST = "api.anthropic.com"
 IS_LINUX = sys.platform.startswith("linux")
 IS_WINDOWS = os.name == "nt"
 POSIX = os.name == "posix"
-SCENARIOS = ("1", "2", "3", "5")
+SCENARIOS = ("1", "2", "3", "5", "6")
 SHIM_MARKER = "E2E-SERVICE-MANAGER-SHIM"
 # Scenario 5: seconds between the upgrade writing settings.json and the
 # turn that must follow the switch. Claude Code 2.1.326 re-reads
@@ -768,10 +772,15 @@ class Workspace:
                 self.background.append(identity)
 
     def pidfile_pid(self) -> int | None:
-        try:
-            return int(json.loads((self.aitp_home / "aitp.pid").read_text())["pid"])
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
+        """The background proxy's pid: the single service's state file
+        (``service.pid``, one process for every environment) when the root
+        uses it, else the per-environment ``aitp.pid``."""
+        for name in ("service.pid", "aitp.pid"):
+            try:
+                return int(json.loads((self.aitp_home / name).read_text())["pid"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return None
 
     def start_foreground(self, binary: str) -> None:
         log = open(self.root / "foreground-proxy.log", "ab")
@@ -1448,6 +1457,166 @@ class Run:
             + "\n".join(gateway_evidence(r) for r in records[:4]),
         )
 
+    # ---------------------------------------------------------- scenario 6
+
+    def scenario_multi(self) -> None:
+        name = "6 multi-environment (one service)"
+        if self.args.mode != "background":
+            self.results.add(name, "two environments in one background service", "SKIP", "background mode only")
+            return
+        ws = self.workspace("multi")
+        ws.init(self.args.aitp, self.gateway_a.url, self.keys["A"])
+        project = ws.work / "project" / ".claude"
+        project.mkdir(parents=True, mode=0o700)
+        init_b = ws.aitp(
+            self.args.aitp,
+            "init",
+            "--base-url",
+            self.gateway_b.url,
+            "--api-key",
+            self.keys["B"],
+            CLAUDE_CONFIG_DIR=str(project),
+        )
+        if not self.results.check(
+            name,
+            "init of a project environment (CLAUDE_CONFIG_DIR) succeeds",
+            init_b.returncode == 0,
+            f"exit {init_b.returncode}: {(init_b.stdout + init_b.stderr).strip()[-400:]}",
+        ):
+            ws.stop_proxy()
+            return
+        ws.record_background()
+        environments = ws.aitp_home / "environments"
+        ids = sorted(p.name for p in environments.iterdir() if p.name.startswith("claude-")) if environments.is_dir() else []
+        try:
+            registry = json.loads((ws.aitp_home / "services.json").read_text())
+        except (OSError, ValueError):
+            registry = {}
+        listed = registry.get("environments", {})
+        one_service = (
+            len(ids) == 1
+            and listed.get("default", {}).get("enabled") is True
+            and listed.get(ids[0], {}).get("enabled") is True
+            and (ws.aitp_home / "service.pid").exists()
+            and not (ws.aitp_home / "aitp.pid").exists()
+            and not (environments / ids[0] / "aitp.pid").exists()
+        )
+        if not self.results.check(
+            name,
+            "one background service serves both environments (registry + service.pid, no per-environment proxy)",
+            one_service,
+            f"environments={ids} registry={json.dumps(listed)} files={sorted(p.name for p in ws.aitp_home.iterdir())}",
+        ):
+            ws.stop_proxy()
+            return
+        env_id = ids[0]
+        project_config = json.loads((environments / env_id / "config.json").read_text())
+        b_listen, b_ca = project_config["listen"], project_config["ca_cert_path"]
+        b_key = json.loads((project / "settings.json").read_text())["env"]["CLAUDE_CODE_OAUTH_TOKEN"]
+        a_listen, a_ca, a_key = ws.listen(), ws.ca_path(), ws.session_key()
+        chunks, delay_ms = 12, 400
+        streams = {}
+        for label, listen, ca, key, gateway in (
+            ("A", a_listen, a_ca, a_key, self.gateway_a),
+            ("B", b_listen, b_ca, b_key, self.gateway_b),
+        ):
+            tag = f"multi-{label}-{uuid.uuid4().hex[:8]}"
+            response = Response()
+
+            def stream(listen=listen, ca=ca, key=key, tag=tag, response=response) -> None:
+                proxy_request(
+                    listen,
+                    ca,
+                    "POST",
+                    "/v1/messages",
+                    message_body(True, "slow"),
+                    {
+                        **bearer(key),
+                        "x-e2e-tag": tag,
+                        "x-e2e-chunks": str(chunks),
+                        "x-e2e-delay-ms": str(delay_ms),
+                    },
+                    timeout=60,
+                    response=response,
+                )
+
+            thread = threading.Thread(target=stream, daemon=True)
+            thread.start()
+            streams[label] = (thread, response, tag, gateway)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not all(
+            gateway.tagged(tag, "first_chunk") and response.deltas >= 2
+            for _, response, tag, gateway in streams.values()
+        ):
+            time.sleep(0.05)
+        in_flight = all(
+            gateway.tagged(tag, "first_chunk") and 2 <= response.deltas < chunks and not response.complete
+            for _, response, tag, gateway in streams.values()
+        )
+        if not self.results.check(
+            name,
+            "precondition: a stream from A (default) and one from B (project) are in flight",
+            in_flight,
+            "; ".join(f"{label}: {response.describe()}" for label, (_, response, _, _) in streams.items()),
+        ):
+            for thread, *_ in streams.values():
+                thread.join(chunks * delay_ms / 1000 + 10)
+            ws.stop_proxy()
+            return
+        stop = ws.aitp(self.args.aitp, "--environment", env_id, "stop")
+        closed = not wait_listening(b_listen, 1)
+        self.results.check(
+            name,
+            "`aitp --environment <project> stop` succeeds and closes only the project listener",
+            stop.returncode == 0 and closed and wait_listening(a_listen, 1),
+            f"exit {stop.returncode}: {(stop.stdout + stop.stderr).strip()[:300]}; project listener closed={closed}",
+        )
+        thread_a, response_a, tag_a, _ = streams["A"]
+        thread_a.join(chunks * delay_ms / 1000 + 20)
+        self.results.check(
+            name,
+            "the default environment's stream completes from A while the project environment stops",
+            not thread_a.is_alive()
+            and response_a.status == 200
+            and response_a.gateway == "A"
+            and response_a.completed_stream
+            and response_a.text == expected_text("A", chunks),
+            f"client: {response_a.describe()}",
+        )
+        thread_b, response_b, _, _ = streams["B"]
+        thread_b.join(chunks * delay_ms / 1000 + 20)
+        self.results.add(
+            name,
+            "the project stream during its stop (dispatched requests get 5 s)",
+            "INFO",
+            f"client: {response_b.describe()}",
+        )
+        start = ws.aitp(self.args.aitp, "--environment", env_id, "start")
+        tag = f"multi-again-{uuid.uuid4().hex[:8]}"
+        again = proxy_request(
+            b_listen,
+            b_ca,
+            "POST",
+            "/v1/messages",
+            message_body(False),
+            {**bearer(b_key), "x-e2e-tag": tag},
+        )
+        records = self.gateway_b.tagged(tag)
+        self.results.check(
+            name,
+            "started again, the project environment answers from B with B's key",
+            start.returncode == 0
+            and again.status == 200
+            and again.gateway == "B"
+            and bool(records)
+            and auth_hash_of(records[0]) == key_hash(self.keys["B"])
+            and not self.gateway_a.tagged(tag),
+            f"start exit {start.returncode}; client: {again.describe()}\n{gateway_evidence(records[0] if records else None)}",
+        )
+        status = ws.aitp(self.args.aitp, "status")
+        self.results.add(name, "aitp status", "INFO", (status.stdout + status.stderr).strip()[:1500])
+        ws.stop_proxy()
+
     # ---------------------------------------------------------- scenario 2
 
     def profile_support(self, ws: Workspace) -> tuple[str, str]:
@@ -2086,6 +2255,8 @@ class Run:
             self.scenario_rollback()
         if "5" in self.args.scenarios:
             self.scenario_upgrade_session()
+        if "6" in self.args.scenarios:
+            self.scenario_multi()
         counts = self.results.summary()
         print("\nsummary: " + " ".join(f"{k}={v}" for k, v in counts.items()))
         checks = sum(counts[s] for s in ("PASS", "FAIL", "XFAIL", "XPASS"))
@@ -2119,7 +2290,7 @@ def main(argv=None) -> int:
         "foreground: AITP_SKIP_START=1 and the harness runs `aitp` itself",
     )
     parser.add_argument("--switch", choices=("reinit", "profile-use", "ui", "all"), default="all")
-    parser.add_argument("--scenarios", type=parse_scenarios, default=list(SCENARIOS), help="comma list of 1,2,3,5")
+    parser.add_argument("--scenarios", type=parse_scenarios, default=list(SCENARIOS), help="comma list of 1,2,3,5,6")
     parser.add_argument("--strict", action="store_true", help="XFAIL (known gaps) also fail the run")
     parser.add_argument(
         "--allow-same-version",

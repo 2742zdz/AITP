@@ -1185,10 +1185,23 @@ fn add(args: AddArgs) -> Result<()> {
     let tx::Added { next, name, .. } =
         tx::add(&writer.store, &fields, &key, args.activate, writer.listen())
             .unwrap_or_else(|error| exit_with(2, &error.cli_message()));
+    // The first activation publishes a first local secret (see
+    // `Writer::commit`): the single service holds the environment first.
+    let mut hold = if writer.store.active.claude.is_none() && next.active.claude.is_some() {
+        crate::service_ops::SingleInit::for_provider_write()?
+    } else {
+        None
+    };
+    if let Some(hold) = hold.as_mut() {
+        hold.before_secret()?;
+    }
     let outcome = writer.commit(Op::ProviderAdd, next)?;
     let profile_name = name.clone();
     drop(writer);
     drop(_initialization_lock);
+    if let Some(hold) = hold {
+        hold.after_provider_write()?;
+    }
     if args.activate {
         println!("下一次请求会把已有的对话历史发给新服务商，prompt 缓存会重新建立，可能多花钱。");
         let target = Target::of(&outcome);
@@ -1615,6 +1628,15 @@ fn adopt(
     let mut target_config = writer.config.clone();
     target_config.providers.claude = next.projection();
     let config_target = (target_config != writer.config).then_some(&target_config);
+    // A new local secret: the single service holds the environment first.
+    let mut hold = if keeps_secret {
+        None
+    } else {
+        crate::service_ops::SingleInit::for_provider_write()?
+    };
+    if let Some(hold) = hold.as_mut() {
+        hold.before_secret()?;
+    }
     let outcome = store::commit(
         &writer.paths,
         Some((&writer.store, &writer.digest)),
@@ -1633,6 +1655,9 @@ fn adopt(
     }
     drop(writer);
     drop(initialization_lock);
+    if let Some(hold) = hold {
+        hold.after_provider_write()?;
+    }
     println!(
         "adopted the restored providers.json ({kind}) as revision {}; legacy grants were cleared{}",
         outcome.revision,

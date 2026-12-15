@@ -78,6 +78,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     // Shared proxy startup is product-neutral; check Claude's own settings on
     // every Claude launch, whether or not the proxy is already listening.
     warn_claude_settings_overrides();
+    crate::service_ops::print_legacy_launch_hint();
     ensure_local_proxy_running_with_start(&config.listen, || {
         let mut start = Command::new(env::current_exe().with_context(|| {
             format!(
@@ -109,7 +110,27 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         }
         Ok(())
     })?;
-    apply_environment(&mut command, &config, token);
+    // The single service: a start may have followed a change by another
+    // command; the child gets the configuration and secret read now.
+    let reread;
+    let reread_secret;
+    let (config, token) = if crate::service_ops::active_single()?.is_some() {
+        reread = read_app_config()?;
+        validate_listen(&reread.listen)?;
+        reread_secret = if crate::policy().claude_routing == crate::ClaudeRouting::Store {
+            crate::provider_cli::launcher_secret()?
+        } else {
+            None
+        };
+        let token = match &reread_secret {
+            Some(secret) => secret.as_str(),
+            None => claude_token(&reread)?,
+        };
+        (&reread, token)
+    } else {
+        (&config, token)
+    };
+    apply_environment(&mut command, config, token);
     command.args(args);
     eprintln!(
         "Starting Claude with {brand_product} child environment; explicit Claude settings still apply.",

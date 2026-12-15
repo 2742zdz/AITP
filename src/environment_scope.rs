@@ -177,7 +177,7 @@ fn override_dir(name: &str) -> Result<Option<PathBuf>> {
 }
 
 /// Environment directory and, when isolated, the product directory it serves.
-fn product_directory(
+pub(crate) fn product_directory(
     root: &Path,
     home: &Path,
     product: &str,
@@ -517,6 +517,17 @@ pub(crate) fn selector_suffix() -> String {
         .and_then(|scope| scope.selector.as_deref())
         .map_or_else(String::new, |selector| format!(" {selector}"))
 }
+/// [`selector_suffix`] for hints that name a service command (`start`,
+/// `stop`, `restart`, `status`, `logs`): in a root that uses the single
+/// service, ` --environment <id>` (a bare service command there acts on
+/// the whole service); otherwise exactly [`selector_suffix`].
+pub(crate) fn service_selector_suffix() -> String {
+    match crate::service_ops::active_single_for_hint() {
+        Some((_, env)) => format!(" --environment {env}"),
+        None => selector_suffix(),
+    }
+}
+
 /// Arguments that run `command_args` in one product environment.
 pub(crate) fn each_environment_args(product: &str, command_args: &[&str]) -> Vec<String> {
     ["--environment", product]

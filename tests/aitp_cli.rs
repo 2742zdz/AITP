@@ -193,6 +193,11 @@ impl Sandbox {
             // A debug build then never asks the host's `systemd --user`
             // about old services (uninstall, through `service_migration`).
             .env("AITP_TEST_NO_SERVICE_MANAGER", "1")
+            // These tests cover the one-service-per-environment behavior
+            // (the old layout, kept for roots that have not switched to the
+            // single service): a first init does not create the registry.
+            // The single service has its own tests (aitp_service_commands).
+            .env("AITP_TEST_OLD_LAYOUT", "1")
             .stdin(Stdio::null());
         #[cfg(unix)]
         {
