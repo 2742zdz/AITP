@@ -764,6 +764,14 @@ fn stop_for_update_stops_records_and_writes_no_registry() {
         ]
     );
     assert_eq!(legacy.service.stops.get(), 1);
+    // The supervisor's stop is reported for the setup script to undo.
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("stopped-service: "))
+            .collect::<Vec<_>>(),
+        vec![&format!("stopped-service: {}", legacy.root().display())]
+    );
     assert!(legacy.registry().is_none());
     assert_eq!(
         read_intent(legacy.root()).unwrap().unwrap(),
@@ -1462,4 +1470,35 @@ fn stop_for_update_refuses_a_record_that_changed_after_the_check() {
     assert_eq!(*legacy.host.win_stopped.borrow(), vec![101]);
     assert!(legacy.host.win.borrow().contains_key(&302));
     assert_eq!(legacy.service.stops.get(), 0);
+}
+
+#[test]
+fn stop_for_update_fails_when_the_service_stop_cannot_be_reported() {
+    let legacy = Legacy::new(Platform::Linux);
+    legacy.service.pid.set(Some(SUPERVISOR));
+    let installed = installed_program(&legacy.fixture);
+    let result = legacy.run_printing(
+        &Mode::StopForUpdate { installed },
+        &check_listens,
+        &|line: &str| {
+            if line.starts_with("stopped-service: ") {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("cannot be reported"), "{error}");
+    assert_eq!(legacy.service.stops.get(), 1);
+    // Nothing runs, so no stop is reported for a root without one.
+    let legacy = Legacy::new(Platform::Linux);
+    let installed = installed_program(&legacy.fixture);
+    let (result, lines) = legacy.run_with(&Mode::StopForUpdate { installed }, &check_listens);
+    ok(&result, &lines);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("stopped-service: "))
+    );
 }

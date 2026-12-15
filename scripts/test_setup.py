@@ -62,18 +62,37 @@ PROXY_USERINFO = urllib.parse.quote(PROXY_USER, safe="") + ":" + urllib.parse.qu
 # A host only the test proxy knows: downloads that do not go through the
 # proxy fail.
 PROXIED_HOST = "releases.aitp.invalid"
+# The summary after `aitp migrate` succeeded.
+DONE_MIGRATED = "Done: AITP is installed and migrated; each environment's state is in the report above."
 
 # The stub keeps which proxies run as files active-<environment> in
 # AITP_STUB_STATE: `status` reports them, `stop`/`start` change them, `init`
 # (claude) and `init-codex` (codex) start theirs unless AITP_SKIP_START=1.
-# AITP_STUB_FAIL=<command> makes that command fail. Calls other than
-# `status` are logged.
+# `--instance-dir <directory>` selects the environment named by the last
+# component of <directory>. AITP_STUB_FAIL=<command> makes that command fail.
+# Calls other than `status` are logged, each with a line program=<version>.
+#
+# `migrate` exits with AITP_STUB_MIGRATE: unset or 0 succeeds, a number is the
+# exit code, "kill" kills the stub. `migrate --stop-for-update` stops the
+# running proxies in name order (at most AITP_STUB_STOP_LIMIT of them),
+# printing `stopped: <AITP_STUB_ROOT>/<environment>` for each, then ends as
+# AITP_STUB_STOP_FOR_UPDATE says (same values); on a failure it prints a
+# reason on standard output. `__check-replaced --installed-exe <path>` ends as
+# AITP_STUB_CHECK_AFTER says when <path> is a copy of the stub itself (after
+# the replacement), else as AITP_STUB_CHECK_BEFORE says. With
+# AITP_STUB_STOP_TAIL=1 it also prints an unterminated `stopped:` line last.
+# The single service of an installed 0.3 program is the file service-running
+# in AITP_STUB_STATE: `--stop-for-update` removes it after the proxies and
+# prints `stopped-service: <AITP_STUB_ROOT>`; `--environment all start`
+# writes it, holding the AITP_HOME it was started with.
+# `stop` stops, then ends as AITP_STUB_STOP_RESULT says (same values).
 STUB_SH = """#!/bin/sh
 # aitp test stub {version} {variant}
 if [ "$1" = --version ]; then echo "aitp {version}"; exit 0; fi
 environment=claude
 command="$1"
 if [ "$1" = --environment ]; then environment="$2"; command="$3"; fi
+if [ "$1" = --instance-dir ]; then environment="${{2##*/}}"; command="$3"; fi
 [ "$command" != init-codex ] || environment=codex
 state="${{AITP_STUB_STATE:-}}"
 if [ "$command" = status ]; then
@@ -83,15 +102,47 @@ fi
 [ -z "${{AITP_STUB_ENV_LOG:-}}" ] || printf 'proxy=%s download_proxy=%s\n' "${{proxy-unset}}" "${{download_proxy-unset}}" >> "$AITP_STUB_ENV_LOG"
 {{
   echo "--- call"
+  echo "program={version}"
   echo "AITP_BINARY_UPDATED=${{AITP_BINARY_UPDATED-unset}}"
   echo "AITP_SKIP_START=${{AITP_SKIP_START-unset}}"
   for argument in "$@"; do printf 'arg=%s\\n' "$argument"; done
 }} >> "$AITP_STUB_LOG"
 [ "${{AITP_STUB_FAIL:-}}" != "$command" ] || exit 3
+finish() {{
+  case "${{1:-0}}" in
+    0) exit 0 ;;
+    kill) kill -KILL $$ ;;
+    *) echo "STUB $2 failed: something still holds 127.0.0.1:1"
+       [ "$2" != stop-for-update ] || [ -z "${{AITP_STUB_STOP_TAIL:-}}" ] || printf 'stopped: %s/codex' "$AITP_STUB_ROOT"
+       exit "$1" ;;
+  esac
+}}
+if [ "$command" = __check-replaced ]; then
+  if cmp -s "$0" "$3"; then finish "${{AITP_STUB_CHECK_AFTER:-0}}" check-replaced; fi
+  finish "${{AITP_STUB_CHECK_BEFORE:-0}}" check-replaced
+fi
+if [ "$command" = migrate ]; then
+  if [ "${{2:-}}" = --stop-for-update ]; then
+    limit="${{AITP_STUB_STOP_LIMIT:-99}}"
+    for active in "$state"/active-*; do
+      [ -e "$active" ] && [ "$limit" -gt 0 ] || continue
+      rm -f "$active"
+      echo "stopped: $AITP_STUB_ROOT/${{active##*/active-}}"
+      limit=$((limit - 1))
+    done
+    if [ -e "$state/service-running" ]; then
+      rm -f "$state/service-running"
+      echo "stopped-service: $AITP_STUB_ROOT"
+    fi
+    finish "${{AITP_STUB_STOP_FOR_UPDATE:-0}}" "stop-for-update"
+  fi
+  finish "${{AITP_STUB_MIGRATE:-0}}" migrate >&2
+fi
 if [ -n "$state" ]; then
   case "$command" in
-    stop) rm -f "$state/active-$environment" ;;
-    start) : > "$state/active-$environment" ;;
+    stop) rm -f "$state/active-$environment"; finish "${{AITP_STUB_STOP_RESULT:-0}}" stop ;;
+    start) if [ "$environment" = all ]; then printf '%s' "${{AITP_HOME-unset}}" > "$state/service-running"
+           else : > "$state/active-$environment"; fi ;;
     init|init-codex) [ "${{AITP_SKIP_START:-}}" = 1 ] || : > "$state/active-$environment" ;;
   esac
 fi
@@ -107,6 +158,8 @@ public static class Stub {{
         if (args.Length == 1 && args[0] == "--version") {{ Console.WriteLine("aitp {version}"); return 0; }}
         string environment = "claude", command = args.Length > 0 ? args[0] : "";
         if (args.Length >= 3 && args[0] == "--environment") {{ environment = args[1]; command = args[2]; }}
+        if (args.Length >= 3 && args[0] == "--instance-dir") {{ environment = Path.GetFileName(args[1]); command = args[2]; }}
+        if (command == "__test-sleep") {{ System.Threading.Thread.Sleep(120000); return 0; }}
         if (command == "init-codex") environment = "codex";
         string state = Environment.GetEnvironmentVariable("AITP_STUB_STATE") ?? "";
         string active = state.Length > 0 ? Path.Combine(state, "active-" + environment) : "";
@@ -116,13 +169,70 @@ public static class Stub {{
         }}
         var log = new StringBuilder();
         log.Append("--- call\\n");
+        log.Append("program={version}\\n");
         log.Append("AITP_BINARY_UPDATED=" + (Environment.GetEnvironmentVariable("AITP_BINARY_UPDATED") ?? "unset") + "\\n");
         log.Append("AITP_SKIP_START=" + (Environment.GetEnvironmentVariable("AITP_SKIP_START") ?? "unset") + "\\n");
         foreach (var argument in args) log.Append("arg=" + argument + "\\n");
         File.AppendAllText(Environment.GetEnvironmentVariable("AITP_STUB_LOG"), log.ToString(), new UTF8Encoding(false));
         if (Environment.GetEnvironmentVariable("AITP_STUB_FAIL") == command) return 3;
+        if (command == "__check-replaced") {{
+            byte[] own = File.ReadAllBytes(System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName);
+            byte[] other = File.ReadAllBytes(args[2]);
+            bool same = own.Length == other.Length;
+            for (int i = 0; same && i < own.Length; i++) same = own[i] == other[i];
+            string outcome = Environment.GetEnvironmentVariable(same ? "AITP_STUB_CHECK_AFTER" : "AITP_STUB_CHECK_BEFORE") ?? "0";
+            if (outcome == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
+            if (outcome != "0") {{ Console.WriteLine("STUB check-replaced failed: something still holds 127.0.0.1:1"); return int.Parse(outcome); }}
+            return 0;
+        }}
+        if (command == "migrate") {{
+            string result = Environment.GetEnvironmentVariable("AITP_STUB_MIGRATE") ?? "0";
+            if (args.Length > 1 && args[1] == "--stop-for-update") {{
+                // UTF-8 bytes, as the real program writes them.
+                var output = Console.OpenStandardOutput();
+                int limit = int.Parse(Environment.GetEnvironmentVariable("AITP_STUB_STOP_LIMIT") ?? "99");
+                var names = Directory.GetFiles(state, "active-*");
+                Array.Sort(names, StringComparer.Ordinal);
+                foreach (var name in names) {{
+                    if (limit-- <= 0) break;
+                    File.Delete(name);
+                    string line = "stopped: " + Path.Combine(Environment.GetEnvironmentVariable("AITP_STUB_ROOT"), Path.GetFileName(name).Substring(7)) + "\\n";
+                    byte[] bytes = new UTF8Encoding(false).GetBytes(line);
+                    output.Write(bytes, 0, bytes.Length);
+                }}
+                string service = Path.Combine(state, "service-running");
+                if (File.Exists(service)) {{
+                    File.Delete(service);
+                    byte[] bytes = new UTF8Encoding(false).GetBytes("stopped-service: " + Environment.GetEnvironmentVariable("AITP_STUB_ROOT") + "\\n");
+                    output.Write(bytes, 0, bytes.Length);
+                }}
+                output.Flush();
+                result = Environment.GetEnvironmentVariable("AITP_STUB_STOP_FOR_UPDATE") ?? "0";
+                if (result == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
+                if (result != "0") {{
+                    Console.WriteLine("STUB stop-for-update failed: something still holds 127.0.0.1:1");
+                    Console.Out.Flush();
+                    if (Environment.GetEnvironmentVariable("AITP_STUB_STOP_TAIL") == "1") {{
+                        byte[] tail = new UTF8Encoding(false).GetBytes("stopped: " + Path.Combine(Environment.GetEnvironmentVariable("AITP_STUB_ROOT"), "codex"));
+                        output.Write(tail, 0, tail.Length);
+                        output.Flush();
+                    }}
+                    return int.Parse(result);
+                }}
+                return 0;
+            }}
+            if (result == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
+            if (result != "0") {{ Console.Error.WriteLine("STUB migrate failed: something still holds 127.0.0.1:1"); return int.Parse(result); }}
+            return 0;
+        }}
         if (active.Length > 0) {{
-            if (command == "stop") {{ File.Delete(active); Console.WriteLine("STUB proxy stopped " + environment); }}
+            if (command == "stop") {{
+                File.Delete(active); Console.WriteLine("STUB proxy stopped " + environment);
+                string stopResult = Environment.GetEnvironmentVariable("AITP_STUB_STOP_RESULT") ?? "0";
+                if (stopResult == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
+                if (stopResult != "0") return int.Parse(stopResult);
+            }}
+            else if (command == "start" && environment == "all") File.WriteAllText(Path.Combine(state, "service-running"), Environment.GetEnvironmentVariable("AITP_HOME") ?? "unset");
             else if (command == "start") File.WriteAllText(active, "");
             else if ((command == "init" || command == "init-codex") && Environment.GetEnvironmentVariable("AITP_SKIP_START") != "1") File.WriteAllText(active, "");
         }}
@@ -287,13 +397,18 @@ class SetupTests:
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        self.top = Path(self.temporary.name)
+        # The long form (Windows runners' TEMP has 8.3 short names; process
+        # paths are reported long).
+        self.top = Path(os.path.realpath(self.temporary.name))
         self.home = self.top / "home"
         self.home.mkdir()
         self.install = self.top / "install dir"
         self.log = self.top / "stub.log"
         self.state = self.top / "state"
         self.state.mkdir()
+        # Where the stub's `stopped:` lines say the environments are (a space
+        # and non-ASCII: the directory must reach `--instance-dir` intact).
+        self.stub_root = self.top / "aitp r\u00f6ot"
         self.mirror = Mirror(self.top / "mirror")
         self.current = stub(self.top, VERSION)
         self.files = {name: self.current for name in PROGRAMS}
@@ -309,20 +424,33 @@ class SetupTests:
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith("AITP_") and key.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
         environment.update(HOME=str(self.home), AITP_STUB_LOG=str(self.log), AITP_STUB_STATE=str(self.state),
-                           NO_PROXY="*", no_proxy="*",
+                           AITP_STUB_ROOT=str(self.stub_root), NO_PROXY="*", no_proxy="*",
                            AITP_SETUP_RELEASES_URL=self.mirror.releases)
         return environment
 
-    def calls(self) -> list[list[str]]:
+    def calls(self, program: bool = False) -> list[list[str]]:
+        """The logged calls; with `program`, each starts with the line
+        program=<version> of the stub that was called."""
         if not self.log.exists():
             return []
         calls = []
         for line in self.log.read_text(encoding="utf-8").splitlines():
             if line == "--- call":
                 calls.append([])
-            else:
+            elif program or not line.startswith("program="):
                 calls[-1].append(line)
         return calls
+
+    def actions(self, program: bool = False) -> list[str]:
+        """The arguments of every call, joined by spaces; with `program`,
+        prefixed by "<version>: "."""
+        actions = []
+        for call in self.calls(program=True):
+            text = " ".join(line[4:] for line in call if line.startswith("arg="))
+            if program:
+                text = call[0][len("program="):] + ": " + text
+            actions.append(text)
+        return actions
 
     def installed(self) -> Path:
         return self.install / self.program
@@ -363,12 +491,16 @@ class SetupTests:
                 "arg=init", "arg=--base-url", f"arg={base or BASE_URL}", "arg=--api-key", f"arg={KEY}"] + \
             ["arg=--brief"] * brief
 
+    # `aitp migrate`, run by the installed program after init (no AITP_*
+    # variable of its own).
+    MIGRATE_CALL = ["AITP_BINARY_UPDATED=unset", "AITP_SKIP_START=unset", "arg=migrate"]
+
     # -- cases --
 
     def test_happy_path_then_up_to_date(self):
         self.assert_ok(self.run_setup())
         self.assertEqual(self.installed().read_bytes(), self.current)
-        self.assertEqual(self.calls(), [self.init_call("1", "")])
+        self.assertEqual(self.calls(), [self.init_call("1", ""), self.MIGRATE_CALL])
         # The manifest of the latest release, the program of that version.
         self.assertEqual(self.mirror.requests, [
             "/releases/latest/download/aitp-manifest.json",
@@ -382,17 +514,17 @@ class SetupTests:
         self.assert_ok(result)
         # Up to date: nothing to install, only the summary.
         self.assertNotIn("Installing AITP", result.stderr)
-        self.assertIn("Done: Claude Code now goes through the AITP local proxy.", result.stderr)
+        self.assertIn(DONE_MIGRATED, result.stderr)
         self.assertEqual(self.mirror.requests, ["/releases/latest/download/aitp-manifest.json",
                                                 f"/releases/download/v{VERSION}/aitp-manifest.json"])
-        self.assertEqual(self.calls()[-1], self.init_call("0", ""))
+        self.assertEqual(self.calls()[-2:], [self.init_call("0", ""), self.MIGRATE_CALL])
 
     def test_the_default_output_is_a_short_summary(self):
         result = self.run_setup()
         self.assert_ok(result)
         lines = [line for line in result.stderr.splitlines() if line]
         self.assertEqual(lines[0], f"Installing AITP {VERSION} ...")
-        self.assertIn("Done: Claude Code now goes through the AITP local proxy.", lines)
+        self.assertIn(DONE_MIGRATED, lines)
         self.assertIn("Next: run claude", lines)
         self.assertTrue(any(line.startswith("Manage providers: ") and line.endswith("aitp ui") for line in lines),
                         lines)
@@ -414,16 +546,16 @@ class SetupTests:
         result = self.run_setup(verbose=True)
         self.assert_ok(result)
         for step in ("release manifest", "latest release", "downloading", "configuring Claude Code",
-                     f"installed aitp {VERSION}", "Done: Claude Code now goes through the AITP local proxy."):
+                     f"installed aitp {VERSION}", "aitp migrate", DONE_MIGRATED):
             self.assertIn(step, result.stderr)
         self.assertNotIn(f"Installing AITP {VERSION} ...", result.stderr)
-        self.assertEqual(self.calls(), [self.init_call("1", "", brief=False)])
+        self.assertEqual(self.calls(), [self.init_call("1", "", brief=False), self.MIGRATE_CALL])
 
     def test_one_line_contract(self):
         result = self.run_contract()
         self.assert_ok(result)
         self.assertEqual(self.installed().read_bytes(), self.current)
-        self.assertEqual(self.calls(), [self.init_call("1", "")])
+        self.assertEqual(self.calls(), [self.init_call("1", ""), self.MIGRATE_CALL])
 
     def test_no_start_and_codex(self):
         result = self.run_setup(no_start=True, codex=True)
@@ -453,7 +585,7 @@ class SetupTests:
         # Any form (`aitp init` normalizes it); the download does not use it.
         for base in ("https://gateway.example.com/v1/", "http://10.0.0.5:8080"):
             self.assert_ok(self.run_setup(base=base))
-            self.assertEqual(self.calls()[-1][2:], self.init_call("1", "", base)[2:])
+            self.assertEqual(self.calls()[-2][2:], self.init_call("1", "", base)[2:])
 
     def test_the_program_comes_from_the_manifests_release(self):
         # The latest release moved on after its manifest was read: the
@@ -541,7 +673,7 @@ class SetupTests:
         self.installed().chmod(0o755)
         self.assert_ok(self.run_setup())
         self.assertEqual(self.installed().read_bytes(), self.current)
-        self.assertEqual(self.calls()[-1], self.init_call("1", ""))
+        self.assertEqual(self.calls()[-2:], [self.init_call("1", ""), self.MIGRATE_CALL])
 
     def test_an_older_program_is_replaced_and_kept_as_previous(self):
         old = stub(self.top, "1.2.2", "old")
@@ -553,7 +685,7 @@ class SetupTests:
         self.assertIn("from aitp 1.2.2 to 1.2.3", result.stderr)
         self.assertEqual(self.installed().read_bytes(), self.current)
         self.assertEqual((self.install / self.previous).read_bytes(), old)
-        self.assertEqual(self.calls()[-1], self.init_call("1", "", brief=False))
+        self.assertEqual(self.calls()[-2:], [self.init_call("1", "", brief=False), self.MIGRATE_CALL])
         self.assertEqual(self.leftovers(), [])
 
     def test_a_newer_program_is_kept(self):
@@ -566,7 +698,7 @@ class SetupTests:
         self.assertIn("newer than 1.2.3; keeping it", result.stderr)
         self.assertEqual(self.installed().read_bytes(), newer)
         self.assertNotIn(f"/aitp/{self.asset}", self.mirror.requests)
-        self.assertEqual(self.calls(), [self.init_call("0", "", brief=False)])
+        self.assertEqual(self.calls(), [self.init_call("0", "", brief=False), self.MIGRATE_CALL])
 
     def test_plain_http_elsewhere_is_refused(self):
         environment = self.environment()
@@ -592,7 +724,7 @@ class SetupTests:
             f"{host}/releases/download/v{VERSION}/{self.asset}",
         ])
         # `aitp init` gets exactly what it got without a proxy.
-        self.assertEqual(self.calls(), [self.init_call("1", "")])
+        self.assertEqual(self.calls(), [self.init_call("1", ""), self.MIGRATE_CALL])
         lines = [line for line in result.stderr.splitlines() if line]
         self.assertRegex(lines[-1], r"^Proxy: -?-[Pp]roxy was used for the download only; .*"
                                     r"upstream-proxy http://host:port")
@@ -621,6 +753,54 @@ class SetupTests:
             self.assert_failed(result, "roxy")
             self.assert_no_proxy_secret(result.stdout + result.stderr)
             self.assertEqual(self.mirror.requests, [])
+
+    # -- `aitp migrate` (single-service design rev 6.1, section 4) --
+
+    def without_start_modes(self):
+        """(label, run_setup arguments) of every run that must not migrate."""
+        skip = self.environment()
+        skip["AITP_SKIP_START"] = "1"
+        return [("--no-start", {"no_start": True}),
+                ("AITP_SKIP_START=1", {"environment": skip}),
+                ("--install-only", {"base": None, "key": None, "install_only": True})]
+
+    def test_a_failed_migrate_fails_the_setup(self):
+        # Exit 1, an exit code migrate does not define, and a killed migrate.
+        for outcome in ("1", "2", "kill"):
+            with self.subTest(outcome=outcome):
+                environment = self.environment()
+                environment["AITP_STUB_MIGRATE"] = outcome
+                result = self.run_setup(environment=environment)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertNotIn(KEY, output)
+                self.assertIn("aitp migrate failed (exit ", output)
+                self.assertIn("setup is NOT complete", output)
+                self.assertRegex(output, r"error:   .*aitp(\.exe)? migrate")
+                if outcome != "kill":
+                    # Its own reason stays visible.
+                    self.assertIn("STUB migrate failed: something still holds 127.0.0.1:1", output)
+                self.assertNotIn("Done:", output)
+                self.assertNotIn("Next: run claude", output)
+                # After init, by the installed program; nothing after it.
+                self.assertEqual(self.calls()[-2:], [self.init_call("1", ""), self.MIGRATE_CALL])
+                self.log.unlink()
+                self.installed().unlink()
+
+    def test_without_start_nothing_is_migrated(self):
+        for label, arguments in self.without_start_modes():
+            with self.subTest(mode=label):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                if label == "--install-only":
+                    arguments = dict(arguments, download_base=f"{self.mirror.releases}/download/v{VERSION}/")
+                result = self.run_setup(**arguments)
+                self.assert_ok(result)
+                self.assertFalse(any("migrate" in action for action in self.actions()), self.actions())
+                self.assertRegex(result.stderr, r"(?m)^Next: .*aitp(\.exe)? migrate$")
+                self.assertNotIn(DONE_MIGRATED, result.stderr)
 
 
 class BashSetupTests(SetupTests, unittest.TestCase):
@@ -703,8 +883,9 @@ class BashSetupTests(SetupTests, unittest.TestCase):
             result = self.setup_with_options(options, ["--base-url", BASE_URL, "--api-key", KEY, *extra], environment)
             self.assert_ok(result)
             self.assert_no_proxy_secret(result.stdout + result.stderr)
+            # One line from `aitp init`, one from `aitp migrate`.
             self.assertEqual(environment_log.read_text(encoding="utf-8"),
-                             "proxy=caller-value download_proxy=unset\n", options)
+                             "proxy=caller-value download_proxy=unset\n" * 2, options)
             environment_log.unlink()
             self.installed().unlink()
 
@@ -768,7 +949,7 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         self.installed().chmod(0o644)
         self.assert_ok(self.run_setup())
         self.assertTrue(os.access(self.installed(), os.X_OK))
-        self.assertEqual(self.calls(), [self.init_call("0", "")])
+        self.assertEqual(self.calls(), [self.init_call("0", ""), self.MIGRATE_CALL])
 
 
 def powershells() -> list[str]:
@@ -835,7 +1016,7 @@ class PowerShellSetupTests(SetupTests):
             f"-InstallDir {self.quote(str(self.install))}")
         self.assert_ok(result)
         self.assertEqual(self.installed().read_bytes(), self.current)
-        self.assertEqual(self.calls(), [self.init_call("1", "")])
+        self.assertEqual(self.calls(), [self.init_call("1", ""), self.MIGRATE_CALL])
 
     def test_the_documented_windows_line_prints_exactly_the_summary(self):
         result = self.powershell(
@@ -851,7 +1032,7 @@ class PowerShellSetupTests(SetupTests):
         self.assertLessEqual(sum(map(path_hint, lines)), 1, lines)
         self.assertEqual([line for line in lines if not path_hint(line)], [
             f"Installing AITP {VERSION} ...",
-            "Done: Claude Code now goes through the AITP local proxy.",
+            DONE_MIGRATED,
             "Next: run claude",
             "Check: aitp doctor    Remove: aitp uninstall",
             "Manage providers: aitp ui",
@@ -940,22 +1121,212 @@ class PowerShellSetupTests(SetupTests):
         for environment in ("claude", "codex"):
             (self.state / f"active-{environment}").write_bytes(b"")
 
-    def actions(self) -> list[str]:
-        return [" ".join(line[4:] for line in call if line.startswith("arg="))
-                for call in self.calls()]
+    def stop_for_update_action(self) -> str:
+        return f"{VERSION}: migrate --stop-for-update --installed-exe {self.installed()}"
 
-    def test_running_proxies_are_stopped_and_started_again(self):
+    def check_action(self) -> str:
+        return f"{VERSION}: __check-replaced --installed-exe {self.installed()}"
+
+    def restore_action(self, environment: str) -> str:
+        """The installed (old) program starting again an environment that
+        `aitp migrate --stop-for-update` reported stopped."""
+        return f"1.2.2: --instance-dir {self.stub_root / environment} start"
+
+    def active(self) -> list[str]:
+        return sorted(path.name for path in self.state.iterdir())
+
+    def test_an_update_stops_through_the_new_program_then_migrates(self):
+        # Normal mode: the downloaded program stops what runs the installed
+        # one, the program is replaced, then init and `aitp migrate`; the old
+        # stop/start loop does not run, nothing is started with either program.
         self.install_old_with_running_proxies()
         result = self.run_setup()
         self.assert_ok(result)
-        # The replaced program's own `stop` output is not shown on success.
-        self.assertNotIn("STUB proxy stopped", result.stdout + result.stderr)
         self.assertEqual(self.installed().read_bytes(), self.current)
-        self.assertEqual(self.actions()[:2], ["--environment claude stop", "--environment codex stop"])
-        self.assertTrue(self.actions()[2].startswith("init "))
-        # init starts the Claude proxy; the Codex one is started again.
-        self.assertEqual(self.actions()[3:], ["--environment codex start"])
-        self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["active-claude", "active-codex"])
+        actions = self.actions(program=True)
+        # Checked after the replacement by the downloaded program.
+        self.assertEqual(actions[:2], [self.stop_for_update_action(), self.check_action()])
+        self.assertTrue(actions[2].startswith(f"{VERSION}: init "), actions)
+        self.assertEqual(actions[3:], [f"{VERSION}: migrate"])
+        self.assertEqual(self.calls()[-1], self.MIGRATE_CALL)
+        # The stub's init started Claude; Codex is left to `aitp migrate`.
+        self.assertEqual(self.active(), ["active-claude"])
+        # The `stopped:` lines are not shown on success.
+        self.assertNotIn("stopped:", result.stdout + result.stderr)
+        self.assertIn(DONE_MIGRATED, result.stderr)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_failed_stop_for_update_replaces_nothing_and_starts_the_stopped_again(self):
+        # Claude was stopped, Codex not; then it fails (1, an undefined code,
+        # killed): only Claude is started again, by the installed program.
+        for outcome in ("1", "7", "kill"):
+            with self.subTest(outcome=outcome):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                self.install_old_with_running_proxies()
+                environment = self.environment()
+                environment.update(AITP_STUB_STOP_FOR_UPDATE=outcome, AITP_STUB_STOP_LIMIT="1")
+                result = self.run_setup(environment=environment)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertNotIn(KEY, output)
+                self.assertEqual(self.installed().read_bytes(), self.old)
+                self.assertEqual(self.leftovers(), [])
+                self.assertEqual(self.actions(program=True),
+                                 [self.stop_for_update_action(), self.restore_action("claude")])
+                self.assertEqual(self.active(), ["active-claude", "active-codex"])
+                self.assertIn("aitp migrate --stop-for-update failed (exit ", output)
+                self.assertIn("nothing was replaced and the local proxies it reported stopped were started again", output)
+                self.assertIn("then run the setup command again", output)
+                if outcome != "kill":
+                    self.assertIn("STUB stop-for-update failed: something still holds 127.0.0.1:1", output)
+                self.assertNotIn("Done:", output)
+
+    def install_old_with_a_running_service(self):
+        """An installed 0.3 program whose single service runs (no
+        per-environment proxy)."""
+        self.old = stub(self.top, "1.2.2", "old")
+        self.install.mkdir()
+        self.installed().write_bytes(self.old)
+        self.installed().chmod(0o755)
+        (self.state / "service-running").write_text(str(self.stub_root), encoding="utf-8")
+
+    def service_restore_action(self) -> str:
+        return "1.2.2: --environment all start"
+
+    def test_a_failed_stop_for_update_starts_the_stopped_service_again(self):
+        # The 0.3 supervisor was stopped (`stopped-service: <root>`), then
+        # the stop fails (1, killed): the installed program starts it again
+        # with AITP_HOME=<root>; nothing is replaced.
+        for outcome in ("1", "kill"):
+            with self.subTest(outcome=outcome):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                self.install_old_with_a_running_service()
+                environment = self.environment()
+                environment["AITP_STUB_STOP_FOR_UPDATE"] = outcome
+                result = self.run_setup(environment=environment)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertEqual(self.installed().read_bytes(), self.old)
+                self.assertEqual(self.actions(program=True),
+                                 [self.stop_for_update_action(), self.service_restore_action()])
+                self.assertEqual(self.active(), ["service-running"])
+                self.assertEqual((self.state / "service-running").read_text(encoding="utf-8"), str(self.stub_root))
+                self.assertIn("nothing was replaced and the local proxies it reported stopped were started again", output)
+
+    def test_a_stopped_service_that_cannot_be_started_again_is_reported(self):
+        self.install_old_with_a_running_service()
+        environment = self.environment()
+        environment.update(AITP_STUB_STOP_FOR_UPDATE="1", AITP_STUB_FAIL="start")
+        result = self.run_setup(environment=environment)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertEqual(self.actions(program=True), [self.stop_for_update_action(), self.service_restore_action()])
+        self.assertEqual(output.count("aitp --environment all start exited with 3"), 1, output)
+        self.assertIn("not every local proxy it reported stopped could be started again", output)
+
+    def test_an_update_of_a_running_service_leaves_its_start_to_migrate(self):
+        # Replaced: `aitp migrate` starts the service; setup does not start
+        # it with either program, also when init fails afterwards.
+        for fail in ("", "init"):
+            with self.subTest(fail=fail):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                for leftover in self.state.iterdir():
+                    leftover.unlink()
+                self.install_old_with_a_running_service()
+                environment = self.environment()
+                if fail:
+                    environment["AITP_STUB_FAIL"] = fail
+                result = self.run_setup(environment=environment)
+                self.assertEqual(self.installed().read_bytes(), self.current)
+                self.assertNotIn(self.service_restore_action(), self.actions(program=True))
+                self.assertFalse(any("--environment all start" in action for action in self.actions()),
+                                 self.actions())
+                if fail:
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assert_ok(result)
+                    self.assertEqual(self.actions()[-1], "migrate")
+
+    def test_a_stopped_proxy_that_cannot_be_started_again_is_reported(self):
+        self.install_old_with_running_proxies()
+        environment = self.environment()
+        environment.update(AITP_STUB_STOP_FOR_UPDATE="1", AITP_STUB_FAIL="start")
+        result = self.run_setup(environment=environment)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertEqual(self.installed().read_bytes(), self.old)
+        self.assertEqual(self.actions(program=True), [self.stop_for_update_action(), self.restore_action("claude"),
+                                                      self.restore_action("codex")])
+        # Once each (the directory is not compared here: Windows PowerShell
+        # writes the console in its OEM code page; the log above has it).
+        self.assertEqual(output.count('error: aitp --instance-dir "'), 2, output)
+        self.assertEqual(output.count('" start exited with 3'), 2, output)
+        self.assertIn("not every local proxy it reported stopped could be started again", output)
+
+    def test_a_failed_migrate_after_the_update_says_to_run_it(self):
+        # The program was replaced: what was stopped is not started with
+        # either program; `aitp migrate` starts it again once fixed.
+        self.install_old_with_running_proxies()
+        environment = self.environment()
+        environment["AITP_STUB_MIGRATE"] = "1"
+        result = self.run_setup(environment=environment)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertEqual(self.installed().read_bytes(), self.current)
+        self.assertEqual(self.actions()[-1], "migrate")
+        self.assertFalse(any("start" in action.split() for action in self.actions()), self.actions())
+        self.assertIn("aitp migrate failed (exit 1)", output)
+
+    def test_a_failed_init_after_the_update_says_to_run_migrate(self):
+        self.install_old_with_running_proxies()
+        environment = self.environment()
+        environment["AITP_STUB_FAIL"] = "init"
+        result = self.run_setup(environment=environment)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("aitp init failed", output)
+        self.assertNotIn(KEY, output)
+        self.assertEqual(self.installed().read_bytes(), self.current)
+        self.assertEqual(self.actions(program=True)[0], self.stop_for_update_action())
+        self.assertFalse(any(action.endswith(" start") or action.endswith(": migrate")
+                             for action in self.actions(program=True)), self.actions(program=True))
+        self.assertIn("the local proxies stopped for the update are not running; once the problem is fixed, "
+                      "run the setup command again (it ends with aitp migrate)", output)
+
+    def test_without_start_the_proxies_are_stopped_and_started_again(self):
+        # -NoStart, AITP_SKIP_START=1, -InstallOnly: no migrate command; the
+        # Claude and Codex proxies are stopped by the installed program and
+        # started again by the new one.
+        for label, arguments in self.without_start_modes():
+            with self.subTest(mode=label):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                self.install_old_with_running_proxies()
+                result = self.run_setup(**arguments)
+                self.assert_ok(result)
+                # The replaced program's own `stop` output is not shown on success.
+                self.assertNotIn("STUB proxy stopped", result.stdout + result.stderr)
+                self.assertEqual(self.installed().read_bytes(), self.current)
+                actions = self.actions(program=True)
+                self.assertEqual(actions[:2], ["1.2.2: --environment claude stop", "1.2.2: --environment codex stop"])
+                rest = [action for action in actions[2:] if " init " not in action + " "]
+                # Checked before and after the replacement.
+                self.assertEqual(rest, [self.check_action(), self.check_action(),
+                                        f"{VERSION}: --environment claude start", f"{VERSION}: --environment codex start"])
+                self.assertFalse(any("migrate" in action for action in actions), actions)
+                self.assertEqual(self.active(), ["active-claude", "active-codex"])
+                self.assertRegex(result.stderr, r"(?m)^Next: aitp migrate$")
 
     def test_no_start_with_a_running_proxy_reports_it_running(self):
         # The proxy stopped to replace the program is started again, so the
@@ -967,26 +1338,160 @@ class PowerShellSetupTests(SetupTests):
         self.assertNotIn("setup did not start it", result.stderr)
         self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["active-claude", "active-codex"])
 
-    def test_no_start_with_a_failed_restart_tells_to_start_it(self):
-        self.install_old_with_running_proxies()
-        environment = self.environment()
-        environment["AITP_STUB_FAIL"] = "start"
-        result = self.run_setup(no_start=True, environment=environment)
-        self.assert_ok(result)
-        self.assertEqual(result.stderr.count("warning: aitp --environment claude start exited with 3"), 1)
-        self.assertIn("setup did not start it", result.stderr)
-        self.assertIn("Next: aitp --environment claude start, then run claude", result.stderr)
+    def test_without_start_a_failed_restart_fails_the_setup(self):
+        # Was a warning before; now a proxy that cannot be started again
+        # fails the setup (rev 6.1 section 4), reported once per proxy.
+        for label, arguments in self.without_start_modes():
+            with self.subTest(mode=label):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                for name in self.state.iterdir():
+                    name.unlink()
+                self.install_old_with_running_proxies()
+                environment = dict(arguments.get("environment") or self.environment(), AITP_STUB_FAIL="start")
+                result = self.run_setup(**dict(arguments, environment=environment))
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertNotIn(KEY, output)
+                self.assertEqual(output.count("error: aitp --environment claude start exited with 3"), 1)
+                self.assertEqual(output.count("error: aitp --environment codex start exited with 3"), 1)
+                self.assertIn("could be started again", output)
+                self.assertNotIn("Done:", output)
+                self.assertEqual(self.installed().read_bytes(), self.current)
 
     def test_a_failed_setup_starts_the_stopped_proxies_again(self):
+        # -NoStart: the old stop/start loop starts the stopped proxies again
+        # when init fails.
         self.install_old_with_running_proxies()
         environment = self.environment()
         environment["AITP_STUB_FAIL"] = "init"
-        result = self.run_setup(environment=environment)
+        result = self.run_setup(no_start=True, environment=environment)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("aitp init failed", result.stderr)
         self.assertNotIn(KEY, result.stdout + result.stderr)
         self.assertEqual(self.actions()[-2:], ["--environment claude start", "--environment codex start"])
         self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["active-claude", "active-codex"])
+
+    def test_a_program_still_running_after_the_update_fails_it(self):
+        # Windows lets a running program be renamed: Move-Replace succeeds and
+        # the old program runs on from the .bak; the check afterwards fails
+        # the setup (1: it does; 2: an occupant that cannot be identified or
+        # a failed scan; an undefined code; killed). Normal mode: nothing is
+        # started again; `aitp migrate` does that once it is closed.
+        for outcome in ("1", "2", "9", "kill"):
+            with self.subTest(outcome=outcome):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                self.install_old_with_running_proxies()
+                environment = self.environment()
+                environment["AITP_STUB_CHECK_AFTER"] = outcome
+                result = self.run_setup(environment=environment)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertEqual(self.installed().read_bytes(), self.current)
+                self.assertEqual((self.install / self.previous).read_bytes(), self.old)
+                self.assertEqual(self.actions(program=True), [self.stop_for_update_action(), self.check_action()])
+                self.assertIn("The previous program still runs after the update (aitp __check-replaced exited with ",
+                              output)
+                self.assertIn("then run the setup command again.", output)
+                if outcome != "kill":
+                    self.assertIn("STUB check-replaced failed", output)
+                self.assertIn("run the setup command again (it ends with aitp migrate)", output)
+                self.assertEqual(self.leftovers(), [])
+
+    def test_without_start_a_running_program_is_not_replaced(self):
+        # -NoStart: the old loop stops only Claude and Codex; a program still
+        # running from aitp.exe keeps it from being replaced, and the stopped
+        # proxies are started again by the installed program.
+        self.install_old_with_running_proxies()
+        environment = self.environment()
+        environment["AITP_STUB_CHECK_BEFORE"] = "1"
+        result = self.run_setup(no_start=True, environment=environment)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertEqual(self.installed().read_bytes(), self.old)
+        self.assertEqual(self.actions(program=True), [
+            "1.2.2: --environment claude stop", "1.2.2: --environment codex stop", self.check_action(),
+            "1.2.2: --environment claude start", "1.2.2: --environment codex start"])
+        self.assertIn(f"Not replaced: {self.installed()} is still running (aitp __check-replaced exited with 1",
+                      output)
+        self.assertIn("STUB check-replaced failed", output)
+        self.assertEqual(self.active(), ["active-claude", "active-codex"])
+        self.assertEqual(self.leftovers(), [])
+
+    def test_without_start_a_program_still_running_after_the_update_fails_it(self):
+        self.install_old_with_running_proxies()
+        environment = self.environment()
+        environment["AITP_STUB_CHECK_AFTER"] = "1"
+        result = self.run_setup(no_start=True, environment=environment)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertEqual(self.installed().read_bytes(), self.current)
+        self.assertIn("The previous program still runs after the update", output)
+        self.assertFalse(any("migrate" in action for action in self.actions()), self.actions())
+        # The stopped proxies are started again (by the new program).
+        self.assertEqual(self.actions(program=True)[-2:], [f"{VERSION}: --environment claude start",
+                                                           f"{VERSION}: --environment codex start"])
+
+    def test_old_programs_renamed_aside_are_removed(self):
+        self.install_old_with_running_proxies()
+        (self.install / ".aitp.replace.0123456789abcdef0123456789abcdef.bak").write_bytes(b"old")
+        # Not a name setup writes: left alone.
+        (self.install / ".aitp.replace.other.bak").write_bytes(b"other")
+        self.assert_ok(self.run_setup())
+        self.assertEqual(self.leftovers(), [".aitp.replace.other.bak"])
+
+    def test_an_aside_program_is_kept_while_aitp_exe_is_missing(self):
+        # An earlier replacement failed and could not move the old program
+        # back: the .bak is the only copy and survives a failed setup.
+        self.install.mkdir()
+        aside = self.install / ".aitp.replace.0123456789abcdef0123456789abcdef.bak"
+        aside.write_bytes(b"the only old program")
+        environment = self.environment()
+        environment["AITP_STUB_FAIL"] = "init"
+        result = self.run_setup(environment=environment)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(aside.read_bytes(), b"the only old program")
+
+    def test_without_start_a_failed_stop_replaces_nothing(self):
+        # `stop` stopped the proxy but exits non-zero (or is killed): not
+        # known to be stopped, so nothing is replaced and the installed
+        # program starts again what was stopped.
+        for outcome in ("1", "kill"):
+            with self.subTest(outcome=outcome):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                self.install_old_with_running_proxies()
+                environment = self.environment()
+                environment["AITP_STUB_STOP_RESULT"] = outcome
+                result = self.run_setup(no_start=True, environment=environment)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("aitp --environment claude stop exited with ", output)
+                self.assertIn("nothing was replaced", output)
+                self.assertEqual(self.installed().read_bytes(), self.old)
+                self.assertEqual(self.actions(program=True),
+                                 ["1.2.2: --environment claude stop", "1.2.2: --environment claude start"])
+                self.assertEqual(self.active(), ["active-claude", "active-codex"])
+                self.assertEqual(self.leftovers(), [])
+
+    def test_an_incomplete_stopped_line_is_not_started_again(self):
+        # The program died while writing: only complete lines count.
+        self.install_old_with_running_proxies()
+        environment = self.environment()
+        environment.update(AITP_STUB_STOP_FOR_UPDATE="1", AITP_STUB_STOP_LIMIT="1", AITP_STUB_STOP_TAIL="1")
+        result = self.run_setup(environment=environment)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertEqual(self.actions(program=True), [self.stop_for_update_action(), self.restore_action("claude")])
+        self.assertIn("ended in an incomplete line", output)
+        self.assertEqual(self.installed().read_bytes(), self.old)
 
     def test_a_failed_replacement_puts_the_previous_program_back(self):
         # Move-Replace from the script itself, with a source that cannot be

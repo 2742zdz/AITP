@@ -179,6 +179,7 @@ def cmd_run(args) -> int:
                "--hostname", "legacy", "-e", "AITP_LEGACY_CONTAINER=1",
                "-v", f"{HERE}:/kit/tests/legacy:ro",
                "-v", f"{REPO / 'scripts' / 'e2e'}:/kit/scripts/e2e:ro",
+               "-v", f"{REPO / 'scripts' / 'setup.sh'}:/kit/scripts/setup.sh:ro",
                "-v", f"{legacy}:/opt/aitp/release-0.2.1:ro",
                "-v", f"{candidate}:/opt/aitp/candidate:ro"]
     if args.mode == "systemd":

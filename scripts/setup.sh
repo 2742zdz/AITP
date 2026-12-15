@@ -9,7 +9,11 @@
 # version, so a release published meanwhile cannot mix in), checks its size
 # and SHA-256 against the manifest, installs it atomically (default
 # ~/.local/bin/aitp), then runs `aitp init`, which configures Claude Code and
-# starts (or refreshes) the local proxy service.
+# starts (or refreshes) the local proxy service, and then `aitp migrate`,
+# which moves the local proxies of every environment onto the one local
+# service. Setup succeeds only when `aitp migrate` exits with 0; with
+# --install-only, --no-start or AITP_SKIP_START=1 it does not run (setup then
+# says to run `aitp migrate`).
 #
 # Trust: the manifest and the program are trusted because they come over
 # HTTPS from GitHub. This script does not check the manifest's minisign
@@ -42,9 +46,11 @@ Usage: setup.sh --base-url URL --api-key KEY [options]
   --base-url URL       The Gateway base URL (passed to `aitp init`).
   --api-key KEY        The Gateway API key. Omitted: asked for on the terminal.
   --install-dir DIR    Install directory (default: ~/.local/bin).
-  --no-start           Configure, but do not start the local proxy service.
+  --no-start           Configure, but do not start the local proxy service
+                       and do not run `aitp migrate` (run it later).
   --codex              Also configure Codex (`aitp init-codex`).
   --install-only       Only install or update the program; configure nothing
+                       and do not run `aitp migrate`
                        (--base-url and --api-key are then optional).
   --proxy URL          Download through this HTTP proxy
                        (http://host:port or http://user:password@host:port).
@@ -439,6 +445,9 @@ main() {
   local started=1
   if [ "${no_start}" = 1 ] || [ "${AITP_SKIP_START:-}" = 1 ]; then started=0; fi
 
+  local aitp_command=aitp
+  [ "${on_path}" = 1 ] || aitp_command="${install_path}"
+
   if [ "${install_only}" = 1 ]; then
     detail "done (--install-only: nothing configured)"
   else
@@ -460,19 +469,37 @@ main() {
   fi
   api_key=""
 
-  local aitp_command=aitp
-  [ "${on_path}" = 1 ] || aitp_command="${install_path}"
+  # Moves every environment's local proxy onto the one local service and
+  # reports each environment. Only its exit status counts: 0 is success,
+  # anything else (another code, killed by a signal) fails the setup. Not
+  # with --install-only, --no-start or AITP_SKIP_START=1 (nothing is moved
+  # then; the summary says to run it).
+  if [ "${install_only}" = 0 ] && [ "${started}" = 1 ]; then
+    detail "moving the local proxies onto the single local service (aitp migrate)"
+    local migrate_status=0
+    "${install_path}" migrate </dev/null || migrate_status=$?
+    if [ "${migrate_status}" != 0 ]; then
+      say "error: aitp migrate failed (exit status ${migrate_status}); setup is NOT complete."
+      say "error: see the reason it printed above; once that is fixed, run:"
+      say "error:   ${aitp_command} migrate"
+      exit 1
+    fi
+  fi
+
   if [ "${install_only}" = 1 ]; then
     note "Done: AITP ${final_version} is installed (nothing configured)."
   elif [ "${started}" = 0 ]; then
     note "Done: Claude Code is set up for the AITP local proxy; setup did not start it."
   else
-    note "Done: Claude Code now goes through the AITP local proxy."
+    note "Done: AITP is installed and migrated; each environment's state is in the report above."
   fi
   if [ "${on_path}" = 0 ]; then
     say "${install_dir} is not on your PATH; to run aitp by name, add this line to your shell profile"
     say "and open a new terminal (or run it now in this one):"
     say "  export PATH=\"${install_dir}:\$PATH\""
+  fi
+  if [ "${install_only}" = 1 ] || [ "${started}" = 0 ]; then
+    note "Next: ${aitp_command} migrate"
   fi
   if [ "${install_only}" = 0 ]; then
     if [ "${started}" = 0 ]; then

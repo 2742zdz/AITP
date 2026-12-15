@@ -586,8 +586,20 @@ pub(crate) fn migrate(
     let supervisor = match mode {
         Mode::StopForUpdate { .. } => {
             match machine.service.stop(root) {
-                // Not a `stopped:` line: those name environment directories.
-                Ok(true) => say(&format!("note: stopped the {} service", BRAND.product_name)),
+                // Not a `stopped:` line (those name environment
+                // directories): the setup script starts this one again
+                // with `<HOME>=<root> <program> --environment all start`
+                // when the update fails, so it reads the line as soon as
+                // the stop is confirmed; one it cannot be told ends the run.
+                Ok(true) => {
+                    if let Err(error) = print(&format!("stopped-service: {}", root.display())) {
+                        bail!(
+                            "the {} service of {} was stopped and this cannot be reported: {error}",
+                            BRAND.product_name,
+                            root.display()
+                        );
+                    }
+                }
                 Ok(false) => {}
                 Err(error) => failures.push(format!("{error:#}")),
             }
