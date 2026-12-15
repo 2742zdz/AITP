@@ -13,77 +13,125 @@ pub(crate) struct Printed {
     pub(crate) pid: Option<u32>,
 }
 
+/// What `launchctl print` exiting with `code` means (rev 6.2 §10, measured
+/// on macOS 15): exit 113 is "Could not find service … in domain", i.e. not
+/// loaded; success is loaded; anything else is a failed query (S1: never
+/// read as "not loaded").
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum PrintExit {
+    Loaded,
+    NotLoaded,
+    Failed,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn print_exit(success: bool, code: Option<i32>) -> PrintExit {
+    match (success, code) {
+        (true, _) => PrintExit::Loaded,
+        (false, Some(113)) => PrintExit::NotLoaded,
+        _ => PrintExit::Failed,
+    }
+}
+
 /// Reads the `arguments = {…}` and `environment = {…}` blocks, `state =`
 /// and `pid =` of `launchctl print`. Nested blocks of other names
-/// (`inherited environment`, `default environment`, …) are skipped.
+/// (`inherited environment`, `default environment`, …) are skipped. Only
+/// the tab indentation is removed, never part of a value; output that ends
+/// before the service block closes, or that repeats a field, is refused.
 pub(crate) fn parse_print(text: &str) -> Result<Printed> {
-    let mut arguments = None;
-    let mut environment = None;
-    let mut state = None;
-    let mut pid = None;
-    let mut lines = text.lines();
-    // The first `<target> = {` opens the service; blocks inside it are read
-    // (arguments, environment) or skipped.
+    let unindent = |line: &str| {
+        line.trim_start_matches('\t')
+            .trim_end_matches('\r')
+            .to_string()
+    };
+    let mut arguments: Option<Vec<String>> = None;
+    let mut environment: Option<BTreeMap<String, String>> = None;
+    let mut state: Option<String> = None;
+    let mut pid: Option<Option<u32>> = None;
+    let mut lines = text.lines().map(unindent);
     let mut opened = false;
+    let mut closed = false;
+    let block = |lines: &mut dyn Iterator<Item = String>, name: &str| -> Result<Vec<String>> {
+        let mut values = Vec::new();
+        #[allow(clippy::while_let_on_iterator)]
+        while let Some(line) = lines.next() {
+            if line == "}" {
+                return Ok(values);
+            }
+            values.push(line);
+        }
+        bail!("launchctl print ends inside the {name} block")
+    };
     while let Some(line) = lines.next() {
-        let trimmed = line.trim();
         if !opened {
-            opened = trimmed.ends_with(" = {");
+            opened = line.ends_with(" = {");
             continue;
         }
-        match trimmed {
+        if closed {
+            if !line.is_empty() {
+                bail!("launchctl print shows text after the service block");
+            }
+            continue;
+        }
+        match line.as_str() {
+            "}" => closed = true,
             "arguments = {" => {
-                let mut values = Vec::new();
-                for line in lines.by_ref() {
-                    let line = line.trim();
-                    if line == "}" {
-                        break;
-                    }
-                    values.push(line.to_string());
-                }
-                if arguments.replace(values).is_some() {
+                if arguments.replace(block(&mut lines, "arguments")?).is_some() {
                     bail!("launchctl print shows more than one arguments block");
                 }
             }
             "environment = {" => {
                 let mut values = BTreeMap::new();
-                for line in lines.by_ref() {
-                    let line = line.trim();
-                    if line == "}" {
-                        break;
-                    }
-                    let (key, value) = line
+                for entry in block(&mut lines, "environment")? {
+                    let (key, value) = entry
                         .split_once(" => ")
-                        .with_context(|| format!("unexpected environment line {line:?}"))?;
-                    values.insert(key.to_string(), value.to_string());
+                        .with_context(|| format!("unexpected environment line {entry:?}"))?;
+                    if values.insert(key.to_string(), value.to_string()).is_some() {
+                        bail!("launchctl print sets {key} twice");
+                    }
                 }
                 if environment.replace(values).is_some() {
                     bail!("launchctl print shows more than one environment block");
                 }
             }
-            _ if trimmed.ends_with(" = {") => {
+            other if other.ends_with(" = {") => {
                 // A nested block of another name: skip it (count braces).
                 let mut depth = 1;
+                let mut ended = false;
                 for line in lines.by_ref() {
-                    let line = line.trim();
                     if line.ends_with(" = {") {
                         depth += 1;
                     } else if line == "}" {
                         depth -= 1;
                         if depth == 0 {
+                            ended = true;
                             break;
                         }
                     }
                 }
+                if !ended {
+                    bail!("launchctl print ends inside a nested block");
+                }
             }
-            _ => {
-                if let Some(value) = trimmed.strip_prefix("state = ") {
-                    state.get_or_insert_with(|| value.to_string());
-                } else if let Some(value) = trimmed.strip_prefix("pid = ") {
-                    pid.get_or_insert(value.parse::<u32>().ok());
+            other => {
+                if let Some(value) = other.strip_prefix("state = ") {
+                    if state.replace(value.to_string()).is_some() {
+                        bail!("launchctl print shows state twice");
+                    }
+                } else if let Some(value) = other.strip_prefix("pid = ") {
+                    let parsed = value
+                        .parse::<u32>()
+                        .with_context(|| format!("unexpected pid {value:?} in launchctl print"))?;
+                    if pid.replace(Some(parsed)).is_some() {
+                        bail!("launchctl print shows pid twice");
+                    }
                 }
             }
         }
+    }
+    if !closed {
+        bail!("launchctl print output is truncated");
     }
     Ok(Printed {
         arguments: arguments.context("launchctl print shows no arguments")?,
@@ -100,9 +148,13 @@ pub(crate) fn served_dir(
     environment: &BTreeMap<String, String>,
     home_var: &str,
 ) -> Result<String> {
-    let [_, flag, dir] = arguments else {
+    let [program, flag, dir] = arguments else {
         bail!("arguments are not `<program> --instance-dir <dir>`: {arguments:?}");
     };
+    // A Unix path whatever platform judges it (the tests run everywhere).
+    if !program.starts_with('/') {
+        bail!("program {program:?} is not an absolute path");
+    }
     if flag != "--instance-dir" {
         bail!("arguments are not `<program> --instance-dir <dir>`: {arguments:?}");
     }

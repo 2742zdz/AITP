@@ -26,8 +26,12 @@ pub(crate) struct PortCheck {
 pub(crate) enum PortOutcome {
     Free,
     /// In use; `holders`: pid and process name where known.
+    /// `holders_error`: the holder list could not be read or parsed (the
+    /// address still refuses; the list is then incomplete).
     Held {
         holders: Vec<Holder>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        holders_error: Option<String>,
     },
     /// The probe itself failed (not "in use"): refuses as well.
     Error {
@@ -54,19 +58,31 @@ impl PortCheck {
         );
         match &self.outcome {
             PortOutcome::Free => format!("{what}: free"),
-            PortOutcome::Held { holders } if holders.is_empty() => format!(
-                "{what} is still in use; end the process that holds it, then run `{} migrate` again",
-                crate::BRAND.binary_name
-            ),
-            PortOutcome::Held { holders } => format!(
-                "{what} is still in use by {}; end it, then run `{} migrate` again",
-                holders
-                    .iter()
-                    .map(|holder| format!("pid {} ({})", holder.pid, holder.name))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                crate::BRAND.binary_name
-            ),
+            PortOutcome::Held {
+                holders,
+                holders_error,
+            } => {
+                let unread = holders_error
+                    .as_ref()
+                    .map(|error| format!(" (cannot list its holders: {error})"))
+                    .unwrap_or_default();
+                if holders.is_empty() {
+                    format!(
+                        "{what} is still in use{unread}; end the process that holds it, then run `{} migrate` again",
+                        crate::BRAND.binary_name
+                    )
+                } else {
+                    format!(
+                        "{what} is still in use by {}{unread}; end it, then run `{} migrate` again",
+                        holders
+                            .iter()
+                            .map(|holder| format!("pid {} ({})", holder.pid, holder.name))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        crate::BRAND.binary_name
+                    )
+                }
+            }
             PortOutcome::Error { reason } => format!("{what}: cannot check it: {reason}"),
         }
     }
@@ -81,8 +97,10 @@ pub(crate) fn check_listens(discovery: &Discovery) -> Vec<PortCheck> {
         let Listens::Configured { main, desktop } = &environment.listens else {
             continue;
         };
-        let addresses =
-            std::iter::once(("main", *main)).chain(desktop.map(|addr| ("desktop", addr)));
+        let addresses = main
+            .map(|addr| ("main", addr))
+            .into_iter()
+            .chain(desktop.map(|addr| ("desktop", addr)));
         for (role, address) in addresses {
             checks.push(PortCheck {
                 environment: environment.id.clone(),
@@ -120,8 +138,15 @@ fn probe_once(address: SocketAddr) -> PortOutcome {
             drop(listener);
             PortOutcome::Free
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => PortOutcome::Held {
-            holders: holders(address),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => match holders(address) {
+            Ok(holders) => PortOutcome::Held {
+                holders,
+                holders_error: None,
+            },
+            Err(error) => PortOutcome::Held {
+                holders: Vec::new(),
+                holders_error: Some(error),
+            },
         },
         Err(error) => PortOutcome::Error {
             reason: error.to_string(),
@@ -129,25 +154,41 @@ fn probe_once(address: SocketAddr) -> PortOutcome {
     }
 }
 
-/// Holders are informational: the failed bind already refuses, so a
-/// holder query that fails only leaves the list empty.
+/// The failed bind already refuses; a holder query that fails is reported
+/// next to it (rev 6.1 S4), never read as "no holder".
 #[cfg(target_os = "linux")]
-fn holders(address: SocketAddr) -> Vec<Holder> {
-    crate::listen_endpoint_owners(address)
+fn holders(address: SocketAddr) -> Result<Vec<Holder>, String> {
+    let mut inodes = std::collections::HashSet::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            // No IPv6 in this kernel: no IPv6 listeners.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && path.ends_with('6') => {
+                continue;
+            }
+            Err(error) => return Err(format!("cannot read {path}: {error}")),
+        };
+        for line in content.lines().skip(1) {
+            if let Some(inode) = crate::parse_proc_net_tcp_endpoint_inode(line, address) {
+                inodes.insert(inode.to_string());
+            }
+        }
+    }
+    Ok(crate::socket_inode_owners(&inodes)
         .into_iter()
         .map(|owner| Holder {
             pid: owner.pid,
             name: owner.name,
         })
-        .collect()
+        .collect())
 }
 
 /// `lsof -nP -iTCP:<port> -sTCP:LISTEN` (no sudo for the user's own
 /// processes; rev 6.2 §10), filtered to listeners on this address or the
 /// unspecified one.
 #[cfg(target_os = "macos")]
-fn holders(address: SocketAddr) -> Vec<Holder> {
-    let Ok(output) = std::process::Command::new("/usr/sbin/lsof")
+fn holders(address: SocketAddr) -> Result<Vec<Holder>, String> {
+    let output = std::process::Command::new("/usr/sbin/lsof")
         .args([
             "-nP",
             &format!("-iTCP:{}", address.port()),
@@ -157,16 +198,18 @@ fn holders(address: SocketAddr) -> Vec<Holder> {
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
-    else {
-        return Vec::new();
-    };
+        .map_err(|error| format!("cannot run lsof: {error}"))?;
+    // lsof exits 1 with no output when nothing matches.
+    if !output.status.success() && !output.stdout.is_empty() {
+        return Err(format!("lsof failed ({})", output.status));
+    }
     parse_lsof(&String::from_utf8_lossy(&output.stdout), address)
 }
 
 /// `lsof -F pcn` output: `p<pid>`, `c<command>`, then `n<address>` per
 /// file of that process.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn parse_lsof(text: &str, address: SocketAddr) -> Vec<Holder> {
+pub(crate) fn parse_lsof(text: &str, address: SocketAddr) -> Result<Vec<Holder>, String> {
     let port = format!(":{}", address.port());
     let accepted = [
         format!("{}{port}", address.ip()),
@@ -184,7 +227,11 @@ pub(crate) fn parse_lsof(text: &str, address: SocketAddr) -> Vec<Holder> {
         let (tag, value) = line.split_at(line.len().min(1));
         match tag {
             "p" => {
-                pid = value.parse::<u32>().ok();
+                pid = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("unexpected lsof line {line:?}"))?,
+                );
                 name.clear();
             }
             "c" => name = value.to_string(),
@@ -201,23 +248,23 @@ pub(crate) fn parse_lsof(text: &str, address: SocketAddr) -> Vec<Holder> {
             _ => {}
         }
     }
-    holders
+    Ok(holders)
 }
 
 /// `GetExtendedTcpTable` (rev 6.2 §10), not CIM.
 #[cfg(windows)]
-fn holders(address: SocketAddr) -> Vec<Holder> {
-    super::win32::listen_holders(address)
-        .unwrap_or_default()
+fn holders(address: SocketAddr) -> Result<Vec<Holder>, String> {
+    Ok(super::win32::listen_holders(address)
+        .map_err(|error| format!("{error:#}"))?
         .into_iter()
         .map(|pid| Holder {
             pid,
             name: super::win32::image_name(pid).unwrap_or_else(|| "unknown".into()),
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn holders(_address: SocketAddr) -> Vec<Holder> {
-    Vec::new()
+fn holders(_address: SocketAddr) -> Result<Vec<Holder>, String> {
+    Err("no holder query on this platform".into())
 }

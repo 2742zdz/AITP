@@ -25,6 +25,18 @@ struct IntentFile {
 /// The recorded set; `Ok(None)` only when the file does not exist.
 pub(crate) fn read_intent(root: &Path) -> Result<Option<BTreeSet<String>>> {
     let path = root.join(INTENT_FILENAME);
+    // Not followed: a link (dangling or not) or a non-regular file is
+    // refused, never read as "no intent".
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            bail!("{} is not a regular file", path.display());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+        }
+    }
     let raw = match std::fs::read(&path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),

@@ -15,6 +15,15 @@ use std::ffi::c_void;
 use std::net::SocketAddr;
 
 type Handle = *mut c_void;
+
+/// `FILETIME`, declared as windows_background.rs declares it (one
+/// signature for `GetProcessTimes` in the whole program).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
 const INVALID_HANDLE_VALUE: Handle = -1_isize as Handle;
 const TH32CS_SNAPPROCESS: u32 = 0x2;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -24,6 +33,9 @@ const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005_u32 as i32;
 const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const NO_ERROR: u32 = 0;
+const ERROR_NO_MORE_FILES: i32 = 18;
+const PROCESS_TERMINATE: u32 = 0x0001;
+const SYNCHRONIZE: u32 = 0x0010_0000;
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 23;
 const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
@@ -62,6 +74,16 @@ unsafe extern "system" {
         name: *mut u16,
         size: *mut u32,
     ) -> i32;
+    fn GetProcessTimes(
+        process: Handle,
+        created: *mut FileTime,
+        exited: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
+    fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+    fn TerminateProcess(process: Handle, code: u32) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -118,20 +140,37 @@ pub(super) fn program_processes(binary: &str) -> Result<Vec<ProcessRow>> {
     entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
     let mut rows = Vec::new();
     if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
-        bail!("cannot list processes: {}", std::io::Error::last_os_error());
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+            return Ok(rows);
+        }
+        bail!("cannot list processes: {error}");
     }
     loop {
         let name = wide_to_string(&entry.exe_file).to_lowercase();
         if name == exe || (name.starts_with(&aside) && name.ends_with(".bak")) {
             let (executable, command_line) = inspect(entry.pid);
+            // Long names, no `..`, no verbatim prefix: what the file is.
+            let resolved = executable.as_ref().and_then(|path| {
+                std::fs::canonicalize(path)
+                    .ok()
+                    .map(|path| dunce::simplified(&path).to_string_lossy().into_owned())
+            });
             rows.push(ProcessRow {
                 pid: entry.pid,
                 executable,
+                resolved,
                 command_line,
             });
         }
         if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
-            break;
+            // Only the end of the list ends it; any other failure would
+            // silently hide the processes after it.
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                break;
+            }
+            bail!("cannot list processes: {error}");
         }
     }
     Ok(rows)
@@ -296,4 +335,91 @@ fn parse_table(buffer: &[u64], address: SocketAddr) -> Vec<u32> {
     pids.sort_unstable();
     pids.dedup();
     pids
+}
+
+/// A process opened with the migration's strict rules (rev 6.1 S1; the
+/// per-environment `windows_background::Process` stays as it is): only
+/// "no such process" is gone; denied access, failed queries and failed
+/// waits are errors.
+pub(super) struct StrictProcess {
+    handle: Owned,
+    pub(super) created: u64,
+    pub(super) restricted: bool,
+}
+
+impl StrictProcess {
+    pub(super) fn open(pid: u32, terminate: bool) -> Result<Option<Self>> {
+        use super::windows::{OpenFailure, open_failure};
+        let rights = PROCESS_QUERY_LIMITED_INFORMATION
+            | SYNCHRONIZE
+            | if terminate { PROCESS_TERMINATE } else { 0 };
+        let mut restricted = false;
+        let mut handle = unsafe { OpenProcess(rights, 0, pid) };
+        if handle.is_null() {
+            let first = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            match open_failure(first, None) {
+                OpenFailure::NoSuchProcess => return Ok(None),
+                OpenFailure::Error(code) => bail!("cannot open process {pid} (error {code})"),
+                OpenFailure::RetryLimited => {
+                    handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                    if handle.is_null() {
+                        let limited = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        match open_failure(first, Some(limited)) {
+                            OpenFailure::NoSuchProcess => return Ok(None),
+                            _ => bail!(
+                                "cannot open process {pid} even for queries (error {limited})"
+                            ),
+                        }
+                    }
+                    restricted = true;
+                }
+            }
+        }
+        let handle = Owned(handle);
+        let mut times = [FileTime { low: 0, high: 0 }; 4];
+        let [created, exited, kernel, user] = &mut times;
+        if unsafe { GetProcessTimes(handle.0, created, exited, kernel, user) } == 0 {
+            bail!(
+                "cannot read the creation time of process {pid}: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        // As windows_background.rs records it in the v2 state file.
+        let created = (u64::from(times[0].high) << 32) | u64::from(times[0].low);
+        Ok(Some(Self {
+            handle,
+            created,
+            restricted,
+        }))
+    }
+
+    pub(super) fn running(&self) -> Result<bool> {
+        if self.restricted {
+            let mut code = 0_u32;
+            let ok = unsafe { GetExitCodeProcess(self.handle.0, &mut code) } != 0;
+            let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return super::windows::exit_code_running(ok, code, error);
+        }
+        let result = unsafe { WaitForSingleObject(self.handle.0, 0) };
+        let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        super::windows::wait_running(result, error)
+    }
+
+    /// Terminates it and waits up to 10 s for it to exit.
+    pub(super) fn terminate(&self) -> Result<()> {
+        if self.restricted {
+            bail!(
+                "the process runs with higher privileges; stop it from an administrator terminal, then retry"
+            );
+        }
+        let terminated = unsafe { TerminateProcess(self.handle.0, 0) } != 0;
+        let terminate_error = std::io::Error::last_os_error();
+        let result = unsafe { WaitForSingleObject(self.handle.0, 10_000) };
+        let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        match super::windows::wait_running(result, error)? {
+            false => Ok(()),
+            true if terminated => bail!("the process did not exit within 10 s"),
+            true => bail!("cannot terminate the process: {terminate_error}"),
+        }
+    }
 }

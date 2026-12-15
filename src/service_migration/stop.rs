@@ -1,17 +1,24 @@
 //! Step 3: stop each old service, then delete its definition (rev 6.1 §3
 //! step 3). Both steps are idempotent: "not loaded", "process gone" and
-//! "file already gone" count as done. Each step looks at the current state
-//! again instead of trusting the discovery, and refuses definitions that
-//! are not this root's.
+//! "file already gone" count as done. Each step judges the definition again
+//! from the current manager answer and files ([`judge::again`]) and refuses
+//! when its owner is not the one discovery saw; only files that existed
+//! and were verified at discovery are ever deleted.
+//!
+//! [`stop_environment`] holds one environment's old service lock (L4′)
+//! across the stop and delete of all its definitions.
 
-use super::{Definition, Host, Kind, LinuxSignal};
-use super::{linux_worker, systemd, windows};
-use anyhow::{Context, Result, bail};
+use super::judge::{self, Context};
+use super::{
+    Definition, Host, IdentityCheck, Kind, LinuxSignal, Manager, Owner, ProcessState, Signalled,
+    linux_worker, record_intent, systemd,
+};
+use anyhow::{Context as _, Result, bail};
 use serde::Serialize;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,24 +32,13 @@ const TERM_WAIT: Duration = Duration::from_secs(3);
 const KILL_WAIT: Duration = Duration::from_secs(2);
 const UNLOAD_WAIT: Duration = Duration::from_secs(10);
 /// L4′: an old environment's service lock, never waited on for longer.
-const LOCK_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 
-fn refuse_foreign(definition: &Definition) -> Result<()> {
-    if !definition.owned() {
-        bail!(
-            "{} is not a service of this root; not touching it",
-            definition.describe()
-        );
-    }
-    Ok(())
-}
-
 /// L4′ (spec §2.5): the old service lock `<env>/<lock file>` that 0.2.x
-/// holds around its own start and stop, tried for at most 10 s. None when
+/// holds around its own start and stop, tried until `deadline`. None when
 /// the directory is gone (an orphan) or on macOS (0.2.x takes no lock).
-fn lock_environment(host: &dyn Host, dir: Option<&Path>) -> Result<Option<fs::File>> {
-    let Some(dir) = dir else { return Ok(None) };
+fn lock_environment(host: &dyn Host, dir: &Path, deadline: Instant) -> Result<Option<fs::File>> {
     if host.platform() == super::Platform::MacOs {
         return Ok(None);
     }
@@ -65,7 +61,6 @@ fn lock_environment(host: &dyn Host, dir: Option<&Path>) -> Result<Option<fs::Fi
     let file = options
         .open(&path)
         .with_context(|| format!("cannot open {}", path.display()))?;
-    let deadline = host.now() + LOCK_WAIT;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
@@ -82,87 +77,162 @@ fn lock_environment(host: &dyn Host, dir: Option<&Path>) -> Result<Option<fs::Fi
     }
 }
 
-/// Stops the service of `definition` (first half of step 3).
+/// The definition as it is now, refusing one that is not this root's or
+/// whose owner changed since discovery. `None`: it no longer exists.
+fn current(cx: Context, definition: &Definition) -> Result<Option<Definition>> {
+    if !definition.owned() {
+        bail!(
+            "{} is not a service of this root; not touching it",
+            definition.describe()
+        );
+    }
+    let Some(fresh) = judge::again(cx, definition)? else {
+        return Ok(None);
+    };
+    if fresh.owner != definition.owner {
+        bail!(
+            "{} changed since discovery (now {:?}, was {:?}); run the migration again",
+            definition.describe(),
+            fresh.owner,
+            definition.owner
+        );
+    }
+    if let Manager::QueryFailed(reason) = &fresh.manager {
+        bail!(
+            "{}: cannot query the service manager: {reason}",
+            definition.describe()
+        );
+    }
+    Ok(Some(fresh))
+}
+
+/// Stops the service of `definition` (first half of step 3), holding its
+/// environment's L4′ for up to 10 s.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn stop_definition(
     root: &Path,
     definition: &Definition,
     host: &dyn Host,
+    verify: IdentityCheck,
 ) -> Result<StepOutcome> {
-    refuse_foreign(definition)?;
-    let _lock = lock_environment(host, definition.environment_dir(root).as_deref())?;
-    match &definition.kind {
-        Kind::SystemdUnit { name, .. } => stop_unit(name, host),
-        Kind::LinuxWorker { dir, pid_file } => stop_linux_worker(root, dir, pid_file, host),
-        Kind::LaunchAgent { target, .. } => stop_agent(target, host),
-        Kind::WindowsWorker { dir, pid_file } => stop_windows_worker(root, dir, pid_file, host),
-    }
+    let cx = Context { root, host, verify };
+    let _lock = match definition.environment_dir(root) {
+        Some(dir) => lock_environment(host, &dir, host.now() + LOCK_WAIT)?,
+        None => None,
+    };
+    stop_locked(cx, definition, &mut Vec::new())
 }
 
 /// Deletes the definition of a stopped service (second half of step 3).
 /// Refuses while it still runs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn remove_definition(
     root: &Path,
     definition: &Definition,
     host: &dyn Host,
+    verify: IdentityCheck,
 ) -> Result<StepOutcome> {
-    refuse_foreign(definition)?;
-    let _lock = lock_environment(host, definition.environment_dir(root).as_deref())?;
-    match &definition.kind {
-        Kind::SystemdUnit { name, files } => {
-            let shown = systemd::parse_show(&host.systemd_show(name)?);
-            match systemd::load_state(&shown) {
-                systemd::Load::NotFound => {}
-                systemd::Load::Loaded if !systemd::active(&shown)? => {}
-                systemd::Load::Loaded => bail!("systemd user unit {name} is still running"),
-                systemd::Load::Other(state) => {
-                    bail!("systemd user unit {name} has LoadState {state:?}")
+    let cx = Context { root, host, verify };
+    let _lock = match definition.environment_dir(root) {
+        Some(dir) => lock_environment(host, &dir, host.now() + LOCK_WAIT)?,
+        None => None,
+    };
+    remove_locked(cx, definition)
+}
+
+/// One step of [`EnvironmentStop`].
+#[derive(Debug, Serialize)]
+pub(crate) struct StepReport {
+    pub(crate) definition: String,
+    pub(crate) stop: Result<StepOutcome, String>,
+    pub(crate) remove: Option<Result<StepOutcome, String>>,
+}
+
+/// What [`stop_environment`] did for one environment directory.
+#[derive(Debug, Serialize)]
+pub(crate) struct EnvironmentStop {
+    pub(crate) dir: PathBuf,
+    /// A service of this environment was running and this run stopped it
+    /// (the one-liner prints `stopped: <dir>` and restores it on failure),
+    /// whatever happened in the later steps.
+    pub(crate) stopped: bool,
+    /// Environments that were not running at discovery but ran when the
+    /// lock was held: added to the intent before stopping them.
+    pub(crate) intent_added: Vec<String>,
+    /// Things worth knowing that are not failures (a signal sent with
+    /// kill(2) because the kernel has no pidfd).
+    pub(crate) notes: Vec<String>,
+    pub(crate) steps: Vec<StepReport>,
+    pub(crate) errors: Vec<String>,
+}
+
+/// Stops and deletes every definition of one environment (`definitions`
+/// from [`super::Discovery::owned_by_environment`]) under one hold of its
+/// L4′, taken by `deadline` (the time left of the whole run). An
+/// environment whose service did not run at discovery but runs now is
+/// added to the intent first (rev 6.1 B1: never lose a running one).
+pub(crate) fn stop_environment(
+    root: &Path,
+    dir: &Path,
+    definitions: &[Definition],
+    host: &dyn Host,
+    verify: IdentityCheck,
+    deadline: Instant,
+) -> EnvironmentStop {
+    let cx = Context { root, host, verify };
+    let mut report = EnvironmentStop {
+        dir: dir.to_path_buf(),
+        stopped: false,
+        intent_added: Vec::new(),
+        notes: Vec::new(),
+        steps: Vec::new(),
+        errors: Vec::new(),
+    };
+    let _lock = match lock_environment(host, dir, deadline) {
+        Ok(lock) => lock,
+        Err(error) => {
+            report.errors.push(format!("{error:#}"));
+            return report;
+        }
+    };
+    for definition in definitions {
+        if !definition.running()
+            && let Owner::Environment { id } = &definition.owner
+            && let Ok(Some(fresh)) = judge::again(cx, definition)
+            && fresh.running()
+            && fresh.owner == definition.owner
+            && !report.intent_added.contains(id)
+        {
+            match record_intent(root, &[id.clone()].into()) {
+                Ok(_) => report.intent_added.push(id.clone()),
+                Err(error) => {
+                    report.errors.push(format!(
+                        "{id} started running meanwhile and cannot be added to the intent: {error:#}; nothing more was stopped"
+                    ));
+                    return report;
                 }
             }
-            let unit_dir = host.systemd_unit_dir()?;
-            let mut paths = files.clone();
-            for path in [
-                unit_dir.join(name),
-                unit_dir.join("default.target.wants").join(name),
-            ] {
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-            remove_files(&paths)
         }
-        Kind::LinuxWorker { dir, pid_file } => {
-            if linux_worker_running(root, dir, pid_file, host)?.is_some() {
-                bail!(
-                    "the background proxy recorded in {} is still running",
-                    pid_file.display()
-                );
-            }
-            remove_files(std::slice::from_ref(pid_file))
+        let stop = stop_locked(cx, definition, &mut report.notes);
+        if matches!(stop, Ok(StepOutcome::Done)) {
+            report.stopped = true;
         }
-        Kind::LaunchAgent {
-            label,
-            target,
-            plist,
-        } => {
-            if host.launchctl_print(target)?.is_some() {
-                bail!("LaunchAgent {label} is still loaded");
-            }
-            let path = match plist {
-                Some(path) => path.clone(),
-                None => host.launch_agents_dir()?.join(format!("{label}.plist")),
-            };
-            remove_files(&[path])
+        let remove = stop.is_ok().then(|| remove_locked(cx, definition));
+        let step = StepReport {
+            definition: definition.describe(),
+            stop: stop.map_err(|error| format!("{error:#}")),
+            remove: remove.map(|result| result.map_err(|error| format!("{error:#}"))),
+        };
+        for error in [Some(&step.stop), step.remove.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|result| result.as_ref().err())
+        {
+            report.errors.push(format!("{}: {error}", step.definition));
         }
-        Kind::WindowsWorker { dir, pid_file } => {
-            if windows_worker_running(root, dir, pid_file, host)?.is_some() {
-                bail!(
-                    "the background proxy recorded in {} is still running",
-                    pid_file.display()
-                );
-            }
-            remove_files(std::slice::from_ref(pid_file))
-        }
+        report.steps.push(step);
     }
+    report
 }
 
 /// After units were stopped or deleted: `systemctl --user daemon-reload`.
@@ -173,9 +243,161 @@ pub(crate) fn finish_removals(host: &dyn Host, units_changed: bool) -> Result<()
     Ok(())
 }
 
-fn remove_files(paths: &[PathBuf]) -> Result<StepOutcome> {
+fn stop_locked(
+    cx: Context,
+    definition: &Definition,
+    notes: &mut Vec<String>,
+) -> Result<StepOutcome> {
+    let Some(fresh) = current(cx, definition)? else {
+        return Ok(StepOutcome::AlreadyDone);
+    };
+    if let ProcessState::Unknown { reason } = &fresh.process {
+        bail!(
+            "{}: cannot tell whether it runs: {reason}",
+            definition.describe()
+        );
+    }
+    match &fresh.kind {
+        Kind::SystemdUnit { name, .. } => match fresh.manager {
+            Manager::NotLoaded => Ok(StepOutcome::AlreadyDone),
+            Manager::Loaded => {
+                let was_running = fresh.running();
+                // Also disables an inactive unit, so it does not start at
+                // the next login.
+                cx.host.systemd_disable_now(name)?;
+                let shown = systemd::parse_show(&cx.host.systemd_show(name)?)?;
+                systemd::stopped(&shown)
+                    .with_context(|| format!("systemd user unit {name} after `disable --now`"))?;
+                Ok(if was_running {
+                    StepOutcome::Done
+                } else {
+                    StepOutcome::AlreadyDone
+                })
+            }
+            _ => bail!("systemd user unit {name}: unexpected manager state"),
+        },
+        Kind::LaunchAgent { target, .. } => match fresh.manager {
+            Manager::NotLoaded => Ok(StepOutcome::AlreadyDone),
+            Manager::Loaded => {
+                cx.host.launchctl_bootout(target)?;
+                let deadline = cx.host.now() + UNLOAD_WAIT;
+                while cx.host.launchctl_print(target)?.is_some() {
+                    if cx.host.now() >= deadline {
+                        bail!("launchctl bootout {target} did not unload it");
+                    }
+                    cx.host.sleep(POLL);
+                }
+                Ok(StepOutcome::Done)
+            }
+            _ => bail!("LaunchAgent {target}: unexpected manager state"),
+        },
+        Kind::LinuxWorker { .. } => match fresh.process {
+            ProcessState::Running {
+                pid: Some(pid),
+                started: Some(ticks),
+            } => stop_linux_worker(cx.host, pid, ticks, notes),
+            ProcessState::Stopped => Ok(StepOutcome::AlreadyDone),
+            _ => bail!("{}: no recorded identity to stop", definition.describe()),
+        },
+        Kind::WindowsWorker { .. } => match fresh.process {
+            ProcessState::Running {
+                pid: Some(pid),
+                started: Some(created),
+            } => {
+                cx.host.windows_stop(pid, created)?;
+                match judge::again(cx, definition)?.map(|now| now.process) {
+                    None | Some(ProcessState::Stopped) => Ok(StepOutcome::Done),
+                    Some(other) => bail!("pid {pid} still runs after the stop ({other:?})"),
+                }
+            }
+            ProcessState::Stopped => Ok(StepOutcome::AlreadyDone),
+            _ => bail!("{}: no recorded identity to stop", definition.describe()),
+        },
+    }
+}
+
+/// SIGTERM, 3 s, SIGKILL, 2 s (0.2.1). Each signal goes to the process with
+/// the recorded pid **and** start time only (through a pidfd where the
+/// kernel has one); a stopping worker whose main thread already exited is
+/// waited on, never treated as gone.
+fn stop_linux_worker(
+    host: &dyn Host,
+    pid: u32,
+    ticks: u64,
+    notes: &mut Vec<String>,
+) -> Result<StepOutcome> {
+    let state = linux_worker::State {
+        schema_version: 1,
+        pid,
+        start_time_ticks: ticks,
+        instance: None,
+    };
+    let gone = || -> Result<bool> {
+        Ok(
+            linux_worker::identity(&state, host.linux_process(pid)?.as_ref())
+                == linux_worker::Identity::GoneOrReused,
+        )
+    };
+    for (signal, wait) in [
+        (LinuxSignal::Term, TERM_WAIT),
+        (LinuxSignal::Kill, KILL_WAIT),
+    ] {
+        if gone()? {
+            return Ok(StepOutcome::Done);
+        }
+        match host.linux_signal(pid, ticks, signal)? {
+            Signalled::Gone => return Ok(StepOutcome::Done),
+            Signalled::Sent => {}
+            Signalled::SentWithoutPidfd => notes.push(format!(
+                "pid {pid}: {signal:?} sent with kill(2) right after the start-time check (no pidfd in this kernel)"
+            )),
+        }
+        let deadline = host.now() + wait;
+        while host.now() < deadline {
+            if gone()? {
+                return Ok(StepOutcome::Done);
+            }
+            host.sleep(POLL);
+        }
+    }
+    if gone()? {
+        return Ok(StepOutcome::Done);
+    }
+    bail!(
+        "the background proxy pid {pid} does not stop; end it (kill {pid}), then run `{} migrate` again",
+        crate::BRAND.binary_name
+    )
+}
+
+fn remove_locked(cx: Context, definition: &Definition) -> Result<StepOutcome> {
+    let Some(fresh) = current(cx, definition)? else {
+        return Ok(StepOutcome::AlreadyDone);
+    };
+    match &fresh.process {
+        ProcessState::Stopped => {}
+        ProcessState::Running { .. } => bail!("{} is still running", definition.describe()),
+        ProcessState::Unknown { reason } => {
+            bail!(
+                "{}: cannot tell whether it runs: {reason}",
+                definition.describe()
+            )
+        }
+    }
+    // Only what was there and verified at discovery is deleted; a path that
+    // appeared since is left for the next run to judge.
+    let verified =
+        |now: &Option<PathBuf>, then: &Option<PathBuf>, what: &str| -> Result<Option<PathBuf>> {
+            match (now, then) {
+                (Some(now), Some(then)) if now == then => Ok(Some(now.clone())),
+                (Some(now), _) => bail!(
+                    "{what} {} appeared after discovery; run the migration again",
+                    now.display()
+                ),
+                (None, _) => Ok(None),
+            }
+        };
     let mut outcome = StepOutcome::AlreadyDone;
-    for path in paths {
+    let mut delete = |path: &Path| -> Result<()> {
         match fs::remove_file(path) {
             Ok(()) => outcome = StepOutcome::Done,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -183,180 +405,44 @@ fn remove_files(paths: &[PathBuf]) -> Result<StepOutcome> {
                 return Err(error).with_context(|| format!("cannot delete {}", path.display()));
             }
         }
-    }
-    Ok(outcome)
-}
-
-fn stop_unit(name: &str, host: &dyn Host) -> Result<StepOutcome> {
-    let shown = systemd::parse_show(&host.systemd_show(name)?);
-    match systemd::load_state(&shown) {
-        systemd::Load::NotFound => return Ok(StepOutcome::AlreadyDone),
-        systemd::Load::Loaded => {}
-        systemd::Load::Other(state) => bail!("systemd user unit {name} has LoadState {state:?}"),
-    }
-    let was_active = systemd::active(&shown)?;
-    // Also disables an inactive unit, so it does not start at the next login.
-    host.systemd_disable_now(name)?;
-    let shown = systemd::parse_show(&host.systemd_show(name)?);
-    if systemd::load_state(&shown) == systemd::Load::Loaded && systemd::active(&shown)? {
-        bail!("systemd user unit {name} is still active after `disable --now`");
-    }
-    Ok(if was_active {
-        StepOutcome::Done
-    } else {
-        StepOutcome::AlreadyDone
-    })
-}
-
-/// The worker recorded in `pid_file` while it still runs, `None` when the
-/// file is gone or its process is.
-fn linux_worker_running(
-    root: &Path,
-    dir: &Path,
-    pid_file: &Path,
-    host: &dyn Host,
-) -> Result<Option<linux_worker::State>> {
-    let raw = match fs::read_to_string(pid_file) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot read {}", pid_file.display()));
-        }
+        Ok(())
     };
-    let state = linux_worker::parse_state(&raw)
-        .with_context(|| format!("cannot parse {}", pid_file.display()))?;
-    if !linux_worker::matches(&state, host.linux_process(state.pid)?) {
-        return Ok(None);
-    }
-    if !super::discover::instance_is(state.instance.as_deref(), dir, root) {
-        bail!(
-            "the running worker (pid {}) in {} was recorded for {}",
-            state.pid,
-            pid_file.display(),
-            state.instance.as_deref().unwrap_or("no directory")
-        );
-    }
-    Ok(Some(state))
-}
-
-fn stop_linux_worker(
-    root: &Path,
-    dir: &Path,
-    pid_file: &Path,
-    host: &dyn Host,
-) -> Result<StepOutcome> {
-    let Some(state) = linux_worker_running(root, dir, pid_file, host)? else {
-        return Ok(StepOutcome::AlreadyDone);
-    };
-    let still_running = || -> Result<bool> {
-        Ok(linux_worker::matches(
-            &state,
-            host.linux_process(state.pid)?,
-        ))
-    };
-    for (signal, wait) in [
-        (LinuxSignal::Term, TERM_WAIT),
-        (LinuxSignal::Kill, KILL_WAIT),
-    ] {
-        // Never signal a pid that is no longer the recorded worker.
-        if !still_running()? {
-            return Ok(StepOutcome::Done);
-        }
-        host.linux_signal(state.pid, signal)?;
-        let deadline = host.now() + wait;
-        while host.now() < deadline {
-            if !still_running()? {
-                return Ok(StepOutcome::Done);
-            }
-            host.sleep(POLL);
-        }
-    }
-    if still_running()? {
-        bail!(
-            "the background proxy pid {} does not stop; end it (kill {}), then run `{} migrate` again",
-            state.pid,
-            state.pid,
-            crate::BRAND.binary_name
-        );
-    }
-    Ok(StepOutcome::Done)
-}
-
-fn stop_agent(target: &str, host: &dyn Host) -> Result<StepOutcome> {
-    if host.launchctl_print(target)?.is_none() {
-        return Ok(StepOutcome::AlreadyDone);
-    }
-    host.launchctl_bootout(target)?;
-    let deadline = host.now() + UNLOAD_WAIT;
-    while host.launchctl_print(target)?.is_some() {
-        if host.now() >= deadline {
-            bail!("launchctl bootout {target} did not unload it");
-        }
-        host.sleep(POLL);
-    }
-    Ok(StepOutcome::Done)
-}
-
-/// The worker recorded in `pid_file` while it still runs: `(pid, created)`.
-fn windows_worker_running(
-    root: &Path,
-    dir: &Path,
-    pid_file: &Path,
-    host: &dyn Host,
-) -> Result<Option<(u32, u64)>> {
-    let raw = match fs::read_to_string(pid_file) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot read {}", pid_file.display()));
-        }
-    };
-    match windows::parse_state(&raw)
-        .with_context(|| format!("cannot parse {}", pid_file.display()))?
-    {
-        windows::State::V2 {
-            pid,
-            created,
-            instance,
-        } => match host.windows_process(pid)? {
-            super::WindowsProcess::Present {
-                created: actual,
-                running: true,
+    match (&fresh.kind, &definition.kind) {
+        (
+            Kind::SystemdUnit {
+                unit_file,
+                wants_link,
                 ..
-            } if actual == created => {
-                if !super::discover::instance_is(Some(&instance), dir, root) {
-                    bail!(
-                        "the running worker (pid {pid}) in {} was recorded for {instance}",
-                        pid_file.display()
-                    );
-                }
-                Ok(Some((pid, created)))
+            },
+            Kind::SystemdUnit {
+                unit_file: then_file,
+                wants_link: then_link,
+                ..
+            },
+        ) => {
+            let link = verified(wants_link, then_link, "the wants link")?;
+            let file = verified(unit_file, then_file, "the unit file")?;
+            // The link first: a run interrupted between the two leaves a
+            // unit file that the next run judges by itself.
+            if let Some(link) = link {
+                delete(&link)?;
             }
-            _ => Ok(None),
-        },
-        windows::State::Bare(pid) => match host.windows_process(pid)? {
-            super::WindowsProcess::Present { running: true, .. } => bail!(
-                "{} holds only a pid ({pid}), which cannot prove the process is a worker of this environment; end it, then retry",
-                pid_file.display()
-            ),
-            _ => Ok(None),
-        },
-    }
-}
-
-fn stop_windows_worker(
-    root: &Path,
-    dir: &Path,
-    pid_file: &Path,
-    host: &dyn Host,
-) -> Result<StepOutcome> {
-    let outcome = match windows_worker_running(root, dir, pid_file, host)? {
-        Some((pid, created)) => {
-            host.windows_stop(pid, created)?;
-            StepOutcome::Done
+            if let Some(file) = file {
+                delete(&file)?;
+            }
         }
-        None => StepOutcome::AlreadyDone,
-    };
-    host.windows_stop_log_followers(dir)?;
+        (Kind::LaunchAgent { plist, .. }, Kind::LaunchAgent { plist: then, .. }) => {
+            if let Some(plist) = verified(plist, then, "the plist")? {
+                delete(&plist)?;
+            }
+        }
+        (Kind::LinuxWorker { pid_file, .. }, Kind::LinuxWorker { .. })
+        | (Kind::WindowsWorker { pid_file, .. }, Kind::WindowsWorker { .. }) => {
+            // The judgment just read it as a regular file of a stopped
+            // worker.
+            delete(pid_file)?;
+        }
+        _ => bail!("{} changed kind since discovery", definition.describe()),
+    }
     Ok(outcome)
 }

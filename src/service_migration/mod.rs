@@ -1,6 +1,6 @@
 //! Old per-environment services, for the move to the single service
-//! (design rev 6.1 §3 steps 1-4; removed in 0.4 together with the old
-//! layout).
+//! (design rev 6.1 §3 steps 1-4, rev 6.2 §10; removed in 0.4 together with
+//! the old layout).
 //!
 //! This module only *finds*, *stops and deletes* the services 0.2.x left
 //! behind, records which environments were running, and checks afterwards
@@ -20,11 +20,16 @@
 //! process confirmed gone count as absent or stopped; every other failure is
 //! an explicit error state that blocks the migration ([`Discovery::blockers`]).
 //!
+//! One judgment per definition ([`judge`]) is shared by discovery and by
+//! the stop and delete steps: those judge the definition again from the
+//! current manager answer and files and refuse when its owner changed.
+//!
 //! Every operating-system call goes through [`Host`], so the decisions for
 //! all three platforms are tested on any platform with a fake host.
 
 mod discover;
 mod intent;
+mod judge;
 mod launchd;
 mod linux_worker;
 mod ports;
@@ -40,15 +45,18 @@ mod tests;
 
 // The interface `aitp migrate` and `--stop-for-update` build on; some of it
 // is only exercised by tests until then.
-#[cfg_attr(not(test), allow(unused_imports))]
+#[allow(unused_imports)]
 pub(crate) use discover::discover;
-#[cfg_attr(not(test), allow(unused_imports))]
+#[allow(unused_imports)]
 pub(crate) use intent::{INTENT_FILENAME, read_intent, record_intent};
-#[cfg_attr(not(test), allow(unused_imports))]
+#[allow(unused_imports)]
 pub(crate) use ports::{PortCheck, PortOutcome, check_listens};
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use stop::{StepOutcome, finish_removals, remove_definition, stop_definition};
-#[cfg_attr(not(test), allow(unused_imports))]
+#[allow(unused_imports)]
+pub(crate) use stop::{
+    EnvironmentStop, StepOutcome, finish_removals, remove_definition, stop_definition,
+    stop_environment,
+};
+#[allow(unused_imports)]
 pub(crate) use windows::{OccupantRole, scan_installed};
 
 use serde::Serialize;
@@ -109,16 +117,30 @@ pub(crate) fn provisional_verdict(root: &Path, id: &str) -> EnvVerdict {
 pub(crate) const DEFAULT_ID: &str = "default";
 pub(crate) const ENVIRONMENTS_DIR: &str = "environments";
 
+/// The environment id of a directory of `root` (`default` for the root,
+/// the directory name under `environments/`), if it is one.
+pub(crate) fn id_of_dir(root: &Path, dir: &Path) -> Option<String> {
+    if dir == root {
+        return Some(DEFAULT_ID.to_string());
+    }
+    let name = dir.file_name()?.to_str()?;
+    (dir.parent() == Some(root.join(ENVIRONMENTS_DIR).as_path())
+        && crate::environment_scope::environment_product(name).is_some())
+    .then(|| name.to_string())
+}
+
 /// What one discovery saw (rev 6.1 §3 step 1).
 #[derive(Debug, Serialize)]
 pub(crate) struct Discovery {
     pub(crate) root: PathBuf,
-    /// The default environment (when `root` exists) and every
-    /// `environments/<name>` whose name this program could have created.
+    /// The default environment (when it has a configuration or a Desktop
+    /// receipt) and every `environments/<name>` this program could have
+    /// created.
     pub(crate) environments: Vec<Environment>,
     pub(crate) definitions: Vec<Definition>,
     /// Failures that are not tied to one definition (a directory that
-    /// cannot be listed): each one blocks.
+    /// cannot be listed, a service manager that does not answer): each one
+    /// blocks.
     pub(crate) errors: Vec<String>,
 }
 
@@ -131,15 +153,15 @@ pub(crate) struct Environment {
 }
 
 /// The listen addresses an environment's old service binds: the main one
-/// from `config.json` and, when present, the Claude Desktop one from
-/// `desktop/claude/state/proxy.json`.
-#[derive(Debug, Clone, Serialize)]
+/// from `config.json` and the Claude Desktop one from a valid
+/// `desktop/claude/state/proxy.json` (0.2.1 `read_endpoint` rules).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Listens {
-    /// No `config.json`: nothing of this environment listens.
+    /// Neither a configuration nor a valid Desktop receipt.
     NotConfigured,
     Configured {
-        main: SocketAddr,
+        main: Option<SocketAddr>,
         desktop: Option<SocketAddr>,
     },
     Error {
@@ -159,12 +181,18 @@ pub(crate) struct Definition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Kind {
-    /// A systemd user unit; `files`: the unit file and its
-    /// `default.target.wants` link, those that exist.
-    SystemdUnit { name: String, files: Vec<PathBuf> },
+    /// A systemd user unit; `unit_file`: the unit file (a regular file),
+    /// `wants_link`: its `default.target.wants` link (pointing at that
+    /// file), each when it existed and was verified at discovery. Nothing
+    /// else is ever deleted for it.
+    SystemdUnit {
+        name: String,
+        unit_file: Option<PathBuf>,
+        wants_link: Option<PathBuf>,
+    },
     /// The Linux detached worker's state file.
     LinuxWorker { dir: PathBuf, pid_file: PathBuf },
-    /// A LaunchAgent; `plist` when the file exists.
+    /// A LaunchAgent; `plist` when the file existed at discovery.
     LaunchAgent {
         label: String,
         target: String,
@@ -191,6 +219,10 @@ pub(crate) enum Manager {
 pub(crate) enum ProcessState {
     Running {
         pid: Option<u32>,
+        /// Linux start ticks / Windows creation time of a recorded worker:
+        /// with the pid, what a stop re-checks before signalling.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        started: Option<u64>,
     },
     /// Confirmed not running (not loaded, inactive, the recorded process is
     /// gone or is another process now).
@@ -235,8 +267,7 @@ impl Definition {
     /// The environment directory this definition serves (owned ones): what
     /// a caller restores with `<old program> --instance-dir <dir> start`
     /// after a failed `--stop-for-update`, and what it reports as
-    /// `stopped: <dir>` after [`stop_definition`] returned
-    /// [`StepOutcome::Done`].
+    /// `stopped: <dir>` ([`EnvironmentStop::stopped`]).
     pub(crate) fn environment_dir(&self, root: &Path) -> Option<PathBuf> {
         match (&self.kind, &self.owner) {
             (Kind::LinuxWorker { dir, .. } | Kind::WindowsWorker { dir, .. }, _) => {
@@ -283,6 +314,22 @@ impl Discovery {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Owned definitions grouped by the environment directory they serve,
+    /// for [`stop_environment`] (one L4′ hold per environment).
+    pub(crate) fn owned_by_environment(&self) -> Vec<(PathBuf, Vec<Definition>)> {
+        let mut groups: Vec<(PathBuf, Vec<Definition>)> = Vec::new();
+        for definition in self.definitions.iter().filter(|d| d.owned()) {
+            let Some(dir) = definition.environment_dir(&self.root) else {
+                continue;
+            };
+            match groups.iter_mut().find(|(known, _)| *known == dir) {
+                Some((_, list)) => list.push(definition.clone()),
+                None => groups.push((dir, vec![definition.clone()])),
+            }
+        }
+        groups
     }
 
     /// Reasons this discovery cannot be acted on: nothing may be changed
@@ -362,8 +409,21 @@ pub(crate) enum Platform {
     Other,
 }
 
+/// Whether a systemd user manager can be asked (rev 6.1 S1: a failed
+/// query is not "no systemd").
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum SystemdAvailability {
+    Available,
+    /// The machine was not booted with systemd (no `/run/systemd/system`),
+    /// or the service manager is switched off for this run.
+    UnavailableByPlatform,
+    /// systemd runs, but the user manager did not answer.
+    QueryFailed(String),
+}
+
 /// `/proc` facts of a Linux process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LinuxProcess {
     /// The thread-group leader is a zombie (`Z`/`X` in `/proc/<pid>/stat`).
     /// Alone this does not mean the process is gone: when the main thread
@@ -373,15 +433,32 @@ pub(crate) struct LinuxProcess {
     /// Entries of `/proc/<pid>/task`: more than one means threads still run.
     pub(crate) threads: usize,
     pub(crate) start_ticks: u64,
-    /// The exact argument `__run-background-proxy` is on its command line.
+    /// The exact argument `__run-background-proxy` is on its command line
+    /// (false for an empty command line).
     pub(crate) worker_marker: bool,
 }
 
-/// A Windows process opened by pid.
+/// What a signal to a recorded Linux worker did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum Signalled {
+    /// Sent through a pidfd opened for the process whose start time was
+    /// checked after opening it.
+    Sent,
+    /// The kernel has no pidfd (before 5.3): sent with kill(2) after the
+    /// start-time check, which leaves a tiny reuse window.
+    SentWithoutPidfd,
+    /// No process with that pid and start time.
+    Gone,
+}
+
+/// A Windows process opened by pid with the strict rules of the migration:
+/// only "no such pid", "exited" and "created at another time" count as gone;
+/// denied access and failed queries are errors.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowsProcess {
-    /// No process this user could own has that pid.
+    /// No process has that pid.
     Gone,
     Present {
         created: u64,
@@ -393,12 +470,14 @@ pub(crate) enum WindowsProcess {
 }
 
 /// One process of the Windows scan: its current image path
-/// (`QueryFullProcessImageNameW`, which follows a rename) and command
-/// line, `None` where Windows refuses them.
+/// (`QueryFullProcessImageNameW`, which follows a rename), that path
+/// resolved on disk (long names, no `..`, no verbatim prefix) when Windows
+/// resolves it, and its command line; `None` where Windows refuses them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProcessRow {
     pub(crate) pid: u32,
     pub(crate) executable: Option<String>,
+    pub(crate) resolved: Option<String>,
     pub(crate) command_line: Option<String>,
 }
 
@@ -409,8 +488,7 @@ pub(crate) trait Host {
 
     // systemd --user (Linux)
     fn systemd_unit_dir(&self) -> anyhow::Result<PathBuf>;
-    /// The user manager answers (`systemctl --user show-environment`).
-    fn systemd_reachable(&self) -> bool;
+    fn systemd_availability(&self) -> SystemdAvailability;
     /// `systemctl --user show <unit> -p …` as `Key=Value` text.
     fn systemd_show(&self, unit: &str) -> anyhow::Result<String>;
     fn systemd_disable_now(&self, unit: &str) -> anyhow::Result<()>;
@@ -418,23 +496,28 @@ pub(crate) trait Host {
 
     // Linux processes
     fn linux_process(&self, pid: u32) -> anyhow::Result<Option<LinuxProcess>>;
-    /// Sends `signal`; a process that is already gone is not an error.
-    fn linux_signal(&self, pid: u32, signal: LinuxSignal) -> anyhow::Result<()>;
+    /// Sends `signal` to `pid` only if it still has start time
+    /// `start_ticks` (through a pidfd where the kernel has one).
+    fn linux_signal(
+        &self,
+        pid: u32,
+        start_ticks: u64,
+        signal: LinuxSignal,
+    ) -> anyhow::Result<Signalled>;
 
     // launchd (macOS)
     fn launchd_domain(&self) -> anyhow::Result<String>;
     fn launch_agents_dir(&self) -> anyhow::Result<PathBuf>;
     /// `launchctl print <target>`: `Ok(Some(text))` loaded, `Ok(None)` the
-    /// manager reports it does not know the target.
+    /// manager reports it does not know the target (exit 113 only).
     fn launchctl_print(&self, target: &str) -> anyhow::Result<Option<String>>;
     fn launchctl_bootout(&self, target: &str) -> anyhow::Result<()>;
 
     // Windows processes
     fn windows_process(&self, pid: u32) -> anyhow::Result<WindowsProcess>;
-    /// Terminates `pid` if it is still the process created at `created`.
+    /// Terminates `pid` if it is still the process created at `created`
+    /// and waits for it to exit.
     fn windows_stop(&self, pid: u32, created: u64) -> anyhow::Result<()>;
-    /// Stops the `aitp logs` followers recorded in `<dir>/log-followers`.
-    fn windows_stop_log_followers(&self, dir: &Path) -> anyhow::Result<()>;
     /// Every process whose image name is the program's (including the
     /// renamed-aside copies the setup script leaves), with its current
     /// image path.

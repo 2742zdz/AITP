@@ -5,17 +5,19 @@
 //!
 //! ```text
 //! __migrate-probe discover [--no-service-manager]
-//! __migrate-probe ports
+//! __migrate-probe ports [--no-service-manager]
 //! __migrate-probe stop [--no-service-manager]   # steps 1-4: intent, stop, delete, ports
-//! __migrate-probe scan --installed-exe <path>  # Windows: processes of the program
+//! __migrate-probe scan --installed-exe <path> [--replaced]
+//!     # Windows: processes of the program; without --replaced only
+//!     # non-workers refuse (before the replacement), with it any process
+//!     # does (after it)
 //! ```
 
 use super::{
-    Discovery, Host, PortCheck, RealHost, StepOutcome, check_listens, discover, finish_removals,
-    provisional_verdict, record_intent, remove_definition, scan_installed, stop_definition,
+    Discovery, Host, Kind, Listens, PortCheck, RealHost, check_listens, discover, finish_removals,
+    provisional_verdict, record_intent, scan_installed, stop_environment,
 };
 use anyhow::{Result, bail};
-use serde::Serialize;
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -33,6 +35,7 @@ pub(crate) enum Action {
 pub(crate) struct Args {
     action: Action,
     installed_exe: Option<PathBuf>,
+    replaced: bool,
     service_manager: bool,
 }
 
@@ -47,6 +50,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args> {
     let mut parsed = Args {
         action,
         installed_exe: None,
+        replaced: false,
         service_manager: true,
     };
     let mut rest = args[1..].iter();
@@ -59,6 +63,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args> {
                 parsed.installed_exe = Some(PathBuf::from(path));
             }
             "--no-service-manager" => parsed.service_manager = false,
+            "--replaced" if parsed.action == Action::Scan => parsed.replaced = true,
             other => bail!("{COMMAND}: unexpected argument {other}"),
         }
     }
@@ -85,25 +90,45 @@ pub(crate) fn run(args: Args) -> Result<()> {
         Action::Ports => {
             let discovery = discover(&root, &host, &provisional_verdict);
             let ports = check_listens(&discovery);
-            let failures = port_failures(&ports);
-            (json!({ "ports": ports }), failures)
+            // Listing and parsing failures are failures here too (S4): an
+            // environment whose address cannot be read was not checked.
+            let mut failures = discovery.errors.clone();
+            for environment in &discovery.environments {
+                if let Listens::Error { reason } = &environment.listens {
+                    failures.push(format!("environment {}: {reason}", environment.id));
+                }
+            }
+            failures.extend(port_failures(&ports));
+            (json!({ "ports": ports, "errors": failures }), failures)
         }
         Action::Stop => stop_all(&root, &host),
         Action::Scan => {
             let installed = args.installed_exe.unwrap_or_default();
             let scan = scan_installed(&host, &installed)?;
-            let failures = scan
-                .others
+            let refused = if args.replaced {
+                scan.workers.iter().chain(&scan.others).collect::<Vec<_>>()
+            } else {
+                scan.others.iter().collect()
+            };
+            let failures = refused
                 .iter()
                 .map(|occupant| {
                     format!(
-                        "pid {} runs {} ({:?}); close it, then retry",
+                        "pid {}: {} ({:?}); close it, then retry",
                         occupant.pid,
-                        installed.display(),
+                        occupant.executable.as_deref().unwrap_or("unreadable path"),
                         occupant.role
                     )
                 })
                 .collect::<Vec<_>>();
+            debug_assert_eq!(
+                failures.is_empty(),
+                !if args.replaced {
+                    scan.blocks_after_replace()
+                } else {
+                    scan.blocks_stop_for_update()
+                }
+            );
             (json!({ "scan": scan }), failures)
         }
     };
@@ -122,17 +147,12 @@ fn port_failures(ports: &[PortCheck]) -> Vec<String> {
         .collect()
 }
 
-#[derive(Serialize)]
-struct StepReport {
-    definition: String,
-    stop: Option<std::result::Result<StepOutcome, String>>,
-    remove: Option<std::result::Result<StepOutcome, String>>,
-}
-
 /// Steps 1-4 of rev 6.1 §3 (what `--stop-for-update` will do): discover;
-/// refuse on any blocker; record the running set; stop and delete every
-/// definition of this root; reload systemd; probe every listen.
+/// refuse on any blocker; record the running set; per environment, under
+/// its L4′, stop and delete every definition; reload systemd; probe every
+/// listen.
 fn stop_all(root: &std::path::Path, host: &dyn Host) -> (serde_json::Value, Vec<String>) {
+    let deadline = host.now() + super::stop::LOCK_WAIT;
     let discovery: Discovery = discover(root, host, &provisional_verdict);
     let blockers = discovery.blockers();
     if !blockers.is_empty() {
@@ -152,43 +172,30 @@ fn stop_all(root: &std::path::Path, host: &dyn Host) -> (serde_json::Value, Vec<
         }
     };
     let mut failures = Vec::new();
-    let mut steps = Vec::new();
+    let mut environments = Vec::new();
     let mut units_changed = false;
-    // `stopped: <dir>` of the one-liner contract: environments whose
-    // service this run actually stopped.
-    let mut stopped_dirs = Vec::new();
-    for definition in discovery
-        .definitions
-        .iter()
-        .filter(|definition| definition.owned())
-    {
-        let mut step = StepReport {
-            definition: definition.describe(),
-            stop: None,
-            remove: None,
-        };
-        let stopped = stop_definition(root, definition, host);
-        let stopped_ok = stopped.is_ok();
-        if matches!(stopped, Ok(StepOutcome::Done))
-            && let Some(dir) = definition.environment_dir(root)
-        {
-            stopped_dirs.push(dir);
-        }
-        step.stop = Some(stopped.map_err(|error| format!("{error:#}")));
-        if stopped_ok {
-            let removed = remove_definition(root, definition, host);
-            if removed.is_ok() && matches!(definition.kind, super::Kind::SystemdUnit { .. }) {
-                units_changed = true;
-            }
-            step.remove = Some(removed.map_err(|error| format!("{error:#}")));
-        }
-        for result in [&step.stop, &step.remove].into_iter().flatten() {
-            if let Err(error) = result {
-                failures.push(format!("{}: {error}", step.definition));
-            }
-        }
-        steps.push(step);
+    for (dir, definitions) in discovery.owned_by_environment() {
+        let report = stop_environment(
+            root,
+            &dir,
+            &definitions,
+            host,
+            &provisional_verdict,
+            deadline,
+        );
+        units_changed |= definitions
+            .iter()
+            .any(|definition| matches!(definition.kind, Kind::SystemdUnit { .. }));
+        failures.extend(report.errors.iter().cloned());
+        environments.push(report);
     }
+    // `stopped: <dir>` of the one-liner contract: environments whose service
+    // this run actually stopped, even when a later step failed.
+    let stopped = environments
+        .iter()
+        .filter(|report| report.stopped)
+        .map(|report| report.dir.clone())
+        .collect::<Vec<_>>();
     let reload = finish_removals(host, units_changed).map_err(|error| format!("{error:#}"));
     if let Err(error) = &reload {
         failures.push(format!("systemctl --user daemon-reload: {error}"));
@@ -199,8 +206,8 @@ fn stop_all(root: &std::path::Path, host: &dyn Host) -> (serde_json::Value, Vec<
         json!({
             "discovery": discovery,
             "intent": intent,
-            "steps": steps,
-            "stopped": stopped_dirs,
+            "environments": environments,
+            "stopped": stopped,
             "daemon_reload": reload.is_ok(),
             "ports": ports,
             "changed": true,

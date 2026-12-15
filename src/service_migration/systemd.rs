@@ -9,12 +9,21 @@ use std::collections::BTreeMap;
 pub(crate) const SHOW_PROPERTIES: &str =
     "LoadState,ActiveState,MainPID,ExecStart,Environment,FragmentPath";
 
-/// `Key=Value` lines of `systemctl show`.
-pub(crate) fn parse_show(text: &str) -> BTreeMap<String, String> {
-    text.lines()
-        .filter_map(|line| line.split_once('='))
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect()
+/// `Key=Value` lines of `systemctl show`. A property this code reads that
+/// appears twice is refused (rev 6.1 S1: never pick one of two answers).
+pub(crate) fn parse_show(text: &str) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if map.insert(key.to_string(), value.to_string()).is_some()
+            && SHOW_PROPERTIES.split(',').any(|known| known == key)
+        {
+            bail!("systemctl show reports {key} twice");
+        }
+    }
+    Ok(map)
 }
 
 /// The manager's view of one unit.
@@ -44,6 +53,18 @@ pub(crate) fn active(show: &BTreeMap<String, String>) -> Result<bool> {
         Some("inactive" | "failed") => Ok(false),
         Some(other) => bail!("unexpected ActiveState {other:?}"),
         None => bail!("no ActiveState in the manager's answer"),
+    }
+}
+
+/// After `disable --now`: stopped only when the manager no longer knows the
+/// unit or reports it loaded and inactive/failed. An unknown LoadState, a
+/// masked unit or an empty answer is not a successful stop (rev 6.1 S1).
+pub(crate) fn stopped(show: &BTreeMap<String, String>) -> Result<()> {
+    match load_state(show) {
+        Load::NotFound => Ok(()),
+        Load::Loaded if !active(show)? => Ok(()),
+        Load::Loaded => bail!("still active"),
+        Load::Other(state) => bail!("LoadState {state:?} after the stop"),
     }
 }
 
@@ -130,9 +151,13 @@ pub(crate) fn served_dir(
     environment: &[String],
     home_var: &str,
 ) -> Result<String> {
-    let [_, flag, dir] = argv else {
+    let [program, flag, dir] = argv else {
         bail!("ExecStart is not `<program> --instance-dir <dir>`: {argv:?}");
     };
+    // A Unix path whatever platform judges it (the tests run everywhere).
+    if !program.starts_with('/') {
+        bail!("ExecStart program {program:?} is not an absolute path");
+    }
     if flag != "--instance-dir" {
         bail!("ExecStart is not `<program> --instance-dir <dir>`: {argv:?}");
     }

@@ -70,12 +70,14 @@ pub(crate) enum OccupantRole {
     Unidentified,
 }
 
+/// One process of the scan. The report names the pid, the image path, the
+/// role and the command word only, never the full command line (it may
+/// carry arguments a user typed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Occupant {
     pub(crate) pid: u32,
     pub(crate) role: OccupantRole,
     pub(crate) executable: Option<String>,
-    pub(crate) command_line: Option<String>,
 }
 
 /// The processes that keep the installed program busy, split the way the
@@ -87,31 +89,101 @@ pub(crate) struct ExeScan {
     pub(crate) others: Vec<Occupant>,
 }
 
+impl ExeScan {
+    /// Before the replacement (`--stop-for-update`): workers are stopped
+    /// through their records, so only the other occupants refuse.
+    pub(crate) fn blocks_stop_for_update(&self) -> bool {
+        !self.others.is_empty()
+    }
+
+    /// After the replacement: nothing at all may still run the installed
+    /// program or a renamed-aside copy of it.
+    pub(crate) fn blocks_after_replace(&self) -> bool {
+        !self.workers.is_empty() || !self.others.is_empty()
+    }
+}
+
 /// Processes running `installed` (or a copy the setup script renamed
 /// aside next to it, `.<binary>.replace.<guid>.bak`), except this one,
 /// judged by their **current image path** (rev 6.2 §10: a renamed-aside old
 /// process must not look like the installed program, and other products'
-/// workers share the `__run-background-proxy` command line). A process of
-/// the program's image name whose path cannot be read counts as an
-/// occupant of unknown role (unknown refuses).
+/// workers share the `__run-background-proxy` command line). Paths are
+/// compared after resolving them (long names, `..`, verbatim prefix); a
+/// process of the program's image name whose path cannot be read or
+/// resolved counts as an occupant of unknown role (unknown refuses).
 pub(crate) fn scan_installed(host: &dyn Host, installed: &Path) -> Result<ExeScan> {
     let rows = host.windows_program_processes()?;
-    Ok(classify(&rows, installed, std::process::id()))
+    let resolved = resolve_installed(installed);
+    Ok(classify(&rows, &resolved, std::process::id()))
 }
 
-pub(crate) fn classify(rows: &[ProcessRow], installed: &Path, own_pid: u32) -> ExeScan {
+/// The installed program's path resolved on disk where possible (long
+/// names), else normalized by text.
+fn resolve_installed(installed: &Path) -> String {
+    match std::fs::canonicalize(installed) {
+        Ok(path) => normalize_path(&path.to_string_lossy()),
+        Err(_) => normalize_path(&installed.to_string_lossy()),
+    }
+}
+
+/// A Windows path as text, for comparison: verbatim prefix removed
+/// (`\\?\UNC\` becomes `\\`), `/` as `\`, `.` dropped, `..` applied,
+/// lower case.
+pub(crate) fn normalize_path(text: &str) -> String {
+    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(text).to_string()
+    };
+    let text = text.replace('/', "\\");
+    let (prefix, rest) = if let Some(rest) = text.strip_prefix(r"\\") {
+        (r"\\", rest)
+    } else {
+        ("", text.as_str())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                // Never above the drive or share.
+                if parts.len() > 1 {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("{prefix}{}", parts.join("\\")).to_lowercase()
+}
+
+pub(crate) fn classify(rows: &[ProcessRow], installed: &str, own_pid: u32) -> ExeScan {
     let mut scan = ExeScan::default();
+    let installed = normalize_path(installed);
     for row in rows.iter().filter(|row| row.pid != own_pid) {
-        let role = match &row.executable {
-            None => OccupantRole::Unidentified,
-            Some(path) if same_program(path, installed) => role_of(row.command_line.as_deref()),
-            Some(_) => continue,
+        let role = match (&row.executable, &row.resolved) {
+            (None, _) => OccupantRole::Unidentified,
+            (Some(_), Some(resolved)) if same_program(&normalize_path(resolved), &installed) => {
+                role_of(row.command_line.as_deref())
+            }
+            (Some(_), Some(_)) => continue,
+            // Not resolvable on disk: the text form decides, and a name that
+            // could be the program (short name, odd spelling) is unknown.
+            (Some(path), None) => {
+                let path = normalize_path(path);
+                if same_program(&path, &installed) {
+                    role_of(row.command_line.as_deref())
+                } else if same_file_name(&path, &installed) {
+                    OccupantRole::Unidentified
+                } else {
+                    continue;
+                }
+            }
         };
         let occupant = Occupant {
             pid: row.pid,
             role,
             executable: row.executable.clone(),
-            command_line: row.command_line.clone(),
         };
         if occupant.role == OccupantRole::Worker {
             scan.workers.push(occupant);
@@ -122,17 +194,9 @@ pub(crate) fn classify(rows: &[ProcessRow], installed: &Path, own_pid: u32) -> E
     scan
 }
 
-/// `path` is the installed program, or the renamed-aside copy of it
-/// (case-insensitive, `\\?\` prefix ignored).
-fn same_program(path: &str, installed: &Path) -> bool {
-    let plain = |text: &str| {
-        text.strip_prefix(r"\\?\")
-            .unwrap_or(text)
-            .replace('/', "\\")
-            .to_lowercase()
-    };
-    let path = plain(path);
-    let installed = plain(&installed.to_string_lossy());
+/// Both normalized: `path` is the installed program, or the renamed-aside
+/// copy of it in the same directory.
+fn same_program(path: &str, installed: &str) -> bool {
     if path == installed {
         return true;
     }
@@ -141,17 +205,40 @@ fn same_program(path: &str, installed: &Path) -> bool {
     else {
         return false;
     };
-    let aside = format!(".{}.replace.", crate::BRAND.binary_name.to_lowercase());
-    dir == installed_dir && name.starts_with(&aside) && name.ends_with(".bak")
+    dir == installed_dir && is_aside_name(name)
 }
 
-/// The command of a program command line (selector options skipped).
+fn is_aside_name(name: &str) -> bool {
+    let aside = format!(".{}.replace.", crate::BRAND.binary_name.to_lowercase());
+    name.starts_with(&aside) && name.ends_with(".bak")
+}
+
+/// Same file name as the program, or an aside name, in any directory.
+fn same_file_name(path: &str, installed: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or(path);
+    let installed_name = installed.rsplit('\\').next().unwrap_or(installed);
+    name == installed_name || is_aside_name(name) || name.contains('~')
+}
+
+/// The command of a program command line (selector options skipped). The
+/// worker is exactly what 0.2.x spawns: `__run-background-proxy` alone or
+/// with `--instance-v2`; anything else with that word is another command.
 fn role_of(command_line: Option<&str>) -> OccupantRole {
     let Some(command_line) = command_line else {
         return OccupantRole::Unidentified;
     };
     let words = command_words(command_line);
-    let mut args = words.iter().skip(1).map(String::as_str);
+    let args = words.iter().skip(1).map(String::as_str).collect::<Vec<_>>();
+    match args.as_slice() {
+        ["__run-background-proxy"] | ["__run-background-proxy", "--instance-v2"] => {
+            return OccupantRole::Worker;
+        }
+        ["__run-background-proxy", ..] => {
+            return OccupantRole::Other("__run-background-proxy".into());
+        }
+        _ => {}
+    }
+    let mut args = args.into_iter();
     let command = loop {
         match args.next() {
             Some("--environment" | "--instance-dir") => {
@@ -164,13 +251,68 @@ fn role_of(command_line: Option<&str>) -> OccupantRole {
     };
     match command {
         None | Some("-v" | "--verbose") => OccupantRole::Foreground,
-        Some("__run-background-proxy") => OccupantRole::Worker,
         Some("__service") => OccupantRole::Supervisor,
         Some(word @ ("claude" | "codex")) => OccupantRole::Launcher(word.to_string()),
         Some("ui") => OccupantRole::Ui,
         Some("logs") => OccupantRole::Logs,
         Some(other) => OccupantRole::Other(other.to_string()),
     }
+}
+
+/// Win32 error codes of `OpenProcess`, as the migration reads them (rev
+/// 6.1 S1): only "no such process" (`ERROR_INVALID_PARAMETER`) means gone;
+/// access denied and everything else is an error, never "gone".
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum OpenFailure {
+    NoSuchProcess,
+    /// Try again with query rights only (`ERROR_ACCESS_DENIED` for the
+    /// full rights).
+    RetryLimited,
+    Error(i32),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const ERROR_INVALID_PARAMETER: i32 = 87;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const STILL_ACTIVE: u32 = 259;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const WAIT_OBJECT_0: u32 = 0;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const WAIT_TIMEOUT: u32 = 258;
+
+/// `first`: the error of the open with the wanted rights; `limited`: the
+/// error of the retry with query rights only.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn open_failure(first: i32, limited: Option<i32>) -> OpenFailure {
+    match (first, limited) {
+        (ERROR_INVALID_PARAMETER, _) => OpenFailure::NoSuchProcess,
+        (ERROR_ACCESS_DENIED, None) => OpenFailure::RetryLimited,
+        (ERROR_ACCESS_DENIED, Some(ERROR_INVALID_PARAMETER)) => OpenFailure::NoSuchProcess,
+        (ERROR_ACCESS_DENIED, Some(code)) => OpenFailure::Error(code),
+        (code, _) => OpenFailure::Error(code),
+    }
+}
+
+/// `WaitForSingleObject(handle, 0)`: running, exited, or an error.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn wait_running(result: u32, error: i32) -> Result<bool> {
+    match result {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_OBJECT_0 => Ok(false),
+        other => bail!("cannot wait on the process ({other:#x}, error {error})"),
+    }
+}
+
+/// `GetExitCodeProcess` (restricted handles): running, exited, or an error.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn exit_code_running(succeeded: bool, code: u32, error: i32) -> Result<bool> {
+    if !succeeded {
+        bail!("cannot read the process exit code (error {error})");
+    }
+    Ok(code == STILL_ACTIVE)
 }
 
 /// Words of a Windows command line (CommandLineToArgvW rules for quotes

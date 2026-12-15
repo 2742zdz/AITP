@@ -737,16 +737,18 @@ def scenario_migrate_probe(ctx: Ctx) -> None:
               sorted(report.get("running", [])) == sorted(ids.values()), f"running={report.get('running')}")
     definitions = report.get("discovery", {}).get("definitions", [])
     kind = "systemd_unit" if ctx.mode == "systemd" else "linux_worker"
-    owners = sorted(d["owner"].get("id", "?") for d in definitions)
-    ctx.check(f"discover: one {kind} per environment, owned by it",
-              all(d["kind"]["type"] == kind for d in definitions) and owners == sorted(ids.values()),
-              f"kinds={[d['kind']['type'] for d in definitions]} owners={owners}")
-    if ctx.mode == "systemd":
-        ctx.check("discover: units loaded per the manager",
-                  all(d["manager"]["state"] == "loaded" for d in definitions), str([d["manager"] for d in definitions]))
-    seen_pids = sorted(d["process"].get("pid") or 0 for d in definitions)
-    ctx.check("discover: running pids are the services' pids", seen_pids == sorted(p or -1 for p in pids.values()),
-              f"seen={seen_pids} services={pids}")
+    ctx.check("discover: one definition per environment", len(definitions) == len(names),
+              f"definitions={len(definitions)}")
+    # Environment by environment: its one definition, of the expected
+    # kind, running with that environment's service pid.
+    for name in names:
+        mine = [d for d in definitions if d["owner"].get("id") == ids[name]]
+        d = mine[0] if len(mine) == 1 else {}
+        ok = (len(mine) == 1 and d["kind"]["type"] == kind
+              and d["process"].get("state") == "running" and d["process"].get("pid") == pids[name]
+              and (ctx.mode != "systemd" or d["manager"]["state"] == "loaded"))
+        ctx.check(f"discover: {name} = one running {kind} with its service pid", ok,
+                  f"definitions={[(x['kind']['type'], x['process'], x['manager']) for x in mine]} service pid={pids[name]}")
     ctx.expect_same_services(before, ctx.observe("after discover"), "discover changes nothing")
 
     rc, report = migrate_probe(ctx, "ports")
@@ -777,6 +779,9 @@ def scenario_migrate_probe(ctx: Ctx) -> None:
     recorded = json.loads(intent.read_text()).get("running") if intent.exists() else None
     ctx.check("stop: intent file = environments running at discovery", recorded == expected_intent,
               f"intent={recorded} expected={expected_intent}")
+    stopped = sorted("default" if Path(d) == ctx.root else Path(d).name for d in report.get("stopped", []))
+    ctx.check("stop: `stopped` = environments whose service this run stopped", stopped == expected_intent,
+              f"stopped={report.get('stopped')} expected={expected_intent}")
     if orphan is not None:
         port = int(ctx.config("codex")["listen"].rsplit(":", 1)[1])
         failed = [p for p in report.get("ports", []) if p["outcome"]["state"] != "free"]
@@ -807,8 +812,9 @@ def scenario_migrate_probe(ctx: Ctx) -> None:
     changed = [p for p, h in after["protected_sha256"].items() if before["protected_sha256"].get(p) != h]
     ctx.check("protected product files unchanged", not changed, ", ".join(changed))
     rc, report = migrate_probe(ctx, "stop")
-    ctx.check("stop again: exit 0, nothing to do", rc == 0 and not report.get("steps"),
-              f"exit={rc} steps={report.get('steps')}")
+    ctx.check("stop again: exit 0, nothing to do",
+              rc == 0 and report.get("environments") == [] and report.get("stopped") == [],
+              f"exit={rc} environments={report.get('environments')} stopped={report.get('stopped')}")
 
 
 def pending(text: str) -> Callable[[Ctx], None]:
