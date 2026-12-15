@@ -292,18 +292,22 @@ pub(crate) fn proxy_runtime_config_changed(
     previous: Option<&AppConfig>,
     current: &AppConfig,
 ) -> bool {
-    proxy_runtime_config_changed_for(previous, current, crate::provider_profiles::enabled())
+    proxy_runtime_config_changed_for(
+        previous,
+        current,
+        crate::policy().claude_routing == crate::ClaudeRouting::Store,
+    )
 }
 
 pub(crate) fn proxy_runtime_config_changed_for(
     previous: Option<&AppConfig>,
     current: &AppConfig,
-    profiles: bool,
+    store_routing: bool,
 ) -> bool {
     let Some(previous) = previous else {
         return true;
     };
-    if profiles {
+    if store_routing {
         // Provider profiles (§1.7): the Claude route is switched by the
         // running proxy's poller, so a diff only in `providers.claude` does
         // not restart it. The default route still does while Codex uses it
@@ -494,7 +498,7 @@ pub(crate) fn read_app_config_at_if_present(path: &Path) -> Result<Option<AppCon
 /// plain read; only a read this user is denied is explained (another owner
 /// and the fix), so nothing that was read before is refused now.
 fn read_config_text(path: &Path) -> Result<String> {
-    if !crate::provider_profiles::enabled() {
+    if crate::policy().private_files == crate::PrivateFiles::Compatible {
         // `fs::read_to_string` in two steps: only a denied open is
         // looked into; a failed read keeps its error.
         let mut file = match fs::File::open(path) {

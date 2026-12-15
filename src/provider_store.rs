@@ -4,7 +4,8 @@
 //! projection into `config.json`, and the key-only import.
 //!
 //! Nothing here runs, and none of these files is opened, created or
-//! deleted, unless `provider_profiles::enabled()`.
+//! deleted, unless the product policy routes Claude through the store
+//! (`ClaudeRouting::Store`).
 
 use super::*;
 use crate::model_map::{MappingProfile, Tier as MapTier, TierTarget};

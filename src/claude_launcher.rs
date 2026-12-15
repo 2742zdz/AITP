@@ -59,7 +59,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let config = read_app_config()
         .with_context(|| format!("{brand_product} local proxy is not configured; run the {brand_product} Claude setup first", brand_product = BRAND.product_name))?;
     // Provider profiles: the child gets the local secret, never a key.
-    let local_secret = if crate::provider_profiles::enabled() {
+    let local_secret = if crate::policy().claude_routing == crate::ClaudeRouting::Store {
         crate::provider_cli::launcher_secret()?
     } else {
         None

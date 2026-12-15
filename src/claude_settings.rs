@@ -48,16 +48,16 @@ pub(crate) fn migrate_legacy_claude_no_proxy_for_instance(listen: &str) -> Resul
 pub(crate) fn migrate_legacy_claude_no_proxy(settings_path: &Path, listen: &str) -> Result<()> {
     // With provider profiles the settings may hold the local secret: read
     // only a file this user owns, write it privately.
-    let profiles = crate::provider_profiles::enabled();
+    let private = crate::policy().private_files == crate::PrivateFiles::Strict;
     let read = |path: &Path| -> Result<Option<Vec<u8>>> {
-        if profiles {
+        if private {
             crate::private_file::read_owned(path)
         } else {
             Ok(fs::read(path).ok())
         }
     };
     let original = read(settings_path)?;
-    let mut settings = match (profiles, &original) {
+    let mut settings = match (private, &original) {
         (true, Some(raw)) => parse_json_object_bytes(settings_path, raw)?,
         (true, None) => Map::new(),
         (false, _) => load_json_object(settings_path)?,
@@ -86,7 +86,7 @@ pub(crate) fn migrate_legacy_claude_no_proxy(settings_path: &Path, listen: &str)
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
     // With provider profiles the settings may hold a key: never a backup
     // more readable than the private file it copies.
-    if profiles {
+    if private {
         crate::private_file::backup(settings_path, &timestamp)?;
         let mut bytes = serde_json::to_vec_pretty(&Value::Object(settings))?;
         bytes.push(b'\n');
