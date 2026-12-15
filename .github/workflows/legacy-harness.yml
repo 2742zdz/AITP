@@ -1,0 +1,81 @@
+name: Legacy 0.2.1 harness
+
+# The 0.2.1 compatibility harness (tests/legacy): real 0.2.1 services in
+# disposable containers, with systemd as PID 1 and without it. Runs when the
+# harness changes and on demand; the migration work (PR3b) adds its
+# scenarios to the list below.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tests/legacy/**'
+      - 'scripts/e2e/mock_gateway.py'
+      - '.github/workflows/legacy-harness.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: legacy-harness-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (systemd and plain)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
+        with:
+          toolchain: '1.97.0'
+
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the candidate
+        run: cargo build --locked --release --bin aitp
+
+      - name: Fetch 0.2.1 and build the image
+        run: |
+          python3 tests/legacy/harness.py fetch --dest "$RUNNER_TEMP/aitp-0.2.1"
+          python3 tests/legacy/harness.py image
+
+      - name: Scenarios
+        run: |
+          failed=0
+          for mode in systemd plain; do
+            for scenario in baseline legacy-oneliner; do
+              echo "::group::$scenario ($mode)"
+              set +e
+              python3 tests/legacy/harness.py run --scenario "$scenario" --mode "$mode" \
+                --candidate target/release/aitp --legacy-dir "$RUNNER_TEMP/aitp-0.2.1" \
+                --evidence-dir "$RUNNER_TEMP/evidence/$scenario-$mode"
+              status=$?
+              set -e
+              echo "::endgroup::"
+              if [ "$status" -ne 0 ]; then
+                echo "::error::$scenario ($mode) exited with $status"
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: legacy-harness-evidence
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: ignore
+          retention-days: 14
