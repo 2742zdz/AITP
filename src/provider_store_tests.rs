@@ -1222,7 +1222,7 @@ fn config_and_settings_owner_checked() {
     for error in [config_read.as_ref().err(), digest.as_ref().err()] {
         let error = error.expect("refused");
         assert!(error.is::<crate::ConfigNotOwned>(), "{error:#}");
-        assert!(format!("{error}").contains("sudo chown"), "{error}");
+        assert!(format!("{error}").contains("will not use it"), "{error}");
     }
     for result in [
         config_read.map(|_| ()),

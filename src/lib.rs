@@ -968,10 +968,6 @@ fn protect_existing_ca_key(key_path: &Path, key_pem: &str, private: bool) -> Res
     }
 }
 
-/// Creates one of this program's state directories, or the Claude
-/// directory when it does not exist yet. With provider profiles every
-/// directory created here is 0700 on Unix (an existing one is left as it
-/// is); otherwise as before.
 /// A state directory (and the Claude configuration directory): a missing
 /// one is created owner-only in every distribution, an existing one is left
 /// as it is (`private_file::create_state_dir`).
@@ -1591,7 +1587,20 @@ fn initialize_codex_local_proxy_at_with(
         .as_ref()
         .and_then(|existing| existing.get("upstream_proxy")?.as_str())
         .map(str::to_string);
-    (io.backup)(&config_path, timestamp)?;
+    // A config.json this user may not read stops the backup: say whose
+    // it is and the fix (only when the copy was denied).
+    (io.backup)(&config_path, timestamp).map_err(|error| {
+        let denied = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        });
+        if denied {
+            explain_config_read_error(&config_path, error)
+        } else {
+            error
+        }
+    })?;
     let ca_cert_path = config_dir.join(CA_FILENAME.get());
     let ca_key_path = config_dir.join(CA_KEY_FILENAME.get());
     let _ca_changed = ensure_installation_ca(&ca_cert_path, &ca_key_path, timestamp)?;
@@ -12230,6 +12239,55 @@ HTTPS_PROXY="http://127.0.0.1:1111"
         egress.upstream_proxy = Some("direct".to_string());
         assert_eq!(changed(&egress), (true, true));
         assert_eq!(changed(&with_codex), (true, true));
+    }
+
+    /// `init-codex` whose config.json backup is denied: the error names
+    /// the owner when the file is another account's, and is unchanged when
+    /// it is this user's or the failure is not a denial.
+    #[cfg(unix)]
+    #[test]
+    fn init_codex_explains_a_denied_backup_of_another_accounts_config() {
+        let temporary = tempfile::tempdir().unwrap();
+        fs::write(temporary.path().join(CONFIG_FILENAME.get()), b"{}").unwrap();
+        let args = InitArgs {
+            base_url: "https://gateway.example.test/v1".to_string(),
+            api_key: "TEST_ONLY_CODEX_PROXY_KEY".to_string(),
+            websockets: false,
+            configure_vscode_editor: false,
+            trust_vscode_ca: false,
+            brief: false,
+        };
+        let run = |kind: std::io::ErrorKind, owner: Option<u32>| {
+            let backup = move |_: &Path, _: &str| -> Result<()> {
+                Err(anyhow::Error::new(std::io::Error::from(kind)).context("failed to back up"))
+            };
+            private_file::TEST_OWNER.with(|pretend| pretend.set(owner));
+            let result = initialize_codex_local_proxy_at_with(
+                temporary.path(),
+                &args,
+                "test-denied",
+                &ConfigIo {
+                    write: &write_app_config_at,
+                    backup: &backup,
+                },
+            );
+            private_file::TEST_OWNER.with(|pretend| pretend.set(None));
+            result.err().expect("the backup fails")
+        };
+        let denied = run(std::io::ErrorKind::PermissionDenied, Some(4242));
+        assert!(denied.is::<ConfigNotOwned>(), "{denied:#}");
+        assert!(denied.to_string().contains("will not use it"), "{denied}");
+        for (kind, owner) in [
+            (std::io::ErrorKind::PermissionDenied, None),
+            (std::io::ErrorKind::StorageFull, Some(4242)),
+        ] {
+            let error = run(kind, owner);
+            assert!(!error.is::<ConfigNotOwned>(), "{error:#}");
+            assert!(
+                error.to_string().starts_with("failed to back up"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]

@@ -2439,6 +2439,16 @@ pub(crate) fn read_config(paths: &StorePaths) -> Result<Option<AppConfig>> {
     }
 }
 
+/// `config.json` for init: one that cannot be read or parsed is rebuilt
+/// from init's arguments (`None`), but one of another account is refused
+/// here, before init changes anything (its commit would refuse it anyway).
+fn init_config(paths: &StorePaths) -> Result<Option<AppConfig>> {
+    match read_config(paths) {
+        Err(error) if error.is::<crate::ConfigNotOwned>() => Err(error),
+        result => Ok(result.ok().flatten()),
+    }
+}
+
 /// The settings step of `op` (idempotent; derived from the store and the
 /// config): `init` writes the full init settings, `create` replaces a
 /// migrated key with the local secret under the startup-migration guards.
@@ -3357,7 +3367,7 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
         && let Some(kind) = restored_kind(paths, store, digest)
     {
         let config = match preparer {
-            Preparer::Init => read_config(paths).ok().flatten(),
+            Preparer::Init => init_config(paths)?,
             _ => read_config(paths)?,
         };
         return Ok(Prepared {
@@ -3381,7 +3391,7 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
     // init repairs from its own arguments: an unreadable config.json is
     // rebuilt by it, so it must not stop init here.
     let mut config = match preparer {
-        Preparer::Init => read_config(paths).ok().flatten(),
+        Preparer::Init => init_config(paths)?,
         _ => read_config(paths)?,
     };
     let listen = config

@@ -200,47 +200,77 @@ pub(crate) fn create_state_dir(directory: &Path) -> std::io::Result<()> {
 /// Who owns a file this user cannot use, for the message that names the
 /// manual fix (nothing here changes an owner or a permission).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OtherOwner {
-    /// The file belongs to this account (a name, or the id/SID when no
-    /// name is known); `directory_too` when its directory does as well.
-    File { owner: String, directory_too: bool },
-    /// The file cannot even be inspected, and its directory belongs to
-    /// this account (Unix).
-    #[cfg_attr(not(unix), allow(dead_code))]
-    Directory { owner: String },
+pub(crate) struct OtherOwner {
+    /// The owning account as shown: `name (uid N)` / `uid N`; Windows
+    /// `SYSTEM`, `Administrators` or `SID …` (a SID is not looked up: that
+    /// may wait on a domain controller).
+    pub(crate) owner: String,
+    /// The privileged account owns it (Unix root, with the directory
+    /// holding it this user's; Windows SYSTEM or Administrators): most
+    /// likely a run with sudo or as administrator, so giving it back to
+    /// this user is the fix. Any other account: only that account may use
+    /// it, and no command hands it to this user.
+    pub(crate) privileged: bool,
+    /// What belongs to that account is the directory holding the file
+    /// (Unix), not only the file.
+    pub(crate) directory: bool,
 }
 
-/// The account owning `path` (a link followed) when it is not this user.
-/// `None` when this user owns it or the owner cannot be read.
+/// The account owning `path` (a link followed), or the directory holding
+/// it, when that is not this user. `None` when this user owns the file or
+/// the owner cannot be read.
 pub(crate) fn other_owner(path: &Path) -> Option<OtherOwner> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .and_then(|parent| fs::metadata(parent).ok())
-            .map(|metadata| metadata.uid())
-            .filter(|uid| *uid != effective_uid());
+        let uid = effective_uid();
+        let owner_of = |path: Option<&Path>| {
+            path.filter(|path| !path.as_os_str().is_empty())
+                .and_then(|path| fs::metadata(path).ok())
+                .map(|metadata| metadata.uid())
+        };
+        let parent = path.parent();
+        let directory = owner_of(parent).filter(|owner| *owner != uid);
+        // A root-owned directory inside one of this user's: created by a
+        // run with sudo (as `ui` repairs it).
+        let directory_owner = |owner: u32| OtherOwner {
+            owner: unix_account(owner),
+            privileged: owner == 0 && owner_of(parent.and_then(Path::parent)) == Some(uid),
+            directory: true,
+        };
         match fs::metadata(path) {
-            Ok(metadata) if metadata.uid() != effective_uid() => Some(OtherOwner::File {
-                owner: unix_account(metadata.uid()),
-                directory_too: directory.is_some(),
+            Ok(metadata) if metadata.uid() == uid => None,
+            Ok(metadata) => Some(match directory {
+                Some(0) => directory_owner(0),
+                Some(_) => OtherOwner {
+                    owner: unix_account(metadata.uid()),
+                    privileged: false,
+                    directory: false,
+                },
+                None => OtherOwner {
+                    owner: unix_account(metadata.uid()),
+                    privileged: metadata.uid() == 0,
+                    directory: false,
+                },
             }),
-            Ok(_) => None,
             Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                directory.map(|uid| OtherOwner::Directory {
-                    owner: unix_account(uid),
-                })
+                directory.map(directory_owner)
             }
             Err(_) => None,
         }
     }
     #[cfg(windows)]
     {
-        windows::other_owner(path).map(|owner| OtherOwner::File {
+        let sid = windows::other_owner(path)?;
+        let (owner, privileged) = match sid.as_str() {
+            "S-1-5-18" => ("SYSTEM".to_string(), true),
+            "S-1-5-32-544" => ("Administrators".to_string(), true),
+            _ => (format!("SID {sid}"), false),
+        };
+        Some(OtherOwner {
             owner,
-            directory_too: false,
+            privileged,
+            directory: false,
         })
     }
     #[cfg(not(any(unix, windows)))]
@@ -250,32 +280,58 @@ pub(crate) fn other_owner(path: &Path) -> Option<OtherOwner> {
     }
 }
 
-/// `name (uid N)` from the user database, or `uid N`.
+/// `name (uid N)`, or `uid N` without an account name.
 #[cfg(unix)]
 fn unix_account(uid: u32) -> String {
-    let mut buffer = vec![0 as libc::c_char; 4096];
-    // SAFETY: an all-zero passwd is a valid out value for getpwuid_r.
-    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: valid out pointers and a buffer of the given length; the
-    // name points into `buffer`, which outlives its use below.
-    let status = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &mut entry,
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if status == 0 && !result.is_null() && !entry.pw_name.is_null() {
-        // SAFETY: a NUL-terminated name inside `buffer`.
-        let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_string_lossy();
-        if !name.is_empty() {
-            return format!("{name} (uid {uid})");
-        }
+    match account_name(uid) {
+        Some(name) => format!("{name} (uid {uid})"),
+        None => format!("uid {uid}"),
     }
-    format!("uid {uid}")
+}
+
+/// The account name of `uid` (control and bidirectional formatting
+/// characters escaped, at most 64 characters before escaping), or `None`.
+#[cfg(unix)]
+pub(crate) fn account_name(uid: u32) -> Option<String> {
+    let mut buffer: Vec<libc::c_char> = vec![0; 4096];
+    loop {
+        // SAFETY: `entry`, `buffer` and `found` outlive the call, and the
+        // strings it sets point into `buffer`.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found = std::ptr::null_mut();
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 1 << 20 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 || found.is_null() || entry.pw_name.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated string inside `buffer`.
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_string_lossy();
+        let name: String = name
+            .chars()
+            .take(64)
+            .map(|ch| {
+                if ch.is_control()
+                    || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                {
+                    ch.escape_unicode().to_string()
+                } else {
+                    ch.to_string()
+                }
+            })
+            .collect();
+        return (!name.is_empty()).then_some(name);
+    }
 }
 
 /// Unix: removes group and other access from a directory of this
@@ -866,9 +922,9 @@ pub(crate) mod windows {
         Ok(owner == process_user_sid()? || owner == process_default_owner_sid()?)
     }
 
-    /// [`super::other_owner`]: the owner's name when it is neither this
-    /// user nor this process's default owner (opened for `READ_CONTROL`
-    /// only, a link followed as the readers do).
+    /// [`super::other_owner`]: the owner's SID when it is neither this user
+    /// nor this process's default owner (opened for `READ_CONTROL` only, a
+    /// link followed as the readers do).
     pub(crate) fn other_owner(path: &Path) -> Option<String> {
         use std::os::windows::fs::OpenOptionsExt;
         let file = fs::OpenOptions::new()
@@ -881,7 +937,7 @@ pub(crate) mod windows {
         if owner_is_user(&owner).ok()? {
             return None;
         }
-        security.owner_name().ok()
+        Some(owner)
     }
 
     pub(crate) fn process_user_sid() -> Result<String> {
@@ -1217,40 +1273,6 @@ pub(crate) mod windows {
             sid_string(self.owner)
         }
 
-        /// `DOMAIN\name` of the owner, or its SID string when no account
-        /// name is found.
-        pub(crate) fn owner_name(&self) -> Result<String> {
-            use windows_sys::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
-            let sid = self.owner_sid()?;
-            let mut name = [0u16; 256];
-            let mut domain = [0u16; 256];
-            let mut name_length = name.len() as u32;
-            let mut domain_length = domain.len() as u32;
-            let mut kind: SID_NAME_USE = 0;
-            // SAFETY: a valid owner SID (checked above) and buffers of the
-            // given lengths in characters.
-            let found = unsafe {
-                LookupAccountSidW(
-                    null(),
-                    self.owner,
-                    name.as_mut_ptr(),
-                    &mut name_length,
-                    domain.as_mut_ptr(),
-                    &mut domain_length,
-                    &mut kind,
-                )
-            } != 0;
-            let text = |buffer: &[u16], length: u32| {
-                String::from_utf16_lossy(&buffer[..(length as usize).min(buffer.len())])
-            };
-            let (name, domain) = (text(&name, name_length), text(&domain, domain_length));
-            Ok(match (found, name.is_empty(), domain.is_empty()) {
-                (false, _, _) | (true, true, _) => sid,
-                (true, false, true) => name,
-                (true, false, false) => format!("{domain}\\{name}"),
-            })
-        }
-
         pub(crate) fn protected(&self) -> bool {
             let mut control = 0u16;
             let mut revision = 0u32;
@@ -1303,6 +1325,21 @@ pub(crate) mod windows {
                 aces.push((header.AceType, mask, sid_string(sid).unwrap_or_default()));
             }
             Some(aces)
+        }
+
+        /// Protected, with exactly one ACE: full access for `user`,
+        /// inherited by files and directories inside (a state directory).
+        pub(crate) fn is_private_inherited(&self, user: &str) -> bool {
+            const OBJECT_AND_CONTAINER_INHERIT: u8 = 0x3;
+            self.protected()
+                && self.ace_entries().is_some_and(|aces| {
+                    aces == [(
+                        ACCESS_ALLOWED_ACE_TYPE,
+                        OBJECT_AND_CONTAINER_INHERIT,
+                        FILE_ALL_ACCESS,
+                        user.to_string(),
+                    )]
+                })
         }
 
         /// Protected, and every ACE allows only `user`.
@@ -1662,15 +1699,23 @@ pub(crate) mod windows {
     /// Creates `dir` with the private descriptor (owner = user, one
     /// full-access ACE for the user, protected) and checks it back.
     pub(crate) fn create_private_directory(dir: &Path) -> Result<()> {
-        create_directory_with(dir, PrivateDescriptor::new()?)
+        let created = create_directory_with(dir, PrivateDescriptor::new()?, |security, user| {
+            security.is_private(user)
+        });
+        if created.as_ref().is_err_and(|failure| failure.created) {
+            let _ = fs::remove_dir(dir);
+        }
+        created.map_err(|failure| failure.error)
     }
 
     /// Best effort ([`super::create_state_dir`]): every missing directory
     /// of `directory`, outermost first, created with the inherited private
     /// descriptor and checked back. Stops at the first one that cannot be
-    /// created that way (it is removed again when its permissions could not
-    /// be confirmed); the caller then creates what is still missing as
-    /// before. Never touches a directory that exists.
+    /// created or confirmed that way; the caller then creates what is still
+    /// missing as before. A directory created here whose permissions could
+    /// not be confirmed (a drive without file permissions) is kept as it
+    /// is: another process may already be using it, and it is no worse than
+    /// the plain creation. Never opens a directory that existed before.
     pub(crate) fn create_state_directories(directory: &Path) {
         let mut missing = Vec::new();
         for ancestor in directory.ancestors() {
@@ -1686,15 +1731,33 @@ pub(crate) mod windows {
             }
         }
         for dir in missing.into_iter().rev() {
-            let created = PrivateDescriptor::inherited()
-                .and_then(|descriptor| create_directory_with(dir, descriptor));
-            if created.is_err() {
+            let Ok(descriptor) = PrivateDescriptor::inherited() else {
+                return;
+            };
+            if create_directory_with(dir, descriptor, |security, user| {
+                security.is_private_inherited(user)
+            })
+            .is_err()
+            {
                 return;
             }
         }
     }
 
-    fn create_directory_with(dir: &Path, descriptor: PrivateDescriptor) -> Result<()> {
+    /// Why [`create_directory_with`] failed; `created` when the directory
+    /// was created but its descriptor could not be confirmed.
+    struct CreateFailure {
+        error: anyhow::Error,
+        created: bool,
+    }
+
+    /// Creates `dir` with `descriptor`, then checks owner = user, a volume
+    /// that keeps permissions and `check` on the result.
+    fn create_directory_with(
+        dir: &Path,
+        descriptor: PrivateDescriptor,
+        check: fn(&Security, &str) -> bool,
+    ) -> std::result::Result<(), CreateFailure> {
         use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -1704,25 +1767,28 @@ pub(crate) mod windows {
         let name = wide(dir.as_os_str());
         // SAFETY: a NUL-terminated path and a valid SECURITY_ATTRIBUTES.
         if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
-            return Err(last_error("CreateDirectoryW"))
-                .with_context(|| format!("failed to create {}", dir.display()));
+            return Err(CreateFailure {
+                error: last_error("CreateDirectoryW")
+                    .context(format!("failed to create {}", dir.display())),
+                created: false,
+            });
         }
-        let verified = (|| -> Result<()> {
+        (|| -> Result<()> {
             let handle = open_directory(dir)?;
             if volume_flags(&handle)? & FILE_PERSISTENT_ACLS == 0 {
                 bail!("this drive does not keep file permissions");
             }
             let user = process_user_sid()?;
             let security = Security::of(&handle)?;
-            if security.owner_sid()? != user || !security.is_private(&user) {
+            if security.owner_sid()? != user || !check(&security, &user) {
                 bail!("{} did not get private permissions", dir.display());
             }
             Ok(())
-        })();
-        if verified.is_err() {
-            let _ = fs::remove_dir(dir);
-        }
-        verified
+        })()
+        .map_err(|error| CreateFailure {
+            error,
+            created: true,
+        })
     }
 
     /// `ShellExecuteW("open", path)`: the default handler of the file,
@@ -2054,30 +2120,58 @@ mod tests {
     }
 
     #[test]
-    fn other_owner_names_the_account_and_its_directory() {
+    fn other_owner_names_the_account_and_whether_a_fix_is_safe() {
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let path = home.join("config.json");
         fs::write(&path, b"{}").unwrap();
         assert_eq!(other_owner(&path), None);
-        assert_eq!(other_owner(&dir.path().join("absent")), None);
-        let uid = fs::metadata(&path).unwrap().uid();
-        TEST_OWNER.with(|owner| owner.set(Some(4242)));
-        let other = other_owner(&path);
-        TEST_OWNER.with(|owner| owner.set(None));
-        assert_eq!(
-            other,
-            Some(OtherOwner::File {
-                owner: unix_account(uid),
-                directory_too: true,
-            })
-        );
-        assert!(
-            unix_account(uid).ends_with(&format!("(uid {uid})"))
-                || unix_account(uid) == format!("uid {uid}")
-        );
+        assert_eq!(other_owner(&home.join("absent")), None);
+        let real = fs::metadata(&path).unwrap().uid();
+        let pretend = |uid: u32| {
+            TEST_OWNER.with(|owner| owner.set(Some(uid)));
+            let other = other_owner(&path);
+            TEST_OWNER.with(|owner| owner.set(None));
+            other
+        };
+        // Everything belongs to another account (`real`, not root unless
+        // the test runs as root): no fix offered.
+        let other = pretend(4242).unwrap();
+        assert!(!other.privileged, "{other:?}");
+        assert_eq!(other.owner, unix_account(real));
         assert_eq!(unix_account(0), "root (uid 0)");
         assert_eq!(unix_account(3_999_999_999), "uid 3999999999");
+        if real != 0 {
+            return;
+        }
+        // As root the owners can be arranged: a root file in this user's
+        // directory (a sudo run) is given back; so is a root directory in
+        // this user's directory, as a whole.
+        let chown =
+            |path: &Path, uid: u32| std::os::unix::fs::chown(path, Some(uid), None).unwrap();
+        chown(dir.path(), 4242);
+        chown(&home, 4242);
+        chown(&path, 0);
+        let expected = |privileged, directory| OtherOwner {
+            owner: "root (uid 0)".to_string(),
+            privileged,
+            directory,
+        };
+        assert_eq!(pretend(4242), Some(expected(true, false)));
+        chown(&home, 0);
+        assert_eq!(pretend(4242), Some(expected(true, true)));
+        // A root directory not inside one of this user's: not offered.
+        chown(dir.path(), 0);
+        assert_eq!(pretend(4242), Some(expected(false, true)));
+        // Another (non-root) account's file in this user's directory: not
+        // offered either.
+        chown(&home, 4242);
+        chown(&path, 4343);
+        let other = pretend(4242).unwrap();
+        assert!(!other.privileged && !other.directory, "{other:?}");
+        assert_eq!(other.owner, "uid 4343");
     }
 }
 
@@ -2558,6 +2652,8 @@ pub(crate) mod windows_tests {
         }
     }
 
+    /// The owner's SID; SYSTEM and Administrators are named and count as
+    /// privileged (a run as administrator).
     #[test]
     fn windows_other_owner_names_the_account() {
         let dir = tempfile::tempdir().unwrap();
@@ -2565,15 +2661,18 @@ pub(crate) mod windows_tests {
         fs::write(&path, b"{}").unwrap();
         assert_eq!(other_owner(&path), None);
         assert_eq!(other_owner(&dir.path().join("absent")), None);
+        let real = security_snapshot(&path).0;
         TEST_USER.with(|user| *user.borrow_mut() = Some("S-1-5-18".to_string()));
-        let other = other_owner(&path);
+        let other = other_owner(&path).unwrap();
         TEST_USER.with(|user| *user.borrow_mut() = None);
-        match other {
-            Some(OtherOwner::File {
-                owner,
-                directory_too: false,
-            }) => assert!(owner.contains('\\'), "{owner}"),
-            other => panic!("{other:?}"),
+        assert!(!other.directory);
+        if real == "S-1-5-32-544" {
+            // Written by an elevated process.
+            assert_eq!(other.owner, "Administrators");
+            assert!(other.privileged);
+        } else {
+            assert_eq!(other.owner, format!("SID {real}"));
+            assert!(!other.privileged);
         }
     }
 }

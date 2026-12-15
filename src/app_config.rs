@@ -545,48 +545,51 @@ pub(crate) fn explain_config_read_error(path: &Path, error: anyhow::Error) -> an
 }
 
 /// One line (it is also a `doctor` row): what is wrong, the likely cause
-/// and the manual fix, in the brand's names.
+/// and the manual fix, in the brand's names. A command that gives the file
+/// to this user only when the privileged account owns it (a run with sudo
+/// or as administrator); another account's file is never handed over (as
+/// in `ui`), only that account may use it.
 fn config_not_owned_message(
     path: &Path,
     other: &crate::private_file::OtherOwner,
     windows: bool,
 ) -> String {
-    use crate::private_file::OtherOwner;
     let product = BRAND.product_name;
     let bin = BRAND.binary_name;
+    let owner = &other.owner;
     let quote =
         |path: &Path| crate::environment_scope::shell_quote_for(&path.to_string_lossy(), windows);
     let directory = path.parent().unwrap_or(path);
-    let shown = path.display();
-    if windows {
-        let owner = match other {
-            OtherOwner::File { owner, .. } | OtherOwner::Directory { owner } => owner,
-        };
+    let what = if other.directory {
+        format!(
+            "{} cannot be used: its directory {} is owned by another user ({owner})",
+            path.display(),
+            directory.display()
+        )
+    } else {
+        format!("{} is owned by another user ({owner})", path.display())
+    };
+    if !other.privileged {
         return format!(
-            "{shown} is owned by another user ({owner}), so {product} will not use it; this usually happens when {bin} was run as administrator. To fix it, run `takeown /F {path}` in a PowerShell window that is not running as administrator, or delete the file and run the {product} setup command again",
+            "{what}, so {product} will not use it; only that user can use it: run {bin} as that user"
+        );
+    }
+    if windows {
+        return format!(
+            "{what}, so {product} will not use it; this usually happens when {bin} was run as administrator. To fix it, run `takeown /F {path}`, or delete the file and run the {product} setup command again",
             path = quote(path),
         );
     }
-    match other {
-        OtherOwner::File {
-            owner,
-            directory_too: false,
-        } => format!(
-            "{shown} is owned by another user ({owner}), so {product} will not use it; this usually happens when {bin} was run with sudo. To fix it, run `sudo chown \"$USER\" {path}`, or delete the file and run the {product} setup command again",
-            path = quote(path),
-        ),
-        OtherOwner::File {
-            owner,
-            directory_too: true,
-        } => format!(
-            "{shown} is owned by another user ({owner}), and so is its directory, so {product} will not use it; this usually happens when {bin} was run with sudo. To fix it, run `sudo chown -R \"$USER\" {directory}`",
+    if other.directory {
+        return format!(
+            "{what}, so {product} will not use it; this usually happens when {bin} was run with sudo. To fix it, run `sudo chown -R \"$USER\" {directory}`",
             directory = quote(directory),
-        ),
-        OtherOwner::Directory { owner } => format!(
-            "{shown} cannot be read: its directory is owned by another user ({owner}), so {product} cannot use it; this usually happens when {bin} was run with sudo. To fix it, run `sudo chown -R \"$USER\" {directory}`",
-            directory = quote(directory),
-        ),
+        );
     }
+    format!(
+        "{what}, so {product} will not use it; this usually happens when {bin} was run with sudo. To fix it, run `sudo chown \"$USER\" {path}`, or delete the file and run the {product} setup command again",
+        path = quote(path),
+    )
 }
 
 /// `context` on a read error, except on [`ConfigNotOwned`]: it already
@@ -619,54 +622,49 @@ mod config_owner_tests {
     use super::*;
     use crate::private_file::OtherOwner;
 
-    /// Every wording names the file, the owner, the likely cause and the
-    /// manual fix in the brand's names, on one line.
+    /// Every wording names the file, the owner and the fix in the brand's
+    /// names, on one line; a command only for the privileged owner.
     #[test]
     fn config_owner_messages_name_the_owner_and_the_fix() {
         let path = Path::new("/home/u/it's/config.json");
-        let file = |directory_too| OtherOwner::File {
-            owner: "root (uid 0)".to_string(),
-            directory_too,
+        let other = |owner: &str, privileged, directory| OtherOwner {
+            owner: owner.to_string(),
+            privileged,
+            directory,
         };
-        let message = config_not_owned_message(path, &file(false), false);
+        let message = config_not_owned_message(path, &other("root (uid 0)", true, false), false);
         assert_eq!(
             message,
             "/home/u/it's/config.json is owned by another user (root (uid 0)), so KTEST will not use it; this usually happens when ktest was run with sudo. To fix it, run `sudo chown \"$USER\" '/home/u/it'\\''s/config.json'`, or delete the file and run the KTEST setup command again"
         );
-        let message = config_not_owned_message(path, &file(true), false);
-        assert!(
-            message.contains("and so is its directory")
-                && message.ends_with("run `sudo chown -R \"$USER\" '/home/u/it'\\''s'`"),
-            "{message}"
+        let message = config_not_owned_message(path, &other("root (uid 0)", true, true), false);
+        assert_eq!(
+            message,
+            "/home/u/it's/config.json cannot be used: its directory /home/u/it's is owned by another user (root (uid 0)), so KTEST will not use it; this usually happens when ktest was run with sudo. To fix it, run `sudo chown -R \"$USER\" '/home/u/it'\\''s'`"
         );
-        let directory = OtherOwner::Directory {
-            owner: "root (uid 0)".to_string(),
-        };
-        let message = config_not_owned_message(path, &directory, false);
-        assert!(
-            message.starts_with("/home/u/it's/config.json cannot be read: its directory is owned by another user (root (uid 0))")
-                && message.ends_with("run `sudo chown -R \"$USER\" '/home/u/it'\\''s'`"),
-            "{message}"
+        // Another account's file or directory: no command hands it over.
+        let foreign = [
+            config_not_owned_message(path, &other("bob (uid 1001)", false, false), false),
+            config_not_owned_message(path, &other("bob (uid 1001)", false, true), false),
+            config_not_owned_message(path, &other("SID S-1-5-21-1-2-3-1001", false, false), true),
+        ];
+        for message in &foreign {
+            assert!(
+                message.ends_with("only that user can use it: run ktest as that user"),
+                "{message}"
+            );
+            for word in ["chown", "takeown", "icacls", "delete"] {
+                assert!(!message.contains(word), "{message}");
+            }
+        }
+        let windows = Path::new("C:\\Users\\u\\AppData\\Roaming\\KTEST\\config.json");
+        let administrators =
+            config_not_owned_message(windows, &other("Administrators", true, false), true);
+        assert_eq!(
+            administrators,
+            "C:\\Users\\u\\AppData\\Roaming\\KTEST\\config.json is owned by another user (Administrators), so KTEST will not use it; this usually happens when ktest was run as administrator. To fix it, run `takeown /F 'C:\\Users\\u\\AppData\\Roaming\\KTEST\\config.json'`, or delete the file and run the KTEST setup command again"
         );
-        let windows = OtherOwner::File {
-            owner: "BUILTIN\\Administrators".to_string(),
-            directory_too: false,
-        };
-        let path = Path::new("C:\\Users\\u\\AppData\\Roaming\\KTEST\\config.json");
-        let message = config_not_owned_message(path, &windows, true);
-        assert!(
-            message.contains("is owned by another user (BUILTIN\\Administrators)")
-                && message.contains("was run as administrator")
-                && message
-                    .contains("`takeown /F 'C:\\Users\\u\\AppData\\Roaming\\KTEST\\config.json'`")
-                && message.ends_with("or delete the file and run the KTEST setup command again"),
-            "{message}"
-        );
-        for message in [
-            config_not_owned_message(path, &windows, true),
-            config_not_owned_message(path, &file(false), false),
-            config_not_owned_message(path, &directory, false),
-        ] {
+        for message in foreign.iter().chain([&administrators]) {
             assert!(!message.contains('\n'), "{message}");
             // `provider_cli::foreign_owner` recognizes the reason.
             assert!(message.contains("is owned by another user"), "{message}");
@@ -701,14 +699,13 @@ mod config_owner_tests {
                 error.to_string().contains("is owned by another user"),
                 "{error}"
             );
-            assert!(error.to_string().contains("sudo chown -R"), "{error}");
             let denied = explain_config_read_error(
                 &path,
                 std::io::Error::from(ErrorKind::PermissionDenied).into(),
             );
             let denied = with_read_context(denied, || "failed to read".to_string());
             assert!(denied.is::<ConfigNotOwned>(), "{denied:#}");
-            assert!(denied.to_string().contains("run with sudo"), "{denied}");
+            assert!(denied.to_string().contains("will not use it"), "{denied}");
         });
         // The file is this user's: nothing is explained, the context stays.
         let denied = explain_config_read_error(
