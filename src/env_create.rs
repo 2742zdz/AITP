@@ -202,11 +202,20 @@ pub(crate) fn parse_dir(text: &str) -> Result<PathBuf, Refusal> {
 /// must not overlap: the registered ones and those set up on disk.
 fn other_environments(root: &Path, except: EnvId) -> Result<Vec<EnvId>, Refusal> {
     let mut envs = match registry::read_registry(root) {
+        // An id that does not parse has no directory that could be
+        // compared: not enough evidence, refused.
         RegistryRead::Ok(registry) => registry
             .environments
             .keys()
-            .filter_map(|key| EnvId::parse(key))
-            .collect::<Vec<_>>(),
+            .map(|key| {
+                EnvId::parse(key).ok_or_else(|| {
+                    Refusal::Unreadable(format!(
+                        "the registry names an environment {key:?} whose directory cannot be determined; fix it with `{} --environment all status` first",
+                        crate::brand::BRAND.binary_name
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
         RegistryRead::Missing => {
             return Err(Refusal::Unreadable(format!(
                 "{} has no {}: it does not use the single background service",
@@ -587,6 +596,26 @@ mod tests {
         assert_eq!(
             check(&f.root, &f.home, &project, true).unwrap_err().code(),
             "exists"
+        );
+    }
+
+    #[test]
+    fn a_registered_id_that_does_not_parse_refuses() {
+        let f = fixture();
+        let path = registry::registry_path(&f.root);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["environments"]["not-an-id"] = serde_json::json!({"enabled": true, "restart": 0});
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(
+            registry::read_registry(&f.root),
+            RegistryRead::Ok(_)
+        ));
+        let project = f.base.join("work").join("p").join(".claude");
+        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+        assert_eq!(
+            check(&f.root, &f.home, &project, true).unwrap_err().code(),
+            "unreadable"
         );
     }
 

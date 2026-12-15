@@ -244,11 +244,14 @@ async fn env_gate(ui: &Arc<Ui>, id: &str) -> Result<Scoped, Response> {
 
 /// The environment of an unprefixed route (`/api/snapshot`, `/api/…`):
 /// in the new layout this process's environment through the same checks
-/// as `/api/env/<its id>/…` (registry, identity); otherwise as before.
+/// as `/api/env/<its id>/…` (registry, identity); in the confirmed old
+/// layout as before; otherwise refused.
 async fn process_gate(ui: &Arc<Ui>) -> Result<Scoped, Response> {
     match envs::layout(&ui.current.service_root) {
         envs::Layout::Ready => env_gate(ui, &ui.current.id.clone()).await,
-        _ => Ok(ui.process_scope()),
+        envs::Layout::Legacy => Ok(ui.process_scope()),
+        // Neither layout confirmed: refused like the prefixed routes.
+        envs::Layout::Unsupported => Err(environments_refused(ui)),
     }
 }
 

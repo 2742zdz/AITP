@@ -717,20 +717,21 @@ fn observe(root: &Path, id: EnvId, ended: Ended) -> Observed {
             running: None,
         };
     };
-    let registered = view.registered(id);
-    let running = if registered {
-        match view.state(id).0 {
-            Some("running") => Some(true),
-            Some("stopped" | "failed" | "held") => Some(false),
-            _ => None,
-        }
-    } else {
-        None
-    };
     Observed {
         created,
-        registered: Some(registered),
-        running,
+        registered: Some(view.registered(id)),
+        running: running(&view, id),
+    }
+}
+
+/// Whether the proxy runs, from the trusted slot alone: `true` when it
+/// says running, `false` only when it says stopped, otherwise not known
+/// (a hold, the desired state or a missing slot never say "not running").
+fn running(view: &View, id: EnvId) -> Option<bool> {
+    match view.trusted_slot(id).map(|slot| slot.state) {
+        Some(SlotState::Running) => Some(true),
+        Some(SlotState::Stopped) => Some(false),
+        _ => None,
     }
 }
 
@@ -1266,6 +1267,41 @@ mod tests {
         // Proven: no supervisor.
         let view = View::from_parts(registry_with(true), None, true);
         assert_eq!(view.state(id).0, Some("stopped"));
+    }
+
+    #[test]
+    fn running_is_only_what_the_trusted_slot_says() {
+        let id = EnvId::parse(NAMED).unwrap();
+        let current = |state| Some(receipt_of("instance-1", 5, state));
+        let view = View::from_parts(registry_with(true), current(SlotState::Running), false);
+        assert_eq!(running(&view, id), Some(true));
+        let view = View::from_parts(registry_with(true), current(SlotState::Stopped), false);
+        assert_eq!(running(&view, id), Some(false));
+        for state in [SlotState::Starting, SlotState::Failed, SlotState::Held] {
+            let view = View::from_parts(registry_with(true), current(state), false);
+            assert_eq!(running(&view, id), None, "{state:?}");
+        }
+        // Held in the registry, disabled without a slot, no supervisor, an
+        // older receipt: never "not running".
+        let mut held = registry_with(true);
+        held.environments.get_mut(NAMED).unwrap().hold = Some(registry::Hold {
+            pid: 1,
+            started: String::new(),
+        });
+        let mut empty = receipt_of("instance-1", 5, SlotState::Running);
+        empty.environments.clear();
+        for view in [
+            View::from_parts(held, None, false),
+            View::from_parts(registry_with(false), Some(empty), false),
+            View::from_parts(registry_with(true), None, true),
+            View::from_parts(
+                registry_with(true),
+                Some(receipt_of("instance-1", 4, SlotState::Stopped)),
+                false,
+            ),
+        ] {
+            assert_eq!(running(&view, id), None);
+        }
     }
 
     #[test]

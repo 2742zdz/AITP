@@ -831,7 +831,8 @@ fn create_only_refuses_anything_but_the_expected_environment() {
     std::fs::create_dir_all(sandbox.base.join("work").join("b")).unwrap();
     let dir = sandbox.base.join("work").join("b").join(".claude");
     let root = sandbox.root();
-    let run = |id: &str, dir: &Path, root: &Path| {
+    // `config`: what CLAUDE_CONFIG_DIR names (normally the directory).
+    let run_as = |id: &str, dir: &Path, config: &Path, root: &Path| {
         let mut command = sandbox.command(&[
             "init",
             "--create-only",
@@ -847,7 +848,7 @@ fn create_only_refuses_anything_but_the_expected_environment() {
             "--api-key-stdin",
         ]);
         command
-            .env("CLAUDE_CONFIG_DIR", dir)
+            .env("CLAUDE_CONFIG_DIR", config)
             .env("AITP_HOME", root)
             .env("AITP_SKIP_START", "1")
             .stdin(Stdio::piped())
@@ -866,6 +867,7 @@ fn create_only_refuses_anything_but_the_expected_environment() {
             String::from_utf8_lossy(&output.stderr).into_owned(),
         )
     };
+    let run = |id: &str, dir: &Path, root: &Path| run_as(id, dir, dir, root);
     // No registry yet (the old layout): never created by --create-only.
     let (code, text) = run(UNKNOWN, &dir, &root);
     assert_eq!(code, 6, "{text}");
@@ -874,13 +876,44 @@ fn create_only_refuses_anything_but_the_expected_environment() {
         &["init", "--base-url", &sandbox.gateway, "--api-key", KEY],
         &[("AITP_SKIP_START", Path::new("1"))],
     );
-    let id = {
+    // The directory a link names at the start, and another one.
+    let (first, second) = (
+        sandbox.base.join("work").join("first"),
+        sandbox.base.join("work").join("second"),
+    );
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let (id, first_id) = {
         let ui = sandbox.ui(&[]);
-        ui.preflight(&dir.display().to_string()).json()["id"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        let id_of = |dir: &Path| {
+            ui.preflight(&dir.display().to_string()).json()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        (id_of(&dir), id_of(&first))
     };
+    // Resolved again once L2 is held: the link re-pointed while the child
+    // waited for the lock is another environment (changed), whatever the
+    // process resolved at its start.
+    let link = sandbox.base.join("work").join("link");
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("initialization.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let waiting = std::thread::scope(|threads| {
+        let child = threads.spawn(|| run_as(&first_id, &first, &link, &root));
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        lock.unlock().unwrap();
+        child.join().unwrap()
+    });
+    assert_eq!(waiting.0, 6, "{}", waiting.1);
+    assert!(sandbox.environment("claude").is_empty());
     // Another id, another root: changed, nothing written.
     let (code, text) = run(UNKNOWN, &dir, &root);
     assert_eq!(code, 6, "{text}");

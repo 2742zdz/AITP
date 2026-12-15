@@ -2723,10 +2723,14 @@ fn environment_routes_follow_the_layout_after_start() {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
         let reply = ui.get("/api/env/default/snapshot");
         let post = ui.post(write, &json!({}));
+        // The unprefixed route too: never served as the old layout.
+        let plain = ui.get("/api/snapshot");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
         assert_eq!(reply.status, 409, "{}", reply.text());
         assert_eq!(reply.json()["error"], "layout_unsupported");
         assert_eq!(post.status, 409, "{}", post.text());
+        assert_eq!(plain.status, 409, "{}", plain.text());
+        assert_eq!(plain.json()["error"], "layout_unsupported");
         assert_served(&ui);
     }
 }
