@@ -213,7 +213,7 @@ fn env_post_action(path: &str) -> Option<(&str, Action)> {
 /// 409 with the hint of the layout this build serves: nothing was read,
 /// written or started.
 fn environments_refused(ui: &Ui) -> Response {
-    match envs::layout(&ui.env.service_root) {
+    match envs::layout(&ui.current.service_root) {
         envs::Layout::Legacy => error(409, "legacy_layout", &envs::legacy_hint()),
         envs::Layout::Unsupported => error(409, "layout_unsupported", &envs::unsupported_hint()),
     }
@@ -221,7 +221,7 @@ fn environments_refused(ui: &Ui) -> Response {
 
 /// Another environment than the one this process serves: refused.
 fn env_gate(ui: &Ui, id: &str) -> Result<(), Response> {
-    if id == ui.env.id {
+    if id == ui.current.id {
         Ok(())
     } else {
         Err(environments_refused(ui))
@@ -473,7 +473,7 @@ fn observe(paths: &store::StoreCtx) -> Observed {
 /// with the `migrate` hint; its state and listen address come from the
 /// same observation as the snapshot.
 async fn environments(ui: &Arc<Ui>) -> Response {
-    if envs::layout(&ui.env.service_root) != envs::Layout::Legacy {
+    if envs::layout(&ui.current.service_root) != envs::Layout::Legacy {
         return environments_refused(ui);
     }
     let paths = ui.paths();
@@ -484,7 +484,7 @@ async fn environments(ui: &Arc<Ui>) -> Response {
             .config
             .as_ref()
             .map(|config| config.listen.clone());
-        serde_json::to_value(envs::legacy_list(&ui.env, proxy.state, listen))
+        serde_json::to_value(envs::legacy_list(&ui.current, proxy.state, listen))
     })
     .await
     else {

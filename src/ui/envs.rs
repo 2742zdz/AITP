@@ -14,6 +14,7 @@
 //! layer exists; until then a `services.json` that exists, or cannot be
 //! read, is refused rather than treated as the old layout.
 
+use crate::env_context::EnvContext;
 use crate::environment_scope;
 use crate::provider_profiles::bin;
 use serde::Serialize;
@@ -51,9 +52,9 @@ pub(crate) fn id_for(root: &Path, dir: &Path) -> (String, PathBuf) {
 
 /// The current environment, from the scope resolved at start-up (`ui` is a
 /// Claude command: the default environment or a `claude-…` one).
-pub(crate) fn current(state_dir: &Path) -> Current {
-    let (id, service_root) = match environment_scope::active() {
-        Some(scope) => id_for(&scope.root, &scope.directory),
+pub(crate) fn current(env: &EnvContext, state_dir: &Path) -> Current {
+    let (id, service_root) = match env.scope_dirs() {
+        Some((root, directory)) => id_for(&root, &directory),
         None => ("default".to_string(), state_dir.to_path_buf()),
     };
     Current {
