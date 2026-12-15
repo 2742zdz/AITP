@@ -3169,9 +3169,11 @@ pub(crate) fn migrated_store(config: &AppConfig) -> (Option<Store>, Option<Strin
 
 /// The store [`prepare`] would migrate from a legacy `config.json` Claude
 /// route, computed without writing anything (for read-only commands, which
-/// must not write it themselves): exactly its conditions — no store file,
-/// no pending reconcile, never enabled here, and a route that migrates.
-/// Its ids and secret are not the ones the real migration will draw.
+/// must not write it themselves): its conditions — no store file, no
+/// pending reconcile, never enabled here, and a route that migrates. It
+/// errs on the side of `None`: with a journal left (one that recovery may
+/// discard before migrating) nothing is shown as pending. Its ids and
+/// secret are not the ones the real migration will draw.
 pub(crate) fn pending_migration(
     paths: &StorePaths,
     loaded: &Loaded,

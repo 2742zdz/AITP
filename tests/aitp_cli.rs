@@ -5764,7 +5764,18 @@ mod profiles {
                 "{stderr}"
             );
             assert!(stderr.contains("`aitp start`"), "{stderr}");
+            assert_eq!(sandbox.exit(args).0, Some(1));
         }
+        // With Codex in its own environment a bare `start` would select it:
+        // the hint names the environment that was listed.
+        let codex_home = sandbox.home.join("codex-elsewhere");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let mut command = sandbox.command(&["profile", "list"]);
+        command.env("CODEX_HOME", &codex_home);
+        let (success, text) = sandbox.output(&mut command);
+        assert!(success, "{text}");
+        assert!(text.contains("(pending)"), "{text}");
+        assert!(text.contains("`aitp --environment default start`"), "{text}");
         assert!(!sandbox.aitp_dir().join("providers.json").exists());
         assert_eq!(dir_files(&sandbox.aitp_dir()), files);
         assert_eq!(snapshot(&settings_path), settings);

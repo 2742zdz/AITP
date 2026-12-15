@@ -908,8 +908,8 @@ fn read_only_store() -> Result<ReadOnlyStore> {
 /// Why a legacy route is listed although no store is saved yet.
 fn pending_migration_text() -> String {
     format!(
-        "the Claude route in config.json (saved by an earlier version) moves into the provider store when the proxy starts (`{} start`) or on the next provider/profile change",
-        bin()
+        "the Claude route in config.json (saved by an earlier version) moves into the provider store when the proxy starts (`{}`) or on the next provider/profile change",
+        command_line(&["start"])
     )
 }
 

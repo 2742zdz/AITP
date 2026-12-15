@@ -4065,7 +4065,7 @@ fn pending_migration_is_what_prepare_migrates() {
         }
         // The writer's preparation agrees: it migrates exactly then, the
         // same provider.
-        let _ = prepare(&env.paths, Preparer::Writer);
+        prepare(&env.paths, Preparer::Writer).unwrap();
         let migrated = match load(&env.paths.store, env.listen()) {
             Loaded::Ok(store, _) => Some(store),
             _ => None,
