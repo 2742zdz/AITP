@@ -1385,6 +1385,24 @@ mod tests {
         );
     }
 
+    /// Windows: a data directory made by Python 3.12.4+ `os.mkdir(path,
+    /// 0o700)` (an OWNER RIGHTS entry; owner = this process's default
+    /// owner) is not refused for its permissions: the page goes on to the
+    /// next check.
+    #[cfg(windows)]
+    #[test]
+    fn a_python_made_data_directory_is_not_a_permission_repair() {
+        use crate::private_file::{windows, windows_tests::PYTHON_MKDIR_0700};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".aitp");
+        windows::create_directory_with_sddl(&dir, PYTHON_MKDIR_0700);
+        assert!(super::untrusted_writers(&dir, true, false).is_none());
+        let paths =
+            super::super::launch::resolved_paths(crate::provider_store::StorePaths::for_dir(&dir));
+        let repair = super::classify(&paths).repair.expect("nothing initialized");
+        assert_eq!(repair.code, "not_initialized", "{}", repair.message);
+    }
+
     /// Windows: a directory link is removed with rmdir, a file link with del.
     #[cfg(windows)]
     #[test]

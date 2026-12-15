@@ -1196,10 +1196,96 @@ pub(crate) mod windows {
         }
     }
 
+    /// A security descriptor from SDDL (tests).
+    #[cfg(test)]
+    fn descriptor_from_sddl(sddl: &str) -> Local {
+        let text = wide(OsStr::new(sddl));
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: a NUL-terminated SDDL; `descriptor` receives LocalAlloc'd memory.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        assert!(ok != 0, "{sddl}: {}", std::io::Error::last_os_error());
+        Local(descriptor)
+    }
+
+    #[cfg(test)]
+    impl Security {
+        /// The owner and DACL of an SDDL string, as `Security::of` reads
+        /// them from a handle (tests: any owner, no privilege needed).
+        pub(crate) fn from_sddl(sddl: &str) -> Self {
+            use windows_sys::Win32::Security::GetSecurityDescriptorOwner;
+            let descriptor = descriptor_from_sddl(sddl);
+            let mut owner = null_mut();
+            let mut dacl = null_mut();
+            let mut defaulted = 0;
+            let mut present = 0;
+            // SAFETY: a valid descriptor; the pointers point into it.
+            unsafe {
+                assert!(GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) != 0);
+                assert!(
+                    GetSecurityDescriptorDacl(
+                        descriptor.0,
+                        &mut present,
+                        &mut dacl,
+                        &mut defaulted
+                    ) != 0
+                );
+            }
+            Self {
+                owner,
+                dacl,
+                descriptor,
+            }
+        }
+    }
+
+    /// Creates `dir` with the security descriptor `sddl`, the way another
+    /// program would (tests).
+    #[cfg(test)]
+    pub(crate) fn create_directory_with_sddl(dir: &Path, sddl: &str) {
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+        let descriptor = descriptor_from_sddl(sddl);
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        let name = wide(dir.as_os_str());
+        // SAFETY: a NUL-terminated path and a valid SECURITY_ATTRIBUTES.
+        let ok = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) };
+        assert!(
+            ok != 0,
+            "{}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
     const INHERIT_ONLY_ACE: u8 = 0x08;
     const SYSTEM_SID: &str = "S-1-5-18";
     const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+    /// OWNER RIGHTS: "a group that represents the current owner of the
+    /// object" ([MS-DTYP] 2.4.2.4). An effective allow entry for it grants
+    /// its rights to the object's owner and to nobody else (it also takes
+    /// away the owner's implicit READ_CONTROL and WRITE_DAC). Python 3.12.4+
+    /// `os.mkdir(path, 0o700)` gives a directory exactly such an entry.
+    const OWNER_RIGHTS_SID: &str = "S-1-3-4";
+
+    /// Who an allow entry for `sid` grants its rights to: the owner for
+    /// OWNER RIGHTS (checked by the owner rules; a foreign owner is refused
+    /// on its own), otherwise `sid` itself. CREATOR OWNER (S-1-3-0) is not
+    /// mapped: it only stands for the creator in an inherit-only entry
+    /// (ignored), and is never in a token.
+    fn grantee<'a>(sid: &'a str, owner: &'a str) -> &'a str {
+        if sid == OWNER_RIGHTS_SID { owner } else { sid }
+    }
     /// Rights that let a principal change, rename, replace or delete a
     /// directory or its entries.
     const WRITE_RIGHTS: u32 = 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
@@ -1245,7 +1331,10 @@ pub(crate) mod windows {
         Untrusted {
             /// The owner, when it is not a trusted account.
             owner: Option<String>,
-            /// Accounts an allow entry grants write rights to.
+            /// The SIDs of allow entries granting write rights to an
+            /// untrusted account, as written in the entry (OWNER RIGHTS
+            /// stays S-1-3-4: it is here only when `owner` is set, and
+            /// the owner, not the entry, is what the user has to fix).
             writers: Vec<String>,
             /// An entry of a kind this check does not read.
             unchecked: bool,
@@ -1265,11 +1354,14 @@ pub(crate) mod windows {
         let other = |error: anyhow::Error| std::io::Error::other(format!("{error:#}"));
         let security = Security::of(&handle).map_err(other)?;
         let user = process_user_sid().map_err(other)?;
+        writers_of(&security, &user).map_err(other)
+    }
+
+    /// [`writer_check`] of an owner and DACL, for the process user `user`.
+    pub(crate) fn writers_of(security: &Security, user: &str) -> Result<WriterCheck> {
         let trusted = |sid: &str| sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
-        let owner = security.owner_sid().map_err(other)?;
-        let entries = security
-            .ace_entries()
-            .ok_or_else(|| std::io::Error::other("no access list"))?;
+        let owner = security.owner_sid()?;
+        let entries = security.ace_entries().context("no access list")?;
         let mut writers = Vec::new();
         let mut unchecked = false;
         for (kind, flags, mask, sid) in entries {
@@ -1278,7 +1370,7 @@ pub(crate) mod windows {
                 ACCESS_ALLOWED_ACE_TYPE => {
                     if flags & INHERIT_ONLY_ACE == 0
                         && mask & WRITE_RIGHTS != 0
-                        && !trusted(&sid)
+                        && !trusted(grantee(&sid, &owner))
                         && !writers.contains(&sid)
                     {
                         writers.push(sid);
@@ -1312,6 +1404,12 @@ pub(crate) mod windows {
     fn verify_handle_writers(handle: &fs::File, dir: &Path) -> Result<()> {
         let security = Security::of(handle)?;
         let user = process_user_sid()?;
+        check_writers(&security, &user, dir)
+    }
+
+    /// [`verify_directory_writers`] of an owner and DACL, for the process
+    /// user `user`.
+    pub(crate) fn check_writers(security: &Security, user: &str, dir: &Path) -> Result<()> {
         let trusted = |sid: &str| sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
         let owner = security.owner_sid()?;
         if !trusted(&owner) {
@@ -1324,7 +1422,10 @@ pub(crate) mod windows {
             match kind {
                 ACCESS_DENIED_ACE_TYPE => {}
                 ACCESS_ALLOWED_ACE_TYPE => {
-                    if flags & INHERIT_ONLY_ACE == 0 && mask & WRITE_RIGHTS != 0 && !trusted(&sid) {
+                    if flags & INHERIT_ONLY_ACE == 0
+                        && mask & WRITE_RIGHTS != 0
+                        && !trusted(grantee(&sid, &owner))
+                    {
                         bail!("another account may change {}", dir.display());
                     }
                 }
@@ -1352,13 +1453,20 @@ pub(crate) mod windows {
         let handle = open_directory(dir)?;
         let security = Security::of(&handle)?;
         let user = process_user_sid()?;
+        check_not_replaceable(&security, &user, dir)
+    }
+
+    /// [`verify_directory_not_replaceable`] of an owner and DACL, for the
+    /// process user `user`.
+    pub(crate) fn check_not_replaceable(security: &Security, user: &str, dir: &Path) -> Result<()> {
         let trusted = |sid: &str| {
             sid == user
                 || sid == SYSTEM_SID
                 || sid == ADMINISTRATORS_SID
                 || sid == TRUSTED_INSTALLER_SID
         };
-        if !trusted(&security.owner_sid()?) {
+        let owner = security.owner_sid()?;
+        if !trusted(&owner) {
             bail!("{} is owned by another account", dir.display());
         }
         let entries = security
@@ -1368,7 +1476,9 @@ pub(crate) mod windows {
             match kind {
                 ACCESS_DENIED_ACE_TYPE => {}
                 ACCESS_ALLOWED_ACE_TYPE => {
-                    if flags & INHERIT_ONLY_ACE == 0 && mask & REPLACE_RIGHTS != 0 && !trusted(&sid)
+                    if flags & INHERIT_ONLY_ACE == 0
+                        && mask & REPLACE_RIGHTS != 0
+                        && !trusted(grantee(&sid, &owner))
                     {
                         bail!("another account may replace {}", dir.display());
                     }
@@ -1915,5 +2025,169 @@ pub(crate) mod windows_tests {
                 fs::remove_file(path).unwrap();
             }
         }
+    }
+
+    /// What Python 3.12.4+ `os.mkdir(path, 0o700)` gives a directory
+    /// (CPython `Modules/posixmodule.c`); no owner in it, so the owner is
+    /// the creating process's default owner.
+    pub(crate) const PYTHON_MKDIR_0700: &str =
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
+
+    /// OWNER RIGHTS (S-1-3-4) is checked as the owner: accepted when the
+    /// owner is this user, SYSTEM or Administrators, refused (as a foreign
+    /// owner) otherwise; an inherit-only entry for it is ignored. Others
+    /// next to it, and CREATOR OWNER, are checked as before.
+    #[test]
+    fn owner_rights_is_checked_as_the_owner() {
+        use super::windows::{WriterCheck, check_not_replaceable, check_writers, writers_of};
+        let user = process_user_sid().unwrap();
+        let dir = Path::new(r"C:\Users\u\.aitp");
+        let untrusted = |owner: Option<&str>, writers: &[&str]| WriterCheck::Untrusted {
+            owner: owner.map(str::to_string),
+            writers: writers.iter().map(|sid| sid.to_string()).collect(),
+            unchecked: false,
+        };
+        // Owner = this user, SYSTEM or Administrators.
+        for owner in [user.as_str(), "S-1-5-18", "S-1-5-32-544"] {
+            let security = Security::from_sddl(&format!("O:{owner}{PYTHON_MKDIR_0700}"));
+            assert_eq!(
+                writers_of(&security, &user).unwrap(),
+                WriterCheck::Fine,
+                "{owner}"
+            );
+            check_writers(&security, &user, dir).unwrap();
+            check_not_replaceable(&security, &user, dir).unwrap();
+        }
+        // Owner = another user, or a group (Users): OWNER RIGHTS grants
+        // them full access; refused as before, for the owner.
+        for owner in ["S-1-5-21-1-2-3-1001", "S-1-5-32-545"] {
+            let security = Security::from_sddl(&format!("O:{owner}{PYTHON_MKDIR_0700}"));
+            assert_eq!(
+                writers_of(&security, &user).unwrap(),
+                untrusted(Some(owner), &["S-1-3-4"]),
+                "{owner}"
+            );
+            for error in [
+                check_writers(&security, &user, dir).unwrap_err(),
+                check_not_replaceable(&security, &user, dir).unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains("is owned by another account"),
+                    "{error}"
+                );
+            }
+        }
+        // Inherit-only OWNER RIGHTS: not a writer of the directory itself.
+        let foreign = "S-1-5-21-1-2-3-1001";
+        let security = Security::from_sddl(&format!("O:{foreign}D:P(A;OICIIO;FA;;;OW)"));
+        assert_eq!(
+            writers_of(&security, &user).unwrap(),
+            untrusted(Some(foreign), &[])
+        );
+        let security =
+            Security::from_sddl(&format!("O:{user}D:P(A;;FA;;;{user})(A;OICIIO;FA;;;OW)"));
+        assert_eq!(writers_of(&security, &user).unwrap(), WriterCheck::Fine);
+        // Everyone next to OWNER RIGHTS is still another writer.
+        let security = Security::from_sddl(&format!("O:{user}D:P(A;OICI;FA;;;OW)(A;;0x2;;;WD)"));
+        assert_eq!(
+            writers_of(&security, &user).unwrap(),
+            untrusted(None, &["S-1-1-0"])
+        );
+        let error = check_writers(&security, &user, dir).unwrap_err();
+        assert!(
+            error.to_string().contains("another account may change"),
+            "{error}"
+        );
+        // CREATOR OWNER is not mapped: inherit-only is ignored, an
+        // effective entry stays another writer (as before).
+        let security = Security::from_sddl(&format!("O:{user}D:P(A;OICIIO;FA;;;CO)"));
+        assert_eq!(writers_of(&security, &user).unwrap(), WriterCheck::Fine);
+        let security = Security::from_sddl(&format!("O:{user}D:P(A;;FA;;;CO)"));
+        assert_eq!(
+            writers_of(&security, &user).unwrap(),
+            untrusted(None, &["S-1-3-0"])
+        );
+        // The two trust sets differ only by TrustedInstaller (directories
+        // above the state directory's parent): owned by it, OWNER RIGHTS
+        // passes there and nowhere else.
+        let ti = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        let security = Security::from_sddl(&format!("O:{ti}{PYTHON_MKDIR_0700}"));
+        assert_eq!(
+            writers_of(&security, &user).unwrap(),
+            untrusted(Some(ti), &["S-1-3-4"])
+        );
+        assert!(check_writers(&security, &user, dir).is_err());
+        check_not_replaceable(&security, &user, dir).unwrap();
+        // A trusted owner's OWNER RIGHTS with GENERIC_ALL / GENERIC_WRITE /
+        // WRITE_OWNER / WRITE_DAC: fine; the same rights for Everyone next
+        // to it are still refused (by the not-replaceable check too, except
+        // GENERIC_WRITE, see below).
+        for mask in ["GA", "GW", "WO", "WD"] {
+            let security =
+                Security::from_sddl(&format!("O:{user}D:P(A;OICI;FA;;;OW)(A;;{mask};;;OW)"));
+            assert_eq!(
+                writers_of(&security, &user).unwrap(),
+                WriterCheck::Fine,
+                "{mask}"
+            );
+            let security =
+                Security::from_sddl(&format!("O:{user}D:P(A;OICI;FA;;;OW)(A;;{mask};;;WD)"));
+            assert_eq!(
+                writers_of(&security, &user).unwrap(),
+                untrusted(None, &["S-1-1-0"]),
+                "{mask}"
+            );
+            assert!(check_writers(&security, &user, dir).is_err(), "{mask}");
+            if mask != "GW" {
+                // GENERIC_WRITE alone cannot delete, rename or re-permission.
+                assert!(
+                    check_not_replaceable(&security, &user, dir).is_err(),
+                    "{mask}"
+                );
+            }
+        }
+        // A deny entry for OWNER RIGHTS grants nobody anything; it does not
+        // cancel another account's allow entry.
+        let security = Security::from_sddl(&format!("O:{user}D:P(D;;FA;;;OW)(A;;FA;;;{user})"));
+        assert_eq!(writers_of(&security, &user).unwrap(), WriterCheck::Fine);
+        let security = Security::from_sddl(&format!("O:{user}D:P(D;;FA;;;OW)(A;;FA;;;WD)"));
+        assert_eq!(
+            writers_of(&security, &user).unwrap(),
+            untrusted(None, &["S-1-1-0"])
+        );
+        // No owner at all: an error, never "the user".
+        let security = Security::from_sddl(PYTHON_MKDIR_0700);
+        assert!(writers_of(&security, &user).is_err());
+        assert!(check_writers(&security, &user, dir).is_err());
+        assert!(check_not_replaceable(&security, &user, dir).is_err());
+    }
+
+    /// A directory made the way Python 3.12.4+ makes it (on disk, owner =
+    /// this process's default owner) passes the writer checks.
+    #[test]
+    fn a_python_0700_directory_passes_the_writer_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".aitp");
+        windows::create_directory_with_sddl(&dir, PYTHON_MKDIR_0700);
+        let handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            fs::OpenOptions::new()
+                .access_mode(windows::READ_CONTROL)
+                .share_mode(windows::SHARE_ALL)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&dir)
+                .unwrap()
+        };
+        let security = Security::of(&handle).unwrap();
+        assert!(security.protected());
+        let aces = security.aces().unwrap();
+        assert!(aces.iter().any(|(_, _, sid)| sid == "S-1-3-4"), "{aces:?}");
+        assert_eq!(
+            windows::writer_check(&dir).unwrap(),
+            windows::WriterCheck::Fine
+        );
+        windows::verify_directory_writers(&dir).unwrap();
+        windows::verify_directory_not_replaceable(&dir).unwrap();
     }
 }
