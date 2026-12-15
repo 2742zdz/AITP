@@ -152,9 +152,13 @@ impl EnvContext {
     /// the environment's id (`default` or `<family>-<hash>`) from these.
     #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
     pub(crate) fn scope_dirs(&self) -> Option<(PathBuf, PathBuf)> {
-        match self.source {
+        match &self.source {
             Source::Process => crate::environment_scope::active()
                 .map(|scope| (scope.root.clone(), scope.directory.clone())),
+            // A registered environment: its program root and directory.
+            Source::Registered(registered) => {
+                Some((registered.root.clone(), registered.identity.dir.clone()))
+            }
         }
     }
 
