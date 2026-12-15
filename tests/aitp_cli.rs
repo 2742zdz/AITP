@@ -5688,4 +5688,114 @@ mod profiles {
             assert!(text.contains("Unknown command: ui"), "{text}");
         }
     }
+
+    /// What 0.1.x leaves behind (config.json route, its key in the Claude
+    /// settings, no provider store), made here from a fresh init.
+    fn legacy_files(sandbox: &Sandbox, url: &str, key: &str) {
+        sandbox.init(URL_A, "TEST_ONLY_KEY_INIT");
+        for entry in std::fs::read_dir(sandbox.aitp_dir()).unwrap() {
+            let entry = entry.unwrap();
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("providers.")
+            {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        let path = sandbox.aitp_dir().join("config.json");
+        let mut config = sandbox.config();
+        config["providers"]["claude"] = serde_json::json!({"base_url": url, "api_key": key});
+        config["base_url"] = url.into();
+        config["api_key"] = key.into();
+        std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let settings_path = sandbox.home.join(".claude/settings.json");
+        let mut settings = read_json(&settings_path);
+        settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] = key.into();
+        std::fs::write(
+            &settings_path,
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Names and bytes of the files in `dir`.
+    fn dir_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).unwrap_or_default())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// After an update from 0.1.x, before the proxy started: the list
+    /// commands show the route the next start migrates (no "run init"),
+    /// write nothing, and --json still lists only what is saved.
+    #[test]
+    fn lists_show_a_pending_migration_without_writing() {
+        let sandbox = Sandbox::new();
+        legacy_files(&sandbox, URL_B, "TEST_ONLY_KEY_LEGACY1");
+        let settings_path = sandbox.home.join(".claude/settings.json");
+        let (files, settings) = (dir_files(&sandbox.aitp_dir()), snapshot(&settings_path));
+        for args in [&["profile", "list"][..], &["provider", "list"][..]] {
+            let (code, text) = sandbox.exit(args);
+            assert_eq!(code, Some(0), "{text}");
+            assert!(text.contains("(pending)"), "{text}");
+            assert!(text.contains(URL_B), "{text}");
+            assert!(text.contains("not saved yet:"), "{text}");
+            assert!(text.contains("`aitp start`"), "{text}");
+            assert!(!text.contains("init` first"), "{text}");
+            assert!(!text.contains("TEST_ONLY_KEY_LEGACY1"), "{text}");
+        }
+        for args in [
+            &["profile", "list", "--json"][..],
+            &["provider", "list", "--json"][..],
+        ] {
+            let (success, stdout, stderr) = sandbox.output_split(&mut sandbox.command(args));
+            assert!(!success, "{stdout}{stderr}");
+            assert!(stdout.is_empty(), "{stdout}");
+            assert!(
+                stderr.contains("--json lists saved providers only"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("`aitp start`"), "{stderr}");
+        }
+        assert!(!sandbox.aitp_dir().join("providers.json").exists());
+        assert_eq!(dir_files(&sandbox.aitp_dir()), files);
+        assert_eq!(snapshot(&settings_path), settings);
+        // The next provider/profile change migrates it, as announced.
+        let (code, text) = sandbox.exit(&["profile", "use", "127.0.0.1:9"]);
+        assert_eq!(code, Some(0), "{text}");
+        let store = sandbox.store();
+        assert_eq!(store["providers"][0]["base_url"], URL_B);
+        let text = sandbox.run(&["profile", "list"]);
+        assert!(!text.contains("(pending)"), "{text}");
+        assert!(text.contains("saved: revision"), "{text}");
+        sandbox.assert_only_aitp_names();
+    }
+
+    /// A route the migration refuses (user information in the URL) is not
+    /// shown as pending: init is still the way.
+    #[test]
+    fn lists_do_not_show_a_route_the_migration_refuses() {
+        let sandbox = Sandbox::new();
+        legacy_files(
+            &sandbox,
+            "http://user:pw@127.0.0.1:9/b",
+            "TEST_ONLY_KEY_LEGACY2",
+        );
+        let (code, text) = sandbox.exit(&["profile", "list"]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(
+            text.contains("no providers are saved yet; run `aitp init` first"),
+            "{text}"
+        );
+        assert!(!text.contains("(pending)"), "{text}");
+        assert!(!sandbox.aitp_dir().join("providers.json").exists());
+    }
 }

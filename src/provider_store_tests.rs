@@ -3999,3 +3999,86 @@ fn a_rotation_keeps_the_schema_and_the_model_mapping() {
     );
     assert_eq!(env.settings_token(), secret_of(&rotated));
 }
+
+/// Names and bytes of every file in the environment directory.
+fn dir_snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).unwrap_or_default(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// What read-only list commands show before a migration: exactly what the
+/// next writer (or proxy start) migrates, computed without writing.
+#[test]
+fn pending_migration_is_what_prepare_migrates() {
+    // (setup, expected pending)
+    let cases: [(&str, bool); 6] = [
+        ("legacy", true),
+        ("userinfo", false),
+        ("reconcile", false),
+        ("local_token", false),
+        ("store", false),
+        ("no_config", false),
+    ];
+    for (case, expected) in cases {
+        let env = Env::new();
+        let url = if case == "userinfo" {
+            "https://user:pw@a.example"
+        } else {
+            URL_A
+        };
+        let config = app_config(Some((url, KEY_A)), None);
+        env.write_settings(KEY_A);
+        match case {
+            "no_config" => {}
+            "store" => {
+                env.migrated();
+            }
+            _ => env.write_config(&config),
+        }
+        if case == "reconcile" {
+            private_file::write(&env.paths.dir.join(RECONCILE_FILE), b"").unwrap();
+        }
+        if case == "local_token" {
+            env.write_settings("ktest-local-0000");
+        }
+        let current = read_config(&env.paths).unwrap();
+        let settings = fs::read(env.settings_path()).unwrap();
+        let before = dir_snapshot(&env.paths.dir);
+        let loaded = load(&env.paths.store, env.listen());
+        let pending = pending_migration(&env.paths, &loaded, current.as_ref());
+        assert_eq!(pending.is_some(), expected, "{case}");
+        // Nothing written: no store, the same files and settings.
+        assert_eq!(dir_snapshot(&env.paths.dir), before, "{case}");
+        assert_eq!(fs::read(env.settings_path()).unwrap(), settings, "{case}");
+        if case == "store" {
+            continue;
+        }
+        // The writer's preparation agrees: it migrates exactly then, the
+        // same provider.
+        let _ = prepare(&env.paths, Preparer::Writer);
+        let migrated = match load(&env.paths.store, env.listen()) {
+            Loaded::Ok(store, _) => Some(store),
+            _ => None,
+        };
+        assert_eq!(migrated.is_some(), expected, "{case}");
+        if let (Some(pending), Some(migrated)) = (pending, migrated) {
+            assert_eq!(pending.providers.len(), 1);
+            assert_eq!(pending.providers[0].name, migrated.providers[0].name);
+            assert_eq!(
+                pending.providers[0].base_url,
+                migrated.providers[0].base_url
+            );
+            assert_eq!(pending.profiles[0].name, migrated.profiles[0].name);
+        }
+    }
+}
