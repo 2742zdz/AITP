@@ -79,6 +79,10 @@ mod redact;
 mod runtime;
 mod script_brand;
 mod service_migration;
+// The single service's commands and service operation layer.
+mod service_ops;
+// The single service's definitions with the operating system.
+mod service_platform;
 mod service_registry;
 // The local management page (`ui`, provider profiles only; feature `ui`).
 #[cfg(feature = "ui")]
@@ -394,12 +398,22 @@ pub fn run_with(
     context: RuntimeContext,
     features: Features,
 ) -> Result<()> {
-    run_with_args(
+    let result = run_with_args(
         distribution,
         context,
         features,
         env::args().skip(1).collect(),
-    )
+    );
+    // The single service: a state that could not be confirmed is exit 3.
+    if let Err(error) = &result
+        && service_ops::is_unconfirmed(error)
+    {
+        eprintln!("Error: {error:#}");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(service_ops::EXIT_UNCONFIRMED);
+    }
+    result
 }
 
 /// [`run_with`] with the command-line arguments (without the program).
@@ -430,7 +444,13 @@ fn run_with_args(
         })?;
         return supervisor::run(&args[1..]);
     }
-    let selector = environment_scope::parse_selector(&mut args)?;
+    // `update`'s refresh with the new program (hidden, single service).
+    if policy().service_topology == ServiceTopology::Single
+        && args.first().map(String::as_str) == Some(service_ops::REFRESH_COMMAND)
+    {
+        return service_ops::run_refresh(&args[1..]);
+    }
+    let mut selector = environment_scope::parse_selector(&mut args)?;
     let command = parse_command(&args)?;
     // Before the environment is resolved or anything is written (locks,
     // CA, a stopped proxy): provider keys need private files.
@@ -449,16 +469,33 @@ fn run_with_args(
             brand_product = BRAND.product_name
         );
     }
+    // The single service: service commands of a root that switched to it
+    // (old layout: as before).
+    if service_ops::dispatch(&command, &mut selector)? == service_ops::Dispatch::Done {
+        return Ok(());
+    }
     // Service managers and launchers pin the instance; they must see a
     // failure when the listener is taken so they restart or report it.
     let pinned = matches!(&selector, Some((flag, _)) if flag == "--instance-dir");
     if environment_scope::initialize(&command, selector)? == environment_scope::Resolution::Each {
-        return run_in_each_environment(&command);
+        let result = run_in_each_environment(&command);
+        if service_ops::service_doctor_failed() {
+            result?;
+            bail!(
+                "{brand_product} doctor found service error(s)",
+                brand_product = BRAND.product_name
+            );
+        }
+        return result;
     }
     // Before anything is written (the product directory record included).
     refuse_foreign_targets(&command)?;
     match &command {
-        Command::Init(_) | Command::InitCodex(_) => environment_scope::record_product_dir(true)?,
+        // The single service records it once L2 is held and the layout is
+        // confirmed (`SingleInit::begin`).
+        Command::Init(_) | Command::InitCodex(_) if !service_ops::single() => {
+            environment_scope::record_product_dir(true)?
+        }
         Command::Start | Command::Restart => environment_scope::record_product_dir(false)?,
         _ => {}
     }
@@ -484,7 +521,11 @@ fn run_with_args(
             run_service_start()
         }
         Command::Stop => run_service_stop(),
-        Command::Status => run_service_status(),
+        Command::Status => {
+            let result = run_service_status();
+            service_ops::print_legacy_status_hint();
+            result
+        }
         Command::Logs => run_service_logs(),
         Command::Update => run_update(),
         Command::Restart => {
@@ -1159,7 +1200,15 @@ fn try_lock_initialization() -> Result<Option<fs::File>> {
 
 fn open_initialization_lock() -> Result<fs::File> {
     let directory = environment_scope::active()
-        .map(|s| s.root.clone())
+        .map(|s| {
+            // The single service: the resolved service root (a home
+            // variable naming `<R>/environments/<id>` locks `R`).
+            if service_ops::single() {
+                service_ops::service_root_of(&s.root).0
+            } else {
+                s.root.clone()
+            }
+        })
         .unwrap_or(app_config_dir()?);
     open_initialization_lock_in(&directory)
 }
@@ -1215,6 +1264,10 @@ fn init_claude(args: InitArgs) -> Result<()> {
         bail!("{message}");
     }
     let _initialization_lock = lock_initialization()?;
+    // The single service (a root that switched to it, or a fresh
+    // installation that does now): its registry entry, and a hold left by
+    // a crashed initialization taken over, before anything is written.
+    let mut single = service_ops::SingleInit::begin(true)?;
     // Provider profiles: recovery, store classification and the one-click
     // slot, before anything is written.
     let profiles = if policy().claude_routing == ClaudeRouting::Store {
@@ -1299,7 +1352,12 @@ fn init_claude(args: InitArgs) -> Result<()> {
                 env::var(BRAND.env.binary_updated).ok().as_deref(),
             )
         {
-            stop_proxy_before_secret();
+            match single.as_mut() {
+                // The single service: the environment is held and its
+                // running generation gone before the secret is written.
+                Some(single) => single.before_secret()?,
+                None => stop_proxy_before_secret(),
+            }
         }
         let first_secret = session.first_secret();
         committed = Some(session.commit(&update.config)?);
@@ -1367,6 +1425,24 @@ fn init_claude(args: InitArgs) -> Result<()> {
     // running proxy applies.
     let skipped =
         should_skip_initialization_proxy_start(env::var(BRAND.env.skip_start).ok().as_deref());
+    if let Some(single) = single {
+        let binary_changed = binary_changed_during_initialization(
+            env::var(BRAND.env.binary_updated).ok().as_deref(),
+        );
+        // The exit code follows the operation (§3.7: 1 failed, 3 not
+        // confirmed, 4 superseded).
+        let report = single.finish(app_config.changed || ca_changed, binary_changed, skipped)?;
+        let applied = if report.code() == 0 {
+            if !report.summary().is_empty() {
+                say!("{}", report.summary());
+            }
+            committed.wait()
+        } else {
+            provider_cli::Waited::Unconfirmed(report.summary())
+        };
+        provider_cli::report_init(committed, &applied);
+        return service_ops::exit_code(&report);
+    }
     let applied = match start_managed_service_after_initialization(app_config.changed || ca_changed)
     {
         Err(error) => provider_cli::Waited::Unconfirmed(format!("{error:#}")),
@@ -1549,6 +1625,8 @@ fn init_codex(args: InitArgs) -> Result<()> {
         bail!("{message}");
     }
     let _initialization_lock = lock_initialization()?;
+    // The single service, as in `init` (no first local secret here).
+    let single = service_ops::SingleInit::begin(true)?;
     let codex_dir = codex_config_dir().context("failed to resolve Codex config directory")?;
     fs::create_dir_all(&codex_dir)
         .with_context(|| format!("failed to create {}", codex_dir.display()))?;
@@ -1618,7 +1696,30 @@ fn init_codex(args: InitArgs) -> Result<()> {
         brand_binary = BRAND.binary_name,
         brand_product = BRAND.product_name
     );
-    start_managed_service_after_initialization(proxy_init.config_changed)?;
+    match single {
+        Some(single) => {
+            let binary_changed = binary_changed_during_initialization(
+                env::var(BRAND.env.binary_updated).ok().as_deref(),
+            );
+            let skipped = should_skip_initialization_proxy_start(
+                env::var(BRAND.env.skip_start).ok().as_deref(),
+            );
+            let report = single
+                .finish(proxy_init.config_changed, binary_changed, skipped)
+                .with_context(|| {
+                    format!(
+                        "failed to start or refresh the {brand_product} local proxy",
+                        brand_product = BRAND.product_name
+                    )
+                })?;
+            if !report.summary().is_empty() {
+                say!("{}", report.summary());
+            }
+            codex_daemon::after_initialization(&codex_dir);
+            return service_ops::exit_code(&report);
+        }
+        None => start_managed_service_after_initialization(proxy_init.config_changed)?,
+    }
     codex_daemon::after_initialization(&codex_dir);
 
     Ok(())
@@ -1836,6 +1937,7 @@ fn run_codex(args: &[String]) -> Result<()> {
     let files = prepare_codex_oauth_files(&codex_dir, false)?;
     ensure_codex_local_proxy_auth(&auth_path)?;
     validate_codex_oauth_auth(&auth_path)?;
+    service_ops::print_legacy_launch_hint();
     ensure_local_proxy_running(&cfg.listen)?;
 
     let proxy = format!("http://{}", cfg.listen);
@@ -4589,7 +4691,15 @@ fn clean_codex_oauth_document(document: &mut DocumentMut) {
 }
 
 fn ensure_local_proxy_running(listen: &str) -> Result<()> {
-    ensure_local_proxy_running_with_start(listen, run_service_start)
+    ensure_local_proxy_running_with_start(listen, || {
+        // The single service: this environment enabled, the service made
+        // to run, its receipt confirmed.
+        if service_ops::active_single()?.is_some() {
+            service_ops::start_active()
+        } else {
+            run_service_start()
+        }
+    })
 }
 
 fn verify_selected_proxy_identity(listen: &str) -> Result<()> {
@@ -4612,8 +4722,11 @@ fn ensure_local_proxy_running_with_start(
     let addr = listen
         .parse::<SocketAddr>()
         .with_context(|| format!("invalid local proxy listen address {listen}"))?;
+    // The single service serves every environment from one process: a
+    // listener there is checked for this environment's CA too (S14).
+    let verify = environment_scope::isolated() || service_ops::active_single()?.is_some();
     if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
-        if environment_scope::isolated() {
+        if verify {
             verify_selected_proxy_identity(listen)?;
         }
         return Ok(());
@@ -4627,7 +4740,7 @@ fn ensure_local_proxy_running_with_start(
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
-            if environment_scope::isolated() {
+            if verify {
                 verify_selected_proxy_identity(listen)?;
             }
             return Ok(());
@@ -4691,7 +4804,7 @@ fn local_proxy_chatgpt_spki(listen: &str) -> Result<String> {
             spki = Some(value.trim().to_string());
         }
     }
-    let spki = spki.with_context(|| format!("running {brand_product} proxy does not expose a Desktop certificate pin; run `{brand_binary}{selector} restart` and retry", brand_binary = BRAND.binary_name, selector = crate::environment_scope::selector_suffix(), brand_product = BRAND.product_name))?;
+    let spki = spki.with_context(|| format!("running {brand_product} proxy does not expose a Desktop certificate pin; run `{brand_binary}{selector} restart` and retry", brand_binary = BRAND.binary_name, selector = crate::environment_scope::service_selector_suffix(), brand_product = BRAND.product_name))?;
     let pins = spki.split(',').collect::<Vec<_>>();
     if pins.is_empty() || pins.iter().any(|pin| pin.trim().is_empty()) {
         bail!(
@@ -4845,7 +4958,7 @@ fn already_running_message(listen: &str, listener: &SelectedListener, verbose: b
 Status: {brand_binary}{selector} status\n\
 To run it in this terminal instead, stop the service first: {brand_binary}{selector} stop",
             brand_binary = BRAND.binary_name,
-            selector = environment_scope::selector_suffix(),
+            selector = crate::environment_scope::service_selector_suffix(),
             brand_product = BRAND.product_name
         ),
         SelectedListener::CertificateMatch(owners) => format!(
@@ -5033,11 +5146,18 @@ fn run_upstream_proxy_command(value: Option<String>) -> Result<()> {
         None => write_app_config_at(&app_config_path()?, &cfg)?,
     }
     drop(config_writer);
+    // The single service: restarted (or the hint for a stopped one) here.
+    if service_ops::apply_config_change(&format!(
+        "upstream proxy set to {}",
+        upstream_proxy::describe_setting(cfg.upstream_proxy.as_deref())
+    ))? {
+        return Ok(());
+    }
     println!(
         "upstream proxy set to {}; run `{brand_binary}{selector} restart` to apply it to the running service",
         upstream_proxy::describe_setting(cfg.upstream_proxy.as_deref()),
         brand_binary = BRAND.binary_name,
-        selector = crate::environment_scope::selector_suffix()
+        selector = crate::environment_scope::service_selector_suffix()
     );
     Ok(())
 }
@@ -5201,12 +5321,12 @@ fn run_service_start_with(program: Option<&Path>) -> Result<()> {
     say!(
         "Status: {brand_binary}{selector} status",
         brand_binary = BRAND.binary_name,
-        selector = environment_scope::selector_suffix()
+        selector = crate::environment_scope::service_selector_suffix()
     );
     say!(
         "Logs: {brand_binary}{selector} logs",
         brand_binary = BRAND.binary_name,
-        selector = environment_scope::selector_suffix()
+        selector = crate::environment_scope::service_selector_suffix()
     );
     Ok(())
 }
@@ -5242,7 +5362,7 @@ fn run_service_start() -> Result<()> {
             "{brand_product} LaunchAgent was started but is not listening on {} yet; check `{brand_binary}{selector} logs`.",
             cfg.listen,
             brand_binary = BRAND.binary_name,
-            selector = crate::environment_scope::selector_suffix(),
+            selector = crate::environment_scope::service_selector_suffix(),
             brand_product = BRAND.product_name
         );
     }
@@ -5255,12 +5375,12 @@ fn run_service_start() -> Result<()> {
     say!(
         "Status: {brand_binary}{selector} status",
         brand_binary = BRAND.binary_name,
-        selector = environment_scope::selector_suffix()
+        selector = crate::environment_scope::service_selector_suffix()
     );
     say!(
         "Logs: {brand_binary}{selector} logs",
         brand_binary = BRAND.binary_name,
-        selector = environment_scope::selector_suffix()
+        selector = crate::environment_scope::service_selector_suffix()
     );
     Ok(())
 }
@@ -5307,12 +5427,12 @@ fn run_service_start() -> Result<()> {
     say!(
         "Status: {brand_binary}{selector} status",
         brand_binary = BRAND.binary_name,
-        selector = environment_scope::selector_suffix()
+        selector = crate::environment_scope::service_selector_suffix()
     );
     say!(
         "Logs: {brand_binary}{selector} logs",
         brand_binary = BRAND.binary_name,
-        selector = environment_scope::selector_suffix()
+        selector = crate::environment_scope::service_selector_suffix()
     );
     Ok(())
 }
@@ -5803,10 +5923,34 @@ enum UpdateOrigin {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn run_update() -> Result<()> {
-    let service_was_active = managed_service_is_active();
+    // The single service: the whole service restarts with the new program
+    // when it ran before (rev 6 §5); an old-layout root updates as before.
+    let single = service_ops::update_service_state()?;
+    let service_was_active = match &single {
+        Some((_, running)) => *running,
+        None => managed_service_is_active(),
+    };
+    // The single service: one program for every environment; downloads use
+    // the default environment's settings (S4).
+    let root_config = match &single {
+        Some((root, _)) => {
+            if environment_scope::isolated() {
+                eprintln!(
+                    "note: `{brand_binary} update` replaces the program of every environment; the environment selection does not apply (the download uses the default environment's settings)",
+                    brand_binary = BRAND.binary_name
+                );
+            }
+            Some(root.join(CONFIG_FILENAME.get()))
+        }
+        None => None,
+    };
     let (origin, asset) = match &BRAND.update.source {
         UpdateSource::GatewayChannel { channel_path } => {
-            let cfg = read_app_config()?;
+            let cfg = match &root_config {
+                Some(path) => read_app_config_at_if_present(path)?
+                    .with_context(|| format!("{} is missing", path.display()))?,
+                None => read_app_config()?,
+            };
             let asset = current_platform_asset_name()?;
             let (manifest_url, url) = gateway_update_urls(channel_path, &cfg.base_url, &asset);
             let origin = UpdateOrigin::Gateway {
@@ -5820,7 +5964,10 @@ fn run_update() -> Result<()> {
         // through the default (system) route, but a configuration that
         // exists and cannot be read is an error, not a silent default.
         UpdateSource::Fixed(source) => {
-            let cfg = read_app_config_if_present()?;
+            let cfg = match &root_config {
+                Some(path) => read_app_config_at_if_present(path)?,
+                None => read_app_config_if_present()?,
+            };
             let asset = current_platform_asset_name()?;
             (UpdateOrigin::Fixed { source, cfg }, asset)
         }
@@ -5890,6 +6037,9 @@ fn run_update() -> Result<()> {
                     "Latest: {brand_binary} {remote_version}",
                     brand_binary = BRAND.binary_name
                 );
+                if ordering == Ordering::Greater {
+                    service_ops::refuse_update_to(remote_version)?;
+                }
                 if ordering == Ordering::Less {
                     println!(
                         "Already current: {brand_binary} {} (remote {brand_binary} {remote_version})",
@@ -5940,6 +6090,7 @@ fn run_update() -> Result<()> {
                     return Ok(());
                 }
                 FixedUpdate::Download { bytes, version } => {
+                    service_ops::refuse_update_to(&version)?;
                     validate_update_asset(&bytes, &asset)?;
                     (bytes, Some(version))
                 }
@@ -6007,13 +6158,22 @@ fn run_update() -> Result<()> {
         return Ok(());
     }
 
-    finalize_update(
+    // The single service: its state read again under the installation
+    // lock, right before the replacement (not the sample taken before the
+    // download); an unknown state refuses. On Windows the helper decides
+    // from what its own stop found.
+    let service_was_active = match &single {
+        Some((root, _)) => service_ops::update_service_running(root)?,
+        None => service_was_active,
+    };
+    finalize_update_in(
         &current_exe,
         &candidate_path,
         &backup_path,
         service_was_active,
         &sha256_hex(&bytes),
         update_lock.as_mut(),
+        single.as_ref().map(|(root, _)| root.as_path()),
     )?;
 
     #[cfg(target_os = "windows")]
@@ -6025,6 +6185,51 @@ fn run_update() -> Result<()> {
     #[cfg(not(target_os = "windows"))]
     println!("Updated: {}", candidate_version.trim());
     println!("Backup: {}", backup_path.display());
+    if let Some((root, _)) = &single {
+        // The single service: restarted as a whole by the new program
+        // (Windows: by the replacement helper, after it stopped the
+        // service before the replacement).
+        #[cfg(not(target_os = "windows"))]
+        if service_was_active {
+            let status = ProcessCommand::new(&current_exe)
+                .arg(service_ops::REFRESH_COMMAND)
+                .arg("--was-running")
+                .env(BRAND.env.home, root)
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("CODEX_HOME")
+                .stdin(Stdio::null())
+                .status()
+                .with_context(|| format!("failed to run {}", current_exe.display()))?;
+            if !status.success() {
+                bail!(
+                    "the program was updated, but the {brand_product} background service did not confirm the restart ({status}); run `{brand_binary} --environment all restart`",
+                    brand_binary = BRAND.binary_name,
+                    brand_product = BRAND.product_name
+                );
+            }
+            println!(
+                "{brand_product} background service restarted with the new program (all environments).",
+                brand_product = BRAND.product_name
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = root;
+            println!(
+                "The replacement helper stops the {brand_product} background service and, if it was running, starts it again with the new program (all environments).",
+                brand_product = BRAND.product_name
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        if !service_was_active {
+            println!(
+                "{brand_product} background service was not running; run `{brand_binary} --environment all start` when needed.",
+                brand_binary = BRAND.binary_name,
+                brand_product = BRAND.product_name
+            );
+        }
+        return Ok(());
+    }
     if service_was_active {
         #[cfg(not(target_os = "windows"))]
         {
@@ -6038,7 +6243,7 @@ fn run_update() -> Result<()> {
                     eprintln!(
                         "WARN {brand_product} client was updated and the local proxy remains reachable, but its automatic service refresh reported: {err:#}. Run `{brand_binary}{selector} restart` later to retry the refresh.",
                         brand_binary = BRAND.binary_name,
-                        selector = crate::environment_scope::selector_suffix(),
+                        selector = crate::environment_scope::service_selector_suffix(),
                         brand_product = BRAND.product_name
                     );
                 } else {
@@ -6065,10 +6270,11 @@ fn run_update() -> Result<()> {
         println!(
             "{brand_product} service was not active; run `{brand_binary}{selector} start` when needed.",
             brand_binary = BRAND.binary_name,
-            selector = crate::environment_scope::selector_suffix(),
+            selector = crate::environment_scope::service_selector_suffix(),
             brand_product = BRAND.product_name
         );
     }
+    service_ops::print_legacy_update_hint();
     Ok(())
 }
 
@@ -6167,7 +6373,11 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
         }
     }
 
-    check_service_config(&mut report);
+    // The single service: its checks were printed first (per
+    // environment); the per-environment service checks do not apply.
+    if service_ops::active_single()?.is_none() {
+        check_service_config(&mut report);
+    }
 
     if let Some(cfg) = &cfg {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -6181,7 +6391,7 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
                 format!(
                     "{err:#}; start it with `{brand_binary}{selector} start`",
                     brand_binary = BRAND.binary_name,
-                    selector = crate::environment_scope::selector_suffix()
+                    selector = crate::environment_scope::service_selector_suffix()
                 ),
             ),
             Err(err) => report.error("local proxy MITM", format!("{err:#}")),
@@ -6247,6 +6457,9 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
         }
     }
 
+    if service_ops::service_doctor_failed() {
+        report.error("background service", "see the service checks above");
+    }
     report.finish()
 }
 
@@ -6957,7 +7170,7 @@ fn check_app_config(report: &mut DoctorReport, cfg: &AppConfig) {
                 Ok(_) => report.ok("local proxy", format!("reachable at http://{addr}")),
                 Err(err) => report.warn(
                     "local proxy",
-                    format!("not reachable at http://{addr} ({err}); start it with `{brand_binary}{selector} start`", brand_binary = BRAND.binary_name, selector = crate::environment_scope::selector_suffix()),
+                    format!("not reachable at http://{addr} ({err}); start it with `{brand_binary}{selector} start`", brand_binary = BRAND.binary_name, selector = crate::environment_scope::service_selector_suffix()),
                 ),
             }
         }
@@ -7561,7 +7774,7 @@ fn listen_in_use_error(in_use: &ListenInUse, listener: Option<&SelectedListener>
 Run `{brand_binary}{selector} restart` to refresh it, or `{brand_binary}{selector} stop` first.",
             unmanaged_owner_summary(owners),
             brand_binary = BRAND.binary_name,
-            selector = environment_scope::selector_suffix(),
+            selector = crate::environment_scope::service_selector_suffix(),
             brand_product = BRAND.product_name
         ),
         Some(SelectedListener::CertificateMatch(owners)) => anyhow::anyhow!(
@@ -7883,10 +8096,10 @@ async fn check_local_proxy_mitm(cfg: &AppConfig) -> Result<String> {
         b"GET /api/claude_code/policy_limits HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\n\r\n",
     )
     .await
-    .with_context(|| format!("local proxy closed before the reused sidecar probe; restart the proxy with `{brand_binary}{selector} restart`", brand_binary = BRAND.binary_name, selector = crate::environment_scope::selector_suffix()))?;
+    .with_context(|| format!("local proxy closed before the reused sidecar probe; restart the proxy with `{brand_binary}{selector} restart`", brand_binary = BRAND.binary_name, selector = crate::environment_scope::service_selector_suffix()))?;
     let policy_head = read_http_response_head(&mut tls, "sidecar policy_limits response")
         .await
-        .with_context(|| format!("local proxy did not keep the sidecar TLS connection alive; restart the proxy with `{brand_binary}{selector} restart`", brand_binary = BRAND.binary_name, selector = crate::environment_scope::selector_suffix()))?;
+        .with_context(|| format!("local proxy did not keep the sidecar TLS connection alive; restart the proxy with `{brand_binary}{selector} restart`", brand_binary = BRAND.binary_name, selector = crate::environment_scope::service_selector_suffix()))?;
     let policy_status = http_status_code(&policy_head)?;
     if policy_status != 200 {
         bail!("sidecar policy_limits probe returned HTTP {policy_status}, expected 200");
@@ -8000,7 +8213,7 @@ fn check_service_config(report: &mut DoctorReport) {
             if ensure_systemd_user_available().is_ok() && service_is_active().unwrap_or(false) {
                 report.warn(
                     "service manager",
-                    format!("systemd and managed background instances are both active; run `{brand_binary}{selector} restart`", brand_binary = BRAND.binary_name, selector = crate::environment_scope::selector_suffix()),
+                    format!("systemd and managed background instances are both active; run `{brand_binary}{selector} restart`", brand_binary = BRAND.binary_name, selector = crate::environment_scope::service_selector_suffix()),
                 );
             }
             return;
@@ -8011,7 +8224,7 @@ fn check_service_config(report: &mut DoctorReport) {
                 "stale managed background state for pid {}; run `{brand_binary}{selector} start`",
                 state.pid,
                 brand_binary = BRAND.binary_name,
-                selector = crate::environment_scope::selector_suffix()
+                selector = crate::environment_scope::service_selector_suffix()
             ),
         ),
         Ok(None) => {}
@@ -8022,7 +8235,7 @@ fn check_service_config(report: &mut DoctorReport) {
         report.warn(
             "service",
             format!(
-                "not running; systemd --user unavailable ({err}); `{brand_binary}{selector} start` will use the managed background fallback", brand_binary = BRAND.binary_name, selector = crate::environment_scope::selector_suffix()
+                "not running; systemd --user unavailable ({err}); `{brand_binary}{selector} start` will use the managed background fallback", brand_binary = BRAND.binary_name, selector = crate::environment_scope::service_selector_suffix()
             ),
         );
         return;
@@ -8044,7 +8257,7 @@ fn check_service_config(report: &mut DoctorReport) {
             format!(
                 "not installed; run `{brand_binary}{selector} start` to install it",
                 brand_binary = BRAND.binary_name,
-                selector = crate::environment_scope::selector_suffix()
+                selector = crate::environment_scope::service_selector_suffix()
             ),
         );
         return;
@@ -8747,14 +8960,17 @@ fn update_backup_name() -> String {
     }
 }
 
+/// [`finalize_update`] for a root that uses the single service
+/// (`single_root`; Windows: the helper refreshes the whole service).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn finalize_update(
+fn finalize_update_in(
     current_exe: &Path,
     candidate_path: &Path,
     backup_path: &Path,
     _restart_service: bool,
     _expected_sha256: &str,
     _lock: Option<&mut InstallationLock>,
+    _single_root: Option<&Path>,
 ) -> Result<()> {
     fs::copy(current_exe, backup_path).with_context(|| {
         format!(
@@ -8774,6 +8990,7 @@ fn finalize_update(
 }
 
 #[cfg(target_os = "windows")]
+#[cfg_attr(not(test), allow(dead_code))]
 fn finalize_update(
     current_exe: &Path,
     candidate_path: &Path,
@@ -8781,6 +8998,27 @@ fn finalize_update(
     restart_service: bool,
     expected_sha256: &str,
     lock: Option<&mut InstallationLock>,
+) -> Result<()> {
+    finalize_update_in(
+        current_exe,
+        candidate_path,
+        backup_path,
+        restart_service,
+        expected_sha256,
+        lock,
+        None,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn finalize_update_in(
+    current_exe: &Path,
+    candidate_path: &Path,
+    backup_path: &Path,
+    restart_service: bool,
+    expected_sha256: &str,
+    lock: Option<&mut InstallationLock>,
+    single_root: Option<&Path>,
 ) -> Result<()> {
     fs::copy(current_exe, backup_path).with_context(|| {
         format!(
@@ -8798,7 +9036,7 @@ fn finalize_update(
     let helper_lock = lock
         .as_ref()
         .map(|lock| lock.helper_lock_path().to_path_buf());
-    let script = render_windows_update_script_locked(
+    let script = render_windows_update_script_refreshing(
         std::process::id(),
         current_exe,
         candidate_path,
@@ -8807,12 +9045,26 @@ fn finalize_update(
         restart_service,
         expected_sha256,
         helper_lock.as_deref(),
+        // The single service: the helper's `stop` stops the whole service
+        // (its home variable names the root), and the new program restarts
+        // it (rev 6 §5).
+        if single_root.is_some() {
+            WindowsRefresh::Single
+        } else {
+            WindowsRefresh::Restart
+        },
     )?;
+    // The helper's home variable: the root of the single service, else this
+    // environment's directory (as before).
+    let helper_home = match single_root {
+        Some(root) => root.to_path_buf(),
+        None => app_config_dir()?,
+    };
     fs::write(&script_path, script)
         .with_context(|| format!("failed to write {}", script_path.display()))?;
     let start_helper = || -> Result<std::process::Child> {
         match ProcessCommand::new("powershell")
-            .env(BRAND.env.home, app_config_dir()?)
+            .env(BRAND.env.home, &helper_home)
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
             .arg("-NoProfile")
@@ -8933,11 +9185,23 @@ fn render_windows_update_script(
     )
 }
 
+/// What the Windows replacement helper runs after the replacement when
+/// the service ran before.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsRefresh {
+    /// `restart` (one service per environment).
+    Restart,
+    /// `__service-refresh --was-running` (the single service, rev 6 §5).
+    Single,
+}
+
 /// The helper script; with `helper_lock`, it takes that lock first and
 /// holds it until it exits, while the updater holds the main lock until it
 /// sees the helper holding this one.
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn render_windows_update_script_locked(
     pid: u32,
     current_exe: &Path,
@@ -8947,6 +9211,34 @@ fn render_windows_update_script_locked(
     restart_service: bool,
     expected_sha256: &str,
     helper_lock: Option<&Path>,
+) -> Result<String> {
+    render_windows_update_script_refreshing(
+        pid,
+        current_exe,
+        candidate_path,
+        script_path,
+        status_path,
+        restart_service,
+        expected_sha256,
+        helper_lock,
+        WindowsRefresh::Restart,
+    )
+}
+
+/// [`render_windows_update_script_locked`] with the command that restarts
+/// the service after the replacement.
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn render_windows_update_script_refreshing(
+    pid: u32,
+    current_exe: &Path,
+    candidate_path: &Path,
+    script_path: &Path,
+    status_path: &Path,
+    restart_service: bool,
+    expected_sha256: &str,
+    helper_lock: Option<&Path>,
+    refresh: WindowsRefresh,
 ) -> Result<String> {
     if expected_sha256.len() != 64 || !expected_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         bail!("invalid expected Windows update sha256");
@@ -8979,7 +9271,7 @@ try {{\r\n\
     Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue\r\n\
     if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ throw 'Updater process did not exit within 30 seconds' }}\r\n\
     Set-Content -LiteralPath $statusPath -Value 'pending: stopping {brand_product} processes' -Encoding UTF8\r\n\
-    Invoke-{id}Command 'stop'\r\n\
+{stop_block}\
     $stopped = $true\r\n\
     Set-Content -LiteralPath $statusPath -Value 'pending: replacing binary' -Encoding UTF8\r\n\
     $lastError = $null\r\n\
@@ -9006,7 +9298,7 @@ try {{\r\n\
     if ($actualHash -cne $expectedHash) {{ throw \"Installed {brand_product} binary hash mismatch: $actualHash\" }}\r\n\
     if ($restartService) {{\r\n\
         Set-Content -LiteralPath $statusPath -Value 'pending: restarting proxy' -Encoding UTF8\r\n\
-        Invoke-{id}Command 'restart'\r\n\
+        Invoke-{id}Command '{refresh_verb}'\r\n\
     }}\r\n\
     Set-Content -LiteralPath $statusPath -Value \"updated: $actualHash\" -Encoding UTF8\r\n\
     Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n\
@@ -9025,6 +9317,39 @@ try {{\r\n\
         powershell_quote_path(script_path)?,
         id = script_brand::identifier_prefix(),
         brand_product = BRAND.product_name,
+        stop_block = match refresh {
+            WindowsRefresh::Restart => format!(
+                "    Invoke-{}Command 'stop'\r\n",
+                script_brand::identifier_prefix()
+            ),
+            // The single service: the helper restarts it only when its own
+            // stop found it running (exit 0); 10 = none ran.
+            WindowsRefresh::Single => format!(
+                "    $info = [Diagnostics.ProcessStartInfo]::new()\r\n\
+    $info.FileName = $currentExe\r\n\
+    $info.Arguments = '{refresh} --stop'\r\n\
+    $info.UseShellExecute = $false\r\n\
+    $info.CreateNoWindow = $true\r\n\
+    $process = [Diagnostics.Process]::Start($info)\r\n\
+    try {{\r\n\
+        if (-not $process.WaitForExit(30000)) {{\r\n\
+            try {{ $process.Kill() }} catch {{}}\r\n\
+            throw \"{product} stop did not exit within 30 seconds\"\r\n\
+        }}\r\n\
+        $stopCode = $process.ExitCode\r\n\
+    }} finally {{ $process.Dispose() }}\r\n\
+    if ($stopCode -eq 0) {{ $restartService = $true }}\r\n\
+    elseif ($stopCode -eq {not_running}) {{ $restartService = $false }}\r\n\
+    else {{ throw \"{product} stop exited with $stopCode\" }}\r\n",
+                refresh = service_ops::REFRESH_COMMAND,
+                product = BRAND.product_name,
+                not_running = service_ops::REFRESH_NOT_RUNNING,
+            ),
+        },
+        refresh_verb = match refresh {
+            WindowsRefresh::Restart => "restart".to_string(),
+            WindowsRefresh::Single => format!("{} --was-running", service_ops::REFRESH_COMMAND),
+        },
     );
     let Some(helper_lock) = helper_lock else {
         return Ok(script);

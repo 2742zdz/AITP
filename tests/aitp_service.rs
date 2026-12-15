@@ -97,6 +97,10 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("AITP_SKIP_START", "1")
+            // The tests write the registry themselves: a first init must not
+            // create it (debug builds only; see aitp_service_commands for
+            // the commands that do).
+            .env("AITP_TEST_OLD_LAYOUT", "1")
             .env("PATH", std::env::join_paths(paths).unwrap())
             .stdin(Stdio::null());
         command

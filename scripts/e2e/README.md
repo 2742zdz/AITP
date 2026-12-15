@@ -11,7 +11,8 @@ machines (real Gateway, second OS user, documented rollback) build on it:
 | File | What it does |
 | --- | --- |
 | `mock_gateway.py` | One fake Gateway: `POST /v1/messages` (SSE with a delay between chunks, or JSON), `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /health` with `--health`, 401 for keys it does not accept. Logs every request as JSONL (method, path, selected headers with credentials reduced to prefix + length + short sha256, body sha256, Gateway id) and a `response_end` line per response (chunks sent, completed or peer gone). |
-| `run_acceptance.py` | Starts gateways A and B, makes a throwaway profile, runs `aitp init`, starts the proxy, drives requests and prints `PASS/FAIL/XFAIL/XPASS/SKIP/INFO` with evidence. |
+| `run_acceptance.py` | Starts gateways A and B, makes a throwaway profile, runs `aitp init`, starts the proxy, drives requests and prints `PASS/FAIL/XFAIL/XPASS/SKIP/INFO` with evidence. Scenario 6 (background mode) puts the default environment (A) and a project environment (B) into the one background service, stops the project environment while both stream and checks the default stream finishes. |
+| `legacy_differential.py` | Runs one command sequence with two builds (`--baseline`, `--candidate`) in old-layout roots (no `services.json`) and compares exit codes and normalized output; only lines pointing at `aitp migrate` may be added. |
 
 ## Run
 
@@ -28,7 +29,7 @@ python3 -I scripts/e2e/run_acceptance.py \
   --claude ~/.local/bin/claude
 ```
 
-Options: `--scenarios 1,2,3,5`, `--switch reinit|profile-use|ui|all`,
+Options: `--scenarios 1,2,3,5,6`, `--switch reinit|profile-use|ui|all`,
 `--allow-same-version` (scenario 3 with an unreleased build that still
 answers the old release's `--version`; the files must still differ),
 `--mode background|foreground`, `--strict`, `--keep`, `--evidence-dir NEW_DIR`,

@@ -567,7 +567,7 @@ pub(crate) fn run_is_current(root: &Path, run: &RunInfo) -> bool {
 
 /// The main process of the supervisor's service as its manager reports it
 /// (`Ok(None)`: not loaded or not running; `Err`: the query failed).
-fn manager_main_pid() -> std::result::Result<Option<u32>, String> {
+pub(crate) fn manager_main_pid() -> std::result::Result<Option<u32>, String> {
     #[cfg(target_os = "linux")]
     {
         let output = crate::systemctl_user_command()
