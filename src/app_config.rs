@@ -541,6 +541,16 @@ pub(crate) fn explain_config_read_error(path: &Path, error: anyhow::Error) -> an
     let known = error
         .downcast_ref::<crate::private_file::NotOwned>()
         .map(|refused| refused.owner.clone());
+    // Without a refused handle only a denied open is looked into; any
+    // other failure (not a regular file, a failed read) keeps its error.
+    let denied = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == ErrorKind::PermissionDenied)
+    });
+    if known.is_none() && !denied {
+        return error;
+    }
     match crate::private_file::other_owner(path, known) {
         Some(other) => anyhow::Error::new(ConfigNotOwned(config_not_owned_message(
             path,
@@ -784,6 +794,13 @@ mod config_owner_tests {
             let denied = with_read_context(denied, || "failed to read".to_string());
             assert!(denied.is::<ConfigNotOwned>(), "{denied:#}");
             assert!(denied.to_string().contains("will not use it"), "{denied}");
+            // Neither a refused handle nor a denied open (here: not a
+            // regular file): the original error, no owner lookup.
+            let other = explain_config_read_error(
+                &path,
+                anyhow::anyhow!("{} is not a regular file", path.display()),
+            );
+            assert!(!other.is::<ConfigNotOwned>(), "{other:#}");
         });
         // The file is this user's: nothing is explained, the context stays.
         let denied = explain_config_read_error(

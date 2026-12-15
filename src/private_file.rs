@@ -290,10 +290,32 @@ fn canonical(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path).ok()
 }
 
-/// `path` canonical and strictly inside this user's home.
-fn inside_home(path: &Path) -> Option<PathBuf> {
+/// `path` canonical and strictly inside this user's home (`or_home`: the
+/// home itself counts too).
+fn inside_home(path: &Path, or_home: bool) -> Option<PathBuf> {
     let home = home_directory()?;
-    canonical(path).filter(|path| path != &home && path.starts_with(&home))
+    canonical(path).filter(|path| (or_home || path != &home) && path.starts_with(&home))
+}
+
+/// The object at `path` (canonical, as a command would name it) is owned
+/// by the privileged account right now: the confirmation a command needs,
+/// whatever an earlier check saw at another path.
+fn owned_by_privileged(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).is_ok_and(|metadata| metadata.uid() == 0)
+    }
+    #[cfg(windows)]
+    {
+        windows::other_owner(path)
+            .is_some_and(|sid| matches!(sid.as_str(), "S-1-5-18" | "S-1-5-32-544"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// A path that can be written into a copyable command exactly: Unicode,
@@ -305,23 +327,35 @@ fn exact_text(path: &Path) -> Option<String> {
 }
 
 /// Privileged when `location` (the directory when it is the privileged
-/// account's too, else the file) is inside this user's home, else a
-/// system account. `objects` are the paths whose owner was confirmed
-/// privileged; the fix names them only when each one is inside the home
-/// and can be written out exactly.
+/// account's too, else the file) is inside this user's home, and so is the
+/// directory `path` names (a brand home elsewhere linking into the home
+/// does not count); else a system account. `objects` are the paths whose
+/// owner was confirmed privileged; the fix names them only when each one,
+/// canonical, is inside the home, is still the privileged account's and
+/// can be written out exactly.
 fn privileged_or_system(
     owner: String,
+    path: &Path,
     location: &Path,
     objects: &[&Path],
     directory: bool,
     file_known: bool,
 ) -> OtherOwner {
-    let inside = inside_home(location).is_some();
+    let parent_inside = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .is_some_and(|parent| inside_home(parent, true).is_some());
+    let inside = parent_inside && inside_home(location, false).is_some();
     let fix = (inside && !objects.is_empty())
         .then(|| {
             objects
                 .iter()
-                .map(|object| inside_home(object).as_deref().and_then(exact_text))
+                .map(|object| {
+                    inside_home(object, false)
+                        .filter(|canonical| owned_by_privileged(canonical))
+                        .as_deref()
+                        .and_then(exact_text)
+                })
                 .collect::<Option<Vec<_>>>()
         })
         .flatten();
@@ -368,10 +402,10 @@ pub(crate) fn other_owner(path: &Path, known: Option<OwnerId>) -> Option<OtherOw
             Ok(owner) if owner == uid => None,
             Ok(0) => Some(match (directory, parent) {
                 (Some(directory), Some(_)) if directory == uid => {
-                    privileged_or_system(unix_account(0), path, &[path], false, true)
+                    privileged_or_system(unix_account(0), path, path, &[path], false, true)
                 }
                 (Some(0), Some(parent)) => {
-                    privileged_or_system(unix_account(0), parent, &[parent, path], true, true)
+                    privileged_or_system(unix_account(0), path, parent, &[parent, path], true, true)
                 }
                 // Root's file in a directory that is not this user's (or
                 // root's): a system account's, not a sudo run's.
@@ -389,6 +423,7 @@ pub(crate) fn other_owner(path: &Path, known: Option<OwnerId>) -> Option<OtherOw
             Err(true) => match (directory, parent) {
                 (Some(0), Some(parent)) => Some(privileged_or_system(
                     unix_account(0),
+                    path,
                     parent,
                     &[],
                     true,
@@ -408,9 +443,9 @@ pub(crate) fn other_owner(path: &Path, known: Option<OwnerId>) -> Option<OtherOw
         };
         let shown = |name: &str| name.to_string();
         Some(match sid.as_str() {
-            "S-1-5-18" => privileged_or_system(shown("SYSTEM"), path, &[path], false, true),
+            "S-1-5-18" => privileged_or_system(shown("SYSTEM"), path, path, &[path], false, true),
             "S-1-5-32-544" => {
-                privileged_or_system(shown("Administrators"), path, &[path], false, true)
+                privileged_or_system(shown("Administrators"), path, path, &[path], false, true)
             }
             // Local, domain and Microsoft Entra users.
             user if user.starts_with("S-1-5-21-") || user.starts_with("S-1-12-1-") => OtherOwner {
@@ -2395,6 +2430,25 @@ mod tests {
         chown(&path, 0);
         let other = pretend(&path, Some(dir.path()), None).unwrap();
         assert_eq!((other.kind, other.fix.clone()), (OwnerKind::System, None));
+        // The owner a refused handle reported was root, but the object at
+        // the path is not (any more): named, but no command.
+        chown(&home, 4242);
+        chown(&path, 4343);
+        let other = pretend(&path, Some(dir.path()), Some(0)).unwrap();
+        assert_eq!(
+            (other.kind, other.fix.clone()),
+            (OwnerKind::Privileged, None)
+        );
+        chown(&path, 0);
+        // A brand home outside the home whose config.json links into it:
+        // a system account's, no command.
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        chown(&outside, 4242);
+        let link = outside.join("config.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let other = pretend(&link, Some(&home), None).unwrap();
+        assert_eq!((other.kind, other.fix.clone()), (OwnerKind::System, None));
         // A path that cannot be written out exactly: no command.
         use std::os::unix::ffi::OsStrExt;
         let odd = home.join(std::ffi::OsStr::from_bytes(b"\xff"));
@@ -2898,28 +2952,35 @@ pub(crate) mod windows_tests {
         fs::write(&path, b"{}").unwrap();
         assert_eq!(other_owner(&path, None), None);
         assert_eq!(other_owner(&dir.path().join("absent"), None), None);
+        // Another SID counts as this user, so the file's real owner is
+        // "another account" when the command's object is confirmed.
         let classify = |sid: &str, home: Option<&Path>| {
             TEST_HOME.with(|test| *test.borrow_mut() = home.map(Path::to_path_buf));
+            TEST_USER.with(|user| *user.borrow_mut() = Some("S-1-5-21-9-9-9-9".to_string()));
             let other = other_owner(&path, Some(sid.to_string())).unwrap();
+            TEST_USER.with(|user| *user.borrow_mut() = None);
             TEST_HOME.with(|test| *test.borrow_mut() = None);
             other
         };
+        let real = security_snapshot(&path).0;
         let inside = dir.path().parent().unwrap();
         let system = classify("S-1-5-18", Some(inside));
         assert_eq!(
             (system.owner.as_str(), system.kind),
             ("SYSTEM", OwnerKind::Privileged)
         );
-        assert_eq!(
-            system.fix,
-            Some(vec![
+        // The command names the file only when its real owner is the
+        // privileged account (an elevated test run: Administrators).
+        let expected = matches!(real.as_str(), "S-1-5-18" | "S-1-5-32-544").then(|| {
+            vec![
                 dunce::canonicalize(&path)
                     .unwrap()
                     .to_str()
                     .unwrap()
-                    .to_string()
-            ])
-        );
+                    .to_string(),
+            ]
+        });
+        assert_eq!(system.fix, expected);
         let outside = classify("S-1-5-32-544", Some(&dir.path().join("elsewhere")));
         assert_eq!(
             (outside.kind, outside.fix.clone()),
@@ -2949,7 +3010,6 @@ pub(crate) mod windows_tests {
         TEST_USER.with(|user| *user.borrow_mut() = Some("S-1-5-18".to_string()));
         let looked_up = other_owner(&path, None);
         TEST_USER.with(|user| *user.borrow_mut() = None);
-        let real = security_snapshot(&path).0;
         let looked_up = looked_up.unwrap();
         if real == "S-1-5-32-544" {
             assert_eq!(looked_up.owner, "Administrators");
