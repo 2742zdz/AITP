@@ -1597,7 +1597,7 @@ fn initialize_codex_local_proxy_at_with(
             Err(denied) if denied.kind() == std::io::ErrorKind::PermissionDenied
         );
         if source_denied {
-            explain_config_read_error(&config_path, error)
+            config_not_owned(&config_path, None).unwrap_or(error)
         } else {
             error
         }

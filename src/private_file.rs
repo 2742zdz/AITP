@@ -223,6 +223,28 @@ impl std::fmt::Display for NotOwned {
 
 impl std::error::Error for NotOwned {}
 
+/// [`read_owned`] could not open the file: access was denied. Only this
+/// stage is looked into for another owner (by path); a failure after the
+/// open keeps its own error. Shown as before (`failed to read <path>:
+/// <cause>`).
+#[derive(Debug)]
+pub(crate) struct OpenDenied {
+    pub(crate) path: PathBuf,
+    pub(crate) source: std::io::Error,
+}
+
+impl std::fmt::Display for OpenDenied {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "failed to read {}", self.path.display())
+    }
+}
+
+impl std::error::Error for OpenDenied {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// What kind of account owns a file this user cannot use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnerKind {
@@ -266,17 +288,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// This user's home directory, canonical: Unix the account database's
-/// entry (else `HOME`), Windows `USERPROFILE`.
+/// This user's home directory, canonical, as the operating system knows it
+/// (never from the environment: it decides whether an administrator
+/// command is offered): Unix the account database's entry, Windows the
+/// profile directory of the process token. `None`: no command.
 fn home_directory() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(home) = TEST_HOME.with(|home| home.borrow().clone()) {
         return canonical(&home);
     }
     #[cfg(unix)]
-    let home = passwd_home(effective_uid()).or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let home = passwd_home(effective_uid());
     #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let home = windows::profile_directory();
     #[cfg(not(any(unix, windows)))]
     let home: Option<PathBuf> = None;
     home.filter(|home| home.is_absolute())
@@ -322,8 +346,29 @@ fn owned_by_privileged(path: &Path) -> bool {
 /// without control characters.
 fn exact_text(path: &Path) -> Option<String> {
     path.to_str()
-        .filter(|text| !text.chars().any(char::is_control))
+        .filter(|text| !text.chars().any(hidden_character))
         .map(str::to_string)
+}
+
+/// A control, bidirectional or line/paragraph-separator character: shown
+/// escaped (it could reorder or hide text in a terminal), never in a
+/// copyable command.
+fn hidden_character(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `text` for display: [`hidden_character`]s escaped.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if hidden_character(ch) {
+                ch.escape_unicode().to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Privileged when `location` (the directory when it is the privileged
@@ -542,19 +587,7 @@ pub(crate) fn account_name(uid: u32) -> Option<String> {
         }
         // SAFETY: a NUL-terminated string inside the entry's buffer.
         let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_string_lossy();
-        let name: String = name
-            .chars()
-            .take(64)
-            .map(|ch| {
-                if ch.is_control()
-                    || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                {
-                    ch.escape_unicode().to_string()
-                } else {
-                    ch.to_string()
-                }
-            })
-            .collect();
+        let name = printable(&name.chars().take(64).collect::<String>());
         (!name.is_empty()).then_some(name)
     })
 }
@@ -975,6 +1008,12 @@ pub(crate) fn read_owned(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            return Err(anyhow::Error::new(OpenDenied {
+                path: path.to_path_buf(),
+                source: error,
+            }));
+        }
         Err(error) => {
             return Err(error).with_context(|| format!("failed to read {}", path.display()));
         }
@@ -1164,6 +1203,43 @@ pub(crate) mod windows {
             return None;
         }
         Some(owner)
+    }
+
+    /// The profile directory of this process's token
+    /// (`GetUserProfileDirectoryW`), not the environment's `USERPROFILE`.
+    pub(crate) fn profile_directory() -> Option<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+        let mut token: HANDLE = null_mut();
+        // SAFETY: the pseudo handle of this process; `token` receives a handle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        // SAFETY: a handle just opened, closed once by OwnedHandle.
+        let token = unsafe { OwnedHandle::from_raw_handle(token as RawHandle) };
+        let mut size = 0u32;
+        // SAFETY: a size query (null buffer).
+        unsafe { GetUserProfileDirectoryW(token.as_raw_handle() as HANDLE, null_mut(), &mut size) };
+        if size == 0 || size > 32_768 {
+            return None;
+        }
+        let mut buffer = vec![0u16; size as usize];
+        // SAFETY: a buffer of `size` characters.
+        if unsafe {
+            GetUserProfileDirectoryW(
+                token.as_raw_handle() as HANDLE,
+                buffer.as_mut_ptr(),
+                &mut size,
+            )
+        } == 0
+        {
+            return None;
+        }
+        let length = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(buffer.len());
+        (length > 0).then(|| std::ffi::OsString::from_wide(&buffer[..length]).into())
     }
 
     pub(crate) fn process_user_sid() -> Result<String> {
@@ -2449,6 +2525,19 @@ mod tests {
         std::os::unix::fs::symlink(&path, &link).unwrap();
         let other = pretend(&link, Some(&home), None).unwrap();
         assert_eq!((other.kind, other.fix.clone()), (OwnerKind::System, None));
+        // A path with a bidirectional control character: no command.
+        let bidi = home.join("a\u{202e}b");
+        fs::create_dir(&bidi).unwrap();
+        chown(&bidi, 4242);
+        let file = bidi.join("config.json");
+        fs::write(&file, b"{}").unwrap();
+        chown(&file, 0);
+        let other = pretend(&file, Some(dir.path()), None).unwrap();
+        assert_eq!(
+            (other.kind, other.fix.clone()),
+            (OwnerKind::Privileged, None)
+        );
+        assert_eq!(printable("a\u{202e}b\n"), "a\\u{202e}b\\u{a}");
         // A path that cannot be written out exactly: no command.
         use std::os::unix::ffi::OsStrExt;
         let odd = home.join(std::ffi::OsStr::from_bytes(b"\xff"));
