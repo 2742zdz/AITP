@@ -33,6 +33,73 @@ pub(crate) async fn bind_if_initialized(
     Ok(None)
 }
 
+/// A Desktop state write (the single service passes its generation's
+/// guarded write).
+pub(crate) type StateWrite<'a> = &'a (dyn Fn(&Path, &[u8]) -> Result<()> + Sync);
+
+/// [`bind_if_initialized`] for the single service: never a port in
+/// `reserved` (the configured main ports of every environment, running or
+/// not), whether preferred or picked by the system; `proxy.json` is
+/// written through `write`.
+pub(crate) async fn bind_if_initialized_avoiding(
+    root: Option<&Path>,
+    main_listen: &str,
+    reserved: &[u16],
+    write: StateWrite<'_>,
+) -> Result<Option<tokio::net::TcpListener>> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(root) = root
+            && root.join("desktop/claude/state/identity.json").is_file()
+        {
+            return bind_listener_avoiding(root, main_listen, reserved, write)
+                .await
+                .map(Some);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (root, main_listen, reserved, write);
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+async fn bind_listener_avoiding(
+    root: &Path,
+    main_listen: &str,
+    reserved: &[u16],
+    write: StateWrite<'_>,
+) -> Result<tokio::net::TcpListener> {
+    let usable = |listener: tokio::net::TcpListener| -> Option<tokio::net::TcpListener> {
+        let port = listener.local_addr().ok()?.port();
+        (!reserved.contains(&port)).then_some(listener)
+    };
+    let preferred = read_endpoint(root, main_listen)
+        .ok()
+        .filter(|address| !reserved.contains(&address.port()));
+    let mut listener = None;
+    if let Some(address) = preferred {
+        listener = tokio::net::TcpListener::bind(address).await.ok();
+    }
+    let mut attempts = 0;
+    while listener.is_none() {
+        attempts += 1;
+        if attempts > 16 {
+            bail!("no free port outside the reserved proxy ports");
+        }
+        listener = usable(tokio::net::TcpListener::bind("127.0.0.1:0").await?);
+    }
+    let listener = listener.expect("bound above");
+    let endpoint = ProxyEndpoint {
+        main_listen: main_listen.into(),
+        listen: listener.local_addr()?,
+    };
+    write(
+        &root.join("desktop/claude/state/proxy.json"),
+        &serde_json::to_vec(&endpoint)?,
+    )?;
+    Ok(listener)
+}
+
 #[cfg(any(target_os = "linux", test))]
 #[derive(Serialize, Deserialize)]
 struct ProxyEndpoint {

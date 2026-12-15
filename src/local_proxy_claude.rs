@@ -694,10 +694,7 @@ pub(super) async fn handle<W: AsyncWrite + Unpin>(
                                 reply(413, json!({"error":"settings_too_large"}))
                             } else if let Ok(value) = serde_json::from_slice::<Value>(&request.body)
                             {
-                                crate::claude_desktop::private_write(
-                                    &file,
-                                    &serde_json::to_vec(&value)?,
-                                )?;
+                                state.desktop_write(&file, &serde_json::to_vec(&value)?)?;
                                 reply(200, value)
                             } else {
                                 reply(400, json!({"error":"invalid_settings"}))
@@ -817,7 +814,7 @@ async fn model_response(
             }
         }
         selected["selection_source"] = json!("user_setting");
-        crate::claude_desktop::private_write(
+        state.desktop_write(
             &state
                 .desktop_config_root
                 .as_ref()

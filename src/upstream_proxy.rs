@@ -119,10 +119,32 @@ impl Endpoint {
 
     /// True when the proxy is this program's listener itself, e.g. an inherited
     /// `HTTPS_PROXY` that the program set for a Claude or Codex child.
-    pub(crate) fn is_listener(&self, listen: Option<SocketAddr>) -> bool {
-        let Some(listen) = listen else {
-            return false;
-        };
+    pub(crate) fn is_listener(&self, listen: impl Into<Listen>) -> bool {
+        let listen = listen.into();
+        if listen.any_loopback && self.is_loopback() {
+            return true;
+        }
+        listen
+            .own
+            .into_iter()
+            .chain(listen.managed.iter().copied())
+            .any(|address| self.is_address(address))
+    }
+
+    /// The proxy's host is this machine's (loopback, localhost or an
+    /// unspecified address).
+    fn is_loopback(&self) -> bool {
+        let host = normalize_host(&self.host);
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host
+                .parse::<IpAddr>()
+                .map(|ip| ip.to_canonical())
+                .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    }
+
+    /// True when the proxy is the listener `listen`.
+    fn is_address(&self, listen: SocketAddr) -> bool {
         if self.port != listen.port() {
             return false;
         }
@@ -133,6 +155,50 @@ impl Endpoint {
                 .parse::<IpAddr>()
                 .map(|ip| ip.to_canonical())
                 .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified() || ip == listen.ip())
+    }
+}
+
+/// This program's listeners a proxy may not be: the listener of this
+/// proxy, and (single service) every listener the service managed when
+/// this generation started (a snapshot; not updated while it runs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Listen {
+    own: Option<SocketAddr>,
+    managed: Arc<[SocketAddr]>,
+    /// The managed listeners are not all known: every proxy on this
+    /// machine counts as one of them (refused, never a possible loop).
+    any_loopback: bool,
+}
+
+impl Listen {
+    /// `own` and the other managed listeners `managed`; `complete`:
+    /// whether those are all of them.
+    pub(crate) fn managed(
+        own: Option<SocketAddr>,
+        managed: Vec<SocketAddr>,
+        complete: bool,
+    ) -> Self {
+        Self {
+            own,
+            managed: managed.into(),
+            any_loopback: !complete,
+        }
+    }
+}
+
+impl From<Option<SocketAddr>> for Listen {
+    fn from(own: Option<SocketAddr>) -> Self {
+        Self {
+            own,
+            managed: Arc::new([]),
+            any_loopback: false,
+        }
+    }
+}
+
+impl From<&Listen> for Listen {
+    fn from(listen: &Listen) -> Self {
+        listen.clone()
     }
 }
 
@@ -529,14 +595,15 @@ enum OsProxy {
     Unreadable(String),
 }
 
-fn policy_from_inputs(inputs: &Inputs, listen: Option<SocketAddr>) -> (Policy, String) {
+fn policy_from_inputs(inputs: &Inputs, listen: impl Into<Listen>) -> (Policy, String) {
+    let listen = listen.into();
     let mode = match &inputs.mode {
         Ok(mode) => mode,
         Err(error) => return (Policy::Unavailable(error.clone()), error.clone()),
     };
     match mode {
         Mode::Direct => (Policy::Direct, "direct (configured)".to_string()),
-        Mode::Fixed(endpoint) if endpoint.is_listener(listen) => {
+        Mode::Fixed(endpoint) if endpoint.is_listener(&listen) => {
             let message = format!(
                 "the configured upstream proxy is this {brand_product} proxy itself",
                 brand_product = BRAND.product_name
@@ -553,11 +620,12 @@ fn policy_from_inputs(inputs: &Inputs, listen: Option<SocketAddr>) -> (Policy, S
             }),
             format!("{endpoint} (configured)"),
         ),
-        Mode::System => system_policy(&inputs.env, &inputs.os, listen),
+        Mode::System => system_policy(&inputs.env, &inputs.os, &listen),
     }
 }
 
-fn system_policy(env: &EnvProxies, os: &OsProxy, listen: Option<SocketAddr>) -> (Policy, String) {
+fn system_policy(env: &EnvProxies, os: &OsProxy, listen: impl Into<Listen>) -> (Policy, String) {
+    let listen = listen.into();
     let mut ignored = Vec::new();
     let mut parse_env = |entry: &Option<(&'static str, String)>| -> Result<Option<Endpoint>> {
         let Some((name, value)) = entry else {
@@ -569,7 +637,7 @@ fn system_policy(env: &EnvProxies, os: &OsProxy, listen: Option<SocketAddr>) -> 
                 brand_product = BRAND.product_name
             )
         })?;
-        if endpoint.is_listener(listen) {
+        if endpoint.is_listener(&listen) {
             ignored.push(*name);
             return Ok(None);
         }
@@ -619,7 +687,7 @@ fn system_policy(env: &EnvProxies, os: &OsProxy, listen: Option<SocketAddr>) -> 
         };
         return (Policy::Static(proxies), description);
     }
-    let (policy, description) = os_policy(os, listen);
+    let (policy, description) = os_policy(os, &listen);
     (policy, format!("{description}{note}"))
 }
 
@@ -629,7 +697,8 @@ fn describe(endpoint: &Option<Endpoint>) -> String {
         .map_or_else(|| "direct".to_string(), ToString::to_string)
 }
 
-fn os_policy(os: &OsProxy, listen: Option<SocketAddr>) -> (Policy, String) {
+fn os_policy(os: &OsProxy, listen: impl Into<Listen>) -> (Policy, String) {
+    let listen = listen.into();
     let unavailable = |message: String| (Policy::Unavailable(message.clone()), message);
     match os {
         OsProxy::None => (Policy::Direct, "direct (no proxy configured)".to_string()),
@@ -642,11 +711,11 @@ fn os_policy(os: &OsProxy, listen: Option<SocketAddr>) -> (Policy, String) {
             proxy,
             bypass,
         } => {
-            let fallback = match windows_static_proxies(proxy.as_deref(), bypass.as_deref(), listen)
-            {
-                Ok(fallback) => fallback,
-                Err(error) => return unavailable(format!("Windows proxy {error:#}")),
-            };
+            let fallback =
+                match windows_static_proxies(proxy.as_deref(), bypass.as_deref(), &listen) {
+                    Ok(fallback) => fallback,
+                    Err(error) => return unavailable(format!("Windows proxy {error:#}")),
+                };
             if *auto_detect || config_url.is_some() {
                 // A configured script that fails is an error; only WPAD
                 // finding nothing falls back to the static settings.
@@ -670,7 +739,7 @@ fn os_policy(os: &OsProxy, listen: Option<SocketAddr>) -> (Policy, String) {
             let description = format!("Windows system proxy: {}", describe_static(&fallback));
             (Policy::Static(fallback), description)
         }
-        OsProxy::MacOs(scutil) => macos_policy(scutil, listen),
+        OsProxy::MacOs(scutil) => macos_policy(scutil, &listen),
     }
 }
 
@@ -690,8 +759,9 @@ fn describe_static(proxies: &StaticProxies) -> String {
 fn windows_static_proxies(
     proxy: Option<&str>,
     bypass: Option<&str>,
-    listen: Option<SocketAddr>,
+    listen: impl Into<Listen>,
 ) -> Result<StaticProxies> {
+    let listen = listen.into();
     let mut all = None;
     let mut http = None;
     let mut https = None;
@@ -716,7 +786,7 @@ fn windows_static_proxies(
             Some(_) => continue,
         };
         let endpoint = Endpoint::parse(value).context("ProxyServer entry")?;
-        if !endpoint.is_listener(listen) && slot.is_none() {
+        if !endpoint.is_listener(&listen) && slot.is_none() {
             *slot = Some(endpoint);
         }
     }
@@ -739,7 +809,8 @@ fn windows_static_proxies(
 }
 
 /// Parses `scutil --proxy` output.
-fn macos_policy(scutil: &str, listen: Option<SocketAddr>) -> (Policy, String) {
+fn macos_policy(scutil: &str, listen: impl Into<Listen>) -> (Policy, String) {
+    let listen = listen.into();
     let mut values = HashMap::new();
     let mut exceptions = Vec::new();
     let mut in_exceptions = false;
@@ -782,7 +853,7 @@ fn macos_policy(scutil: &str, listen: Option<SocketAddr>) -> (Policy, String) {
             .unwrap_or("80");
         let endpoint = Endpoint::parse(&host_port(host, port.parse().unwrap_or(80)))
             .with_context(|| format!("{prefix} proxy"))?;
-        Ok((!endpoint.is_listener(listen)).then_some(endpoint))
+        Ok((!endpoint.is_listener(&listen)).then_some(endpoint))
     };
     let (https, http) = match (endpoint("HTTPS"), endpoint("HTTP")) {
         (Ok(https), Ok(http)) => (https, http),
@@ -825,9 +896,13 @@ pub(crate) struct Snapshot {
     description: String,
     policy: Policy,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    listen: Option<SocketAddr>,
+    listen: Listen,
     #[cfg(target_os = "windows")]
     pac: windows::PacState,
+    /// The single service: the environment's blocking-work limit, held by
+    /// each proxy auto-configuration evaluation.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    blocking: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Snapshot {
@@ -835,16 +910,22 @@ impl Snapshot {
         generation: u64,
         policy: Policy,
         description: String,
-        listen: Option<SocketAddr>,
+        listen: impl Into<Listen>,
     ) -> Self {
         Self {
             generation,
             description,
             policy,
-            listen,
+            listen: listen.into(),
             #[cfg(target_os = "windows")]
             pac: windows::PacState::default(),
+            blocking: None,
         }
+    }
+
+    fn with_blocking(mut self, blocking: Option<Arc<tokio::sync::Semaphore>>) -> Self {
+        self.blocking = blocking;
+        self
     }
 
     #[cfg(test)]
@@ -891,7 +972,7 @@ impl Snapshot {
                     *auto_detect,
                     config_url.as_deref(),
                     fallback,
-                    self.listen,
+                    &self.listen,
                     https,
                     host,
                     port,
@@ -929,11 +1010,29 @@ impl Snapshot {
                 )
             })?
             .context("proxy auto-configuration is shutting down")?;
+        // The environment's own limit too (single service), held until the
+        // evaluation ends.
+        let environment = match &self.blocking {
+            Some(blocking) => Some(
+                tokio::time::timeout(PAC_QUEUE_BUDGET, Arc::clone(blocking).acquire_owned())
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "upstream proxy unavailable: proxy auto-configuration is not responding"
+                        )
+                    })?
+                    .context("proxy auto-configuration is shutting down")?,
+            ),
+            None => None,
+        };
         let snapshot = Arc::clone(self);
         let host = host.to_string();
-        tokio::task::spawn_blocking(move || snapshot.route_blocking(https, &host, port))
-            .await
-            .context("proxy auto-configuration task failed")?
+        tokio::task::spawn_blocking(move || {
+            let _environment = environment;
+            snapshot.route_blocking(https, &host, port)
+        })
+        .await
+        .context("proxy auto-configuration task failed")?
     }
 
     /// Opens a TCP connection to `host:port`, through an HTTP CONNECT tunnel
@@ -1057,7 +1156,7 @@ impl HttpClients {
                 if is_loopback_target(&host) {
                     return fixed(Route::Direct);
                 }
-                if endpoint.is_listener(self.upstream.listen) {
+                if endpoint.is_listener(&self.upstream.listen) {
                     bail!("the provider's egress proxy is this local proxy itself");
                 }
                 fixed(Route::Proxy(endpoint.clone()))
@@ -1114,7 +1213,7 @@ impl HttpClients {
 
 pub(crate) struct UpstreamProxy {
     mode: Result<Mode, String>,
-    listen: Option<SocketAddr>,
+    listen: Listen,
     prewarm: Vec<(String, u16)>,
     current: RwLock<Arc<Snapshot>>,
     last_inputs: Mutex<Option<Inputs>>,
@@ -1122,6 +1221,9 @@ pub(crate) struct UpstreamProxy {
     /// configured one for providers whose egress is `System`. Off (`None`)
     /// unless provider profiles turn it on.
     system: Option<Arc<UpstreamProxy>>,
+    /// The single service: the environment's blocking-work limit (proxy
+    /// auto-configuration and prewarming hold it).
+    blocking: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl UpstreamProxy {
@@ -1133,6 +1235,16 @@ impl UpstreamProxy {
         setting: Option<&str>,
         listen: Option<SocketAddr>,
         prewarm: Vec<(String, u16)>,
+    ) -> Self {
+        Self::new_with(setting, listen.into(), prewarm, None)
+    }
+
+    /// [`Self::new`] that never uses any of `listen`'s listeners.
+    pub(crate) fn new_with(
+        setting: Option<&str>,
+        listen: Listen,
+        prewarm: Vec<(String, u16)>,
+        blocking: Option<Arc<tokio::sync::Semaphore>>,
     ) -> Self {
         let env_setting = std::env::var(UPSTREAM_PROXY_ENV.get())
             .ok()
@@ -1148,7 +1260,7 @@ impl UpstreamProxy {
         };
         let proxy = Self {
             mode,
-            listen,
+            listen: listen.clone(),
             prewarm,
             current: RwLock::new(Arc::new(Snapshot::new(
                 0,
@@ -1158,6 +1270,7 @@ impl UpstreamProxy {
             ))),
             last_inputs: Mutex::new(None),
             system: None,
+            blocking,
         };
         proxy.refresh();
         proxy
@@ -1168,16 +1281,17 @@ impl UpstreamProxy {
     pub(crate) fn track_system(mut self) -> Self {
         let system = Self {
             mode: Ok(Mode::System),
-            listen: self.listen,
+            listen: self.listen.clone(),
             prewarm: Vec::new(),
             current: RwLock::new(Arc::new(Snapshot::new(
                 0,
                 Policy::Unavailable("not resolved yet".to_string()),
                 "not resolved yet".to_string(),
-                self.listen,
+                &self.listen,
             ))),
             last_inputs: Mutex::new(None),
             system: None,
+            blocking: self.blocking.clone(),
         };
         system.refresh();
         self.system = Some(Arc::new(system));
@@ -1217,9 +1331,12 @@ impl UpstreamProxy {
         if last.as_ref() == Some(&inputs) {
             return false;
         }
-        let (policy, description) = policy_from_inputs(&inputs, self.listen);
+        let (policy, description) = policy_from_inputs(&inputs, &self.listen);
         let generation = self.snapshot().generation + 1;
-        let snapshot = Arc::new(Snapshot::new(generation, policy, description, self.listen));
+        let snapshot = Arc::new(
+            Snapshot::new(generation, policy, description, &self.listen)
+                .with_blocking(self.blocking.clone()),
+        );
         *last = Some(inputs);
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
         true
@@ -1233,6 +1350,66 @@ impl UpstreamProxy {
         for (host, port) in &self.prewarm {
             let _ = snapshot.route_blocking(true, host, *port);
         }
+    }
+
+    /// A permit of the environment's blocking-work limit, if it has one.
+    async fn blocking_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(self.blocking.as_ref()?)
+            .acquire_owned()
+            .await
+            .ok()
+    }
+
+    /// [`Self::spawn_refresh`] for a single-service generation: started
+    /// after its listener is bound, ended when `stop` turns true (the work
+    /// under way finishes first); the handle tells whether it ended early.
+    pub(crate) fn spawn_refresh_until(
+        self: &Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let proxy = Arc::clone(self);
+        crate::local_proxy::generation::spawn_env(async move {
+            let warming = Arc::clone(&proxy);
+            let permit = proxy.blocking_permit().await;
+            if let Err(error) = crate::local_proxy::generation::spawn_blocking_env(move || {
+                let _permit = permit;
+                warming.prewarm()
+            })
+            .await
+                && error.is_panic()
+            {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            let mut interval = tokio::time::interval(REFRESH_INTERVAL);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopped| *stopped) => return,
+                    _ = interval.tick() => {}
+                }
+                let refreshing = Arc::clone(&proxy);
+                let permit = proxy.blocking_permit().await;
+                let changed = crate::local_proxy::generation::spawn_blocking_env(move || {
+                    let _permit = permit;
+                    if let Some(system) = &refreshing.system {
+                        system.refresh();
+                    }
+                    let changed = refreshing.refresh();
+                    if changed {
+                        refreshing.prewarm();
+                    }
+                    changed
+                })
+                .await;
+                match changed {
+                    Ok(true) => svc_log!("upstream proxy: {}", proxy.snapshot().description()),
+                    Ok(false) => {}
+                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                    Err(_) => return,
+                }
+            }
+        })
     }
 
     /// Keeps the snapshot current for a long-running proxy process.
@@ -1258,7 +1435,7 @@ impl UpstreamProxy {
                 })
                 .await;
                 if let Ok(true) = changed {
-                    eprintln!("upstream proxy: {}", proxy.snapshot().description());
+                    svc_log!("upstream proxy: {}", proxy.snapshot().description());
                 }
             }
         });
@@ -1414,16 +1591,17 @@ fn pac_decision(
     outcome: Result<Option<String>, u32>,
     has_script: bool,
     fallback: &StaticProxies,
-    listen: Option<SocketAddr>,
+    listen: impl Into<Listen>,
     https: bool,
     host: &str,
     port: u16,
 ) -> (Result<Route, String>, bool) {
+    let listen = listen.into();
     match outcome {
         Ok(None) => (Ok(Route::Direct), false),
         Ok(Some(list)) => (
             match first_proxy(&list) {
-                Some(endpoint) if endpoint.is_listener(listen) => Err(format!(
+                Some(endpoint) if endpoint.is_listener(&listen) => Err(format!(
                     "proxy auto-configuration returned this {brand_product} proxy itself",
                     brand_product = BRAND.product_name
                 )
@@ -1494,7 +1672,7 @@ mod windows {
             auto_detect: bool,
             config_url: Option<&str>,
             fallback: &StaticProxies,
-            listen: Option<SocketAddr>,
+            listen: &Listen,
             https: bool,
             host: &str,
             port: u16,
@@ -1538,7 +1716,7 @@ mod windows {
             auto_detect: bool,
             config_url: Option<&str>,
             fallback: &StaticProxies,
-            listen: Option<SocketAddr>,
+            listen: &Listen,
             https: bool,
             host: &str,
             port: u16,
@@ -2380,5 +2558,58 @@ mod tests {
             "the first route's pool was not reused"
         );
         assert_eq!(count(&second_task), 1);
+    }
+
+    /// The single service: every listener it managed when the generation
+    /// started counts as this proxy (a configured proxy is refused, an
+    /// inherited variable is ignored); a plain listener set is unchanged.
+    #[test]
+    fn every_managed_listener_counts_as_this_proxy() {
+        let own: SocketAddr = "127.0.0.1:19908".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:19911".parse().unwrap();
+        let managed = Listen::managed(Some(own), vec![other], true);
+        let endpoint = Endpoint::parse("http://localhost:19911").unwrap();
+        assert!(endpoint.is_listener(&managed));
+        assert!(!endpoint.is_listener(Some(own)));
+        assert!(
+            !Endpoint::parse("http://corp:19911")
+                .unwrap()
+                .is_listener(&managed)
+        );
+        let (policy, _) = policy_from_inputs(
+            &Inputs {
+                mode: Ok(Mode::Fixed(endpoint)),
+                env: EnvProxies::default(),
+                os: OsProxy::None,
+            },
+            &managed,
+        );
+        assert!(matches!(policy, Policy::Unavailable(_)));
+        let (policy, description) = system_policy(
+            &EnvProxies::from_lookup(|name| {
+                (name == "HTTPS_PROXY").then(|| "http://127.0.0.1:19911".to_string())
+            }),
+            &OsProxy::None,
+            &managed,
+        );
+        assert!(matches!(policy, Policy::Direct), "{description}");
+        // Not every managed listener known: any proxy on this machine is
+        // refused, one elsewhere is not.
+        let unknown = Listen::managed(Some(own), vec![other], false);
+        assert!(
+            Endpoint::parse("http://127.0.0.1:7890")
+                .unwrap()
+                .is_listener(&unknown)
+        );
+        assert!(
+            Endpoint::parse("http://localhost:3128")
+                .unwrap()
+                .is_listener(&unknown)
+        );
+        assert!(
+            !Endpoint::parse("http://corp:3128")
+                .unwrap()
+                .is_listener(&unknown)
+        );
     }
 }

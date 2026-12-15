@@ -28,7 +28,7 @@ fn native_roots() -> &'static [CertificateDer<'static>] {
         load_platform_roots(&mut certs, &mut errors);
         load_ssl_cert_env_roots(&mut certs, &mut errors);
         for error in &errors {
-            eprintln!("warning: failed to load system root certificates: {error}");
+            svc_log!("warning: failed to load system root certificates: {error}");
         }
         let mut seen = std::collections::HashSet::new();
         certs.retain(|cert| seen.insert(cert.as_ref().to_vec()));
@@ -179,7 +179,7 @@ fn build_root_store(
         Some(pem) => match installation_ca_ders(pem) {
             Some(ders) => ders,
             None => {
-                eprintln!(
+                svc_log!(
                     "warning: {brand_product} installation CA is unreadable; trusting only bundled root certificates",
                     brand_product = BRAND.product_name
                 );

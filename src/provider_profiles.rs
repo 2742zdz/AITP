@@ -445,6 +445,29 @@ struct Ledger {
     /// the holder (after its floor is on disk).
     writer: Option<std::fs::File>,
     writer_wait_logged: bool,
+    /// Why `providers.applied.lock` could not be taken (not "held by
+    /// another process").
+    writer_error: Option<String>,
+    /// Set once, by `retire`: this runtime never takes the writer lock,
+    /// applies or writes anything again.
+    retired: bool,
+}
+
+/// What the first apply after binding established (§2.4 of the single
+/// service design): whether the environment may count as running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Bound {
+    /// This process holds `providers.applied.lock`, applied the store and
+    /// published its receipt by the usual rules.
+    Active,
+    /// It holds the lock and profiles are lawfully not enabled here (never
+    /// enabled, or nothing to route): no receipt is written for it.
+    Inactive,
+    /// Another process of this environment still holds the lock.
+    WriterWait,
+    /// The lock cannot be taken, the store is unknown or broken, its
+    /// receipt could not be written, or the runtime was retired.
+    Refused(String),
 }
 
 /// Provider profiles in a running proxy: the routes of the applied store,
@@ -459,6 +482,9 @@ pub(crate) struct ProfileRuntime {
     user: String,
     ledger: Mutex<Ledger>,
     source: Option<StoreSource>,
+    /// The single service: its generation's retirement, seen at once by
+    /// every step that takes the lock or writes (before `retire`).
+    retirement: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// The startup result the runtime is built from (§2.3).
@@ -510,6 +536,7 @@ impl ProfileRuntime {
                 ..Ledger::default()
             }),
             source,
+            retirement: std::sync::OnceLock::new(),
         }
     }
 
@@ -523,8 +550,7 @@ impl ProfileRuntime {
         )
     }
 
-    /// Tests: this run's id.
-    #[cfg(test)]
+    /// This run's id (the state path and the receipt name it).
     pub(crate) fn run_id(&self) -> &str {
         &self.run_id
     }
@@ -581,6 +607,9 @@ impl ProfileRuntime {
     /// Writes `content` as the receipt (atomically); the ledger remembers
     /// what was written only when the write succeeded.
     fn persist(&self, source: &StoreSource, ledger: &mut Ledger, content: Receipt) -> Result<()> {
+        if self.is_retired(ledger) {
+            bail!("this proxy generation was retired");
+        }
         if ledger.writer.is_none() {
             bail!("this process does not hold {}", store::APPLIED_LOCK_FILE);
         }
@@ -612,7 +641,7 @@ impl ProfileRuntime {
             }
             Err(error) => {
                 if !ledger.publish_error {
-                    eprintln!("provider store: could not write the receipt: {error:#}");
+                    svc_log!("provider store: could not write the receipt: {error:#}");
                 }
                 ledger.publish_error = true;
                 Err(error)
@@ -674,6 +703,9 @@ impl ProfileRuntime {
     /// floor (only holders write it, and only forward), and a full check
     /// follows. `false` while another process of this environment holds it.
     fn acquire_writer(&self, source: &StoreSource, ledger: &mut Ledger) -> bool {
+        if self.is_retired(ledger) {
+            return false;
+        }
         if ledger.writer.is_some() {
             return true;
         }
@@ -686,6 +718,7 @@ impl ProfileRuntime {
         match locked {
             Ok(Some(file)) => {
                 ledger.writer = Some(file);
+                ledger.writer_error = None;
                 if let Ok(Some(receipt)) = store::read_receipt(&source.paths)
                     && let Some(floor) = receipt.trusted
                 {
@@ -693,13 +726,14 @@ impl ProfileRuntime {
                 }
                 ledger.recheck = true;
                 if ledger.writer_wait_logged {
-                    eprintln!("provider store: took over {}", store::APPLIED_LOCK_FILE);
+                    svc_log!("provider store: took over {}", store::APPLIED_LOCK_FILE);
                 }
                 true
             }
             Ok(None) => {
+                ledger.writer_error = None;
                 if !ledger.writer_wait_logged {
-                    eprintln!(
+                    svc_log!(
                         "provider store: another proxy of this environment still holds {}; Claude requests get 503 until it exits",
                         store::APPLIED_LOCK_FILE
                     );
@@ -708,8 +742,12 @@ impl ProfileRuntime {
                 false
             }
             Err(error) => {
+                ledger.writer_error = Some(format!(
+                    "cannot lock {}: {error:#}",
+                    store::APPLIED_LOCK_FILE
+                ));
                 if !ledger.writer_wait_logged {
-                    eprintln!(
+                    svc_log!(
                         "provider store: cannot lock {}: {error:#}; Claude requests get 503",
                         store::APPLIED_LOCK_FILE
                     );
@@ -723,9 +761,63 @@ impl ProfileRuntime {
     /// After a successful bind: records the listener, takes the receipt
     /// lock, re-reads the floor and the store on disk and enables routes
     /// only once their floor is written (blocking file I/O).
-    pub(crate) fn bound(&self, listen: &str) {
+    pub(crate) fn bound(&self, listen: &str) -> Bound {
         self.ledger().listen = listen.to_string();
         self.poll_once();
+        self.bound_state()
+    }
+
+    /// What `bound` would report now (the poller may have taken the lock
+    /// since).
+    pub(crate) fn bound_state(&self) -> Bound {
+        if self.source.is_none() {
+            return Bound::Active;
+        }
+        let ledger = self.ledger();
+        if self.is_retired(&ledger) {
+            return Bound::Refused("retired".to_string());
+        }
+        if ledger.writer.is_none() {
+            return match &ledger.writer_error {
+                Some(error) => Bound::Refused(error.clone()),
+                None => Bound::WriterWait,
+            };
+        }
+        let published = ledger.published.is_some() && !ledger.publish_error;
+        drop(ledger);
+        let status = self.snapshot().status.clone();
+        match status {
+            // Lawfully not enabled: no receipt by design.
+            StoreStatus::Inactive => Bound::Inactive,
+            // Applied and recorded by the usual rules.
+            StoreStatus::Active | StoreStatus::NoActiveProfile if published => Bound::Active,
+            StoreStatus::Active | StoreStatus::NoActiveProfile => {
+                Bound::Refused("the provider receipt could not be written".to_string())
+            }
+            // Evidence of profiles but no store, a store that cannot be
+            // applied, a refused recovery: never counted as serving.
+            other => Bound::Refused(format!("provider store {}", other.label())),
+        }
+    }
+
+    /// Ties this runtime to its generation's retirement: once `retired`
+    /// says so, it takes no lock and writes nothing, as after `retire`.
+    pub(crate) fn watch_retirement(&self, retired: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.retirement.set(Box::new(retired));
+    }
+
+    fn is_retired(&self, ledger: &Ledger) -> bool {
+        ledger.retired || self.retirement.get().is_some_and(|retired| retired())
+    }
+
+    /// Ends this runtime for good (§2.4 step 3): inside the ledger's lock,
+    /// marks it retired and releases `providers.applied.lock`, so a poller
+    /// tick already under way can neither take the lock again nor apply or
+    /// write anything. The caller then awaits the poller.
+    pub(crate) fn retire(&self) {
+        let mut ledger = self.ledger();
+        ledger.retired = true;
+        ledger.writer = None;
     }
 
     /// One poller tick (blocking file I/O; read-only except the receipt).
@@ -733,6 +825,9 @@ impl ProfileRuntime {
         let Some(source) = &self.source else {
             return;
         };
+        if self.is_retired(&self.ledger()) {
+            return;
+        }
         if !self.acquire_writer(source, &mut self.ledger()) {
             return;
         }
@@ -770,6 +865,9 @@ impl ProfileRuntime {
         let pending_journal = source.paths.journal.exists();
         let current = self.snapshot();
         let mut ledger = self.ledger();
+        if self.is_retired(&ledger) {
+            return;
+        }
         ledger.stamp = stamp;
         ledger.last_full = Some(Instant::now());
         ledger.recheck = false;
@@ -790,7 +888,7 @@ impl ProfileRuntime {
                         };
                         if current.status != status {
                             if status == StoreStatus::Unknown {
-                                eprintln!(
+                                svc_log!(
                                     "provider store: missing, but provider profiles were enabled here; requests get 503 until a store is saved"
                                 );
                             }
@@ -807,7 +905,7 @@ impl ProfileRuntime {
                             reason: "missing".to_string(),
                         };
                         if ledger.last_refused.as_ref() != Some(&missing) {
-                            eprintln!(
+                            svc_log!(
                                 "provider store: providers.json is missing; keeping {}",
                                 current.describe()
                             );
@@ -898,7 +996,7 @@ impl ProfileRuntime {
                         let content =
                             self.compose(&ledger, routes.applied(), Some(trusted.clone()), None);
                         if let Err(error) = self.persist(source, &mut ledger, content) {
-                            eprintln!(
+                            svc_log!(
                                 "provider store: not applied (revision {}): {error:#}; keeping {}",
                                 store.revision,
                                 current.describe()
@@ -915,7 +1013,7 @@ impl ProfileRuntime {
                             }
                             return;
                         }
-                        eprintln!("provider store: applied {}", routes.describe());
+                        svc_log!("provider store: applied {}", routes.describe());
                         self.swap(routes);
                         ledger.trusted = Some(trusted);
                         ledger.last_refused = None;
@@ -979,7 +1077,7 @@ impl ProfileRuntime {
         } else {
             format!(" ({detail})")
         };
-        eprintln!(
+        svc_log!(
             "provider store: not applied: {reason}{detail}; keeping {}",
             current.describe()
         );
@@ -996,7 +1094,7 @@ impl ProfileRuntime {
             return;
         };
         let mut ledger = self.ledger();
-        if ledger.writer.is_none() {
+        if self.is_retired(&ledger) || ledger.writer.is_none() {
             return;
         }
         Self::merge_disk_floor(source, &mut ledger);
@@ -1032,6 +1130,42 @@ impl ProfileRuntime {
                 ticker.tick().await;
                 let runtime = Arc::clone(&runtime);
                 let _ = tokio::task::spawn_blocking(move || runtime.poll_once()).await;
+            }
+        }))
+    }
+}
+
+impl ProfileRuntime {
+    /// The poller of a single-service generation: ticks until `stop` turns
+    /// true, then returns once the tick under way (its blocking work
+    /// included) has finished; never two ticks at a time. `blocking` bounds
+    /// the environment's costly blocking work. A tick that panicked ends
+    /// the poller with an error (the generation fails) instead of being
+    /// ignored.
+    pub(crate) fn spawn_poller_until(
+        self: &Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+        blocking: Arc<tokio::sync::Semaphore>,
+    ) -> Option<tokio::task::JoinHandle<std::result::Result<(), String>>> {
+        self.source.as_ref()?;
+        let runtime = Arc::clone(self);
+        Some(crate::local_proxy::generation::spawn_env(async move {
+            let mut ticker = tokio::time::interval(POLL_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
+                    _ = ticker.tick() => {}
+                }
+                let Ok(_permit) = blocking.clone().acquire_owned().await else {
+                    return Ok(());
+                };
+                let runtime = Arc::clone(&runtime);
+                crate::local_proxy::generation::spawn_blocking_env(move || runtime.poll_once())
+                    .await
+                    .map_err(|error| format!("provider store poller failed: {error}"))?;
             }
         }))
     }

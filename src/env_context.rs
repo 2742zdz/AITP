@@ -3,15 +3,22 @@
 //! and the management page instead of being read from process-wide state
 //! at each step.
 //!
-//! [`Source::Process`] is the only source so far: every method calls the
-//! function the code called before, at the same point and with the same
-//! errors (the environment this process resolved, its variables, its home).
-//! Nothing is resolved when a context is built.
+//! [`Source::Process`]: every method calls the function the code called
+//! before, at the same point and with the same errors (the environment this
+//! process resolved, its variables, its home). Nothing is resolved when a
+//! context is built.
+//!
+//! [`Source::Registered`] (the single service): everything comes from one
+//! verified [`EnvIdentity`] snapshot and the program root; no product
+//! variable and no process scope is read, and a family the environment
+//! does not serve is never read or written (no fallback to a default
+//! directory).
 use crate::app_config::AppConfig;
 use crate::brand::BRAND;
 use crate::claude_settings::ClaudeConfigPaths;
+use crate::env_identity::{EnvIdentity, FamilyKey, ProductDir};
 use crate::provider_store::StorePaths;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,6 +45,31 @@ enum Source {
     /// This process's environment: `environment_scope::active()` and the
     /// process variables, read when a method is called.
     Process,
+    /// A registered environment of the single service.
+    Registered(Box<Registered>),
+}
+
+#[derive(Debug)]
+struct Registered {
+    /// The program root (`initialization.lock`).
+    root: PathBuf,
+    identity: EnvIdentity,
+}
+
+/// Why a family's files are not read in a registered environment.
+fn not_served(identity: &EnvIdentity, family: FamilyKey) -> anyhow::Error {
+    match identity.product_dir(family) {
+        ProductDir::Unusable(reason) => anyhow::anyhow!(
+            "the {} directory of environment {} is not usable: {reason}",
+            family.name(),
+            identity.id
+        ),
+        _ => anyhow::anyhow!(
+            "environment {} does not serve {}",
+            identity.id,
+            family.name()
+        ),
+    }
 }
 
 impl EnvContext {
@@ -48,6 +80,41 @@ impl EnvContext {
             #[cfg(test)]
             test: TestDirs::default(),
         })
+    }
+
+    /// The registered environment `identity` (verified by the caller) of
+    /// the program root `root`.
+    pub(crate) fn registered(root: PathBuf, identity: EnvIdentity) -> Arc<Self> {
+        Arc::new(Self {
+            source: Source::Registered(Box::new(Registered { root, identity })),
+            #[cfg(test)]
+            test: TestDirs::default(),
+        })
+    }
+
+    /// The product directory of `family`, or why it is not read.
+    fn product_dir(registered: &Registered, family: FamilyKey) -> Result<PathBuf> {
+        match registered.identity.product_dir(family) {
+            ProductDir::Dir(directory) => Ok(directory.clone()),
+            _ => Err(not_served(&registered.identity, family)),
+        }
+    }
+
+    /// Whether this environment does not serve Claude at all (a registered
+    /// Codex environment, or a default environment without a Claude
+    /// directory): the steps that need Claude settings are "not applicable"
+    /// rather than failing. A Claude directory that exists but is not the
+    /// user's alone is not: those steps fail (no "never enabled" proof).
+    /// Never for this process's environment.
+    pub(crate) fn claude_not_applicable(&self) -> bool {
+        match &self.source {
+            Source::Process => false,
+            // Unusable is not "not applicable": the proof fails instead.
+            Source::Registered(registered) => matches!(
+                registered.identity.product_dir(FamilyKey::Claude),
+                ProductDir::NotApplicable
+            ),
+        }
     }
 
     /// Tests: this process's environment with `test`'s directories.
@@ -62,23 +129,32 @@ impl EnvContext {
     /// `config.json`, with the "run the setup command" hint when it cannot
     /// be read.
     pub(crate) fn read_app_config(&self) -> Result<AppConfig> {
-        match self.source {
+        match &self.source {
             Source::Process => crate::read_app_config(),
+            Source::Registered(registered) => {
+                let path = registered.identity.dir.join(crate::CONFIG_FILENAME.get());
+                crate::app_config::read_app_config_at_if_present(&path)?
+                    .with_context(|| format!("{} is missing", path.display()))
+            }
         }
     }
 
     /// The store paths of this environment's program directory.
     pub(crate) fn store_paths(&self) -> Result<StorePaths> {
-        match self.source {
+        match &self.source {
             Source::Process => StorePaths::current(),
+            Source::Registered(registered) => Ok(StorePaths::for_dir(&registered.identity.dir)),
         }
     }
 
     /// Whether this is an isolated (non-default) environment as the
     /// process resolved it.
     pub(crate) fn isolated(&self) -> bool {
-        match self.source {
+        match &self.source {
             Source::Process => crate::environment_scope::isolated(),
+            Source::Registered(registered) => {
+                registered.identity.id != crate::env_identity::EnvId::Default
+            }
         }
     }
 
@@ -86,8 +162,27 @@ impl EnvContext {
     /// environment's recorded directory only (an error when it is not
     /// available), else the usual locations.
     pub(crate) fn claude_paths(&self) -> Result<ClaudeConfigPaths> {
-        match self.source {
+        match &self.source {
             Source::Process => crate::provider_store::claude_paths(),
+            Source::Registered(registered) => {
+                let directory = Self::product_dir(registered, FamilyKey::Claude)?;
+                Ok(match registered.identity.id {
+                    // The usual locations of the default directory (the
+                    // state file beside it in the home).
+                    crate::env_identity::EnvId::Default => ClaudeConfigPaths {
+                        settings_path: directory.join("settings.json"),
+                        state_path: registered.identity.home.join(".claude.json"),
+                        credentials_path: directory.join(".credentials.json"),
+                        config_dir: directory,
+                    },
+                    crate::env_identity::EnvId::Named { .. } => ClaudeConfigPaths {
+                        settings_path: directory.join("settings.json"),
+                        state_path: directory.join(".claude.json"),
+                        credentials_path: directory.join(".credentials.json"),
+                        config_dir: directory,
+                    },
+                })
+            }
         }
     }
 
@@ -95,22 +190,24 @@ impl EnvContext {
     /// recorded product directory, else the usual locations (unlike
     /// [`Self::claude_paths`], a missing record falls back).
     pub(crate) fn no_proxy_settings_path(&self) -> Result<PathBuf> {
-        match self.source {
+        match &self.source {
             Source::Process => Ok(match crate::environment_scope::recorded_product_dir() {
                 Some(directory) => directory.join("settings.json"),
                 None => crate::resolve_claude_config_paths()?.settings_path,
             }),
+            Source::Registered(_) => Ok(self.claude_paths()?.settings_path),
         }
     }
 
     /// The Codex directory the startup `respect_system_proxy` migration
     /// rewrites: the recorded product directory, else the Codex home.
     pub(crate) fn codex_migration_dir(&self) -> Result<PathBuf> {
-        match self.source {
+        match &self.source {
             Source::Process => match crate::environment_scope::recorded_product_dir() {
                 Some(directory) => Ok(directory),
                 None => crate::codex_config_dir(),
             },
+            Source::Registered(registered) => Self::product_dir(registered, FamilyKey::Codex),
         }
     }
 
@@ -120,28 +217,33 @@ impl EnvContext {
         if let Some(dir) = &self.test.codex {
             return Ok(dir.clone());
         }
-        match self.source {
+        match &self.source {
             Source::Process => crate::codex_config_dir(),
+            Source::Registered(registered) => Self::product_dir(registered, FamilyKey::Codex),
         }
     }
 
     /// Where the Gateway extension keeps its state; `None` when the
     /// program directory cannot be resolved.
     pub(crate) fn gateway_state_dir(&self) -> Option<PathBuf> {
-        match self.source {
+        match &self.source {
             Source::Process => crate::app_config_dir().ok(),
+            Source::Registered(registered) => Some(registered.identity.dir.clone()),
         }
     }
 
     /// The Claude Desktop identity root (Linux only); an error when the
     /// program directory cannot be resolved there.
     pub(crate) fn desktop_config_root(&self) -> Result<Option<PathBuf>> {
-        match self.source {
+        match &self.source {
             Source::Process => Ok(if cfg!(target_os = "linux") {
                 Some(crate::app_config_dir()?)
             } else {
                 None
             }),
+            Source::Registered(registered) => {
+                Ok(cfg!(target_os = "linux").then(|| registered.identity.dir.clone()))
+            }
         }
     }
 
@@ -153,10 +255,13 @@ impl EnvContext {
         if let Some(dir) = &self.test.desktop_account_root {
             return Some(dir.clone());
         }
-        match self.source {
+        match &self.source {
             Source::Process => env::var_os(BRAND.env.home).map(PathBuf::from).or_else(|| {
                 env::var_os("HOME").map(|home| PathBuf::from(home).join(BRAND.home_dir_name))
             }),
+            // The environment's own directory (the service's home variable
+            // names the root).
+            Source::Registered(registered) => Some(registered.identity.dir.clone()),
         }
     }
 
@@ -164,16 +269,18 @@ impl EnvContext {
     /// another process initializes.
     #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
     pub(crate) fn lock_initialization(&self) -> Result<std::fs::File> {
-        match self.source {
+        match &self.source {
             Source::Process => crate::lock_initialization(),
+            Source::Registered(registered) => crate::lock_initialization_in(&registered.root),
         }
     }
 
     /// The initialization lock of this environment's root; `None` while
     /// another process initializes.
     pub(crate) fn try_lock_initialization(&self) -> Result<Option<std::fs::File>> {
-        match self.source {
+        match &self.source {
             Source::Process => crate::try_lock_initialization(),
+            Source::Registered(registered) => crate::try_lock_initialization_in(&registered.root),
         }
     }
 }
@@ -683,5 +790,204 @@ mod tests {
             "{:#?}",
             reports["unreadable"]
         );
+    }
+}
+
+/// A registered environment reads only its own files: the same files
+/// placed in the default locations (sentinels) are never read, a family it
+/// does not serve is never read or written, and nothing comes from the
+/// process (its variables, its scope).
+#[cfg(test)]
+mod registered_tests {
+    use super::*;
+    use crate::env_identity::{EnvId, EnvIdentity, Verified};
+    use crate::provider_store::{self as store, StoreCtx};
+    use std::fs;
+    use std::path::Path;
+
+    struct Layout {
+        _temporary: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+    }
+
+    fn private_dir(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    fn settings_with_local_token(directory: &Path) {
+        private_dir(directory);
+        let token = store::new_local_secret();
+        fs::write(
+            directory.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({"env": {
+                "CLAUDE_CODE_OAUTH_TOKEN": token.expose(),
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A root and a home whose default directories hold sentinels: a
+    /// Claude settings file with a local secret, a Codex Chat preference,
+    /// a Desktop account in the root.
+    fn layout() -> Layout {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = crate::environment_scope::normalize(temporary.path()).unwrap();
+        let root = base.join("root");
+        let home = base.join("home");
+        private_dir(&root);
+        private_dir(&home);
+        settings_with_local_token(&home.join(".claude"));
+        private_dir(&home.join(".codex"));
+        fs::write(home.join(".codex/.codex-global-state.json"), b"sentinel").unwrap();
+        private_dir(&root.join("desktop"));
+        fs::write(root.join("desktop/account-id"), b"root-account").unwrap();
+        fs::write(root.join(crate::CONFIG_FILENAME.get()), b"{}").unwrap();
+        Layout {
+            _temporary: temporary,
+            root,
+            home,
+        }
+    }
+
+    /// A recorded `family` environment with its product directory.
+    fn named(layout: &Layout, family: &str) -> (Arc<EnvContext>, PathBuf, PathBuf) {
+        let product = layout
+            .root
+            .parent()
+            .unwrap()
+            .join(format!("{family}-product"));
+        private_dir(&product);
+        let id = EnvId::parse(&crate::environment_scope::environment_name(
+            family, &product,
+        ))
+        .unwrap();
+        let dir = id.dir(&layout.root);
+        private_dir(&dir);
+        crate::private_file::write(
+            &dir.join(crate::environment_scope::PRODUCT_DIR_FILENAME),
+            product.to_str().unwrap().as_bytes(),
+        )
+        .unwrap();
+        private_dir(&dir.join("desktop"));
+        fs::write(dir.join("desktop/account-id"), b"environment-account").unwrap();
+        let identity = EnvIdentity::verify(&layout.root, &layout.home, id);
+        assert_eq!(identity.verified, Verified::Confirmed);
+        (
+            EnvContext::registered(layout.root.clone(), identity),
+            dir,
+            product,
+        )
+    }
+
+    #[test]
+    fn a_codex_environment_never_reads_claude_or_the_default_codex_directory() {
+        let layout = layout();
+        let (env, dir, product) = named(&layout, "codex");
+        assert!(env.isolated());
+        assert_eq!(env.codex_config_dir().unwrap(), product);
+        assert_eq!(env.codex_migration_dir().unwrap(), product);
+        assert_eq!(env.store_paths().unwrap().dir, dir);
+        assert_eq!(env.gateway_state_dir(), Some(dir.clone()));
+        // P9: the environment's own Desktop account, not the root's.
+        assert_eq!(env.desktop_account_root(), Some(dir.clone()));
+        // Claude is not served: errors, never the default directory.
+        assert!(env.claude_not_applicable());
+        assert!(env.claude_paths().is_err());
+        assert!(env.no_proxy_settings_path().is_err());
+        // The store's Claude steps are "not applicable": the sentinel's
+        // local secret in ~/.claude proves nothing here.
+        let paths = StoreCtx::new(Arc::clone(&env)).unwrap();
+        assert!(matches!(store::settings_local_token(&paths), Ok(false)));
+        assert!(store::never_enabled(&paths));
+        // Its config is its own (the root's is never read instead).
+        let Err(error) = env.read_app_config() else {
+            panic!("a config was read");
+        };
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(&dir.join(crate::CONFIG_FILENAME.get()).display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_claude_environment_reads_its_own_settings_and_no_codex_directory() {
+        let layout = layout();
+        let (env, dir, product) = named(&layout, "claude");
+        let claude = env.claude_paths().unwrap();
+        assert_eq!(claude.settings_path, product.join("settings.json"));
+        assert_eq!(claude.state_path, product.join(".claude.json"));
+        assert_eq!(
+            env.no_proxy_settings_path().unwrap(),
+            product.join("settings.json")
+        );
+        assert!(!env.claude_not_applicable());
+        assert!(env.codex_config_dir().is_err());
+        assert!(env.codex_migration_dir().is_err());
+        assert_eq!(env.desktop_account_root(), Some(dir));
+        // No settings of its own yet: no local secret, whatever the
+        // default directory holds.
+        let paths = StoreCtx::new(Arc::clone(&env)).unwrap();
+        assert!(matches!(store::settings_local_token(&paths), Ok(false)));
+        settings_with_local_token(&product);
+        assert!(matches!(store::settings_local_token(&paths), Ok(true)));
+    }
+
+    #[test]
+    fn the_default_environment_reads_the_default_directories_of_its_home() {
+        let layout = layout();
+        let identity = EnvIdentity::verify(&layout.root, &layout.home, EnvId::Default);
+        assert_eq!(identity.verified, Verified::Confirmed);
+        let env = EnvContext::registered(layout.root.clone(), identity);
+        assert!(!env.isolated());
+        let claude = env.claude_paths().unwrap();
+        assert_eq!(
+            claude.settings_path,
+            layout.home.join(".claude/settings.json")
+        );
+        assert_eq!(claude.state_path, layout.home.join(".claude.json"));
+        assert_eq!(env.codex_config_dir().unwrap(), layout.home.join(".codex"));
+        assert_eq!(env.desktop_account_root(), Some(layout.root.clone()));
+        // The root's initialization lock, exclusive.
+        let held = env.try_lock_initialization().unwrap();
+        assert!(held.is_some());
+        assert!(env.try_lock_initialization().unwrap().is_none());
+        drop(held);
+        assert!(layout.root.join("initialization.lock").is_file());
+        // Without ~/.claude, Claude is not applicable (not an error).
+        fs::remove_dir_all(layout.home.join(".claude")).unwrap();
+        let identity = EnvIdentity::verify(&layout.root, &layout.home, EnvId::Default);
+        let env = EnvContext::registered(layout.root.clone(), identity);
+        assert!(env.claude_not_applicable());
+        assert!(env.claude_paths().is_err());
+    }
+
+    /// A Claude directory others may write is not "not applicable": the
+    /// settings proofs fail, so nothing counts as never enabled.
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_claude_directory_fails_the_proofs() {
+        use std::os::unix::fs::PermissionsExt;
+        let layout = layout();
+        fs::set_permissions(
+            layout.home.join(".claude"),
+            fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        let identity = EnvIdentity::verify(&layout.root, &layout.home, EnvId::Default);
+        assert_eq!(identity.verified, Verified::Confirmed);
+        let env = EnvContext::registered(layout.root.clone(), identity);
+        assert!(!env.claude_not_applicable());
+        assert!(env.claude_paths().is_err());
+        let paths = StoreCtx::new(Arc::clone(&env)).unwrap();
+        assert!(store::settings_local_token(&paths).is_err());
+        assert!(!store::never_enabled(&paths));
     }
 }

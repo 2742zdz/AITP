@@ -17,6 +17,7 @@ pub(crate) struct ProductPolicy {
     pub(crate) route_userinfo: RouteUserinfo,
     pub(crate) health: Health,
     pub(crate) model_env: ModelEnv,
+    pub(crate) service_topology: ServiceTopology,
 }
 
 /// Where the Claude route and its credential come from.
@@ -82,6 +83,17 @@ pub(crate) enum ModelEnv {
     Keep,
 }
 
+/// How the background service is organized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceTopology {
+    /// One background service per environment (each with its own service
+    /// definition, lock and log).
+    PerEnvironment,
+    /// One background service (the supervisor, `__service`) serving every
+    /// registered environment, each on its own listener.
+    Single,
+}
+
 impl ProductPolicy {
     /// The policy of a feature set.
     pub(crate) const fn of(features: Features) -> Self {
@@ -93,6 +105,7 @@ impl ProductPolicy {
                 route_userinfo: RouteUserinfo::Refuse,
                 health: Health::Lenient,
                 model_env: ModelEnv::Keep,
+                service_topology: ServiceTopology::Single,
             }
         } else {
             Self {
@@ -102,6 +115,7 @@ impl ProductPolicy {
                 route_userinfo: RouteUserinfo::Accept,
                 health: Health::Strict,
                 model_env: ModelEnv::Remove,
+                service_topology: ServiceTopology::PerEnvironment,
             }
         }
     }
@@ -130,6 +144,7 @@ mod tests {
                 route_userinfo: RouteUserinfo::Accept,
                 health: Health::Strict,
                 model_env: ModelEnv::Remove,
+                service_topology: ServiceTopology::PerEnvironment,
             }
         );
         assert_eq!(
@@ -149,6 +164,7 @@ mod tests {
                 route_userinfo: RouteUserinfo::Refuse,
                 health: Health::Lenient,
                 model_env: ModelEnv::Keep,
+                service_topology: ServiceTopology::Single,
             }
         );
     }
