@@ -72,6 +72,9 @@ struct Fake {
     win: RefCell<BTreeMap<u32, WindowsProcess>>,
     win_fails: RefCell<BTreeSet<u32>>,
     win_stopped: RefCell<Vec<u32>>,
+    /// Written with unparsable text when a Windows worker is stopped (a
+    /// later step of the same run then cannot read it).
+    damage_on_win_stop: RefCell<Option<PathBuf>>,
     rows: Vec<ProcessRow>,
     clock: Cell<Duration>,
     base: Instant,
@@ -98,6 +101,7 @@ impl Fake {
             win: RefCell::default(),
             win_fails: RefCell::default(),
             win_stopped: RefCell::default(),
+            damage_on_win_stop: RefCell::default(),
             rows: Vec::new(),
             clock: Cell::new(Duration::ZERO),
             base: Instant::now(),
@@ -255,6 +259,9 @@ impl Host for Fake {
             }
             win.remove(&pid);
             self.win_stopped.borrow_mut().push(pid);
+            if let Some(path) = self.damage_on_win_stop.borrow().as_ref() {
+                fs::write(path, "{").unwrap();
+            }
         }
         Ok(())
     }
@@ -1437,7 +1444,7 @@ fn the_process_scan_separates_workers_from_other_occupants() {
         ),
         row(99, Some(&exe), &format!("\"{exe}\" __migrate-probe scan")),
     ];
-    let scan = windows::classify(&rows, &exe, 99);
+    let scan = windows::classify(&rows, &exe, true, 99);
     let others = scan
         .others
         .iter()
@@ -1476,6 +1483,7 @@ fn the_process_scan_separates_workers_from_other_occupants() {
             &format!("\"{exe}\" __run-background-proxy"),
         )],
         &exe,
+        true,
         99,
     );
     assert!(!quiet.blocks_stop_for_update());
@@ -1484,8 +1492,23 @@ fn the_process_scan_separates_workers_from_other_occupants() {
         rows,
         ..Fake::new(Platform::Windows, Path::new("/h"))
     };
+    // The installed path does not resolve here (it is not on this disk):
+    // nothing is told apart by text, every candidate of the program's name
+    // is of unknown role and blocks (B6).
     let scan = scan_installed(&host, installed).unwrap();
-    assert_eq!(scan.workers.len(), 3);
+    assert!(scan.workers.is_empty());
+    let unknown = scan
+        .others
+        .iter()
+        .filter(|o| o.role == OccupantRole::Unidentified)
+        .map(|o| o.pid)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        unknown,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 99],
+        "{scan:?}"
+    );
+    assert!(scan.blocks_stop_for_update());
 }
 
 #[test]
@@ -2030,8 +2053,9 @@ fn a_wants_link_that_is_not_a_link_to_the_unit_file_blocks() {
     let link = host.unit_dir.join("default.target.wants").join(&name);
     assert!(fixture.discover(&host).blockers().is_empty());
 
-    // A link to another file.
+    // A link to another (existing) file.
     fs::remove_file(&link).unwrap();
+    fs::write(fixture.home.join("elsewhere.service"), "x").unwrap();
     std::os::unix::fs::symlink(fixture.home.join("elsewhere.service"), &link).unwrap();
     let discovery = fixture.discover(&host);
     assert!(matches!(
@@ -2311,7 +2335,7 @@ fn systemctl_show_is_read_strictly() {
 }
 
 #[test]
-fn the_desktop_receipt_must_be_valid_for_its_main_address() {
+fn every_address_a_desktop_receipt_records_is_rechecked() {
     let fixture = Fixture::new();
     let dir = fixture.default_env("127.0.0.1:41001");
     let receipt_dir = dir.join("desktop/claude/state");
@@ -2329,22 +2353,38 @@ fn the_desktop_receipt_must_be_valid_for_its_main_address() {
             desktop: Some(desktop)
         }
     );
-    // Invalid receipts are ignored, as 0.2.1 ignores them.
-    for text in [
-        r#"{"main_listen":"127.0.0.1:49999","listen":"127.0.0.1:41011"}"#,
-        r#"{"main_listen":"127.0.0.1:41001","listen":"0.0.0.0:41011"}"#,
-        r#"{"main_listen":"127.0.0.1:41001","listen":"127.0.0.1:0"}"#,
-        r#"{"main_listen":"127.0.0.1:41001","listen":"127.0.0.1:41001"}"#,
+    // A receipt 0.2.1 would not accept still names an address that may be
+    // held: it stays in the re-check set (never silently dropped).
+    for (text, kept) in [
+        (
+            r#"{"main_listen":"127.0.0.1:49999","listen":"127.0.0.1:41011"}"#,
+            Some("127.0.0.1:41011"),
+        ),
+        (
+            r#"{"main_listen":"127.0.0.1:41001","listen":"0.0.0.0:41011"}"#,
+            Some("0.0.0.0:41011"),
+        ),
+        // Nothing listens on port 0; the main address is checked already.
+        (
+            r#"{"main_listen":"127.0.0.1:41001","listen":"127.0.0.1:0"}"#,
+            None,
+        ),
+        (
+            r#"{"main_listen":"127.0.0.1:41001","listen":"127.0.0.1:41001"}"#,
+            None,
+        ),
     ] {
         assert_eq!(
             receipt(text),
             Listens::Configured {
                 main: Some(main),
-                desktop: None
+                desktop: kept.map(|text| text.parse().unwrap())
             },
             "{text}"
         );
     }
+    // A receipt that cannot be read refuses.
+    assert!(matches!(receipt("{"), Listens::Error { .. }));
     // The main address must be loopback with a port.
     Fixture::config(&dir, "0.0.0.0:41001");
     assert!(matches!(
@@ -2508,4 +2548,161 @@ fn a_signal_sent_without_a_pidfd_is_reported() {
     );
     assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
     assert!(report.notes[0].contains("kill(2)"), "{:?}", report.notes);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_wants_link_is_reported_and_left_in_place() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    let name = unit_on_disk(&fixture, &host, &default, loaded(&default, false, 0));
+    let link = host.unit_dir.join("default.target.wants").join(&name);
+    // The unit file is gone and the manager no longer knows the unit: the
+    // link's name is its only evidence.
+    fs::remove_file(host.unit_dir.join(&name)).unwrap();
+    host.units.borrow_mut().clear();
+    let discovery = fixture.discover(&host);
+    assert!(
+        discovery.definitions.is_empty(),
+        "{:?}",
+        discovery.definitions
+    );
+    assert!(discovery.blockers().is_empty());
+    assert_eq!(discovery.notes.len(), 1, "{:?}", discovery.notes);
+    assert!(fs::symlink_metadata(&link).is_ok());
+}
+
+// ------------------------------------------------------------ confirm round
+
+#[test]
+fn a_confirmed_windows_stop_counts_even_if_a_later_step_fails() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Windows, &fixture.home);
+    windows_state(&default, 70, 700, &default);
+    host.win.borrow_mut().insert(
+        70,
+        WindowsProcess::Present {
+            created: 700,
+            running: true,
+            restricted: false,
+        },
+    );
+    let discovery = fixture.discover(&host);
+    let groups = discovery.owned_by_environment();
+    let (dir, definitions) = &groups[0];
+    // The record cannot be read any more once the worker is gone.
+    *host.damage_on_win_stop.borrow_mut() = Some(default.join(BRAND.service.pid_filename));
+    let report = stop_environment(
+        &fixture.root,
+        dir,
+        definitions,
+        &host,
+        &provisional_verdict,
+        host.now() + LOCK_WAIT,
+    );
+    assert_eq!(*host.win_stopped.borrow(), [70]);
+    assert!(report.stopped, "confirmed exited: stopped");
+    assert_eq!(report.steps[0].stop, Ok(StepOutcome::Done));
+    assert!(
+        matches!(report.steps[0].remove, Some(Err(_))),
+        "{:?}",
+        report.steps
+    );
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+}
+
+#[test]
+fn a_user_manager_that_stops_answering_is_never_gone() {
+    let fixture = Fixture::new();
+    let default = fixture.default_env("127.0.0.1:41001");
+    let mut host = Fake::new(Platform::Linux, &fixture.home);
+    // Known to the manager only (no unit file on disk).
+    host.units
+        .borrow_mut()
+        .insert(fixture.unit_name(&default), loaded(&default, true, 9));
+    let discovery = fixture.discover(&host);
+    let definition = &discovery.definitions[0];
+    host.availability = SystemdAvailability::QueryFailed("Failed to connect to bus".into());
+    let error =
+        stop_definition(&fixture.root, definition, &host, &provisional_verdict).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("does not answer"),
+        "{error:#}"
+    );
+    assert!(remove_definition(&fixture.root, definition, &host, &provisional_verdict).is_err());
+    assert!(host.disabled.borrow().is_empty());
+}
+
+#[test]
+fn a_worker_that_is_no_longer_verified_is_not_signalled() {
+    let (fixture, host, discovery) = linux_worker_fixture();
+    // Same pid and start time, but the marker is gone: unknown, not ours
+    // to signal.
+    host.procs.borrow_mut().get_mut(&500).unwrap().marker = false;
+    let error = stop_definition(
+        &fixture.root,
+        &discovery.definitions[0],
+        &host,
+        &provisional_verdict,
+    )
+    .unwrap_err();
+    assert!(!format!("{error:#}").is_empty());
+    assert!(host.signals.borrow().is_empty());
+}
+
+#[test]
+fn a_running_environment_is_in_the_intent_before_it_is_stopped() {
+    // Running at discovery, but no intent written yet by the caller.
+    let (fixture, host, discovery) = linux_worker_fixture();
+    assert!(read_intent(&fixture.root).unwrap().is_none());
+    let groups = discovery.owned_by_environment();
+    let (dir, definitions) = &groups[0];
+    let report = stop_environment(
+        &fixture.root,
+        dir,
+        definitions,
+        &host,
+        &provisional_verdict,
+        host.now() + LOCK_WAIT,
+    );
+    assert!(
+        report.stopped && report.errors.is_empty(),
+        "{:?}",
+        report.errors
+    );
+    assert!(report.intent_added.is_empty(), "it ran at discovery");
+    assert_eq!(
+        read_intent(&fixture.root).unwrap(),
+        Some(BTreeSet::from(["default".to_string()]))
+    );
+}
+
+#[test]
+fn a_failed_judgment_under_the_lock_refuses_and_records_nothing() {
+    let fixture = Fixture::new();
+    let (_, claude_dir) = fixture.named("claude", 'a', "127.0.0.1:41002");
+    fixture.default_env("127.0.0.1:41001");
+    let host = Fake::new(Platform::Linux, &fixture.home);
+    let name = fixture.unit_name(&claude_dir);
+    host.units
+        .borrow_mut()
+        .insert(name.clone(), loaded(&claude_dir, false, 0));
+    let discovery = fixture.discover(&host);
+    host.show_fails.borrow_mut().insert(name);
+    let groups = discovery.owned_by_environment();
+    let (dir, definitions) = &groups[0];
+    let report = stop_environment(
+        &fixture.root,
+        dir,
+        definitions,
+        &host,
+        &provisional_verdict,
+        host.now() + LOCK_WAIT,
+    );
+    assert!(!report.stopped);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(host.disabled.borrow().is_empty());
+    assert!(read_intent(&fixture.root).unwrap().is_none());
 }

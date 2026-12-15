@@ -23,6 +23,7 @@ pub(crate) fn discover(root: &Path, host: &dyn Host, verify: IdentityCheck) -> D
         environments: Vec::new(),
         definitions: Vec::new(),
         errors: Vec::new(),
+        notes: Vec::new(),
     };
     // Directories that may hold a worker's state file: the root and every
     // environments/<name> this program could have created.
@@ -122,11 +123,12 @@ fn loopback_with_port(address: SocketAddr) -> bool {
 }
 
 /// The main listen of `<dir>/config.json` and the Claude Desktop listen of
-/// `<dir>/desktop/claude/state/proxy.json`. The receipt counts only when
-/// 0.2.1 `read_endpoint` would accept it (its `main_listen` is the
-/// configured one, a loopback address with a port, not the main address);
-/// otherwise 0.2.1 binds elsewhere and rewrites it, so a stale receipt is
-/// not a listener. Without a configuration a receipt is still checked.
+/// `<dir>/desktop/claude/state/proxy.json`. Every address a receipt
+/// records is re-checked, also one 0.2.1 `read_endpoint` would not accept
+/// (another `main_listen`, not loopback): a stale receipt is never a
+/// reason to skip an address. Only port 0 (nothing can listen there) and
+/// the main address itself (checked already) are left out. Without a
+/// configuration a receipt is still checked.
 pub(crate) fn read_listens(dir: &Path) -> Listens {
     let config = dir.join(crate::CONFIG_FILENAME.get());
     let main = match fs::read(&config) {
@@ -158,18 +160,14 @@ pub(crate) fn read_listens(dir: &Path) -> Listens {
         Ok(raw) => {
             #[derive(serde::Deserialize)]
             struct Receipt {
+                // Part of the receipt shape; its value no longer filters.
+                #[allow(dead_code)]
                 main_listen: String,
                 listen: SocketAddr,
             }
             match serde_json::from_slice::<Receipt>(&raw) {
-                Ok(receipt) => {
-                    let matches_main =
-                        main.is_none_or(|main| receipt.main_listen == main.to_string());
-                    (matches_main
-                        && loopback_with_port(receipt.listen)
-                        && receipt.listen.to_string() != receipt.main_listen)
-                        .then_some(receipt.listen)
-                }
+                Ok(receipt) => (receipt.listen.port() != 0 && Some(receipt.listen) != main)
+                    .then_some(receipt.listen),
                 Err(error) => {
                     return Listens::Error {
                         reason: format!("cannot parse {}: {error}", receipt.display()),
@@ -276,6 +274,12 @@ fn systemd_definitions(cx: Context, dirs: &[PathBuf], discovery: &mut Discovery)
     for name in names {
         if let Some(definition) = judge::systemd_unit(cx, &name, &unit_dir, &availability) {
             discovery.definitions.push(definition);
+        }
+        if let Some(link) = judge::dangling_wants_link(&unit_dir, &name) {
+            discovery.notes.push(format!(
+                "{} points to a unit file that no longer exists; left in place (remove it by hand if unwanted)",
+                link.display()
+            ));
         }
     }
 }

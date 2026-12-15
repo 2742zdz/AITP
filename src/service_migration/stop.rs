@@ -195,25 +195,33 @@ pub(crate) fn stop_environment(
             return report;
         }
     };
+    let mut in_intent: Vec<String> = Vec::new();
     for definition in definitions {
-        if !definition.running()
-            && let Owner::Environment { id } = &definition.owner
-            && let Ok(Some(fresh)) = judge::again(cx, definition)
-            && fresh.running()
-            && fresh.owner == definition.owner
-            && !report.intent_added.contains(id)
-        {
-            match record_intent(root, &[id.clone()].into()) {
-                Ok(_) => report.intent_added.push(id.clone()),
-                Err(error) => {
-                    report.errors.push(format!(
-                        "{id} started running meanwhile and cannot be added to the intent: {error:#}; nothing more was stopped"
-                    ));
-                    return report;
+        // One judgment decides both the intent and the stop; one that
+        // cannot be made refuses this definition.
+        let stop = match current(cx, definition) {
+            Err(error) => Err(error),
+            Ok(fresh) => {
+                // Whatever runs now is in the intent before it is stopped.
+                if let Some(fresh) = &fresh
+                    && fresh.running()
+                    && let Owner::Environment { id } = &fresh.owner
+                    && !in_intent.contains(id)
+                {
+                    if let Err(error) = record_intent(root, &[id.clone()].into()) {
+                        report.errors.push(format!(
+                            "{id} runs and cannot be recorded in the intent: {error:#}; nothing more was stopped"
+                        ));
+                        return report;
+                    }
+                    in_intent.push(id.clone());
+                    if !definition.running() {
+                        report.intent_added.push(id.clone());
+                    }
                 }
+                stop_judged(cx, definition, fresh, &mut report.notes)
             }
-        }
-        let stop = stop_locked(cx, definition, &mut report.notes);
+        };
         if matches!(stop, Ok(StepOutcome::Done)) {
             report.stopped = true;
         }
@@ -248,7 +256,18 @@ fn stop_locked(
     definition: &Definition,
     notes: &mut Vec<String>,
 ) -> Result<StepOutcome> {
-    let Some(fresh) = current(cx, definition)? else {
+    let fresh = current(cx, definition)?;
+    stop_judged(cx, definition, fresh, notes)
+}
+
+/// Stops `definition` as `fresh` (its judgment under the lock) shows it.
+fn stop_judged(
+    cx: Context,
+    definition: &Definition,
+    fresh: Option<Definition>,
+    notes: &mut Vec<String>,
+) -> Result<StepOutcome> {
+    let Some(fresh) = fresh else {
         return Ok(StepOutcome::AlreadyDone);
     };
     if let ProcessState::Unknown { reason } = &fresh.process {
@@ -305,9 +324,15 @@ fn stop_locked(
                 started: Some(created),
             } => {
                 cx.host.windows_stop(pid, created)?;
-                match judge::again(cx, definition)?.map(|now| now.process) {
-                    None | Some(ProcessState::Stopped) => Ok(StepOutcome::Done),
-                    Some(other) => bail!("pid {pid} still runs after the stop ({other:?})"),
+                // Confirmed by the process itself: a later failure to judge
+                // the definition again does not undo this stop.
+                match cx.host.windows_process(pid)? {
+                    super::WindowsProcess::Present {
+                        created: now,
+                        running: true,
+                        ..
+                    } if now == created => bail!("pid {pid} still runs after the stop"),
+                    _ => Ok(StepOutcome::Done),
                 }
             }
             ProcessState::Stopped => Ok(StepOutcome::AlreadyDone),
@@ -338,6 +363,15 @@ fn stop_linux_worker(
                 == linux_worker::Identity::GoneOrReused,
         )
     };
+    // The first signal only to a verified worker; once it is stopping,
+    // waiting for its exit (or a zombie leader) is enough.
+    match linux_worker::identity(&state, host.linux_process(pid)?.as_ref()) {
+        linux_worker::Identity::VerifiedWorker => {}
+        linux_worker::Identity::GoneOrReused => return Ok(StepOutcome::Done),
+        linux_worker::Identity::Unknown(reason) => {
+            bail!("pid {pid} is not verified as the background proxy ({reason}); not signalling it")
+        }
+    }
     for (signal, wait) in [
         (LinuxSignal::Term, TERM_WAIT),
         (LinuxSignal::Kill, KILL_WAIT),

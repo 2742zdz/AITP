@@ -142,6 +142,8 @@ pub(crate) struct Discovery {
     /// cannot be listed, a service manager that does not answer): each one
     /// blocks.
     pub(crate) errors: Vec<String>,
+    /// What was seen and deliberately left alone (not blocking).
+    pub(crate) notes: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

@@ -143,28 +143,6 @@ pub(crate) fn owner_by_served_dir(
     }
 }
 
-/// The owner a service name alone implies (a wants link whose unit file is
-/// gone): the environment directory of this root whose name it is.
-fn owner_by_name(cx: Context, name: &str, base: &str, extension: &str) -> Owner {
-    let mut dirs = vec![cx.root.to_path_buf()];
-    if let Ok(entries) = fs::read_dir(cx.root.join(ENVIRONMENTS_DIR)) {
-        dirs.extend(entries.flatten().map(|entry| entry.path()));
-    }
-    for dir in dirs {
-        if id_of_dir(cx.root, &dir).is_some()
-            && format!(
-                "{base}{}{extension}",
-                environment_scope::service_suffix_for(cx.root, &dir)
-            ) == name
-        {
-            return owner_by_served_dir(cx, &dir.to_string_lossy(), name, base, extension);
-        }
-    }
-    Owner::Unknown {
-        reason: format!("{name} names no environment of this root"),
-    }
-}
-
 /// Owner problems (manager vs. disk, foreign links) turn any owner into
 /// an unknown one.
 fn with_problems(owner: Owner, problems: Vec<String>) -> Owner {
@@ -367,7 +345,10 @@ pub(crate) fn systemd_unit(
             }),
         ),
     };
-    // The wants link: a symbolic link pointing at that unit file.
+    // The wants link: a symbolic link to that unit file (compared after
+    // resolving both). A dangling one is not judged here: with the unit
+    // file gone its name is its only evidence, so it is left in place and
+    // reported ([`dangling_wants_link`]).
     let wants_link = match fs::symlink_metadata(&wants_path) {
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => {
@@ -378,22 +359,19 @@ pub(crate) fn systemd_unit(
             problems.push(format!("{} is not a symbolic link", wants_path.display()));
             None
         }
-        Ok(_) => match fs::read_link(&wants_path) {
-            Ok(target) => {
-                let target = lexical(&wants_path.parent().unwrap_or(unit_dir).join(target));
-                if target == lexical(&unit_path) {
-                    Some(wants_path.clone())
-                } else {
-                    problems.push(format!(
-                        "{} points to {}, not to the unit file",
-                        wants_path.display(),
-                        target.display()
-                    ));
-                    None
-                }
+        Ok(_) => match (fs::canonicalize(&wants_path), fs::canonicalize(&unit_path)) {
+            (Ok(target), Ok(unit)) if target == unit => Some(wants_path.clone()),
+            (Err(error), _) if error.kind() == ErrorKind::NotFound => None,
+            (Ok(target), _) => {
+                problems.push(format!(
+                    "{} points to {}, not to the unit file",
+                    wants_path.display(),
+                    target.display()
+                ));
+                None
             }
-            Err(error) => {
-                problems.push(format!("cannot read {}: {error}", wants_path.display()));
+            (Err(error), _) => {
+                problems.push(format!("cannot resolve {}: {error}", wants_path.display()));
                 None
             }
         },
@@ -404,12 +382,11 @@ pub(crate) fn systemd_unit(
         unit_file: unit_file.clone(),
         wants_link: wants_link.clone(),
     };
-    // Owner from the files alone (unit file, else the name of a verified
-    // wants link).
+    // Owner from the files alone (a verified wants link implies the unit
+    // file it resolves to).
     let file_owner = |problems: Vec<String>| -> Owner {
         let owner = match &disk_owner {
             Some(owner) => owner.clone(),
-            None if wants_link.is_some() => owner_by_name(cx, name, base, ".service"),
             None => Owner::Unknown {
                 reason: "no unit file to read".into(),
             },
@@ -470,7 +447,12 @@ pub(crate) fn systemd_unit(
             // The file the manager loaded must be the one on disk here.
             match shown.get("FragmentPath").map(String::as_str) {
                 Some(fragment) if !fragment.is_empty() => {
-                    if lexical(Path::new(fragment)) != lexical(&unit_path) {
+                    let same = match (fs::canonicalize(fragment), fs::canonicalize(&unit_path)) {
+                        (Ok(loaded), Ok(here)) => loaded == here,
+                        // The file is gone (deleted, not yet reloaded).
+                        _ => lexical(Path::new(fragment)) == lexical(&unit_path),
+                    };
+                    if !same {
                         problems.push(format!(
                             "the manager loaded it from {fragment}, not from {}",
                             unit_path.display()
@@ -494,6 +476,16 @@ pub(crate) fn systemd_unit(
             })
         }
     }
+}
+
+/// `<unit dir>/default.target.wants/<name>` is a symbolic link to nothing:
+/// never deleted by this program (only its name ties it to an
+/// environment), reported instead.
+pub(crate) fn dangling_wants_link(unit_dir: &Path, name: &str) -> Option<PathBuf> {
+    let path = unit_dir.join("default.target.wants").join(name);
+    let is_link = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink());
+    (is_link && fs::metadata(&path).is_err_and(|error| error.kind() == ErrorKind::NotFound))
+        .then_some(path)
 }
 
 /// The owner by what the manager runs (`ExecStart`, `Environment`).
@@ -636,8 +628,13 @@ pub(crate) fn launch_agent(
 pub(crate) fn again(cx: Context, definition: &Definition) -> anyhow::Result<Option<Definition>> {
     Ok(match &definition.kind {
         Kind::SystemdUnit { name, .. } => {
+            let availability = cx.host.systemd_availability();
+            // Never "gone" because the manager did not answer.
+            if let SystemdAvailability::QueryFailed(reason) = &availability {
+                anyhow::bail!("{name}: the user manager does not answer: {reason}");
+            }
             let unit_dir = cx.host.systemd_unit_dir()?;
-            systemd_unit(cx, name, &unit_dir, &cx.host.systemd_availability())
+            systemd_unit(cx, name, &unit_dir, &availability)
         }
         Kind::LaunchAgent { label, target, .. } => {
             let agents = cx.host.launch_agents_dir()?;

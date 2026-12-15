@@ -113,17 +113,24 @@ impl ExeScan {
 /// resolved counts as an occupant of unknown role (unknown refuses).
 pub(crate) fn scan_installed(host: &dyn Host, installed: &Path) -> Result<ExeScan> {
     let rows = host.windows_program_processes()?;
-    let resolved = resolve_installed(installed);
-    Ok(classify(&rows, &resolved, std::process::id()))
+    let (resolved, sure) = resolve_installed(installed);
+    Ok(classify(&rows, &resolved, sure, std::process::id()))
 }
 
-/// The installed program's path resolved on disk where possible (long
-/// names), else normalized by text.
-fn resolve_installed(installed: &Path) -> String {
-    match std::fs::canonicalize(installed) {
-        Ok(path) => normalize_path(&path.to_string_lossy()),
-        Err(_) => normalize_path(&installed.to_string_lossy()),
+/// The installed program's path resolved on disk (long names): the file
+/// itself, else its directory (the program may be renamed aside right
+/// now) plus its name. `false`: neither resolves, the text is only
+/// normalized, and nothing can be told apart by path.
+fn resolve_installed(installed: &Path) -> (String, bool) {
+    if let Ok(path) = std::fs::canonicalize(installed) {
+        return (normalize_path(&path.to_string_lossy()), true);
     }
+    if let (Some(dir), Some(name)) = (installed.parent(), installed.file_name())
+        && let Ok(dir) = std::fs::canonicalize(dir)
+    {
+        return (normalize_path(&dir.join(name).to_string_lossy()), true);
+    }
+    (normalize_path(&installed.to_string_lossy()), false)
 }
 
 /// A Windows path as text, for comparison: verbatim prefix removed
@@ -157,12 +164,28 @@ pub(crate) fn normalize_path(text: &str) -> String {
     format!("{prefix}{}", parts.join("\\")).to_lowercase()
 }
 
-pub(crate) fn classify(rows: &[ProcessRow], installed: &str, own_pid: u32) -> ExeScan {
+/// `installed_resolved`: `installed` was resolved on disk; when it was
+/// not, every process that could be the program (same name, aside name,
+/// short name) is of unknown role, never told apart by text.
+pub(crate) fn classify(
+    rows: &[ProcessRow],
+    installed: &str,
+    installed_resolved: bool,
+    own_pid: u32,
+) -> ExeScan {
     let mut scan = ExeScan::default();
     let installed = normalize_path(installed);
     for row in rows.iter().filter(|row| row.pid != own_pid) {
         let role = match (&row.executable, &row.resolved) {
             (None, _) => OccupantRole::Unidentified,
+            (Some(path), resolved) if !installed_resolved => {
+                let path = normalize_path(resolved.as_deref().unwrap_or(path));
+                if same_program(&path, &installed) || same_file_name(&path, &installed) {
+                    OccupantRole::Unidentified
+                } else {
+                    continue;
+                }
+            }
             (Some(_), Some(resolved)) if same_program(&normalize_path(resolved), &installed) => {
                 role_of(row.command_line.as_deref())
             }
