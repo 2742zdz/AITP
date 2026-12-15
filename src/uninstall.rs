@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use toml_edit::DocumentMut;
 
+mod single;
+
 const PLAN_MARKER: BrandText = BrandText(|| {
     format!(
         "{brand_product} uninstall plan",
@@ -150,6 +152,26 @@ enum Action {
     RemoveFile(PathBuf),
     RemoveTree(PathBuf),
     RemoveEmptyDir(PathBuf),
+    /// The single service's supervisor (`single`).
+    StopSupervisor(single::Supervisor),
+    /// The old services of one environment, through `service_migration`
+    /// (`single`).
+    StopOldServices(single::OldServices),
+    /// An earlier `migrate-intent.json`, by path, before the old services
+    /// stop (`single`).
+    RemoveIntent(PathBuf),
+    /// `daemon-reload` after old units were deleted (`single`).
+    ReloadOldUnits,
+    /// Every configured listen must be free after the stops (`single`).
+    CheckListens(single::Listens),
+    /// `<root>/services.json`, under L4 through L5 (`single`).
+    RemoveRegistry(PathBuf),
+    /// Temporary files of the root's atomic writes (`single`).
+    RemoveTemporaries(PathBuf),
+    /// A root lock file, after its lock is released (`single`).
+    RemoveRootLock(PathBuf),
+    /// The root, which must be empty by then (`single`).
+    RemoveRoot(PathBuf),
     #[cfg(any(target_os = "linux", windows))]
     StopBackground {
         dir: PathBuf,
@@ -333,8 +355,13 @@ struct Discovery {
 }
 
 pub(crate) fn run(args: Args) -> Result<()> {
+    let single_service = crate::policy().service_topology == crate::ServiceTopology::Single;
     let discovery = discover_layout(&args)?;
-    let mut plan = build_plan(&discovery, &args)?;
+    if single_service {
+        single::refuse_environment_root(&discovery.root)?;
+        single::refuse_linked_root(&discovery)?;
+    }
+    let mut plan = build_plan(&discovery, &args, single_service)?;
     print_plan(&discovery, &plan);
     if args.dry_run {
         println!();
@@ -353,9 +380,14 @@ pub(crate) fn run(args: Args) -> Result<()> {
     if !args.yes && !confirm()? {
         bail!("Uninstall cancelled; nothing was changed.");
     }
+    let confirmed = if single_service {
+        Some(single::confirmed_entries(&plan, &args)?)
+    } else {
+        None
+    };
     #[cfg(windows)]
     if args.relaunched_from.is_none()
-        && let Some(code) = relaunch_outside_install_dir(&plan, &args)?
+        && let Some(code) = relaunch_outside_install_dir(&plan, &args, confirmed.as_ref())?
     {
         std::process::exit(code);
     }
@@ -371,9 +403,44 @@ pub(crate) fn run(args: Args) -> Result<()> {
             return Err(error);
         }
     };
-    execute(&mut plan, &args, &mut locks);
+    // The single service: L2 and L4 as well (after L1), held to the end;
+    // under them everything is discovered again, and anything the
+    // confirmed plan did not show stops the uninstall before any change.
+    let mut root_locks = single::RootLocks::default();
+    let mut discovery = discovery;
+    if let Some(confirmed) = &confirmed {
+        let locked = single::lock_root(&discovery.root).and_then(|held| {
+            let found = discover_layout(&args)?;
+            single::refuse_linked_root(&found)?;
+            let again = build_plan(&found, &args, single_service)?;
+            single::confirm::compare(confirmed, &again)?;
+            Ok((held, found, again))
+        });
+        match locked {
+            Ok((held, found, again)) => {
+                root_locks = held;
+                discovery = found;
+                plan = again;
+            }
+            Err(error) => {
+                drop(locks);
+                #[cfg(windows)]
+                if args.relaunched_from.is_some() {
+                    schedule_temporary_copy_removal();
+                }
+                return Err(error);
+            }
+        }
+    }
+    execute(&mut plan, &args, &mut locks, &mut root_locks);
+    drop(root_locks);
     drop(locks);
-    print_summary(&plan);
+    if single_service {
+        single::check_program_gone(&discovery, &mut plan);
+    }
+    // The single service tells what to do next only after a complete run.
+    let next_steps = !single_service || plan.items.iter().all(|item| item.outcome.succeeded());
+    print_summary(&plan, next_steps);
     #[cfg(windows)]
     if args.relaunched_from.is_some() {
         schedule_temporary_copy_removal();
@@ -825,9 +892,16 @@ fn owned_environment(instance: &Instance) -> bool {
     record && !instance.config_present
 }
 
-fn build_plan(discovery: &Discovery, args: &Args) -> Result<Plan> {
+/// `single_service`: the single service's plan (`ServiceTopology::Single`, see
+/// `single`); otherwise the per-environment one, unchanged.
+fn build_plan(discovery: &Discovery, args: &Args, single_service: bool) -> Result<Plan> {
     let mut plan = Plan::default();
-    plan_services(discovery, &mut plan)?;
+    if single_service {
+        single::plan_supervisor(&discovery.root, &mut plan)?;
+        single::plan_old_services(&discovery.root, &mut plan)?;
+    } else {
+        plan_services(discovery, &mut plan)?;
+    }
     for product in &discovery.products {
         match product.product {
             "claude" => plan_claude(discovery, product, &mut plan),
@@ -903,8 +977,11 @@ fn build_plan(discovery: &Discovery, args: &Args) -> Result<Plan> {
     }
     plan_vscode(discovery, &mut plan);
     plan_certificates(discovery, &mut plan)?;
-    plan_data(discovery, &mut plan)?;
+    plan_data(discovery, &mut plan, single_service)?;
     plan_program(discovery, &mut plan)?;
+    if single_service {
+        single::place_root_after_program(discovery, &mut plan)?;
+    }
     Ok(plan)
 }
 
@@ -1737,7 +1814,7 @@ fn matching_files(dir: &Path, filter: fn(&str) -> bool) -> Result<Vec<PathBuf>> 
     Ok(paths)
 }
 
-fn plan_data(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
+fn plan_data(discovery: &Discovery, plan: &mut Plan, single_service: bool) -> Result<()> {
     let root = &discovery.root;
     let is_link =
         |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
@@ -1753,6 +1830,17 @@ fn plan_data(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
     } else if root.is_dir() {
         let app_config = discovery.instances.first().is_some_and(|i| i.has_config);
         for path in matching_files(root, is_app_home_file)? {
+            // The lock files the single service holds go last (`single`).
+            if single_service
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        single::is_held_lock_file(name) || single::is_lookalike_temporary(name)
+                    })
+            {
+                continue;
+            }
             if path
                 .file_name()
                 .is_some_and(|name| name == crate::CONFIG_FILENAME.get())
@@ -1775,6 +1863,10 @@ fn plan_data(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
             match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_dir() => plan.remove_tree(Area::Data, path),
                 Ok(_) => plan.note(Area::Data, path.display().to_string(), link_kept()),
+                // The single service may create it while this runs.
+                Err(_) if single_service && *name == "log-followers" => {
+                    plan.remove_tree(Area::Data, path)
+                }
                 Err(_) => {}
             }
         }
@@ -1803,7 +1895,11 @@ fn plan_data(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
         if environments.is_dir() && !environments_linked {
             plan.remove_empty_dir(Area::Data, environments);
         }
-        plan.remove_empty_dir(Area::Data, root.clone());
+        if single_service {
+            single::plan_root(root, plan);
+        } else {
+            plan.remove_empty_dir(Area::Data, root.clone());
+        }
     }
     for dir in claude_dirs(discovery) {
         for path in matching_files(dir, is_claude_ca_file)? {
@@ -2725,7 +2821,11 @@ if(Test-Path -LiteralPath $p){ throw 'the certificate is still trusted' }
 }
 
 #[cfg(windows)]
-fn relaunch_outside_install_dir(plan: &Plan, args: &Args) -> Result<Option<i32>> {
+fn relaunch_outside_install_dir(
+    plan: &Plan,
+    args: &Args,
+    confirmed: Option<&Vec<single::confirm::Entry>>,
+) -> Result<Option<i32>> {
     let exe = env::current_exe().context("failed to resolve the current executable")?;
     let locked = plan
         .items
@@ -2743,6 +2843,13 @@ fn relaunch_outside_install_dir(plan: &Plan, args: &Args) -> Result<Option<i32>>
         .with_context(|| format!("failed to create {}", directory.display()))?;
     let copy = directory.join(format!("{}.exe", BRAND.binary_name));
     fs::copy(&exe, &copy).with_context(|| format!("failed to copy {}", exe.display()))?;
+    // The copy compares what it finds under the locks with what was
+    // confirmed here (the single service).
+    if let Some(confirmed) = confirmed {
+        let path = directory.join(single::CONFIRMED_PLAN_FILENAME);
+        fs::write(&path, serde_json::to_vec(confirmed)?)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
     println!();
     println!("Continuing from a temporary copy so the installed program can be removed.");
     let status = std::process::Command::new(&copy)
@@ -3022,7 +3129,7 @@ fn execute_item(action: &Action, args: &Args) -> Result<Outcome> {
             replacement,
             private,
         } => execute_edit(path, original, replacement.as_deref(), *private),
-        Action::RemoveFile(path) => execute_remove_file(path, args),
+        Action::RemoveFile(path) | Action::RemoveIntent(path) => execute_remove_file(path, args),
         Action::RemoveTree(path) => match fs::symlink_metadata(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Outcome::Absent),
             Ok(meta) if !meta.is_dir() => {
@@ -3037,6 +3144,18 @@ fn execute_item(action: &Action, args: &Args) -> Result<Outcome> {
             }
         },
         Action::RemoveEmptyDir(path) => execute_remove_empty_dir(path),
+        Action::RemoveTemporaries(dir) => single::remove_temporaries(dir),
+        Action::RemoveRoot(root) => single::remove_root(root),
+        Action::ReloadOldUnits => single::reload_old_units(),
+        Action::CheckListens(listens) => single::check_listens(listens),
+        // Need the root locks or the run's deadline: run by `execute`
+        // itself.
+        Action::StopSupervisor(_)
+        | Action::StopOldServices(_)
+        | Action::RemoveRegistry(_)
+        | Action::RemoveRootLock(_) => {
+            bail!("internal error: a root lock step ran without the root locks")
+        }
         Action::RecordProductDir {
             environment,
             product_dir,
@@ -3204,8 +3323,18 @@ fn execute_remove_lock_file(path: &Path) -> Result<Outcome> {
     }
 }
 
-fn execute(plan: &mut Plan, args: &Args, locks: &mut InstallLocks) {
+fn execute(
+    plan: &mut Plan,
+    args: &Args,
+    locks: &mut InstallLocks,
+    root_locks: &mut single::RootLocks,
+) {
     println!();
+    // The single service: once a service step failed (a stop, its exit, the
+    // intent removal before the stops, the reload, a listen still held),
+    // nothing else changes.
+    let mut stopped_short = false;
+    let mut old_service_deadline = None;
     for gated in [false, true] {
         for index in 0..plan.items.len() {
             let item = &plan.items[index];
@@ -3214,7 +3343,10 @@ fn execute(plan: &mut Plan, args: &Args, locks: &mut InstallLocks) {
             }
             let dependency_failed = matches!(&item.action, Action::RecordProductDir { after, .. }
                 if plan.items[after.clone()].iter().any(|other| !other.outcome.succeeded()));
-            let outcome = if dependency_failed || (gated && gate_blocked(&plan.items, item.area)) {
+            let outcome = if stopped_short
+                || dependency_failed
+                || (gated && gate_blocked(&plan.items, item.area))
+            {
                 Outcome::Skipped
             } else {
                 let result = match &item.action {
@@ -3232,6 +3364,19 @@ fn execute(plan: &mut Plan, args: &Args, locks: &mut InstallLocks) {
                     Action::RemoveEmptyDir(path) if serializes_installation_changes() => {
                         execute_remove_empty_dir_concurrently(path)
                     }
+                    // The single service's root locks: released (L7, L5,
+                    // L4, L2 in plan order) right before their files go.
+                    Action::RemoveRootLock(path) => {
+                        root_locks.release(path);
+                        execute_remove_lock_file(path)
+                    }
+                    Action::StopSupervisor(supervisor) => {
+                        single::stop_supervisor(supervisor, root_locks)
+                    }
+                    Action::StopOldServices(services) => {
+                        single::stop_old_services(services, &mut old_service_deadline)
+                    }
+                    Action::RemoveRegistry(root) => single::remove_registry(root, root_locks),
                     action => execute_item(action, args),
                 };
                 match result {
@@ -3239,6 +3384,17 @@ fn execute(plan: &mut Plan, args: &Args, locks: &mut InstallLocks) {
                     Err(error) => Outcome::Failed(format!("{error:#}")),
                 }
             };
+            if matches!(
+                plan.items[index].action,
+                Action::StopSupervisor(_)
+                    | Action::RemoveIntent(_)
+                    | Action::StopOldServices(_)
+                    | Action::ReloadOldUnits
+                    | Action::CheckListens(_)
+            ) && !outcome.succeeded()
+            {
+                stopped_short = true;
+            }
             plan.items[index].outcome = outcome;
             print_result(&plan.items[index]);
         }
@@ -3300,7 +3456,7 @@ fn print_plan(discovery: &Discovery, plan: &Plan) {
     }
 }
 
-fn print_summary(plan: &Plan) {
+fn print_summary(plan: &Plan, next_steps: bool) {
     let count = |predicate: fn(&Outcome) -> bool| {
         plan.items
             .iter()
@@ -3350,6 +3506,9 @@ fn print_summary(plan: &Plan) {
         for path in &plan.backups {
             println!("  - {}", path.display());
         }
+    }
+    if !next_steps {
+        return;
     }
     println!("Next steps:");
     println!(

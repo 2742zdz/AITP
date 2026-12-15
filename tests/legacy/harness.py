@@ -12,6 +12,7 @@ service on the host.
   harness.py list
   harness.py run --scenario NAME --mode systemd|plain --candidate PATH
                  --evidence-dir NEW_DIR [--legacy-dir DIR] [--image TAG] [--keep]
+                 [--online]
   harness.py clean
 
 Exit status of ``run``: 0 all checks passed; 1 a check failed; 2 bad
@@ -171,7 +172,10 @@ def cmd_run(args) -> int:
         return 2
 
     name = f"{PREFIX}{args.mode}-{secrets.token_hex(4)}"
-    command = ["run", "-d", "--name", name, "--label", f"{LABEL}=1", "--network", "none",
+    # Offline by default; --online lets the pinned 0.2.1 one-liner download
+    # from the GitHub release itself (Docker's default network).
+    network = ["-e", "AITP_LEGACY_ONLINE=1"] if args.online else ["--network", "none"]
+    command = ["run", "-d", "--name", name, "--label", f"{LABEL}=1", *network,
                "--hostname", "legacy", "-e", "AITP_LEGACY_CONTAINER=1",
                "-v", f"{HERE}:/kit/tests/legacy:ro",
                "-v", f"{REPO / 'scripts' / 'e2e'}:/kit/scripts/e2e:ro",
@@ -249,6 +253,8 @@ def main() -> int:
     run.add_argument("--evidence-dir", required=True)
     run.add_argument("--image")
     run.add_argument("--keep", action="store_true", help="keep the container for inspection")
+    run.add_argument("--online", action="store_true",
+                     help=f"give the container a network: the pinned one-liner downloads from {LEGACY_BASE}")
     sub.add_parser("clean", help=f"remove containers left by --keep or an interrupted run (label {LABEL})")
     args = parser.parse_args()
     if shutil.which("docker") is None and args.command in ("image", "run", "clean"):

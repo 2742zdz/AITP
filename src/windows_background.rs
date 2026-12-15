@@ -26,6 +26,12 @@ unsafe extern "system" {
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn TerminateProcess(handle: Handle, exit_code: u32) -> i32;
     fn GetExitCodeProcess(handle: Handle, exit_code: *mut u32) -> i32;
+    fn QueryFullProcessImageNameW(
+        handle: Handle,
+        flags: u32,
+        name: *mut u16,
+        size: *mut u32,
+    ) -> i32;
 }
 
 const PROCESS_TERMINATE: u32 = 0x0001;
@@ -110,6 +116,21 @@ impl Process {
         }
         process.created = (u64::from(created.high) << 32) | u64::from(created.low);
         Ok(Some(process))
+    }
+
+    /// The image this process runs, read through this handle (a renamed
+    /// image reports its new path).
+    pub fn image(&self) -> Result<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buffer = vec![0_u16; 32_768];
+        let mut size = buffer.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(self.handle, 0, buffer.as_mut_ptr(), &mut size) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error()).with_context(inspect_failed);
+        }
+        buffer.truncate(size as usize);
+        Ok(std::ffi::OsString::from_wide(&buffer).into())
     }
 
     pub fn running(&self) -> bool {
