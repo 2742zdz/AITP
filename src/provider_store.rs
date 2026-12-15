@@ -1253,8 +1253,9 @@ impl Store {
                 bail!("{label}: base_url is not normalized");
             }
             let credential = provider.credential.expose();
-            // A credential that is a local secret is not refused here: one
-            // bad record must not make the whole store unusable. Writers
+            // A credential that is a local secret (the current one
+            // included) is not refused here: one bad record must not make
+            // the whole store unusable. Writers
             // refuse it (`provider_tx::check_key`, init, migration, import);
             // a saved one is refused where it would be sent
             // (`local_proxy::forward_to_provider`, the management page's
@@ -1264,13 +1265,6 @@ impl Store {
                 || credential.len() > MAX_CREDENTIAL_BYTES
             {
                 bail!("{label}: invalid credential");
-            }
-            if self
-                .local_secret
-                .as_ref()
-                .is_some_and(|secret| secret.expose() == credential)
-            {
-                bail!("{label}: the credential is the local secret");
             }
             provider
                 .egress

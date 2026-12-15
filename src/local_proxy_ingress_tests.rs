@@ -2148,6 +2148,11 @@ async fn a_route_key_that_is_a_local_secret_refuses_only_that_route() {
                 .await;
         let text = String::from_utf8_lossy(&response);
         assert!(text.starts_with("HTTP/1.1 503"), "{text}");
+        assert!(
+            text.to_ascii_lowercase()
+                .contains("\r\nx-should-retry: false\r\n"),
+            "{text}"
+        );
         assert!(text.contains("route_key_is_local_secret"), "{text}");
         assert!(text.contains("init-codex"), "{text}");
         assert!(!text.contains(&secret), "{text}");
@@ -2171,8 +2176,9 @@ async fn a_route_key_that_is_a_local_secret_refuses_only_that_route() {
 }
 
 /// Without provider profiles the three unchanged Preserve rows reach the
-/// Gateway exactly as before: request line and every header, in order, as
-/// the Gateway receives them.
+/// Gateway as before: method, target and version, and every header (name
+/// case-insensitively, value as parsed) in order, then the body. The same
+/// expectations pass on the release before this change.
 #[tokio::test]
 async fn main_preserve_unchanged_rows_are_pinned_on_the_wire() {
     let cases: [(&str, &str); 3] = [
@@ -2235,8 +2241,12 @@ async fn main_preserve_unchanged_rows_are_pinned_on_the_wire() {
             .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
             .collect();
         assert_eq!(
-            (request.method.as_str(), request.target.as_str()),
-            ("POST", "/v1/messages?beta=true")
+            (
+                request.method.as_str(),
+                request.target.as_str(),
+                request.http_version.as_str()
+            ),
+            ("POST", "/v1/messages?beta=true", "HTTP/1.1")
         );
         assert_eq!(actual, expected, "{credential:?}");
         assert_eq!(request.body, b"{}");

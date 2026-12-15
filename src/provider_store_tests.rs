@@ -297,7 +297,9 @@ fn validate_official_setup_token_both_ways() {
     custom_official_url.providers[0].source = Source::manual();
     custom_official_url.profiles[0].source = Source::manual();
     custom_official_url.validate(None).unwrap();
-    // Egress through this listener and the local secret as a key are refused.
+    // Egress through this listener is refused; the local secret saved as a
+    // key does not invalidate the store (requests to that provider are
+    // refused instead).
     assert!(
         edit(&|p| p.egress = EgressSetting::parse(&format!("http://{LISTEN}")).unwrap()).is_ok()
     );
@@ -306,7 +308,7 @@ fn validate_official_setup_token_both_ways() {
     assert!(looped.validate(LISTEN.parse().ok()).is_err());
     let mut secret_key = base.clone();
     secret_key.providers[0].credential = secret_key.local_secret.clone().unwrap();
-    assert!(secret_key.validate(None).is_err());
+    secret_key.validate(None).unwrap();
 }
 
 #[test]

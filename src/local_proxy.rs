@@ -1748,12 +1748,13 @@ async fn serve_openai_websocket(
     let route = state.route_for_host(CHATGPT_HOST);
     if let Some(body) = route.refusal_body() {
         // Refused before any upgrade: the handshake gets a plain answer.
-        return write_static_response(
+        return write_static_response_with_headers(
             &mut client_stream,
             StatusCode::SERVICE_UNAVAILABLE,
             "application/json",
             &body,
             true,
+            &[("x-should-retry", "false")],
         )
         .await;
     }
@@ -8805,21 +8806,50 @@ mod tests {
                 Arc::new(TestGatewaySession)
             }
         }
-        let (mut state, _directory) = proof_test_state("http://127.0.0.1:9");
-        state.gateway_session = std::sync::OnceLock::new();
-        state.codex_route = Some(
+        let route = |key: &str| {
             validate_route(
                 "Codex",
                 RouteConfig {
                     base_url: "http://127.0.0.1:9".into(),
-                    api_key: format!("other-local-{}", "A".repeat(43)),
+                    api_key: key.into(),
                 },
             )
-            .unwrap(),
-        );
-        state.gateway = &RECORDING;
-        Arc::new(state).start_gateway_session();
-        assert_eq!(*ROUTES.lock().unwrap(), ["MOCK_ONLY_GATEWAY"]);
+            .unwrap()
+        };
+        let bad = format!("other-local-{}", "A".repeat(43));
+        // (default key, Claude route key, Codex route key, enrolled keys)
+        type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a [&'a str]);
+        let cases: [Case; 4] = [
+            // A bad Codex route: only the (default) Claude route.
+            (
+                "MOCK_ONLY_GATEWAY",
+                None,
+                Some(&bad),
+                &["MOCK_ONLY_GATEWAY"],
+            ),
+            // A bad default route under good explicit routes: both enrolled.
+            (
+                &bad,
+                Some("MOCK_ONLY_CLAUDE"),
+                Some("MOCK_ONLY_CODEX"),
+                &["MOCK_ONLY_CLAUDE", "MOCK_ONLY_CODEX"],
+            ),
+            // A bad default route that the Codex route falls back to.
+            (&bad, Some("MOCK_ONLY_CLAUDE"), None, &["MOCK_ONLY_CLAUDE"]),
+            // Every effective route bad: nothing enrolled.
+            (&bad, None, None, &[]),
+        ];
+        for (default, claude, codex, enrolled) in cases {
+            ROUTES.lock().unwrap().clear();
+            let (mut state, _directory) = proof_test_state("http://127.0.0.1:9");
+            state.gateway_session = std::sync::OnceLock::new();
+            state.default_route = route(default);
+            state.claude_route = claude.map(route);
+            state.codex_route = codex.map(route);
+            state.gateway = &RECORDING;
+            Arc::new(state).start_gateway_session();
+            assert_eq!(*ROUTES.lock().unwrap(), enrolled);
+        }
     }
 
     /// In every distribution a route key that is any program's local secret
