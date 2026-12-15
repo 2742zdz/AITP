@@ -50,6 +50,7 @@ pub(crate) enum TxError {
     KeyShape,
     LocalSecret,
     NameTaken(String),
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
     NameInvalid,
     /// The store would not validate (for example an egress proxy that is
     /// this local proxy).
@@ -58,10 +59,13 @@ pub(crate) enum TxError {
     ProviderMissing,
     /// A one-click record keeps its address (another address is a new
     /// manual record).
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
     OneClickLocked,
     /// Address or auth changed: the stored credential is not reused.
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
     CredentialRequired,
     /// `keep` asked for an egress proxy address that is not stored.
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
     EgressKeepWithoutProxy,
     // Remove only.
     ActiveProvider(String),
@@ -261,6 +265,7 @@ pub(crate) fn add(
 /// The egress part of an edit: a mode, or the proxy address kept or
 /// replaced (the redacted address shown is never sent back as a value).
 #[derive(Debug)]
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
 pub(crate) enum EgressEdit {
     /// `inherit`, `system` or `direct`.
     Mode(String),
@@ -270,6 +275,7 @@ pub(crate) enum EgressEdit {
 
 /// An edit of one provider; `None` keeps a field.
 #[derive(Debug, Default)]
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
 pub(crate) struct EditInput {
     pub(crate) name: Option<String>,
     pub(crate) base_url: Option<String>,
@@ -281,6 +287,7 @@ pub(crate) struct EditInput {
 }
 
 /// `scheme://host:port` of a URL (the credential's destination).
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
 fn origin(url: &str) -> Option<String> {
     Url::parse(url)
         .ok()
@@ -291,6 +298,7 @@ fn origin(url: &str) -> Option<String> {
 /// egress). The official template keeps its address and auth; a one-click
 /// record keeps its address and auth and egress (only its name and key
 /// change).
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
 pub(crate) fn edit(
     current: &Store,
     provider_id: &str,

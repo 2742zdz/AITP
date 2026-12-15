@@ -33,14 +33,22 @@ Provider profiles (Claude Code):
   {bin} profile use <id|name> [--adopt-restored] [--yes]           # switch Claude Code to a profile
   {bin} profile edit <id|name> [--opus|--sonnet|--haiku|--fable|--default <model>|-|inherit]
                      [--passthrough on|off] [--reset] [--yes]      # model names a profile sends (- keeps the name)
-  {bin} ui [--no-open]                                             # open the local management page
-  {bin} rotate-secret                                              # replace the local secret in Claude Code settings
+";
+
+/// The `ui` line of the usage tail (feature `ui`).
+#[cfg(feature = "ui")]
+const PROFILE_USAGE_UI: &str = "  {bin} ui [--no-open]                                             # open the local management page\n";
+#[cfg(not(feature = "ui"))]
+const PROFILE_USAGE_UI: &str = "";
+
+// No line continuation here: it would drop the leading spaces.
+const PROFILE_USAGE_REST: &str = "  {bin} rotate-secret                                              # replace the local secret in Claude Code settings
                                                                    # (the old one works 30 s more once the proxy applies it;
                                                                    #  exit 0 rotated, 2 refused, 3 saved but not finished)";
 
 /// The usage tail printed after the unchanged usage text.
 pub(crate) fn usage_tail() -> String {
-    PROFILE_USAGE_TAIL.replace("{bin}", bin())
+    format!("{PROFILE_USAGE_TAIL}{PROFILE_USAGE_UI}{PROFILE_USAGE_REST}").replace("{bin}", bin())
 }
 
 #[derive(Debug)]
@@ -67,6 +75,7 @@ pub(crate) enum ProfileCommand {
     /// `profile edit` with arguments that do not validate: exit 2 (§7.2).
     ProfileEditInvalid(String),
     /// `ui`: the local management page.
+    #[cfg(feature = "ui")]
     Ui {
         no_open: bool,
     },
@@ -75,6 +84,7 @@ pub(crate) enum ProfileCommand {
 }
 
 /// Parses `ui [--no-open]`.
+#[cfg(feature = "ui")]
 pub(crate) fn parse_ui(args: &[String]) -> Result<ProfileCommand> {
     match args {
         [] => Ok(ProfileCommand::Ui { no_open: false }),
@@ -791,6 +801,7 @@ impl InitCommitted {
 pub(crate) fn report_init(committed: &InitCommitted, waited: &Waited) {
     let line = result_line(&committed.name, &committed.target, waited);
     println!("{}", line.text);
+    #[cfg(feature = "ui")]
     if !brief_output() {
         println!("管理服务商：运行 {} ui", bin());
     }
@@ -815,6 +826,7 @@ pub(crate) fn run(command: ProfileCommand) -> Result<()> {
             yes,
         } => edit_profile(&reference, &input, yes),
         ProfileCommand::ProfileEditInvalid(message) => exit_with(2, &message),
+        #[cfg(feature = "ui")]
         ProfileCommand::Ui { no_open } => crate::ui::run(no_open),
         ProfileCommand::RotateSecret => rotate_secret::run(),
     }

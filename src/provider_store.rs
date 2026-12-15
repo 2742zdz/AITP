@@ -779,6 +779,7 @@ pub(crate) fn needs_route_confirmation(current: Option<&Store>, next: &Store) ->
 /// decision requests get) differs between `current` and `next`: `(name,
 /// provider before, provider after)`, `None` meaning refused locally. Only
 /// when both have an active profile.
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
 pub(crate) fn changed_name_destinations(
     current: &Store,
     next: &Store,
@@ -1612,6 +1613,7 @@ pub(crate) fn lock_providers(paths: &StorePaths) -> Result<fs::File> {
 
 /// [`lock_providers`] that never changes a permission (the management
 /// page; its eligibility check refuses a directory others may write).
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
 pub(crate) fn lock_providers_inspect(paths: &StorePaths) -> Result<fs::File> {
     private_file::check_directory_with(&paths.dir, private_file::Repair::Inspect)?;
     private_file::create_dir_all(&paths.dir)?;
@@ -2180,6 +2182,7 @@ pub(crate) enum FloorRead {
     Repair,
     /// The management page: nothing changed, an unreadable receipt is an
     /// error (a repair state).
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
     Inspect,
 }
 

@@ -62,7 +62,8 @@ mod provider_tx;
 mod redact;
 mod runtime;
 mod script_brand;
-// The local management page (`ui`, provider profiles only).
+// The local management page (`ui`, provider profiles only; feature `ui`).
+#[cfg(feature = "ui")]
 mod ui;
 mod uninstall;
 // The fixed-source update candidate: bounded probe, removal, directory lock.
@@ -653,6 +654,7 @@ fn parse_command(args: &[String]) -> Result<Command> {
         group @ ("provider" | "profile") if provider_profiles::enabled() => {
             return provider_cli::parse(group, &args[1..]).map(Command::Profiles);
         }
+        #[cfg(feature = "ui")]
         "ui" if provider_profiles::enabled() => {
             return provider_cli::parse_ui(&args[1..]).map(Command::Profiles);
         }
