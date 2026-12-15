@@ -1289,9 +1289,10 @@ class PowerShellSetupTests(SetupTests):
     def test_a_program_still_running_after_the_update_fails_it(self):
         # Windows lets a running program be renamed: Move-Replace succeeds and
         # the old program runs on from the .bak; the check afterwards fails
-        # the setup (1, an undefined code, killed). Normal mode: nothing is
+        # the setup (1: it does; 2: an occupant that cannot be identified or
+        # a failed scan; an undefined code; killed). Normal mode: nothing is
         # started again; `aitp migrate` does that once it is closed.
-        for outcome in ("1", "9", "kill"):
+        for outcome in ("1", "2", "9", "kill"):
             with self.subTest(outcome=outcome):
                 if self.log.exists():
                     self.log.unlink()

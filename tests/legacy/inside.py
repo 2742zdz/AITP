@@ -45,6 +45,7 @@ KIT = Path("/kit")
 RELEASE = Path("/opt/aitp/release-0.2.1")  # published v0.2.1 files (harness.py fetch)
 LEGACY = RELEASE / "aitp-linux-x86_64"
 CANDIDATE = Path("/opt/aitp/candidate")
+SETUP_SCRIPT = Path("/kit/scripts/setup.sh")  # this branch's one-liner script
 EVIDENCE = Path("/evidence")
 GATEWAY_LOG = EVIDENCE / "gateway.jsonl"
 UNIT_PREFIX = "aitp"
@@ -393,8 +394,15 @@ class Ctx:
         if os.environ.get("AITP_LEGACY_ONLINE") == "1":
             return self.run_user(["bash", str(RELEASE / "setup.sh"), "--download-base", ONLINE_BASE, *args],
                                  timeout=300, label=label + " (online)")
+        return self.serve_oneliner(RELEASE, RELEASE / "setup.sh", *args, label=label)
+
+    def serve_oneliner(self, release: Path, script: Path, *args: str, label: str,
+                       timeout: float = 180) -> subprocess.CompletedProcess:
+        """`bash <script> --download-base http://127.0.0.1:18181 <args>` as
+        the user, a loopback HTTP server serving the flat release directory
+        `release` (manifest and program)."""
         server = subprocess.Popen(["python3", "-I", "-m", "http.server", "--bind", "127.0.0.1", "--directory",
-                                   str(RELEASE), "18181"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                   str(release), "18181"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.time() + 10
             while time.time() < deadline:
@@ -403,8 +411,8 @@ class Ctx:
                     break
                 except OSError:
                     time.sleep(0.1)
-            return self.run_user(["bash", str(RELEASE / "setup.sh"), "--download-base", "http://127.0.0.1:18181",
-                                  *args], timeout=180, label=label)
+            return self.run_user(["bash", str(script), "--download-base", "http://127.0.0.1:18181", *args],
+                                 timeout=timeout, label=label)
         finally:
             server.terminate()
             server.wait(timeout=10)
@@ -1199,6 +1207,86 @@ def scenario_migrate_killed(ctx: Ctx) -> None:
     changed = [p for p, h in after["protected_sha256"].items() if before["protected_sha256"].get(p) != h]
     ctx.check("settings and product files unchanged", not changed, ", ".join(changed))
 
+def candidate_release() -> Path:
+    """A flat release directory for this branch's setup.sh: the candidate
+    as aitp-linux-x86_64 and a schema-1 manifest naming it (the canonical
+    one-line form the release writes)."""
+    release = Path("/tmp/candidate-release")
+    shutil.rmtree(release, ignore_errors=True)
+    release.mkdir(mode=0o755)
+    asset = release / "aitp-linux-x86_64"
+    shutil.copyfile(CANDIDATE, asset)
+    asset.chmod(0o755)
+    version = subprocess.run([str(asset), "--version"], capture_output=True, text=True, check=True,
+                             env={"PATH": "/usr/bin:/bin", "HOME": "/tmp"}).stdout.split()[-1]
+    manifest = {"assets": {asset.name: {"sha256": sha256_file(asset), "size": asset.stat().st_size}},
+                "distribution": "aitp", "manifest_schema": 1, "version": version}
+    (release / "aitp-manifest.json").write_text(json.dumps(manifest, separators=(",", ":")) + "\n")
+    return release
+
+
+def scenario_m7_setup_script(ctx: Ctx) -> None:
+    """Matrix #7: this branch's scripts/setup.sh (the real one-liner flow)
+    over a 0.2.1 layout: default + isolated Claude + isolated Codex, Codex
+    stopped. The script installs the candidate from a loopback download
+    base, runs `aitp init` and then `aitp migrate`: exit 0, the layout is
+    migrated (the environments that ran enabled, Codex `migrated-unknown`),
+    one supervisor started by migrate, nothing old left, listen addresses,
+    CA files and protected files unchanged."""
+    names = ["default", "claude", "codex"]
+    _, before = legacy_layout(ctx, names)
+    ctx.stop_env("codex")
+    ids = {name: ("default" if name == "default" else ctx.env_dir(name).name) for name in names}
+    running = ["default", "claude"]
+    listens = {name: ctx.config(name)["listen"] for name in names}
+    cas = ca_hashes(ctx, names)
+    protected = before["protected_sha256"]
+    release = candidate_release()
+    spec = ENVIRONMENTS["default"]
+
+    result = ctx.serve_oneliner(release, SETUP_SCRIPT, "--base-url", f"http://127.0.0.1:{GATEWAY_PORT}",
+                                "--api-key", spec.key, label="branch setup.sh over 0.2.1", timeout=300)
+    ctx.info("setup.sh output", ctx.redact((result.stdout + result.stderr).strip())[-2500:])
+    ctx.check(f"setup.sh exit {result.returncode}", result.returncode == 0)
+    ctx.check("setup.sh ran aitp migrate (its report is in the output)",
+              "uses the single" in result.stdout and "service: running (pid " in result.stdout)
+    ctx.check("the installed program is the candidate", sha256_file(ctx.program) == sha256_file(CANDIDATE))
+    ctx.wait_listening(running)
+    after = ctx.observe("after setup.sh")
+
+    services = ctx.root / "services.json"
+    entries = json.loads(services.read_text()).get("environments", {}) if services.exists() else {}
+    enabled = sorted(n for n in names if entries.get(ids[n], {}).get("enabled") is True)
+    ctx.check("services.json: the environments that ran are enabled", enabled == sorted(running),
+              f"enabled={enabled}")
+    codex = entries.get(ids["codex"], {})
+    ctx.check("services.json: codex registered, not enabled, migrated-unknown",
+              codex.get("enabled") is False and codex.get("origin") == "migrated-unknown", f"codex={codex}")
+    ctx.check("migrate-intent.json is gone", not (ctx.root / "migrate-intent.json").exists())
+    old_units = [u for u in after["services"]["unit_files"] if OLD_UNIT.match(u)]
+    ctx.check("no old unit, pid file or process left",
+              not old_units and not after["services"]["pid_files"] and not old_services(after),
+              f"units={old_units} pids={list(after['services']['pid_files'])}")
+    sups = supervisors(after)
+    ctx.check("exactly one supervisor runs", len(sups) == 1, str([(p["pid"], p["argv"]) for p in sups]))
+    check_started_by_migrate(ctx, "after setup.sh", after)
+    sup = sups[0]["pid"] if len(sups) == 1 else None
+    for name in names:
+        ctx.check(f"{name}: listen address unchanged", ctx.config(name)["listen"] == listens[name],
+                  f"{listens[name]} -> {ctx.config(name)['listen']}")
+    for name in running:
+        port = int(listens[name].rsplit(":", 1)[1])
+        owners = {l["pid"] for l in after["probe"]["listeners"] if l["port"] == port}
+        ctx.check(f"{name}: listener held by the supervisor", sup is not None and owners == {sup},
+                  f"owners={sorted(o for o in owners if o)} supervisor={sup}")
+        ok, detail = ctx.roundtrip(name, "after setup.sh")
+        ctx.check(f"{name}: forwards through its own listener with its own CA and key", ok, detail)
+    ctx.check("CA files unchanged", ca_hashes(ctx, names) == cas,
+              ", ".join(p for p, h in ca_hashes(ctx, names).items() if cas.get(p) != h))
+    changed = [p for p, h in after["protected_sha256"].items() if protected.get(p) != h]
+    ctx.check("settings and product files unchanged", not changed, ", ".join(changed))
+
+
 def pending(text: str) -> Callable[[Ctx], None]:
     def run(ctx: Ctx) -> None:
         raise Pending(text)
@@ -1253,9 +1341,8 @@ SCENARIOS: dict[str, Scenario] = {
                                  "migration step 3 interrupted (emulated): uninstall, then 0.2.1"),
     "m6-leftover-intent": Scenario(scenario_m6_leftover_intent, "6", LINUX,
                                    "leftover migrate-intent.json: uninstall, then 0.2.1"),
-    "m7-setup-script": Scenario(pending(
-        "0.3 scripts/setup.sh with --download-base over a 0.2.1 layout: init -> migrate 0 -> success; "
-        "migrate forced non-zero -> setup fails with the hint"), "7", LINUX, "0.3 one-liner over 0.2.1"),
+    "m7-setup-script": Scenario(scenario_m7_setup_script, "7", LINUX,
+                                "this branch's setup.sh (loopback download base) over 0.2.1: installs, init, migrate"),
     "m8-macos": Scenario(pending("real Mac only, see README"), "8", (), "macOS: bootout / bootstrap interrupted"),
     "m9-windows-setup": Scenario(pending("real Windows only, see README"), "9", (),
                                  "Windows one-liner stops every holder of aitp.exe"),
