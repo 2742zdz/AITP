@@ -19,16 +19,14 @@ and "Upgrading from 0.2.x".
   on every environment (or on the one `CLAUDE_CONFIG_DIR` / `CODEX_HOME`
   select). `aitp status` shows the service and each environment with its
   id. A stopped environment stays stopped until you start it again.
-<!-- verify after ui-new-layout: the management page item -->
-- **Management page.** `aitp ui` switches between environments and adds a
-  new Claude Code environment from a directory ("Add directory"). Codex
-  environments show their state, with start and stop.
+- **Management page.** After `aitp migrate`, `aitp ui` lists every
+  environment, switches between them, starts and stops each one, and adds
+  a brand-new Claude Code environment from a directory ("Add directory").
+  Codex environments show their state, with start and stop.
 - **`aitp migrate`** moves a 0.2.x installation to the one service. The
-  one-line command runs it for you. <!-- verify after #51 -->
+  one-line command runs it for you.
 
 ## Upgrading
-
-<!-- verify after #51: the one-line command, --no-start / --install-only and Windows items -->
 
 - **One-line command** (recommended): installs, runs `aitp init`, then
   `aitp migrate`. If `aitp migrate` fails, setup says it is not complete and
@@ -37,11 +35,13 @@ and "Upgrading from 0.2.x".
 - **`aitp update`** from 0.2.x replaces only the program; the old services
   keep working. Run `aitp migrate` yourself afterwards. 0.4.0 will need it:
   a 0.3.x `aitp update` will not install 0.4.0 before you have migrated.
-- `--no-start` / `-NoStart` and `--install-only` / `-InstallOnly` do not
-  migrate; they end with `Next: aitp migrate`.
+- `--no-start` / `-NoStart`, `--install-only` / `-InstallOnly` and
+  `AITP_SKIP_START=1` do not migrate; they end with `Next: aitp migrate`.
 - **Windows:** close every terminal running `aitp claude` (and `aitp logs`,
   `aitp ui`) before running the one-line command, otherwise setup lists
-  their pids and stops without changing anything.
+  their pids and fails without replacing anything. If setup fails after
+  the program was replaced (`aitp init` or `aitp migrate`), the local
+  proxies stay stopped until `aitp migrate` succeeds.
 - `aitp migrate` exits 0 when the one service runs and every environment
   that should run confirmed it, otherwise 1 with the reason. If it reports
   a port in use or an old proxy it cannot stop, end the process whose pid
@@ -85,9 +85,11 @@ and "Upgrading from 0.2.x".
 - Variables such as `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` apply to the
   whole service and come from where it was started; after changing them run
   `aitp --environment all restart`.
-- <!-- verify after ui-new-layout --> "Add directory" on the management page supports Claude Code only, with a
-  Gateway base URL and a Bearer key. Configure Codex environments with
-  `aitp init-codex`.
+- "Add directory" on the management page supports Claude Code only, with a
+  Gateway base URL and a Bearer key, and only a directory that has no
+  environment yet; it refuses an existing (or unfinished) one with the
+  terminal command that finishes it (`CLAUDE_CONFIG_DIR=<dir> aitp init`).
+  Configure Codex environments with `aitp init-codex`.
 - Commands that change an environment's configuration (`init`, `provider`,
   `profile`, `upstream-proxy`, `rotate-secret`) are still chosen by
   `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, not by `--environment <id>`.
@@ -106,24 +108,24 @@ and "Upgrading from 0.2.x".
   `--environment all|default|claude|codex|<id>`（写在命令前面）；不带时作用于所有
   环境（或 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 选中的那个）。`aitp status` 显示服务和每个环境及其 id。停止的环境会
   一直停着，直到你再启动它。
-<!-- verify after ui-new-layout: the management page item -->
-- **管理页。** `aitp ui` 可以切换环境，并用一个目录添加新的 Claude Code 环境（“添加
-  目录”）。Codex 环境显示状态，可以启动和停止。
-- **`aitp migrate`** 把 0.2.x 的安装换成一个服务。一键命令会自动运行它。<!-- verify after #51 -->
+- **管理页。** 运行 `aitp migrate` 之后，`aitp ui` 列出所有环境，可以切换、逐个启动和
+  停止，并用一个目录添加全新的 Claude Code 环境（“添加目录”）。Codex 环境显示状态，
+  可以启动和停止。
+- **`aitp migrate`** 把 0.2.x 的安装换成一个服务。一键命令会自动运行它。
 
 ## 升级注意
-
-<!-- verify after #51: the one-line command, --no-start / --install-only and Windows items -->
 
 - **一键命令**（推荐）：安装、运行 `aitp init`，再运行 `aitp migrate`。`aitp migrate`
   失败时，安装程序会说明安装没有完成并显示原因；处理后重新运行 `aitp migrate`（或
   一键命令）。
 - 从 0.2.x 用 **`aitp update`** 只替换程序，旧服务照常工作。之后请自己运行
   `aitp migrate`。0.4.0 需要它：迁移之前，0.3.x 的 `aitp update` 不会安装 0.4.0。
-- `--no-start` / `-NoStart` 和 `--install-only` / `-InstallOnly` 不迁移，最后提示
-  `Next: aitp migrate`。
+- `--no-start` / `-NoStart`、`--install-only` / `-InstallOnly` 和
+  `AITP_SKIP_START=1` 不迁移，最后提示 `Next: aitp migrate`。
 - **Windows：** 运行一键命令之前，关闭所有运行着 `aitp claude`（以及 `aitp logs`、
-  `aitp ui`）的终端，否则安装程序会列出它们的 pid 并停止，不做任何改动。
+  `aitp ui`）的终端，否则安装程序会列出它们的 pid 并以失败结束，不替换任何东西。如果
+  程序替换之后安装失败（`aitp init` 或 `aitp migrate`），本地代理会保持停止，直到
+  `aitp migrate` 成功。
 - `aitp migrate` 在一个服务已运行、且每个应该运行的环境都已确认时退出 0，否则退出 1
   并显示原因。它报告端口被占用或某个旧代理停不掉时，结束它显示的 pid 对应的进程，再
   运行 `aitp migrate`。
@@ -160,8 +162,9 @@ and "Upgrading from 0.2.x".
   相反的状态；之后运行 `aitp --environment all restart`。
 - `HTTPS_PROXY`、`NO_PROXY`、`SSL_CERT_FILE` 这类变量对整个服务生效，取自启动服务的
   地方；改了之后运行 `aitp --environment all restart`。
-- <!-- verify after ui-new-layout --> 管理页的“添加目录”只支持 Claude Code，使用 Gateway 地址和 Bearer Key。Codex 环境
-  用 `aitp init-codex` 配置。
+- 管理页的“添加目录”只支持 Claude Code，使用 Gateway 地址和 Bearer Key，并且只接受还
+  没有环境的目录；已有环境（包括没完成的）的目录会被拒绝，并给出在终端里完成它的命令
+  （`CLAUDE_CONFIG_DIR=<目录> aitp init`）。Codex 环境用 `aitp init-codex` 配置。
 - 修改环境配置的命令（`init`、`provider`、`profile`、`upstream-proxy`、
   `rotate-secret`）仍由 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 选择环境，不接受
   `--environment <id>`。

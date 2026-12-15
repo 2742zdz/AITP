@@ -49,8 +49,6 @@ Code，再运行 `aitp migrate`，确保由一个后台服务运行所有环境�
 升级”）。`aitp migrate` 失败时，安装程序会说明安装没有完成，显示原因以及处理后要运行的命令。
 再次运行安装程序会更新 AITP 并重新应用给定的 Gateway。
 
-<!-- verify after #51: the installer runs aitp migrate; --no-start / --install-only rows -->
-
 | bash | PowerShell | |
 | --- | --- | --- |
 | `--base-url URL` | `-BaseUrl URL` | Gateway 地址（必填） |
@@ -75,14 +73,15 @@ PowerShell 的记录（transcript）里；百分号编码只是编码，不是�
 的双引号里，CMD 会展开 `%…%`，PowerShell 会展开 `$`，这会改变这样的密码。这里最好用
 不需要凭据的代理（例如本机上的代理），或者用过后可以作废的凭据。
 
-<!-- verify after #51: the Windows replacement rules in this paragraph -->
-
 Windows 上正在运行的 `aitp.exe` 无法被替换。替换之前，安装程序会让下载的新程序停止
 所有环境的后台服务（或 0.2.x 的本地代理），最后由 `aitp migrate` 重新启动。其他仍在
 运行 `aitp.exe` 的程序不会被停止：开着 `aitp claude` 的终端、`aitp logs`、`aitp ui`
-或前台运行的 `aitp`。安装程序会列出它们的 pid，在停止或替换任何东西之前以失败结束：
-**请先关闭这些终端**，再重新运行命令。使用 `-NoStart` 或
-`-InstallOnly` 时，它停止正在运行的 Claude Code 和 Codex 代理，替换程序后再启动它们，
+或前台运行的 `aitp`。安装程序会列出它们的 pid，不替换任何东西并以失败结束：
+**请先关闭这些终端**，再重新运行命令。如果停止到一半失败，安装程序会用已安装的程序
+重新启动它停掉的，并且不替换。程序替换之后，安装程序自己不再启动任何东西：如果接着
+`aitp init` 或 `aitp migrate` 失败，本地代理会保持停止，直到你处理好原因并重新运行
+`aitp migrate`（或安装命令）。使用 `-NoStart`、`-InstallOnly` 或
+`AITP_SKIP_START=1` 时，它停止正在运行的 Claude Code 和 Codex 代理，替换程序后再启动它们，
 有一个启动不了就以失败结束。替换分两次
 重命名（旧程序移开、新程序放到位），不是一个原子操作：如果第二次重命名失败，安装
 程序会把旧程序移回去；如果连这一步也失败（或安装程序在中途被终止），旧程序会以
@@ -325,12 +324,13 @@ aitp --environment claude-<24 位十六进制> logs    # 某个环境的日志
 `rotate-secret`）仍然只作用于一个环境：由 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 选中的
 那个，所以请在项目目录里运行。
 
-<!-- verify after ui-new-layout: this whole paragraph (on main, aitp ui refuses a root that has services.json) -->
-
-**管理页。** `aitp ui` 顶部可以切换环境。Claude Code 环境照旧显示服务商和配置；Codex
-环境只显示状态，可以启动和停止。“添加目录”（仅 Claude Code）用一个目录、Gateway 地址
-和 Key 建立新环境并启动它。Claude Code 只在 `CLAUDE_CONFIG_DIR` 指向这个目录时才使用
-它，所以请在项目里设置这个变量（如上）。运行 `aitp migrate` 之前，管理页只管理打开它
+**管理页。** 运行 `aitp migrate` 之后，`aitp ui` 列出所有环境，顶部可以切换，每个
+环境都可以启动和停止。Claude Code 环境照旧显示服务商和配置；Codex 环境只显示状态，
+可以启动和停止。“添加目录”（仅 Claude Code）用一个目录、Gateway 地址和 Key 建立一个
+全新的环境，登记并启动它。已经有环境（包括没完成的）的目录会被拒绝，并给出在终端里
+完成它的命令（`CLAUDE_CONFIG_DIR=<目录> aitp init`）；`~/.claude` 以及与其他环境目录
+相同、包含或位于其中的目录也会被拒绝。Claude Code 只在 `CLAUDE_CONFIG_DIR` 指向这个
+目录时才使用新环境，所以请在项目里设置这个变量（如上）。运行 `aitp migrate` 之前，管理页只管理打开它
 的那个环境，并提示运行 `aitp migrate`。
 
 **已打开的会话。** Claude Code 在启动时读取 `CLAUDE_CONFIG_DIR`。在项目的环境添加之前
@@ -358,11 +358,9 @@ aitp --environment claude-<24 位十六进制> logs    # 某个环境的日志
 `aitp migrate` 作用于所有环境（不接受 `--environment`），随时可以重新运行，每次都从
 它看到的现状开始。
 
-<!-- verify after #51: the one-line command bullet and the Windows bullet -->
-
 - **用一键命令**（推荐）：它在 `aitp init` 之后运行 `aitp migrate`，不需要再做别的。
-  带 `--no-start` / `-NoStart` 或 `--install-only` / `-InstallOnly` 时不运行，最后
-  提示 `Next: aitp migrate`。
+  带 `--no-start` / `-NoStart`、`--install-only` / `-InstallOnly` 或
+  `AITP_SKIP_START=1` 时不运行，最后提示 `Next: aitp migrate`。
 - **用 `aitp update`**：新程序让旧服务照常工作；`aitp status`、`aitp claude`、
   `aitp codex` 和 `aitp ui` 会提示运行 `aitp migrate`。请自己运行它；在此之前不能统一
   管理多个环境。迁移之前，0.3.x 的 `aitp update` 会拒绝安装 0.4.0 或更高版本。

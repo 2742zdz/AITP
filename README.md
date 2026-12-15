@@ -56,8 +56,6 @@ complete, prints the reason and the command to run once it is fixed.
 Running the installer again updates AITP and applies the given Gateway
 again.
 
-<!-- verify after #51: the installer runs aitp migrate; --no-start / --install-only rows -->
-
 | bash | PowerShell | |
 | --- | --- | --- |
 | `--base-url URL` | `-BaseUrl URL` | the Gateway (required) |
@@ -87,18 +85,21 @@ PowerShell expands `$`, which changes such a password. Prefer a proxy that
 needs no credentials here (for example one on this machine), or
 credentials you can revoke afterwards.
 
-<!-- verify after #51: the Windows replacement rules in this paragraph -->
-
 On Windows a running `aitp.exe` cannot be replaced. Before replacing it,
 the installer has the downloaded program stop the background service (or
 the 0.2.x local proxies) of every environment; `aitp migrate` starts them
 again at the end. Other programs still running `aitp.exe` are not stopped:
 a terminal with `aitp claude` open, `aitp logs`, `aitp ui` or a foreground
-`aitp`. The installer lists their pids and fails before it stops or
-replaces anything: **close those terminals first**, then run the command
-again. With `-NoStart` or `-InstallOnly` it stops the running Claude Code
-and Codex proxies, replaces the program and starts them again, and fails
-if one does not start. The replacement is
+`aitp`. The installer lists their pids and fails without replacing
+anything: **close those terminals first**, then run the command again. If
+stopping fails partway, the installer starts again what it stopped (with
+the installed program) and replaces nothing. Once the program is replaced
+it starts nothing itself: if `aitp init` or `aitp migrate` then fails, the
+local proxies stay stopped until you fix the reason and run `aitp migrate`
+(or the setup command) again. With `-NoStart`, `-InstallOnly` or
+`AITP_SKIP_START=1` it stops the running Claude Code and Codex proxies,
+replaces the program and starts them again, and fails if one does not
+start. The replacement is
 two renames (the old program aside, the new one into place), not one atomic
 step: if the second rename fails, the installer moves the old program back;
 if even that fails (or the installer is killed in between), the old program
@@ -458,15 +459,18 @@ choice as it is. Commands that change an environment's configuration
 work on exactly one environment: the one `CLAUDE_CONFIG_DIR` /
 `CODEX_HOME` select, so run them in the project's directory.
 
-<!-- verify after ui-new-layout: this whole paragraph (on main, aitp ui refuses a root that has services.json) -->
-
-**The management page.** `aitp ui` has an environment switcher at the
-top. The Claude Code environments show their providers and profiles as
+**The management page.** After `aitp migrate`, `aitp ui` lists every
+environment, switches between them at the top, and starts and stops each
+one. The Claude Code environments show their providers and profiles as
 before; a Codex environment shows only its state, with start and stop.
-"Add directory" (Claude Code only) creates a new environment from a
-directory, a Gateway base URL and a key, and starts it. Claude Code uses it
-only where `CLAUDE_CONFIG_DIR` points at that directory, so set the
-variable in the project (as above). Before `aitp migrate` the page manages
+"Add directory" (Claude Code only) creates a brand-new environment from a
+directory, a Gateway base URL and a key, registers it and starts it. A
+directory that already has an environment (also an unfinished one) is
+refused with the command to finish it in a terminal
+(`CLAUDE_CONFIG_DIR=<dir> aitp init`), as are `~/.claude` and directories
+inside or around another environment's. Claude Code uses the new
+environment only where `CLAUDE_CONFIG_DIR` points at that directory, so set
+the variable in the project (as above). Before `aitp migrate` the page manages
 only the environment it was opened in and says to run `aitp migrate`.
 
 **Open sessions.** Claude Code reads `CLAUDE_CONFIG_DIR` when it starts.
@@ -501,12 +505,10 @@ Claude Code settings stay as they are. `aitp migrate` covers every
 environment (it takes no `--environment`) and can be run again at any
 time; it starts from what it finds.
 
-<!-- verify after #51: the one-line command bullet and the Windows bullet -->
-
 - **With the one-line command** (recommended): it runs `aitp migrate` after
-  `aitp init`. Nothing else to do. With `--no-start` / `-NoStart` or
-  `--install-only` / `-InstallOnly` it does not, and ends with `Next: aitp
-  migrate`.
+  `aitp init`. Nothing else to do. With `--no-start` / `-NoStart`,
+  `--install-only` / `-InstallOnly` or `AITP_SKIP_START=1` it does not, and
+  ends with `Next: aitp migrate`.
 - **With `aitp update`:** the new program keeps the old services working
   as before; `aitp status`, `aitp claude`, `aitp codex` and `aitp ui`
   remind you to run `aitp migrate`. Run it yourself; until then several
