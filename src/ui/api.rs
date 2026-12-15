@@ -83,7 +83,7 @@ fn untouched(paths: &store::StorePaths, before: Option<&str>) -> bool {
 /// The write locks could not be taken: nothing was written. The reason
 /// the page would show (repair mode, e.g. another user's data) when there
 /// is one, else the lock refusal.
-fn lock_refused(paths: &store::StorePaths) -> Response {
+fn lock_refused(paths: &store::StoreCtx) -> Response {
     match state::classify(paths).repair {
         Some(repair) => repair_response(&repair),
         None => error(
@@ -372,7 +372,7 @@ type Observed = (
     dto::ProxyDto,
 );
 
-fn observe(paths: &store::StorePaths) -> Observed {
+fn observe(paths: &store::StoreCtx) -> Observed {
     let classified = state::classify(paths);
     let (settings, env) = state::settings_read(&classified);
     // Only an address that passes the loopback rule is ever connected to
@@ -900,7 +900,7 @@ async fn write(
         // are held (opening them may create the lock files): a lock
         // failure is a definite refusal, never "unknown".
         let refused = |_| Failed::Response(lock_refused(&paths));
-        let initialization = crate::lock_initialization().map_err(refused)?;
+        let initialization = paths.env().lock_initialization().map_err(refused)?;
         let providers = store::lock_providers_inspect(&paths).map_err(refused)?;
         let classified = state::classify(&paths);
         if let Some(repair) = &classified.repair {
@@ -1065,7 +1065,9 @@ async fn write(
     };
     let (proxy, observed) = if wait {
         let waited_target = target.clone();
-        let Some(waited) = blocking(move || provider_cli::wait_applied(&waited_target)).await
+        let env = Arc::clone(&ui.env);
+        let Some(waited) =
+            blocking(move || provider_cli::wait_applied_in(&env, &waited_target)).await
         else {
             return unknown_result();
         };

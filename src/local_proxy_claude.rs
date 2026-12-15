@@ -12,10 +12,16 @@ struct AuthorizationCode {
     redirect: String,
     owner: String,
 }
-static CODES: LazyLock<Mutex<HashMap<String, AuthorizationCode>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 type ModelCache = HashMap<String, (Instant, Vec<Value>)>;
-static MODELS: LazyLock<Mutex<ModelCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The Claude Desktop state of one proxy: pending authorization codes (at
+/// most 1024, two minutes each) and the model list per identity (one
+/// minute).
+#[derive(Default)]
+pub(super) struct DesktopCaches {
+    codes: Mutex<HashMap<String, AuthorizationCode>>,
+    models: Mutex<ModelCache>,
+}
 
 #[derive(Debug)]
 struct IdentityUnavailable;
@@ -186,7 +192,13 @@ fn token_response(id: &Identity) -> Value {
         "expires_in":315360000u64,"scope":"user:inference user:profile","account":{"email_address":""},
         "organization":{"uuid":id.organization}})
 }
-fn oauth(request: &IncomingRequest, path: &str, id: &Identity, now: Instant) -> (u16, Value) {
+fn oauth(
+    caches: &DesktopCaches,
+    request: &IncomingRequest,
+    path: &str,
+    id: &Identity,
+    now: Instant,
+) -> (u16, Value) {
     let error = |message: &str| (400, json!({"error":message}));
     if path == "/api/oauth/profile" && request.method == "GET" {
         return if access_valid(request, id) {
@@ -249,7 +261,7 @@ fn oauth(request: &IncomingRequest, path: &str, id: &Identity, now: Instant) -> 
             return error("invalid_request");
         }
         let code = uuid::Uuid::new_v4().simple().to_string();
-        let mut codes = CODES.lock().unwrap_or_else(|p| p.into_inner());
+        let mut codes = caches.codes.lock().unwrap_or_else(|p| p.into_inner());
         codes.retain(|_, v| now.saturating_duration_since(v.created) < Duration::from_secs(120));
         if codes.len() >= 1024 {
             return (503, json!({"error":"local_authorization_capacity"}));
@@ -283,7 +295,11 @@ fn oauth(request: &IncomingRequest, path: &str, id: &Identity, now: Instant) -> 
         return error("unsupported_grant_type");
     }
     let code = data["code"].as_str().unwrap_or("");
-    let pending = CODES.lock().unwrap_or_else(|p| p.into_inner()).remove(code);
+    let pending = caches
+        .codes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(code);
     let verifier = data["code_verifier"].as_str().unwrap_or("");
     if !(43..=128).contains(&verifier.len())
         || !verifier
@@ -360,7 +376,9 @@ fn desktop_block(state: &State) -> Option<DesktopReply> {
 }
 
 pub(super) async fn models(state: &State, id: &Identity) -> Result<Vec<Value>> {
-    if let Some((at, models)) = MODELS
+    if let Some((at, models)) = state
+        .claude_desktop
+        .models
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&id.access_token)
@@ -428,7 +446,9 @@ pub(super) async fn models(state: &State, id: &Identity) -> Result<Vec<Value>> {
             if result.is_empty() {
                 bail!("Gateway returned an empty Claude model catalog");
             }
-            MODELS
+            state
+                .claude_desktop
+                .models
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(id.access_token.clone(), (Instant::now(), result.clone()));
@@ -616,7 +636,7 @@ pub(super) async fn handle<W: AsyncWrite + Unpin>(
                 reply(501, json!({"error":"desktop_control_unsupported"}))
             }
         } else if oauth_path {
-            let (status, value) = oauth(request, &path, &id, Instant::now());
+            let (status, value) = oauth(&state.claude_desktop, request, &path, &id, Instant::now());
             reply(status, value)
         } else {
             match fixtures::classify(&request.method, &path, &id.organization) {
@@ -907,8 +927,89 @@ mod tests {
         }
     }
 
+    fn proxy_state() -> Arc<State> {
+        let (ca_cert_pem, ca_key_pem) = super::super::tests::test_ca();
+        Arc::new(
+            State::for_process(Config {
+                listen: "127.0.0.1:0".into(),
+                base_url: "http://127.0.0.1:1".into(),
+                api_key: "MOCK_ONLY".into(),
+                claude: None,
+                codex: None,
+                ca_cert_pem,
+                ca_key_pem,
+                verbose: false,
+                chatgpt_chat_passthrough: false,
+                desktop_browser_use: true,
+                gateway_state_dir: None,
+                desktop_config_root: None,
+                upstream_proxy: Some("direct".into()),
+            })
+            .unwrap(),
+        )
+    }
+
+    /// Authorization codes and model lists belong to one proxy: every
+    /// handle of its State shares them, another State never sees them.
+    #[tokio::test]
+    async fn desktop_caches_are_shared_by_one_proxy_and_isolated_between_proxies() {
+        let id = id();
+        let now = Instant::now();
+        let verifier = "a".repeat(43);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(verifier.as_bytes()));
+        let authorize = request(
+            json!({"organization_uuid":id.organization,"code_challenge_method":"S256","code_challenge":challenge,"state":"s","redirect_uri":"http://localhost:1234/callback"}),
+            &id,
+        );
+        let code = |state: &State| {
+            let (status, value) = oauth(
+                &state.claude_desktop,
+                &authorize,
+                &format!("/v1/oauth/{}/authorize", id.organization),
+                &id,
+                now,
+            );
+            assert_eq!(status, 200);
+            Url::parse(value["redirect_uri"].as_str().unwrap())
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        let redeem = |state: &State, code: &str| {
+            let token = request(
+                json!({"grant_type":"authorization_code","code":code,"code_verifier":verifier,"state":"s","redirect_uri":"http://localhost:1234/callback"}),
+                &id,
+            );
+            oauth(&state.claude_desktop, &token, "/v1/oauth/token", &id, now).0
+        };
+        let a = proxy_state();
+        let a2 = Arc::clone(&a);
+        let b = proxy_state();
+        // Issued by one handle, redeemed through another handle of it.
+        assert_eq!(redeem(&a2, &code(&a)), 200);
+        // Never through another proxy, and that attempt does not spend it.
+        let issued = code(&a);
+        assert_eq!(redeem(&b, &issued), 400);
+        assert_eq!(redeem(&a, &issued), 200);
+        // Model lists: cached in one proxy, absent from the other (whose
+        // Gateway is unreachable, so only the cache can answer).
+        let cached = vec![json!({"id":"cached-model"})];
+        a.claude_desktop
+            .models
+            .lock()
+            .unwrap()
+            .insert(id.access_token.clone(), (Instant::now(), cached.clone()));
+        assert_eq!(models(&a2, &id).await.unwrap(), cached);
+        assert!(models(&b, &id).await.is_err());
+    }
+
     #[test]
     fn oauth_verifier_requires_rfc7636_length_and_alphabet() {
+        let caches = DesktopCaches::default();
         let id = id();
         let now = Instant::now();
         for (verifier, expected) in [
@@ -926,6 +1027,7 @@ mod tests {
                 &id,
             );
             let (_, value) = oauth(
+                &caches,
                 &authorize,
                 &format!("/v1/oauth/{}/authorize", id.organization),
                 &id,
@@ -942,12 +1044,16 @@ mod tests {
                 json!({"grant_type":"authorization_code","code":code,"code_verifier":verifier,"state":"test","redirect_uri":"http://localhost:1234/callback"}),
                 &id,
             );
-            assert_eq!(oauth(&token, "/v1/oauth/token", &id, now).0, expected);
+            assert_eq!(
+                oauth(&caches, &token, "/v1/oauth/token", &id, now).0,
+                expected
+            );
         }
     }
 
     #[test]
     fn oauth_checks_pkce_state_replay_expiry_and_refresh() {
+        let caches = DesktopCaches::default();
         let id = id();
         let now = Instant::now();
         let verifier = "a".repeat(43);
@@ -964,6 +1070,7 @@ mod tests {
             ("test-state", 0, false, 400),
         ] {
             let (status, value) = oauth(
+                &caches,
                 &authorize,
                 &format!("/v1/oauth/{}/authorize", id.organization),
                 &id,
@@ -983,6 +1090,7 @@ mod tests {
             );
             assert_eq!(
                 oauth(
+                    &caches,
                     &token,
                     "/v1/oauth/token",
                     &id,
@@ -991,18 +1099,19 @@ mod tests {
                 .0,
                 expected
             );
-            assert_eq!(oauth(&token, "/v1/oauth/token", &id, now).0, 400);
+            assert_eq!(oauth(&caches, &token, "/v1/oauth/token", &id, now).0, 400);
         }
         let refresh = request(
             json!({"grant_type":"refresh_token","refresh_token":id.refresh_token}),
             &id,
         );
-        let (status, value) = oauth(&refresh, "/v1/oauth/token", &id, now);
+        let (status, value) = oauth(&caches, &refresh, "/v1/oauth/token", &id, now);
         assert_eq!(status, 200);
         assert_eq!(value["access_token"], id.access_token);
         assert!(value["account"].get("uuid").is_none());
         assert_eq!(
             oauth(
+                &caches,
                 &request(
                     json!({"grant_type":"refresh_token","refresh_token":"wrong"}),
                     &id
@@ -1018,6 +1127,7 @@ mod tests {
         bad.headers.clear();
         assert_eq!(
             oauth(
+                &caches,
                 &bad,
                 &format!("/v1/oauth/{}/authorize", id.organization),
                 &id,

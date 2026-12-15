@@ -44,6 +44,7 @@ mod ingress_tests;
 mod provider_ingress_tests;
 
 use crate::brand::{BRAND, Brand};
+use crate::env_context::EnvContext;
 use crate::gateway::{
     self, ConfiguredRoute, GatewayExtension, GatewayHttp, GatewaySession, GatewayStart,
     NativeChatProtocol, SignInput, Transport,
@@ -242,6 +243,11 @@ struct State {
     gateway_session: std::sync::OnceLock<Arc<dyn GatewaySession>>,
     /// Provider profiles (`None` unless the distribution turned them on).
     profiles: Option<Arc<crate::provider_profiles::ProfileRuntime>>,
+    /// The environment this proxy serves (the saved Chat preference, the
+    /// Desktop account fallback).
+    env: Arc<EnvContext>,
+    /// Claude Desktop authorization codes and model lists of this proxy.
+    claude_desktop: claude_desktop::DesktopCaches,
 }
 
 struct UpstreamRoute {
@@ -437,14 +443,23 @@ impl Drop for AbortOnDrop {
 
 #[cfg(test)]
 pub(crate) async fn run(cfg: Config) -> Result<()> {
-    run_with_profiles(cfg, None).await
+    run_with_profiles(cfg, None, EnvContext::process(), tokio::signal::ctrl_c).await
 }
 
-pub(crate) async fn run_with_profiles(
+/// Serves `env` until a future from `shutdown` completes (an error from it
+/// is the result, as a failed Ctrl-C listener was). Like the Ctrl-C
+/// listener it replaces, a new one is made for every turn of the accept
+/// loop (`tokio::signal::ctrl_c` in production).
+pub(crate) async fn run_with_profiles<F>(
     cfg: Config,
     profiles: Option<crate::provider_profiles::ProfileRuntime>,
-) -> Result<()> {
-    let mut state = State::new(cfg)?;
+    env: Arc<EnvContext>,
+    mut shutdown: impl FnMut() -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    let mut state = State::new(cfg, env)?;
     state.profiles = profiles.map(Arc::new);
     let state = Arc::new(state);
     eprintln!(
@@ -530,7 +545,7 @@ pub(crate) async fn run_with_profiles(
                     }
                 });
             }
-            signal = tokio::signal::ctrl_c() => {
+            signal = shutdown() => {
                 signal.context("failed to listen for Ctrl-C")?;
                 eprintln!("{brand_binary} local proxy stopped", brand_binary = BRAND.binary_name);
                 return Ok(());
@@ -540,7 +555,13 @@ pub(crate) async fn run_with_profiles(
 }
 
 impl State {
-    fn new(cfg: Config) -> Result<Self> {
+    /// Tests: a proxy of this process's environment.
+    #[cfg(test)]
+    fn for_process(cfg: Config) -> Result<Self> {
+        Self::new(cfg, EnvContext::process())
+    }
+
+    fn new(cfg: Config, env: Arc<EnvContext>) -> Result<Self> {
         ensure_rustls_crypto_provider();
 
         if cfg.listen.trim().is_empty() {
@@ -660,6 +681,8 @@ impl State {
             gateway: crate::runtime::gateway(),
             gateway_session: std::sync::OnceLock::new(),
             profiles: None,
+            env,
+            claude_desktop: claude_desktop::DesktopCaches::default(),
         })
     }
 
@@ -1558,6 +1581,7 @@ async fn serve_managed_tls_on(
                                 chatgpt_account_sidecar_response_with(
                                     &request,
                                     state.desktop_features,
+                                    &state.env,
                                 )
                             {
                                 if state.verbose {
@@ -2229,7 +2253,9 @@ async fn forward_to_gateway<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let preferences_path = super::codex_config_dir()
+    let preferences_path = state
+        .env
+        .codex_config_dir()
         .ok()
         .map(|home| home.join(".codex-global-state.json"));
     forward_to_gateway_with_preferences_path(
@@ -3747,12 +3773,19 @@ fn chat_relay_disabled_response() -> StaticResponse {
 
 #[cfg(test)]
 fn chatgpt_account_sidecar_response(request: &IncomingRequest) -> Option<AccountSidecarResponse> {
-    chatgpt_account_sidecar_response_with(request, DesktopFeatures { browser_use: true })
+    chatgpt_account_sidecar_response_with(
+        request,
+        DesktopFeatures { browser_use: true },
+        &EnvContext::process(),
+    )
 }
 
+/// `env`: the environment whose recorded Desktop account answers a request
+/// that names none.
 pub(crate) fn chatgpt_account_sidecar_response_with(
     request: &IncomingRequest,
     features: DesktopFeatures,
+    env: &EnvContext,
 ) -> Option<AccountSidecarResponse> {
     let path = request_path(&request.target).ok()?;
     // These are local identity reads, not hosted account APIs. A write must
@@ -3775,7 +3808,7 @@ pub(crate) fn chatgpt_account_sidecar_response_with(
     let account_id = header_value(&request.headers, "chatgpt-account-id")
         .map(str::to_owned)
         .or_else(|| oauth_claim_account_id(&request.headers))
-        .or_else(desktop_account_id_fallback)
+        .or_else(|| desktop_account_id_fallback(env))
         .unwrap_or_else(|| "fixture-chatgpt-account".to_string());
     let user_id =
         oauth_claim_user_id(&request.headers).unwrap_or_else(|| synthetic_user_id(&BRAND));
@@ -4216,12 +4249,9 @@ fn oauth_claim_account_id(headers: &[(String, String)]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn desktop_account_id_fallback() -> Option<String> {
-    let root = env::var_os(BRAND.env.home)
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(BRAND.home_dir_name))
-        })?;
+fn desktop_account_id_fallback(env: &EnvContext) -> Option<String> {
+    // A direct call: the brand variable read stays visible to source checks.
+    let root = EnvContext::desktop_account_root(env)?;
     let value = fs::read_to_string(root.join("desktop/account-id")).ok()?;
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_string())
@@ -4816,7 +4846,7 @@ mod tests {
         ));
         let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state = Arc::new(
-            State::new(Config {
+            State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url: format!("http://{}", gateway.local_addr().unwrap()),
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -5360,6 +5390,41 @@ mod tests {
         }
     }
 
+    /// A Desktop request that names no account gets the account recorded
+    /// in the environment the proxy serves (its context).
+    #[test]
+    fn desktop_account_fallback_is_read_from_the_proxys_environment() {
+        let request = IncomingRequest {
+            method: "GET".into(),
+            target: "/backend-api/wham/accounts/check".into(),
+            http_version: "HTTP/1.1".into(),
+            headers: vec![],
+            body: vec![],
+        };
+        let root = tempfile::tempdir().unwrap();
+        let env = EnvContext::with_test_dirs(crate::env_context::TestDirs {
+            desktop_account_root: Some(root.path().to_path_buf()),
+            ..Default::default()
+        });
+        let account = |env: &EnvContext| {
+            let (_, body, _, _) = chatgpt_account_sidecar_response_with(
+                &request,
+                DesktopFeatures { browser_use: true },
+                env,
+            )
+            .unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()["default_account_id"].clone()
+        };
+        assert_eq!(account(&env), "fixture-chatgpt-account");
+        fs::create_dir_all(root.path().join("desktop")).unwrap();
+        fs::write(
+            root.path().join("desktop/account-id"),
+            " account-recorded \n",
+        )
+        .unwrap();
+        assert_eq!(account(&env), "account-recorded");
+    }
+
     #[test]
     fn native_chat_system_hints_catalog_is_an_array_for_official_renderer() {
         let request = IncomingRequest {
@@ -5536,7 +5601,7 @@ mod tests {
             });
             let trace_dir = tempfile::tempdir().unwrap();
             let trace_path = trace_dir.path().join("trace.jsonl");
-            let mut state = State::new(Config {
+            let mut state = State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url,
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -6075,7 +6140,7 @@ mod tests {
         ));
         let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state = Arc::new(
-            State::new(Config {
+            State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url: format!("http://{}", gateway.local_addr().unwrap()),
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -6424,7 +6489,9 @@ mod tests {
             headers: vec![],
             body: serde_json::to_vec(&json!({"user": {"userID": "user"}})).unwrap(),
         };
-        let (_, body, _, _) = chatgpt_account_sidecar_response_with(&initialize, off).unwrap();
+        let (_, body, _, _) =
+            chatgpt_account_sidecar_response_with(&initialize, off, &EnvContext::process())
+                .unwrap();
         let payload: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["feature_gates"], json!({}));
         assert_eq!(payload["layer_configs"].as_object().unwrap().len(), 1);
@@ -6435,7 +6502,8 @@ mod tests {
             body: vec![],
             ..initialize.clone()
         };
-        let (_, body, _, _) = chatgpt_account_sidecar_response_with(&bootstrap, off).unwrap();
+        let (_, body, _, _) =
+            chatgpt_account_sidecar_response_with(&bootstrap, off, &EnvContext::process()).unwrap();
         let envelope: Value = serde_json::from_slice(&body).unwrap();
         let payload: Value =
             serde_json::from_str(envelope["statsigPayload"].as_str().unwrap()).unwrap();
@@ -6447,7 +6515,10 @@ mod tests {
             body: b"not json".to_vec(),
             ..initialize
         };
-        assert!(chatgpt_account_sidecar_response_with(&unprojected, off).is_none());
+        assert!(
+            chatgpt_account_sidecar_response_with(&unprojected, off, &EnvContext::process())
+                .is_none()
+        );
         let fallback = chatgpt_sidecar_response_with(&unprojected, off).unwrap();
         let payload: Value = serde_json::from_slice(fallback.body).unwrap();
         assert_eq!(payload["feature_gates"], json!({}));
@@ -6462,7 +6533,10 @@ mod tests {
             headers: vec![],
             body: vec![],
         };
-        assert!(chatgpt_account_sidecar_response_with(&work_settings, off).is_none());
+        assert!(
+            chatgpt_account_sidecar_response_with(&work_settings, off, &EnvContext::process())
+                .is_none()
+        );
         assert_eq!(
             chatgpt_sidecar_response_with(&work_settings, off)
                 .unwrap()
@@ -7083,7 +7157,7 @@ mod tests {
             captured
         });
         let (ca_cert_pem, ca_key_pem) = test_ca();
-        let state = State::new(Config {
+        let state = State::for_process(Config {
             listen: "127.0.0.1:0".into(),
             base_url,
             api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -7166,6 +7240,88 @@ mod tests {
         );
     }
 
+    /// The proxy path reads the saved Chat preference from the Codex
+    /// directory of the environment it serves (its context), and the
+    /// preference decides the answer.
+    #[tokio::test]
+    async fn native_chat_preference_is_read_from_the_proxys_environment() {
+        for saved in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                read_http_request(&mut reader).await.unwrap();
+                let body = br#"{"default_model_slug":"gpt-6-pro","file_attachment_limits":{}}"#;
+                reader.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                reader.get_mut().write_all(body).await.unwrap();
+            });
+            let codex = tempfile::tempdir().unwrap();
+            if saved {
+                fs::write(
+                    codex.path().join(".codex-global-state.json"),
+                    br#"{"electron-persisted-atom-state":{"chatgpt-last-selected-model-v1":{"slug":"gpt-5-6-thinking"}}}"#,
+                )
+                .unwrap();
+            }
+            let (ca_cert_pem, ca_key_pem) = test_ca();
+            let env = EnvContext::with_test_dirs(crate::env_context::TestDirs {
+                codex: Some(codex.path().to_path_buf()),
+                ..Default::default()
+            });
+            let state = State::new(
+                Config {
+                    listen: "127.0.0.1:0".into(),
+                    base_url,
+                    api_key: "MOCK_ONLY_GATEWAY".into(),
+                    claude: None,
+                    codex: None,
+                    ca_cert_pem,
+                    ca_key_pem,
+                    verbose: false,
+                    chatgpt_chat_passthrough: true,
+                    desktop_browser_use: true,
+                    gateway_state_dir: None,
+                    desktop_config_root: None,
+                    upstream_proxy: None,
+                },
+                env,
+            )
+            .unwrap();
+            let request = IncomingRequest {
+                method: "POST".into(),
+                target: "/chatgpt/backend-api/conversation/init".into(),
+                http_version: "HTTP/1.1".into(),
+                body: br#"{"conversation_origin":null,"requested_default_model":null}"#.to_vec(),
+                headers: vec![("Authorization".into(), "Bearer MOCK_CLIENT".into())],
+            };
+            let reads = preference_reads();
+            let (mut writer, mut output) = tokio::io::duplex(16384);
+            forward_to_gateway(
+                &state,
+                &mut writer,
+                request,
+                true,
+                GatewayRoute::OpenAI,
+                CredentialPolicy::Replace,
+            )
+            .await
+            .unwrap();
+            drop(writer);
+            let mut response = Vec::new();
+            output.read_to_end(&mut response).await.unwrap();
+            server.await.unwrap();
+            assert!(preference_reads() > reads, "saved={saved}");
+            assert_eq!(
+                String::from_utf8_lossy(&response)
+                    .contains("x-test-gateway-chat-preference-restored: 1"),
+                saved,
+                "{}",
+                String::from_utf8_lossy(&response)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn openai_http_keeps_body_and_application_headers_and_removes_nominated_hops() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7182,7 +7338,7 @@ mod tests {
             request
         });
         let (ca_cert_pem, ca_key_pem) = test_ca();
-        let state = State::new(Config {
+        let state = State::for_process(Config {
             listen: "127.0.0.1:0".into(),
             base_url,
             api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -7284,7 +7440,7 @@ mod tests {
                 request
             });
             let (ca_cert_pem, ca_key_pem) = test_ca();
-            let mut state = State::new(Config {
+            let mut state = State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url,
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -7421,7 +7577,7 @@ mod tests {
                 request
             });
             let (ca_cert_pem, ca_key_pem) = test_ca();
-            let state = State::new(Config {
+            let state = State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url,
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -7586,7 +7742,7 @@ mod tests {
             desktop_config_root: None,
             upstream_proxy: None,
         };
-        let state = State::new(cfg.clone()).unwrap();
+        let state = State::for_process(cfg.clone()).unwrap();
 
         let config = state.tls_config_for_host(ANTHROPIC_HOST).unwrap();
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
@@ -7618,7 +7774,7 @@ mod tests {
                 .len(),
             4
         );
-        let restarted = State::new(cfg.clone()).unwrap();
+        let restarted = State::for_process(cfg.clone()).unwrap();
         assert_eq!(desktop_pins, restarted.desktop_tls_spki_list().unwrap());
         for host in [
             OPENAI_HOST,
@@ -7632,7 +7788,7 @@ mod tests {
             );
         }
         let (rotated_cert, rotated_key) = test_ca();
-        let rotated = State::new(Config {
+        let rotated = State::for_process(Config {
             ca_cert_pem: rotated_cert,
             ca_key_pem: rotated_key,
             ..cfg
@@ -7963,7 +8119,7 @@ mod tests {
         });
 
         let (ca_cert_pem, ca_key_pem) = test_ca();
-        let mut state = State::new(Config {
+        let mut state = State::for_process(Config {
             listen: "127.0.0.1:0".to_string(),
             base_url: "https://gateway.example.test".to_string(),
             api_key: "test-key".to_string(),
@@ -8125,7 +8281,7 @@ mod tests {
         ));
         let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state = Arc::new(
-            State::new(Config {
+            State::for_process(Config {
                 listen: "127.0.0.1:0".into(),
                 base_url: format!("http://{}", gateway.local_addr().unwrap()),
                 api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -8246,7 +8402,7 @@ mod tests {
     fn telemetry_test_state() -> Arc<State> {
         let (ca_cert_pem, ca_key_pem) = test_ca();
         Arc::new(
-            State::new(Config {
+            State::for_process(Config {
                 listen: "127.0.0.1:0".to_string(),
                 base_url: "https://gateway.example.test".to_string(),
                 api_key: "test-key".to_string(),
@@ -8505,7 +8661,7 @@ mod tests {
     #[test]
     fn rejects_non_loopback_proxy_listener() {
         let (ca_cert_pem, ca_key_pem) = test_ca();
-        let error = State::new(Config {
+        let error = State::for_process(Config {
             listen: "0.0.0.0:19908".to_string(),
             base_url: "https://api.ktest.test".to_string(),
             api_key: "sk-test".to_string(),
@@ -8633,7 +8789,7 @@ mod tests {
         }
         let (ca_cert_pem, ca_key_pem) = test_ca();
         let directory = tempfile::tempdir().unwrap();
-        let mut state = State::new(Config {
+        let mut state = State::for_process(Config {
             listen: "127.0.0.1:0".into(),
             base_url: "http://127.0.0.1:9/gateway".into(),
             api_key: "MOCK_ONLY_GATEWAY".into(),
@@ -8674,7 +8830,7 @@ mod tests {
     pub(super) fn proof_test_state(base_url: &str) -> (State, tempfile::TempDir) {
         let (ca_cert_pem, ca_key_pem) = test_ca();
         let directory = tempfile::tempdir().unwrap();
-        let state = State::new(Config {
+        let state = State::for_process(Config {
             listen: "127.0.0.1:0".into(),
             base_url: base_url.to_string(),
             api_key: "MOCK_ONLY_GATEWAY".into(),

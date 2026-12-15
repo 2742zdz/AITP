@@ -1,0 +1,687 @@
+//! The environment a running proxy and a provider transaction serve,
+//! passed explicitly along the proxy path, the provider store transaction
+//! and the management page instead of being read from process-wide state
+//! at each step.
+//!
+//! [`Source::Process`] is the only source so far: every method calls the
+//! function the code called before, at the same point and with the same
+//! errors (the environment this process resolved, its variables, its home).
+//! Nothing is resolved when a context is built.
+use crate::app_config::AppConfig;
+use crate::brand::BRAND;
+use crate::claude_settings::ClaudeConfigPaths;
+use crate::provider_store::StorePaths;
+use anyhow::Result;
+use std::env;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// One environment's directories and identity, as one value.
+#[derive(Debug)]
+pub(crate) struct EnvContext {
+    source: Source,
+    /// Tests: directories that replace the process's (the context reaches
+    /// the code that reads them).
+    #[cfg(test)]
+    test: TestDirs,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct TestDirs {
+    pub(crate) codex: Option<PathBuf>,
+    pub(crate) desktop_account_root: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+enum Source {
+    /// This process's environment: `environment_scope::active()` and the
+    /// process variables, read when a method is called.
+    Process,
+}
+
+impl EnvContext {
+    /// This process's environment.
+    pub(crate) fn process() -> Arc<Self> {
+        Arc::new(Self {
+            source: Source::Process,
+            #[cfg(test)]
+            test: TestDirs::default(),
+        })
+    }
+
+    /// Tests: this process's environment with `test`'s directories.
+    #[cfg(test)]
+    pub(crate) fn with_test_dirs(test: TestDirs) -> Arc<Self> {
+        Arc::new(Self {
+            source: Source::Process,
+            test,
+        })
+    }
+
+    /// `config.json`, with the "run the setup command" hint when it cannot
+    /// be read.
+    pub(crate) fn read_app_config(&self) -> Result<AppConfig> {
+        match self.source {
+            Source::Process => crate::read_app_config(),
+        }
+    }
+
+    /// The store paths of this environment's program directory.
+    pub(crate) fn store_paths(&self) -> Result<StorePaths> {
+        match self.source {
+            Source::Process => StorePaths::current(),
+        }
+    }
+
+    /// Whether this is an isolated (non-default) environment as the
+    /// process resolved it.
+    pub(crate) fn isolated(&self) -> bool {
+        match self.source {
+            Source::Process => crate::environment_scope::isolated(),
+        }
+    }
+
+    /// The Claude settings the provider store manages: an isolated
+    /// environment's recorded directory only (an error when it is not
+    /// available), else the usual locations.
+    pub(crate) fn claude_paths(&self) -> Result<ClaudeConfigPaths> {
+        match self.source {
+            Source::Process => crate::provider_store::claude_paths(),
+        }
+    }
+
+    /// The Claude settings the startup `no_proxy` migration rewrites: the
+    /// recorded product directory, else the usual locations (unlike
+    /// [`Self::claude_paths`], a missing record falls back).
+    pub(crate) fn no_proxy_settings_path(&self) -> Result<PathBuf> {
+        match self.source {
+            Source::Process => Ok(match crate::environment_scope::recorded_product_dir() {
+                Some(directory) => directory.join("settings.json"),
+                None => crate::resolve_claude_config_paths()?.settings_path,
+            }),
+        }
+    }
+
+    /// The Codex directory the startup `respect_system_proxy` migration
+    /// rewrites: the recorded product directory, else the Codex home.
+    pub(crate) fn codex_migration_dir(&self) -> Result<PathBuf> {
+        match self.source {
+            Source::Process => match crate::environment_scope::recorded_product_dir() {
+                Some(directory) => Ok(directory),
+                None => crate::codex_config_dir(),
+            },
+        }
+    }
+
+    /// The Codex home (the saved Chat preference).
+    pub(crate) fn codex_config_dir(&self) -> Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(dir) = &self.test.codex {
+            return Ok(dir.clone());
+        }
+        match self.source {
+            Source::Process => crate::codex_config_dir(),
+        }
+    }
+
+    /// Where the Gateway extension keeps its state; `None` when the
+    /// program directory cannot be resolved.
+    pub(crate) fn gateway_state_dir(&self) -> Option<PathBuf> {
+        match self.source {
+            Source::Process => crate::app_config_dir().ok(),
+        }
+    }
+
+    /// The Claude Desktop identity root (Linux only); an error when the
+    /// program directory cannot be resolved there.
+    pub(crate) fn desktop_config_root(&self) -> Result<Option<PathBuf>> {
+        match self.source {
+            Source::Process => Ok(if cfg!(target_os = "linux") {
+                Some(crate::app_config_dir()?)
+            } else {
+                None
+            }),
+        }
+    }
+
+    /// The directory whose `desktop/account-id` names the Desktop account
+    /// when the request carries none: the home variable as set, else
+    /// `HOME` with the program directory name.
+    pub(crate) fn desktop_account_root(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(dir) = &self.test.desktop_account_root {
+            return Some(dir.clone());
+        }
+        match self.source {
+            Source::Process => env::var_os(BRAND.env.home).map(PathBuf::from).or_else(|| {
+                env::var_os("HOME").map(|home| PathBuf::from(home).join(BRAND.home_dir_name))
+            }),
+        }
+    }
+
+    /// The initialization lock of this environment's root, waiting while
+    /// another process initializes.
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
+    pub(crate) fn lock_initialization(&self) -> Result<std::fs::File> {
+        match self.source {
+            Source::Process => crate::lock_initialization(),
+        }
+    }
+
+    /// The initialization lock of this environment's root; `None` while
+    /// another process initializes.
+    pub(crate) fn try_lock_initialization(&self) -> Result<Option<std::fs::File>> {
+        match self.source {
+            Source::Process => crate::try_lock_initialization(),
+        }
+    }
+}
+
+/// Each `Process` method returns what the function it replaced returned,
+/// with the same side effects, for the same variables and directories: a
+/// child of this test binary resolves the environment the way the program
+/// does (`environment_scope::initialize`), then reports either the
+/// original expressions (as of the commit before the context existed) or
+/// the context's methods, and the two reports must be equal.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider_store::{self as store, StoreCtx};
+    use std::ffi::OsString;
+    use std::fmt::Debug;
+    use std::fs;
+    use std::path::Path;
+
+    const TEST: &str = "env_context::tests::process_methods_equal_the_functions_they_replace";
+    const MODE: &str = "ENV_CONTEXT_TEST_MODE";
+    const CASE: &str = "ENV_CONTEXT_TEST_CASE";
+    const MARKER: &str = "env-context-report ";
+    const LISTEN: &str = "127.0.0.1:40001";
+
+    fn text<T: Debug>(result: Result<T>) -> String {
+        match result {
+            Ok(value) => format!("ok {value:?}"),
+            Err(error) => format!("error {error:#}"),
+        }
+    }
+
+    /// Everything under `root` (sorted, `/`-separated, with its kind).
+    fn tree(root: &Path) -> Vec<String> {
+        let mut entries = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            let Ok(read) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().to_string_lossy();
+                let kind = match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_dir() => {
+                        pending.push(path.clone());
+                        "dir"
+                    }
+                    Ok(_) => "file",
+                    Err(_) => "?",
+                };
+                entries.push(format!("{kind} {}", relative.replace('\\', "/")));
+            }
+        }
+        entries.sort();
+        entries
+    }
+
+    /// The report of one mode, in the order the proxy path reads them.
+    fn report(original: bool) -> Vec<(&'static str, String)> {
+        let mut lines = Vec::new();
+        let mut line = |name, value| lines.push((name, value));
+        if original {
+            line(
+                "read_app_config",
+                text(crate::read_app_config().map(|c| c.listen)),
+            );
+            line("store_paths", text(StorePaths::current().map(|p| p.dir)));
+            line("isolated", crate::environment_scope::isolated().to_string());
+            line(
+                "claude_paths",
+                text(store::claude_paths().map(|p| p.settings_path)),
+            );
+            // claude_settings.rs (P3), lib.rs (P4) before the context.
+            line(
+                "no_proxy_settings_path",
+                text((|| -> Result<PathBuf> {
+                    Ok(match crate::environment_scope::recorded_product_dir() {
+                        Some(directory) => directory.join("settings.json"),
+                        None => crate::resolve_claude_config_paths()?.settings_path,
+                    })
+                })()),
+            );
+            line(
+                "codex_migration_dir",
+                text((|| -> Result<PathBuf> {
+                    Ok(match crate::environment_scope::recorded_product_dir() {
+                        Some(directory) => directory,
+                        None => crate::codex_config_dir()?,
+                    })
+                })()),
+            );
+            line("codex_config_dir", text(crate::codex_config_dir()));
+            // run_local_proxy's Config (P7).
+            line(
+                "gateway_state_dir",
+                format!("{:?}", crate::app_config_dir().ok()),
+            );
+            line(
+                "desktop_config_root",
+                text((|| -> Result<Option<PathBuf>> {
+                    Ok(if cfg!(target_os = "linux") {
+                        Some(crate::app_config_dir()?)
+                    } else {
+                        None
+                    })
+                })()),
+            );
+            // local_proxy.rs desktop_account_id_fallback (P9).
+            line(
+                "desktop_account_root",
+                format!(
+                    "{:?}",
+                    std::env::var_os(crate::BRAND.env.home)
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            std::env::var_os("HOME")
+                                .map(|home| PathBuf::from(home).join(crate::BRAND.home_dir_name))
+                        })
+                ),
+            );
+            // provider_store.rs identity_confirmed / settings_local_token.
+            if let Ok(paths) = StorePaths::current() {
+                line(
+                    "identity_confirmed",
+                    (crate::environment_scope::isolated()
+                        || !paths
+                            .dir
+                            .join(crate::environment_scope::PRODUCT_DIR_FILENAME)
+                            .exists())
+                    .to_string(),
+                );
+                line(
+                    "settings_local_token",
+                    text(
+                        store::claude_paths()
+                            .and_then(|p| store::settings_has_local_token(&p.settings_path)),
+                    ),
+                );
+            }
+            line(
+                "try_lock_initialization",
+                text(crate::try_lock_initialization().map(|lock| lock.is_some())),
+            );
+        } else {
+            // Only this side builds a context: the original side runs no
+            // code of this module.
+            let env = EnvContext::process();
+            line(
+                "read_app_config",
+                text(env.read_app_config().map(|c| c.listen)),
+            );
+            line("store_paths", text(env.store_paths().map(|p| p.dir)));
+            line("isolated", env.isolated().to_string());
+            line(
+                "claude_paths",
+                text(env.claude_paths().map(|p| p.settings_path)),
+            );
+            line("no_proxy_settings_path", text(env.no_proxy_settings_path()));
+            line("codex_migration_dir", text(env.codex_migration_dir()));
+            line("codex_config_dir", text(env.codex_config_dir()));
+            line(
+                "gateway_state_dir",
+                format!("{:?}", env.gateway_state_dir()),
+            );
+            line("desktop_config_root", text(env.desktop_config_root()));
+            line(
+                "desktop_account_root",
+                format!("{:?}", env.desktop_account_root()),
+            );
+            if let Ok(paths) = StoreCtx::new(Arc::clone(&env)) {
+                line(
+                    "identity_confirmed",
+                    store::identity_confirmed(&paths).to_string(),
+                );
+                line(
+                    "settings_local_token",
+                    text(store::settings_local_token(&paths)),
+                );
+            }
+            line(
+                "try_lock_initialization",
+                text(env.try_lock_initialization().map(|lock| lock.is_some())),
+            );
+        }
+        lines
+    }
+
+    /// The child: resolve as the program does, then report.
+    fn child(mode: &str, case: &str) {
+        let (command, selector) = match case {
+            "legacy-route" => (crate::Command::Claude(Vec::new()), None),
+            "instance-dir" => (
+                crate::Command::RunProxy { verbose: false },
+                Some((
+                    "--instance-dir".to_string(),
+                    std::env::var("ENV_CONTEXT_TEST_INSTANCE").unwrap(),
+                )),
+            ),
+            _ => (crate::Command::RunProxy { verbose: false }, None),
+        };
+        let resolved = crate::environment_scope::initialize(&command, selector)
+            .map(|resolution| format!("{resolution:?}"));
+        // A line of its own (the harness may have started one).
+        println!();
+        println!("{MARKER}initialize {}", text(resolved));
+        for (name, value) in report(mode == "original") {
+            println!("{MARKER}{name} {value}");
+        }
+        for entry in tree(&std::env::current_dir().unwrap()) {
+            println!("{MARKER}tree {entry}");
+        }
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn config(ca: &Path) -> Vec<u8> {
+        let mut config: AppConfig = serde_json::from_value(serde_json::json!({
+            "version": crate::CONFIG_VERSION.get(),
+            "base_url": "https://a.example",
+            "api_key": "sk-test-0001",
+            "listen": LISTEN,
+            "ca_cert_path": ca.to_string_lossy(),
+        }))
+        .unwrap();
+        config.ca_key_path = String::new();
+        store::config_bytes(&config).unwrap()
+    }
+
+    /// Lays out `case` under `root`; the variables to set, the working
+    /// directory, and the variables to remove.
+    fn fixture(root: &Path, case: &str) -> Vec<(&'static str, OsString)> {
+        let home = root.join("home");
+        let app = home.join(".ktest");
+        let claude = root.join("claude-proj");
+        let codex = root.join("codex-proj");
+        let ca = app.join("ktest-ca.crt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+        // Paths as the program normalizes them (the environment name is a
+        // digest of the normalized product directory).
+        let normalized = |path: &Path| crate::environment_scope::normalize(path).unwrap();
+        let environment =
+            |product, directory: &Path| {
+                normalized(&app).join("environments").join(
+                    crate::environment_scope::environment_name(product, &normalized(directory)),
+                )
+            };
+        let claude_env = environment("claude", &claude);
+        let mut vars = vec![("HOME", home.clone().into_os_string())];
+        write(&app.join("config.json"), &config(&ca));
+        write(
+            &home.join(".claude/settings.json"),
+            br#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"sk-test-home"}}"#,
+        );
+        write(
+            &claude.join("settings.json"),
+            br#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"sk-test-proj"}}"#,
+        );
+        let record = |directory: &Path, value: &[u8]| {
+            write(
+                &directory.join(crate::environment_scope::PRODUCT_DIR_FILENAME),
+                value,
+            )
+        };
+        match case {
+            "default" => {}
+            "isolated" | "isolated-missing-record" | "isolated-corrupt-record" => {
+                vars.push(("CLAUDE_CONFIG_DIR", claude.clone().into_os_string()));
+                write(&claude_env.join("config.json"), &config(&ca));
+                match case {
+                    "isolated" => record(
+                        &claude_env,
+                        normalized(&claude).to_str().unwrap().as_bytes(),
+                    ),
+                    "isolated-corrupt-record" => record(&claude_env, b"\n  not a directory \n"),
+                    _ => {}
+                }
+            }
+            "codex-isolated" => {
+                vars.push(("CODEX_HOME", codex.clone().into_os_string()));
+                let codex_env = environment("codex", &codex);
+                write(&codex_env.join("config.json"), &config(&ca));
+                record(&codex_env, normalized(&codex).to_str().unwrap().as_bytes());
+            }
+            "legacy-route" => {
+                // An isolated product directory without its own config: the
+                // launcher keeps the shared route its settings name.
+                vars.push(("CLAUDE_CONFIG_DIR", claude.clone().into_os_string()));
+                let settings = serde_json::json!({"env": {
+                    "https_proxy": format!("http://{LISTEN}"),
+                    "NODE_EXTRA_CA_CERTS": ca.to_string_lossy(),
+                }});
+                write(
+                    &claude.join("settings.json"),
+                    &serde_json::to_vec(&settings).unwrap(),
+                );
+            }
+            "instance-dir" => {
+                write(&claude_env.join("config.json"), &config(&ca));
+                record(
+                    &claude_env,
+                    normalized(&claude).to_str().unwrap().as_bytes(),
+                );
+                vars.push(("ENV_CONTEXT_TEST_INSTANCE", claude_env.into_os_string()));
+            }
+            "service" => {
+                // A background service of an isolated environment: its
+                // directory is the program home, no product variable.
+                write(&claude_env.join("config.json"), &config(&ca));
+                record(
+                    &claude_env,
+                    normalized(&claude).to_str().unwrap().as_bytes(),
+                );
+                vars.push(("KTEST_HOME", claude_env.into_os_string()));
+            }
+            "unreadable" => {
+                // config.json and the Claude settings cannot be read.
+                fs::remove_file(app.join("config.json")).unwrap();
+                fs::create_dir_all(app.join("config.json")).unwrap();
+                fs::remove_file(home.join(".claude/settings.json")).unwrap();
+                fs::create_dir_all(home.join(".claude/settings.json")).unwrap();
+            }
+            "permission-denied" => {
+                // An isolated environment whose config.json and Claude
+                // settings this user may not read (root still may).
+                vars.push(("CLAUDE_CONFIG_DIR", claude.clone().into_os_string()));
+                write(&claude_env.join("config.json"), &config(&ca));
+                record(
+                    &claude_env,
+                    normalized(&claude).to_str().unwrap().as_bytes(),
+                );
+                #[cfg(unix)]
+                for path in [claude.join("settings.json"), claude_env.join("config.json")] {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+                }
+            }
+            "empty-variable" => {
+                vars.push(("CLAUDE_CONFIG_DIR", OsString::new()));
+                vars.push(("KTEST_HOME", OsString::from("  ")));
+            }
+            "relative" => {
+                // Relative to the working directory (the root).
+                vars.push(("KTEST_HOME", OsString::from("home/.ktest")));
+                vars.push(("CODEX_HOME", OsString::from("codex-proj")));
+            }
+            "no-home" => {
+                vars.clear();
+            }
+            other => panic!("unknown case {other}"),
+        }
+        vars
+    }
+
+    fn run(case: &str, mode: &str) -> Vec<String> {
+        let root = tempfile::tempdir().unwrap();
+        let vars = fixture(root.path(), case);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([TEST, "--exact", "--nocapture", "--test-threads", "1"])
+            .env_clear()
+            .current_dir(root.path())
+            .env(MODE, mode)
+            .env(CASE, case);
+        for name in ["PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        for (name, value) in &vars {
+            command.env(name, value);
+            if *name == "HOME" {
+                command.env("USERPROFILE", value);
+            }
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{case} {mode}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The root and the environment names (digests of paths under it)
+        // differ between runs.
+        let mut spellings = Vec::new();
+        for product in ["claude", "codex"] {
+            let directory =
+                crate::environment_scope::normalize(&root.path().join(format!("{product}-proj")))
+                    .unwrap();
+            spellings.push((
+                crate::environment_scope::environment_name(product, &directory),
+                format!("{product}-<digest>"),
+            ));
+        }
+        // The root as resolved (Windows: without the verbatim prefix; a
+        // long name where the temporary directory has a short one) and as
+        // given; each also as `Debug` writes it (Windows: doubled `\`).
+        let mut roots = Vec::new();
+        if let Ok(canonical) = fs::canonicalize(root.path()) {
+            let canonical = canonical.to_string_lossy().into_owned();
+            if let Some(plain) = canonical.strip_prefix(r"\\?\") {
+                roots.push(plain.to_string());
+            }
+            roots.push(canonical);
+        }
+        roots.push(root.path().to_string_lossy().into_owned());
+        for spelling in roots {
+            if spelling.contains('\\') {
+                spellings.push((spelling.replace('\\', r"\\"), "<T>".to_string()));
+            }
+            spellings.push((spelling, "<T>".to_string()));
+        }
+        let lines: Vec<String> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix(MARKER))
+            .map(|line| {
+                spellings.iter().fold(line.to_string(), |line, (from, to)| {
+                    line.replace(from.as_str(), to)
+                })
+            })
+            .collect();
+        assert!(!lines.is_empty(), "{case} {mode}: no report\n{stdout}");
+        #[cfg(unix)]
+        {
+            // Let the temporary directory go.
+            use std::os::unix::fs::PermissionsExt;
+            for path in tree(root.path()) {
+                if let Some(file) = path.strip_prefix("file ") {
+                    let _ = fs::set_permissions(
+                        root.path().join(file),
+                        fs::Permissions::from_mode(0o600),
+                    );
+                }
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn process_methods_equal_the_functions_they_replace() {
+        if let (Ok(mode), Ok(case)) = (std::env::var(MODE), std::env::var(CASE)) {
+            child(&mode, &case);
+            return;
+        }
+        let mut reports = std::collections::HashMap::new();
+        for case in [
+            "default",
+            "isolated",
+            "isolated-missing-record",
+            "isolated-corrupt-record",
+            "codex-isolated",
+            "legacy-route",
+            "instance-dir",
+            "service",
+            "unreadable",
+            "permission-denied",
+            "empty-variable",
+            "relative",
+            "no-home",
+        ] {
+            let original = run(case, "original");
+            let context = run(case, "context");
+            assert_eq!(original, context, "{case}");
+            reports.insert(case, original);
+        }
+        // The cases reach the states they are named for.
+        let has = |case: &str, line: &str| {
+            assert!(
+                reports[case].iter().any(|l| l == line),
+                "{case} lacks {line:?}: {:#?}",
+                reports[case]
+            )
+        };
+        has("default", "isolated false");
+        has("default", "identity_confirmed true");
+        has("isolated", "isolated true");
+        has("codex-isolated", "isolated true");
+        has("instance-dir", "isolated true");
+        has("legacy-route", "isolated false");
+        has("service", "isolated false");
+        has("service", "identity_confirmed false");
+        has(
+            "isolated-missing-record",
+            "claude_paths error this environment's Claude directory is not available",
+        );
+        has(
+            "isolated-corrupt-record",
+            "claude_paths error this environment's Claude directory is not available",
+        );
+        has("relative", "isolated true");
+        for case in ["empty-variable", "no-home"] {
+            assert!(
+                reports[case][0].starts_with("initialize error "),
+                "{case}: {:#?}",
+                reports[case]
+            );
+        }
+        assert!(
+            reports["unreadable"]
+                .iter()
+                .any(|l| l.starts_with("read_app_config error ")),
+            "{:#?}",
+            reports["unreadable"]
+        );
+    }
+}

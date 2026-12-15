@@ -107,7 +107,7 @@ fn secret(store: &Store) -> String {
 }
 
 fn base_state(default_url: &str, desktop_root: Option<&std::path::Path>) -> State {
-    State::new(config_with_ca(
+    State::for_process(config_with_ca(
         default_url,
         desktop_root,
         test_ca(),
@@ -1440,7 +1440,7 @@ async fn a_failed_bind_writes_no_receipt() {
         EgressSetting::inherit(),
     );
     store.active.claude = Some(profile);
-    let paths = crate::provider_store::StorePaths::for_dir(dir.path());
+    let paths = crate::provider_store::StoreCtx::for_dir(dir.path());
     let runtime = ProfileRuntime::started(
         crate::provider_profiles::StartupState {
             routes: ActiveRoutes::from_store(&store, false).unwrap(),
@@ -1458,6 +1458,8 @@ async fn a_failed_bind_writes_no_receipt() {
     let error = run_with_profiles(
         config_with_ca(&default.url, None, test_ca(), &listen),
         Some(runtime),
+        crate::env_context::EnvContext::process(),
+        tokio::signal::ctrl_c,
     )
     .await
     .unwrap_err();
@@ -1520,7 +1522,8 @@ async fn run_id_only_over_verified_tls() {
     let ca_path = dir.path().join("ca.crt");
     std::fs::write(&ca_path, &ca.0).unwrap();
     std::fs::write(ca_path.with_extension("key"), &ca.1).unwrap();
-    let mut state = State::new(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
+    let mut state =
+        State::for_process(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
     state.profiles = Some(Arc::new(ProfileRuntime::new(
         ActiveRoutes::from_store(&store, false).unwrap(),
         None,
@@ -1588,7 +1591,7 @@ async fn run_id_only_over_verified_tls() {
     };
     // (Leaf keys derive from the CA key: two states from one CA answer the
     // same bytes.)
-    let off = State::new(config_with_ca(
+    let off = State::for_process(config_with_ca(
         &default.url,
         None,
         (state.ca_cert_pem.clone(), state.ca_key_pem.to_string()),
@@ -1733,7 +1736,8 @@ async fn a_refusal_is_final_only_without_a_write_in_progress() {
     let ca_path = dir.path().join("ca.crt");
     std::fs::write(&ca_path, &ca.0).unwrap();
     std::fs::write(ca_path.with_extension("key"), &ca.1).unwrap();
-    let mut state = State::new(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
+    let mut state =
+        State::for_process(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
     let refused = crate::provider_store::RefusedBlock {
         store_id: Some(store.store_id.clone()),
         revision: Some(2),
@@ -2389,7 +2393,7 @@ async fn capabilities_path_and_probe() {
     let ca_path = dir.path().join("ca.crt");
     std::fs::write(&ca_path, &ca.0).unwrap();
     std::fs::write(ca_path.with_extension("key"), &ca.1).unwrap();
-    let mut on = State::new(config_with_ca(
+    let mut on = State::for_process(config_with_ca(
         &default.url,
         None,
         ca.clone(),
@@ -2447,7 +2451,7 @@ async fn capabilities_path_and_probe() {
         .unwrap();
     assert_eq!(probed, Capability::Supported);
     // Profiles off on a listener with this CA: 204.
-    let off = State::new(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
+    let off = State::for_process(config_with_ca(&default.url, None, ca, "127.0.0.1:0")).unwrap();
     let address = serve(Arc::new(off)).await;
     let config = probe_config(&address, &ca_path);
     let probed = tokio::task::spawn_blocking(move || probe_capabilities(&config))

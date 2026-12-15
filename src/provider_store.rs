@@ -8,6 +8,7 @@
 //! (`ClaudeRouting::Store`).
 
 use super::*;
+use crate::env_context::EnvContext;
 use crate::model_map::{MappingProfile, Tier as MapTier, TierTarget};
 use crate::provider_profiles::{MAX_CREDENTIAL_BYTES, bin};
 use crate::upstream_proxy::{EgressChoice, Endpoint};
@@ -1406,6 +1407,60 @@ impl StorePaths {
     }
 }
 
+/// The store of one environment together with that environment: built once
+/// by the caller and passed through a whole transaction (startup, locks,
+/// recovery, migration, import, commit, the settings step and the poller),
+/// so every step reads the same environment's files. Derefs to its paths.
+pub(crate) struct StoreCtx {
+    pub(crate) paths: StorePaths,
+    env: Arc<EnvContext>,
+}
+
+impl std::ops::Deref for StoreCtx {
+    type Target = StorePaths;
+
+    fn deref(&self) -> &StorePaths {
+        &self.paths
+    }
+}
+
+impl StoreCtx {
+    /// The store in `env`'s program directory.
+    pub(crate) fn new(env: Arc<EnvContext>) -> Result<Self> {
+        Ok(Self {
+            paths: env.store_paths()?,
+            env,
+        })
+    }
+
+    /// The store of this process's environment (the CLI commands).
+    pub(crate) fn current() -> Result<Self> {
+        Self::new(EnvContext::process())
+    }
+
+    /// `paths` (already resolved by the caller) of `env`.
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
+    pub(crate) fn at(env: Arc<EnvContext>, paths: StorePaths) -> Self {
+        Self { paths, env }
+    }
+
+    /// `dir` as the store of this process's environment.
+    #[cfg(test)]
+    pub(crate) fn for_dir(dir: &Path) -> Self {
+        Self::at(EnvContext::process(), StorePaths::for_dir(dir))
+    }
+
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))] // used by the management page
+    pub(crate) fn env(&self) -> &Arc<EnvContext> {
+        &self.env
+    }
+
+    /// The Claude settings this environment manages (see [`claude_paths`]).
+    pub(crate) fn claude_paths(&self) -> Result<ClaudeConfigPaths> {
+        self.env.claude_paths()
+    }
+}
+
 pub(crate) enum Loaded {
     Missing,
     Unreadable(String),
@@ -1503,15 +1558,15 @@ pub(crate) fn classify(bytes: &[u8], listen: Option<SocketAddr>) -> Loaded {
 /// home and looks like the default environment; the product-dir record in
 /// it tells otherwise, and then no "never enabled" proof (which reads the
 /// Claude settings) can be trusted.
-pub(crate) fn identity_confirmed(paths: &StorePaths) -> bool {
-    environment_scope::isolated()
+pub(crate) fn identity_confirmed(paths: &StoreCtx) -> bool {
+    paths.env.isolated()
         || !paths
             .dir
             .join(environment_scope::PRODUCT_DIR_FILENAME)
             .exists()
 }
 
-pub(crate) fn never_enabled(paths: &StorePaths) -> bool {
+pub(crate) fn never_enabled(paths: &StoreCtx) -> bool {
     if !identity_confirmed(paths) {
         return false;
     }
@@ -1531,13 +1586,13 @@ pub(crate) fn never_enabled(paths: &StorePaths) -> bool {
             return false;
         }
     }
-    matches!(settings_local_token(), Ok(false))
+    matches!(settings_local_token(paths), Ok(false))
 }
 
 /// Whether the Claude settings token is a local secret of this program (its
 /// exact shape); an unreadable settings file is an error ("not proven").
-pub(crate) fn settings_local_token() -> Result<bool> {
-    settings_has_local_token(&claude_paths()?.settings_path)
+pub(crate) fn settings_local_token(paths: &StoreCtx) -> Result<bool> {
+    settings_has_local_token(&paths.claude_paths()?.settings_path)
 }
 
 /// [`settings_local_token`] for a known settings file.
@@ -1681,10 +1736,10 @@ fn narrow_own_directories_in(home: &Path, dir: &Path) -> Vec<String> {
 
 /// Both locks (initialization first), each retried every 100 ms for at
 /// most 2 s; `None` when either stays busy.
-pub(crate) fn try_lock_bounded(paths: &StorePaths) -> Result<Option<(fs::File, fs::File)>> {
+pub(crate) fn try_lock_bounded(paths: &StoreCtx) -> Result<Option<(fs::File, fs::File)>> {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let initialization = loop {
-        if let Some(lock) = try_lock_initialization()? {
+        if let Some(lock) = paths.env.try_lock_initialization()? {
             break lock;
         }
         if std::time::Instant::now() >= deadline {
@@ -1970,12 +2025,9 @@ pub(crate) fn check_floor(
 }
 
 /// The writer-side check: the recorded floor, else the settings token.
-pub(crate) fn restored_kind(
-    paths: &StorePaths,
-    store: &Store,
-    digest: &str,
-) -> Option<&'static str> {
-    let settings = claude_paths()
+pub(crate) fn restored_kind(paths: &StoreCtx, store: &Store, digest: &str) -> Option<&'static str> {
+    let settings = paths
+        .claude_paths()
         .ok()
         .and_then(|claude| settings_secret_sha256(&claude.settings_path));
     match check_floor(
@@ -2138,7 +2190,7 @@ pub(crate) struct CommitOutcome {
 /// Commits `next` (the caller holds both locks and ran `recover`).
 /// `current` is the store on disk (`None` when missing or being rebuilt).
 pub(crate) fn commit(
-    paths: &StorePaths,
+    paths: &StoreCtx,
     current: Option<(&Store, &str)>,
     op: Op,
     next: Store,
@@ -2173,7 +2225,7 @@ pub(crate) enum FloorRead {
 /// [`commit`] with the floor read by `floor_read`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_with(
-    paths: &StorePaths,
+    paths: &StoreCtx,
     current: Option<(&Store, &str)>,
     op: Op,
     mut next: Store,
@@ -2198,7 +2250,8 @@ pub(crate) fn commit_with(
         let restored = match floor_read {
             FloorRead::Repair => restored_kind(paths, store, digest),
             FloorRead::Inspect => {
-                let settings = claude_paths()
+                let settings = paths
+                    .claude_paths()
                     .ok()
                     .and_then(|claude| settings_secret_sha256(&claude.settings_path));
                 match check_floor(
@@ -2321,9 +2374,13 @@ pub(crate) fn commit_with(
         config_target: config_target_value.clone(),
         settings_step,
         settings_path: match settings_step {
-            SettingsStep::WriteLocalSecret => {
-                Some(claude_paths()?.settings_path.to_string_lossy().into_owned())
-            }
+            SettingsStep::WriteLocalSecret => Some(
+                paths
+                    .claude_paths()?
+                    .settings_path
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             SettingsStep::None => None,
         },
         started_at: now(),
@@ -2350,7 +2407,7 @@ pub(crate) fn commit_with(
         && let Some(config) = config_target
             .cloned()
             .or_else(|| read_config(paths).ok().flatten())
-        && let Err(error) = run_settings_step(op, &next, &config)
+        && let Err(error) = run_settings_step(paths, op, &next, &config)
     {
         if error.to_string().starts_with("simulated crash") {
             return Err(error);
@@ -2435,22 +2492,26 @@ fn init_config(paths: &StorePaths) -> Result<Option<AppConfig>> {
 /// The settings step of `op` (idempotent; derived from the store and the
 /// config): `init` writes the full init settings, `create` replaces a
 /// migrated key with the local secret under the startup-migration guards.
-fn run_settings_step(op: Op, store: &Store, config: &AppConfig) -> Result<()> {
+fn run_settings_step(paths: &StoreCtx, op: Op, store: &Store, config: &AppConfig) -> Result<()> {
     match op {
         // init, and the first Claude provider added to a Codex-only setup.
-        Op::Init | Op::ProviderAdd => write_init_settings(store, config),
-        Op::Adopt => adopt_settings(store, config),
-        _ => migrate_settings_token(store, config).map(|_| ()),
+        Op::Init | Op::ProviderAdd => write_init_settings(paths, store, config),
+        Op::Adopt => adopt_settings(paths, store, config),
+        _ => migrate_settings_token(paths, store, config).map(|_| ()),
     }
 }
 
 /// Settings and Claude state as `init` writes them, with the local secret.
-pub(crate) fn write_init_settings(store: &Store, config: &AppConfig) -> Result<()> {
+pub(crate) fn write_init_settings(
+    store_paths: &StoreCtx,
+    store: &Store,
+    config: &AppConfig,
+) -> Result<()> {
     let secret = store
         .local_secret
         .as_ref()
         .context("the store has no local secret")?;
-    let paths = claude_paths()?;
+    let paths = store_paths.claude_paths()?;
     let mut settings = load_owned_json_object(&paths.settings_path)?;
     clean_claude_settings(&mut settings);
     let mut env_obj = settings
@@ -2515,20 +2576,24 @@ pub(crate) fn bypasses_anthropic(entry: &str) -> bool {
 /// Startup settings migration: replaces the token with the local secret
 /// only in settings this listener manages that still carry the active
 /// provider's legacy-granted key. `Ok(true)` when written.
-pub(crate) fn migrate_settings_token(store: &Store, config: &AppConfig) -> Result<bool> {
-    migrate_settings_token_for(store, config, TokenRule::GrantOfActive)
+pub(crate) fn migrate_settings_token(
+    paths: &StoreCtx,
+    store: &Store,
+    config: &AppConfig,
+) -> Result<bool> {
+    migrate_settings_token_for(paths, store, config, TokenRule::GrantOfActive)
 }
 
 /// `--adopt-restored` with a new local secret: the settings this listener
 /// manages must end up holding it. Already holding it is success; a
 /// missing file, a missing `env`, or settings the guards refuse are errors
 /// (the command reports them and exits 3).
-fn adopt_settings(store: &Store, config: &AppConfig) -> Result<()> {
+fn adopt_settings(store_paths: &StoreCtx, store: &Store, config: &AppConfig) -> Result<()> {
     let secret = store
         .local_secret
         .as_ref()
         .context("the store has no local secret")?;
-    let paths = claude_paths()?;
+    let paths = store_paths.claude_paths()?;
     let raw = private_file::read_owned(&paths.settings_path)?.with_context(|| {
         format!(
             "the Claude Code settings file {} is missing",
@@ -2543,7 +2608,7 @@ fn adopt_settings(store: &Store, config: &AppConfig) -> Result<()> {
     if env.get("CLAUDE_CODE_OAUTH_TOKEN").and_then(Value::as_str) == Some(secret.expose()) {
         return Ok(());
     }
-    if !migrate_settings_token_for(store, config, TokenRule::LocalSecret)? {
+    if !migrate_settings_token_for(store_paths, store, config, TokenRule::LocalSecret)? {
         bail!("the Claude Code settings could not be updated");
     }
     Ok(())
@@ -2567,14 +2632,18 @@ pub(crate) enum Rotation {
 /// secret in `CLAUDE_CODE_OAUTH_TOKEN` (nothing else changes); anything
 /// else is never overwritten. `Err` only for a simulated crash or an
 /// unserializable value.
-pub(crate) fn complete_rotation(store: &Store, config: &AppConfig) -> Result<Rotation> {
+pub(crate) fn complete_rotation(
+    store_paths: &StoreCtx,
+    store: &Store,
+    config: &AppConfig,
+) -> Result<Rotation> {
     let (Some(secret), Some(from_sha256)) = (store.local_secret.as_ref(), &store.rotated_from)
     else {
         return Ok(Rotation::NotDone(
             "the store records no rotation".to_string(),
         ));
     };
-    let paths = match claude_paths() {
+    let paths = match store_paths.claude_paths() {
         Ok(paths) => paths,
         Err(error) => return Ok(Rotation::Unknown(format!("{error:#}"))),
     };
@@ -2685,11 +2754,12 @@ pub(crate) fn complete_rotation(store: &Store, config: &AppConfig) -> Result<Rot
 /// A rotation whose settings write is pending: the store records the
 /// secret it replaced and the Claude Code settings still hold exactly that
 /// one (derived from the store and the settings, never journaled).
-pub(crate) fn rotation_pending(store: &Store) -> bool {
+pub(crate) fn rotation_pending(store_paths: &StoreCtx, store: &Store) -> bool {
     let (Some(secret), Some(from)) = (store.local_secret.as_ref(), &store.rotated_from) else {
         return false;
     };
-    claude_paths()
+    store_paths
+        .claude_paths()
         .ok()
         .and_then(|paths| settings_token_sha256(&paths.settings_path))
         .is_some_and(|token| token == *from && token != secret_digest(secret))
@@ -2806,6 +2876,7 @@ pub(crate) fn settings_token_migratable(
 }
 
 pub(crate) fn migrate_settings_token_for(
+    store_paths: &StoreCtx,
     store: &Store,
     config: &AppConfig,
     rule: TokenRule,
@@ -2816,7 +2887,7 @@ pub(crate) fn migrate_settings_token_for(
     if store.active_provider().is_none() {
         return Ok(false);
     }
-    let paths = claude_paths()?;
+    let paths = store_paths.claude_paths()?;
     let Some(original) = private_file::read_owned(&paths.settings_path)? else {
         return Ok(false);
     };
@@ -2891,7 +2962,7 @@ fn consistent(paths: &StorePaths, listen: Option<SocketAddr>) -> bool {
 /// Finishes or undoes an interrupted commit (§1.6). Runs first in every
 /// locked writer and at proxy startup.
 pub(crate) fn recover(
-    paths: &StorePaths,
+    paths: &StoreCtx,
     caller: Caller,
     listen: Option<SocketAddr>,
 ) -> Result<Recovery> {
@@ -3016,7 +3087,8 @@ pub(crate) fn recover(
         }
         // Only the settings file this operation targeted (an isolated
         // environment's directory may be unavailable now: stay pending).
-        let target = claude_paths()
+        let target = paths
+            .claude_paths()
             .ok()
             .map(|paths| paths.settings_path.to_string_lossy().into_owned());
         if journal.settings_path.is_some() && target != journal.settings_path {
@@ -3031,7 +3103,7 @@ pub(crate) fn recover(
             Some(value) => serde_json::from_value(value.clone())?,
             None => read_config(paths)?.context("config.json is missing")?,
         };
-        if let Err(error) = run_settings_step(journal.op, store, &config) {
+        if let Err(error) = run_settings_step(paths, journal.op, store, &config) {
             remove_journal(paths)?;
             recovery.settings_pending = true;
             recovery.message = Some(format!(
@@ -3049,8 +3121,8 @@ pub(crate) fn recover(
 
 /// `legacy_claude_proxy_configured`, through [`claude_paths`] (the same
 /// file outside an isolated environment, where alone it is consulted).
-fn legacy_settings_present() -> bool {
-    let Ok(paths) = claude_paths() else {
+fn legacy_settings_present(store_paths: &StoreCtx) -> bool {
+    let Ok(paths) = store_paths.claude_paths() else {
         return false;
     };
     let Ok(settings) = load_owned_json_object(&paths.settings_path) else {
@@ -3092,12 +3164,15 @@ pub(crate) fn userinfo_message(route: &str) -> String {
 
 /// A new store from a legacy `config.json` Claude route (§1.10), or `None`
 /// when there is none (or its URL does not normalize).
-pub(crate) fn migrated_store(config: &AppConfig) -> (Option<Store>, Option<String>) {
+pub(crate) fn migrated_store(
+    paths: &StoreCtx,
+    config: &AppConfig,
+) -> (Option<Store>, Option<String>) {
     let (route, recorded) = match &config.providers.claude {
         Some(route) => (route.clone(), true),
         None if config.providers.is_empty()
-            && !environment_scope::isolated()
-            && legacy_settings_present() =>
+            && !paths.env.isolated()
+            && legacy_settings_present(paths) =>
         {
             (
                 ProviderCredential {
@@ -3180,7 +3255,7 @@ pub(crate) fn migrated_store(config: &AppConfig) -> (Option<Store>, Option<Strin
 /// discard before migrating) nothing is shown as pending. Its ids and
 /// secret are not the ones the real migration will draw.
 pub(crate) fn pending_migration(
-    paths: &StorePaths,
+    paths: &StoreCtx,
     loaded: &Loaded,
     config: Option<&AppConfig>,
 ) -> Option<Store> {
@@ -3191,7 +3266,7 @@ pub(crate) fn pending_migration(
     {
         return None;
     }
-    migrated_store(config).0
+    migrated_store(paths, config).0
 }
 
 pub(crate) enum Mismatch {
@@ -3259,7 +3334,7 @@ pub(crate) fn projection_check(store: &Store, config: &AppConfig) -> ProjectionC
 /// imports a key-only change on the active one-click slot. The caller holds
 /// both locks.
 pub(crate) fn check_projection(
-    paths: &StorePaths,
+    paths: &StoreCtx,
     store: &Store,
     digest: &str,
     config: &AppConfig,
@@ -3341,7 +3416,7 @@ pub(crate) struct Prepared {
 /// read again, then a legacy route is migrated (only with proof that
 /// profiles were never enabled here) and a key-only change imported —
 /// neither while a reconcile is pending. The caller holds both locks.
-pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared> {
+pub(crate) fn prepare(paths: &StoreCtx, preparer: Preparer) -> Result<Prepared> {
     let caller = match preparer {
         Preparer::Proxy => Caller::Proxy,
         _ => Caller::Cli,
@@ -3397,7 +3472,7 @@ pub(crate) fn prepare(paths: &StorePaths, preparer: Preparer) -> Result<Prepared
         && let Some(current) = &config
         && never_enabled(paths)
     {
-        let (migrated, warning) = migrated_store(current);
+        let (migrated, warning) = migrated_store(paths, current);
         notices.extend(warning);
         if preparer == Preparer::Init {
             // init commits the migrated store with its own change and the

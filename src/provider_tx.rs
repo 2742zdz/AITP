@@ -9,7 +9,7 @@ use crate::model_map::{MappingProfile, Tier as MapTier, TierTarget};
 use crate::provider_profiles::bin;
 use crate::provider_store::{
     self as store, AuthStyle, CommitOutcome, EgressSetting, OFFICIAL_BASE_URL, Op, Secret,
-    SettingsStep, Source, Store, StorePaths, Template,
+    SettingsStep, Source, Store, StoreCtx, Template,
 };
 
 // ------------------------------------------------------------------ Add
@@ -603,7 +603,7 @@ pub(crate) enum Upgrade {
 /// projection, does not change), even when config.json disagrees with the
 /// store (that is reported elsewhere, never rewritten by a mapping edit).
 pub(crate) fn commit_mapping(
-    paths: &StorePaths,
+    paths: &StoreCtx,
     current: (&Store, &str),
     next: Store,
     listen: Option<SocketAddr>,
@@ -655,7 +655,7 @@ pub(crate) const SCHEMA_UPGRADE_UNCHECKED: &str =
 /// and a settings step that did not run are in the outcome.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit(
-    paths: &StorePaths,
+    paths: &StoreCtx,
     current: Option<(&Store, &str)>,
     config: &AppConfig,
     op: Op,

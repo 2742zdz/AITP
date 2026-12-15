@@ -35,7 +35,7 @@ use crate::provider_store::{Rotation, TokenRule};
 pub(super) fn run() -> Result<()> {
     let bin = bin();
     let initialization_lock = lock_initialization()?;
-    let paths = StorePaths::current()?;
+    let paths = StoreCtx::current()?;
     if !paths.journal.exists() {
         refuse_replaced_pending_rotation(&paths);
         refuse_another_local_secret(&paths);
@@ -43,14 +43,14 @@ pub(super) fn run() -> Result<()> {
     // Recovery (an interrupted commit journal included) and the restore
     // check run here, before the pending state is judged.
     let writer = Writer::open()?;
-    if store::rotation_pending(&writer.store) {
+    if store::rotation_pending(&writer.paths, &writer.store) {
         // A rotation saved earlier whose settings write did not happen:
         // finish it under the same guards, never rotate again.
         println!(
             "finishing the rotation saved as revision {}",
             writer.store.revision
         );
-        let rotation = store::complete_rotation(&writer.store, &writer.config)?;
+        let rotation = store::complete_rotation(&writer.paths, &writer.store, &writer.config)?;
         let (saved, digest) = ((*writer.store).clone(), writer.digest.clone());
         drop(writer);
         drop(initialization_lock);
@@ -102,7 +102,7 @@ pub(super) fn run() -> Result<()> {
             ),
         );
     };
-    let rotation = store::complete_rotation(&saved, &writer.config)?;
+    let rotation = store::complete_rotation(&writer.paths, &saved, &writer.config)?;
     drop(writer);
     drop(initialization_lock);
     report(&paths, &saved, &digest, rotation);
@@ -111,7 +111,7 @@ pub(super) fn run() -> Result<()> {
 
 /// The result of a rotation's settings write, then (done) what the proxy
 /// applies.
-fn report(paths: &StorePaths, saved: &Store, digest: &str, rotation: Rotation) {
+fn report(paths: &StoreCtx, saved: &Store, digest: &str, rotation: Rotation) {
     let bin = bin();
     let revision = saved.revision;
     match rotation {
@@ -141,12 +141,14 @@ fn report(paths: &StorePaths, saved: &Store, digest: &str, rotation: Rotation) {
 /// A half-finished rotation that the restore check refuses (no floor on
 /// record: the store looks replaced) is exit 3 here, as documented, with
 /// the repair; `Writer::open` would refuse it the same way with exit 1.
-fn refuse_replaced_pending_rotation(paths: &StorePaths) {
+fn refuse_replaced_pending_rotation(paths: &StoreCtx) {
     let bin = bin();
     let Loaded::Ok(saved, digest) = store::load(&paths.store, None) else {
         return;
     };
-    if store::rotation_pending(&saved) && store::restored_kind(paths, &saved, &digest).is_some() {
+    if store::rotation_pending(paths, &saved)
+        && store::restored_kind(paths, &saved, &digest).is_some()
+    {
         exit_with(
             3,
             &format!(
