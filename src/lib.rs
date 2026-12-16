@@ -825,7 +825,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
         {
             return Ok(Command::CheckReplaced(args[1..].to_vec()));
         }
-        service_migration::probe::COMMAND => {
+        service_migration::probe::COMMAND
+            if policy().service_topology == ServiceTopology::Single =>
+        {
             return Ok(Command::MigrateProbe(service_migration::probe::parse(
                 &args[1..],
             )?));
@@ -9740,8 +9742,10 @@ try {{\r\n\
         id = script_brand::identifier_prefix(),
         brand_product = BRAND.product_name,
         stop_block = match refresh {
+            // Not indented: the bytes of one service per environment are
+            // those of 0.2.1.
             WindowsRefresh::Restart => format!(
-                "    Invoke-{}Command 'stop'\r\n",
+                "Invoke-{}Command 'stop'\r\n",
                 script_brand::identifier_prefix()
             ),
             // The single service: the helper restarts it only when its own

@@ -754,6 +754,39 @@ fn the_service_entry_is_an_unknown_command_with_one_service_per_environment() {
     assert!(refusal("__service").starts_with("Unknown command: __service"));
 }
 
+/// With one service per environment, none of the single service's entries
+/// (migration, its probe, the replacement check, the refresh) is a command:
+/// each is refused like an unknown word, before anything runs.
+#[test]
+fn the_single_service_entries_are_unknown_commands_with_one_service_per_environment() {
+    assert_eq!(
+        crate::policy().service_topology,
+        crate::ServiceTopology::PerEnvironment
+    );
+    let refusal = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        format!("{:#}", crate::parse_command(&args).unwrap_err())
+    };
+    let unknown = refusal(&["__not-a-command"]);
+    for args in [
+        &["migrate"][..],
+        &["migrate", "--stop-for-update", "--installed-exe", "dummy"],
+        &["__migrate-probe", "discover"],
+        &["__migrate-probe", "ports"],
+        &["__migrate-probe", "stop"],
+        &["__migrate-probe", "scan", "--installed-exe", "dummy"],
+        &["__check-replaced", "--installed-exe", "dummy"],
+        &["__service"],
+        &["__service-refresh", "--stop"],
+    ] {
+        assert_eq!(
+            refusal(args),
+            unknown.replace("__not-a-command", args[0]),
+            "{args:?}"
+        );
+    }
+}
+
 /// A registry that goes back (a lower revision of the same instance, or
 /// other content at the same revision) is ignored for the rest of the
 /// run, even if a later write looks fine; the state stays as it was.

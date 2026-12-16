@@ -804,6 +804,40 @@ fn one_update_at_a_time_per_installation_directory() {
     assert!(first.path().join(".ktest-update-lock").is_file());
 }
 
+/// Windows, one service per environment: the helper's `stop` line is not
+/// indented (the bytes of 0.2.1), with and without the helper lock.
+#[cfg(windows)]
+#[test]
+fn the_helper_stops_the_service_with_an_unindented_line() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let helper_lock = dir.join(".ktest-update-helper-lock");
+    let stop = format!(
+        "\r\nInvoke-{}Command 'stop'\r\n",
+        crate::script_brand::identifier_prefix()
+    );
+    for lock in [None, Some(helper_lock.as_path())] {
+        for restart in [false, true] {
+            let script = render_windows_update_script_locked(
+                1,
+                &dir.join("ktest.exe"),
+                &dir.join(".ktest-update-1.exe"),
+                &dir.join(".ktest-update-1.ps1"),
+                &dir.join(".ktest-update-status.txt"),
+                restart,
+                &"0".repeat(64),
+                lock,
+            )
+            .unwrap();
+            assert_eq!(script.matches(&stop).count(), 1, "{script}");
+            assert!(
+                !script.contains(&format!(" {}", stop.trim_start())),
+                "{script}"
+            );
+        }
+    }
+}
+
 /// Windows: a replacement helper holding the helper lock keeps updates and
 /// uninstall out after the updater has gone.
 #[cfg(windows)]
