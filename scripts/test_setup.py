@@ -277,17 +277,25 @@ def process_alive(pid: int) -> bool:
         os.kill(pid, 0)
     except OSError:
         return False
-    return True
+    try:
+        # A zombie (killed, not yet reaped by whoever adopted it) has ended.
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
 
 
 def kill_pid(pid: int) -> None:
+    """Kills `pid` and waits (bounded) until it is gone."""
     if WINDOWS:
         subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
-        return
-    try:
-        os.kill(pid, 9)
-    except OSError:
-        pass
+    else:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 10
+    while process_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
 
 
 def stub(directory: Path, version: str, variant: str = "") -> bytes:
@@ -1264,20 +1272,23 @@ class PowerShellSetupTests(SetupTests):
                 environment["AITP_STUB_MIGRATE_SPAWN"] = str(pid_file)
                 started = time.monotonic()
                 try:
-                    result = self.run_setup(environment=environment, to_files=True, timeout=60)
-                except subprocess.TimeoutExpired:
-                    self.fail("setup did not end while the process migrate started still runs")
-                finally:
+                    try:
+                        result = self.run_setup(environment=environment, to_files=True, timeout=60)
+                    except subprocess.TimeoutExpired:
+                        self.fail("setup did not end while the process migrate started still runs")
                     elapsed = time.monotonic() - started
+                    self.assert_ok(result)
+                    self.assertTrue(pid_file.exists(), "the stub did not start its long-lived process")
+                    self.assertTrue(process_alive(int(pid_file.read_text(encoding="utf-8").strip())),
+                                    "the long-lived process ended before setup did; nothing was tested")
+                    self.assertLess(elapsed, 60)
+                    self.assertIn(DONE_MIGRATED, result.stderr)
+                finally:
+                    # Windows: it runs the installed program, which stays
+                    # locked until it has exited.
                     if pid_file.exists():
-                        self.addCleanup(kill_pid, int(pid_file.read_text(encoding="utf-8").strip()))
-                self.assert_ok(result)
-                self.assertTrue(pid_file.exists(), "the stub did not start its long-lived process")
-                self.assertTrue(process_alive(int(pid_file.read_text(encoding="utf-8").strip())),
-                                "the long-lived process ended before setup did; nothing was tested")
-                self.assertLess(elapsed, 60)
-                self.assertIn(DONE_MIGRATED, result.stderr)
-                pid_file.unlink()
+                        kill_pid(int(pid_file.read_text(encoding="utf-8").strip()))
+                        pid_file.unlink()
 
     def test_a_stop_for_update_failing_before_any_stop_says_nothing_was_stopped(self):
         # The field case: it refuses before stopping anything (an
