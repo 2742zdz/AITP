@@ -342,6 +342,22 @@ fn owned_by_privileged(path: &Path) -> bool {
     }
 }
 
+/// Windows SYSTEM.
+const SYSTEM_SID: &str = "S-1-5-18";
+/// Windows BUILTIN\Administrators.
+const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+
+/// Windows: whether `sid` may own or write a directory of this program's
+/// state, for the process user `user`: this user, SYSTEM or Administrators
+/// (the 0.2.1 rule). Administrators can already write anything on the
+/// machine, so accepting them adds no exposure, and a directory an
+/// elevated process created (an install from "Run as administrator")
+/// is owned by them.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn trusted_writer(sid: &str, user: &str) -> bool {
+    sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID
+}
+
 /// A path that can be written into a copyable command exactly: Unicode,
 /// without control characters.
 fn exact_text(path: &Path) -> Option<String> {
@@ -922,7 +938,11 @@ pub(crate) fn read_with(path: &Path, cap: usize, repair: Repair) -> PrivateRead 
 /// receipt, `service.pid`, `product-dir`): a regular file of this user,
 /// not a link, that nobody else may write (Unix: no group or other write
 /// bit); nothing is repaired. `Missing` only when it does not exist.
-/// Windows: [`read_with`] without repair (type, owner, no link).
+/// Windows: [`read_with`] without repair (type, owner, no link), the owner
+/// this user, this process's default owner, SYSTEM or Administrators: an
+/// elevated 0.2.1 wrote `product-dir` without an explicit owner, so it is
+/// Administrators' (the directory holding it is checked by
+/// [`windows::verify_directory_writers`]).
 pub(crate) fn read_strict(path: &Path, cap: usize) -> PrivateRead {
     #[cfg(unix)]
     {
@@ -955,8 +975,19 @@ pub(crate) fn read_strict(path: &Path, cap: usize) -> PrivateRead {
     }
     #[cfg(windows)]
     {
-        read_with(path, cap, Repair::Inspect)
+        read_windows(path, cap, Repair::Inspect, OwnerRule::TrustedAccount)
     }
+}
+
+/// Windows: which owner a read accepts.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerRule {
+    /// This user or this process's default owner
+    /// ([`windows::owner_is_user`]).
+    User,
+    /// Also SYSTEM or Administrators ([`trusted_writer`]).
+    TrustedAccount,
 }
 
 /// Windows: one handle (the reparse point itself, never its target) is
@@ -964,6 +995,11 @@ pub(crate) fn read_strict(path: &Path, cap: usize) -> PrivateRead {
 /// read.
 #[cfg(windows)]
 pub(crate) fn read_with(path: &Path, cap: usize, repair: Repair) -> PrivateRead {
+    read_windows(path, cap, repair, OwnerRule::User)
+}
+
+#[cfg(windows)]
+fn read_windows(path: &Path, cap: usize, repair: Repair, rule: OwnerRule) -> PrivateRead {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let file = match fs::OpenOptions::new()
         .access_mode(windows::GENERIC_READ | windows::READ_CONTROL | windows::WRITE_DAC)
@@ -996,10 +1032,12 @@ pub(crate) fn read_with(path: &Path, cap: usize, repair: Repair) -> PrivateRead 
         Ok(user) => user,
         Err(error) => return PrivateRead::Unreadable(format!("user: {error}")),
     };
-    match security
-        .owner_sid()
-        .and_then(|owner| windows::owner_is_user(&owner))
-    {
+    match security.owner_sid().and_then(|owner| {
+        Ok(
+            (rule == OwnerRule::TrustedAccount && trusted_writer(&owner, &user))
+                || windows::owner_is_user(&owner)?,
+        )
+    }) {
         Ok(true) => {}
         Ok(false) => return PrivateRead::Unreadable("foreign_owner".to_string()),
         Err(error) => return PrivateRead::Unreadable(format!("owner: {error}")),
@@ -1799,6 +1837,14 @@ pub(crate) mod windows {
     /// program would (tests).
     #[cfg(test)]
     pub(crate) fn create_directory_with_sddl(dir: &Path, sddl: &str) {
+        try_create_directory_with_sddl(dir, sddl)
+            .unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+    }
+
+    /// [`create_directory_with_sddl`], failing instead of panicking (an
+    /// owner the token may not name is `ERROR_INVALID_OWNER`).
+    #[cfg(test)]
+    pub(crate) fn try_create_directory_with_sddl(dir: &Path, sddl: &str) -> std::io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
         let descriptor = descriptor_from_sddl(sddl);
         let attributes = SECURITY_ATTRIBUTES {
@@ -1808,19 +1854,50 @@ pub(crate) mod windows {
         };
         let name = wide(dir.as_os_str());
         // SAFETY: a NUL-terminated path and a valid SECURITY_ATTRIBUTES.
-        let ok = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) };
-        assert!(
-            ok != 0,
-            "{}: {}",
-            dir.display(),
-            std::io::Error::last_os_error()
-        );
+        if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Creates the file `path` with the security descriptor `sddl` and
+    /// writes `data` (tests).
+    #[cfg(test)]
+    pub(crate) fn try_create_file_with_sddl(
+        path: &Path,
+        sddl: &str,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        let descriptor = descriptor_from_sddl(sddl);
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        let name = wide(path.as_os_str());
+        // SAFETY: a NUL-terminated path and a valid SECURITY_ATTRIBUTES.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a handle just opened; the File closes it once.
+        let mut file = unsafe { fs::File::from_raw_handle(handle as RawHandle) };
+        file.write_all(data)
     }
 
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
     const INHERIT_ONLY_ACE: u8 = 0x08;
-    const SYSTEM_SID: &str = "S-1-5-18";
-    const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+    use super::{ADMINISTRATORS_SID, SYSTEM_SID};
     /// OWNER RIGHTS: "a group that represents the current owner of the
     /// object" ([MS-DTYP] 2.4.2.4). An effective allow entry for it grants
     /// its rights to the object's owner and to nobody else (it also takes
@@ -1858,28 +1935,6 @@ pub(crate) mod windows {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(dir)
             .with_context(|| format!("failed to open {}", dir.display()))
-    }
-
-    /// The single service's strict check of an environment's directory:
-    /// owned by this user's own account (never SYSTEM or Administrators,
-    /// so a directory an elevated process created is refused) and, as in
-    /// [`verify_directory_writers`], writable by nobody else. Anything
-    /// that cannot be read is a refusal.
-    pub(crate) fn verify_directory_owned_by_user(dir: &Path) -> Result<()> {
-        let handle = open_directory(dir)?;
-        if !handle.metadata()?.is_dir() {
-            bail!("{} is not a directory", dir.display());
-        }
-        let security = Security::of(&handle)?;
-        let user = process_user_sid()?;
-        let owner = security.owner_sid()?;
-        if owner != user {
-            bail!(
-                "{} is owned by another account ({owner}), not this user",
-                dir.display()
-            );
-        }
-        check_writers(&security, &user, dir)
     }
 
     /// Only this user, SYSTEM and Administrators may write, rename or
@@ -1931,7 +1986,7 @@ pub(crate) mod windows {
 
     /// [`writer_check`] of an owner and DACL, for the process user `user`.
     pub(crate) fn writers_of(security: &Security, user: &str) -> Result<WriterCheck> {
-        let trusted = |sid: &str| sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
+        let trusted = |sid: &str| super::trusted_writer(sid, user);
         let owner = security.owner_sid()?;
         let entries = security.ace_entries().context("no access list")?;
         let mut writers = Vec::new();
@@ -1982,10 +2037,10 @@ pub(crate) mod windows {
     /// [`verify_directory_writers`] of an owner and DACL, for the process
     /// user `user`.
     pub(crate) fn check_writers(security: &Security, user: &str, dir: &Path) -> Result<()> {
-        let trusted = |sid: &str| sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
+        let trusted = |sid: &str| super::trusted_writer(sid, user);
         let owner = security.owner_sid()?;
         if !trusted(&owner) {
-            bail!("{} is owned by another account", dir.display());
+            bail!("{} is owned by another account ({owner})", dir.display());
         }
         let entries = security
             .ace_entries()
@@ -2218,6 +2273,32 @@ mod gate_tests {
         );
         require_windows_build(16299).unwrap();
         require_windows_build(26100).unwrap();
+    }
+
+    /// Windows owners and writers of a state directory: this user, SYSTEM
+    /// and Administrators (what an elevated install leaves) only, as 0.2.1
+    /// accepted them. Pure SID classification, so it runs on every
+    /// platform; the descriptor reading around it runs on Windows CI.
+    #[test]
+    fn trusted_writers_are_this_user_system_and_administrators() {
+        let user = "S-1-5-21-1-2-3-1001";
+        for sid in [user, "S-1-5-18", "S-1-5-32-544"] {
+            assert!(trusted_writer(sid, user), "{sid}");
+        }
+        for sid in [
+            "S-1-5-21-1-2-3-1002",  // another user
+            "S-1-5-21-1-2-3-10010", // a prefix of it is not it
+            "S-1-5-32-545",         // Users
+            "S-1-5-11",             // Authenticated Users
+            "S-1-1-0",              // Everyone
+            "S-1-3-4",              // OWNER RIGHTS (stands for the owner)
+            "S-1-3-0",              // CREATOR OWNER
+            "S-1-5-19",             // LOCAL SERVICE
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", // TrustedInstaller
+            "",
+        ] {
+            assert!(!trusted_writer(sid, user), "{sid}");
+        }
     }
 }
 

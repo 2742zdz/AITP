@@ -28,6 +28,7 @@ import http.server
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,10 @@ PROXY_USERINFO = urllib.parse.quote(PROXY_USER, safe="") + ":" + urllib.parse.qu
 # A host only the test proxy knows: downloads that do not go through the
 # proxy fail.
 PROXIED_HOST = "releases.aitp.invalid"
+# A failed `aitp migrate --stop-for-update` of the stub: its reason (standard
+# error) and a further line on standard output.
+STOP_REASON = "Error: STUB stop-for-update failed: something still holds 127.0.0.1:1"
+STOP_NOTE = "STUB stop-for-update: a line on standard output"
 # The summary after `aitp migrate` succeeded.
 DONE_MIGRATED = "Done: AITP is installed and migrated; each environment's state is in the report above."
 
@@ -76,8 +81,9 @@ DONE_MIGRATED = "Done: AITP is installed and migrated; each environment's state 
 # exit code, "kill" kills the stub. `migrate --stop-for-update` stops the
 # running proxies in name order (at most AITP_STUB_STOP_LIMIT of them),
 # printing `stopped: <AITP_STUB_ROOT>/<environment>` for each, then ends as
-# AITP_STUB_STOP_FOR_UPDATE says (same values); on a failure it prints a
-# reason on standard output. `__check-replaced --installed-exe <path>` ends as
+# AITP_STUB_STOP_FOR_UPDATE says (same values); on a failure it prints its
+# reason on standard error (as the real program does) and STOP_NOTE on
+# standard output. `__check-replaced --installed-exe <path>` ends as
 # AITP_STUB_CHECK_AFTER says when <path> is a copy of the stub itself (after
 # the replacement), else as AITP_STUB_CHECK_BEFORE says. With
 # AITP_STUB_STOP_TAIL=1 it also prints an unterminated `stopped:` line last.
@@ -112,7 +118,12 @@ finish() {{
   case "${{1:-0}}" in
     0) exit 0 ;;
     kill) kill -KILL $$ ;;
-    *) echo "STUB $2 failed: something still holds 127.0.0.1:1"
+    *) if [ "$2" = stop-for-update ]; then
+         echo "Error: STUB $2 failed: something still holds 127.0.0.1:1" >&2
+         echo "{stop_note}"
+       else
+         echo "STUB $2 failed: something still holds 127.0.0.1:1"
+       fi
        [ "$2" != stop-for-update ] || [ -z "${{AITP_STUB_STOP_TAIL:-}}" ] || printf 'stopped: %s/codex' "$AITP_STUB_ROOT"
        exit "$1" ;;
   esac
@@ -210,7 +221,8 @@ public static class Stub {{
                 result = Environment.GetEnvironmentVariable("AITP_STUB_STOP_FOR_UPDATE") ?? "0";
                 if (result == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
                 if (result != "0") {{
-                    Console.WriteLine("STUB stop-for-update failed: something still holds 127.0.0.1:1");
+                    Console.Error.WriteLine("Error: STUB stop-for-update failed: something still holds 127.0.0.1:1");
+                    Console.WriteLine("{stop_note}");
                     Console.Out.Flush();
                     if (Environment.GetEnvironmentVariable("AITP_STUB_STOP_TAIL") == "1") {{
                         byte[] tail = new UTF8Encoding(false).GetBytes("stopped: " + Path.Combine(Environment.GetEnvironmentVariable("AITP_STUB_ROOT"), "codex"));
@@ -247,7 +259,7 @@ def stub(directory: Path, version: str, variant: str = "") -> bytes:
     if WINDOWS:
         source = directory / f"stub-{version}{variant}.cs"
         output = directory / f"stub-{version}{variant}.exe"
-        source.write_text(STUB_CS.format(version=version, variant=variant), encoding="utf-8")
+        source.write_text(STUB_CS.format(version=version, variant=variant, stop_note=STOP_NOTE), encoding="utf-8")
         subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command",
              "Add-Type -OutputType ConsoleApplication -OutputAssembly $env:STUB_OUTPUT "
@@ -256,7 +268,7 @@ def stub(directory: Path, version: str, variant: str = "") -> bytes:
         )
         data = output.read_bytes()
         return data + b"\0" * max(0, PADDING - len(data))
-    text = STUB_SH.format(version=version, variant=variant)
+    text = STUB_SH.format(version=version, variant=variant, stop_note=STOP_NOTE)
     return text.encode() + b"# " + b"x" * PADDING + b"\n"
 
 
@@ -1177,12 +1189,38 @@ class PowerShellSetupTests(SetupTests):
                 self.assertEqual(self.actions(program=True),
                                  [self.stop_for_update_action(), self.restore_action("claude")])
                 self.assertEqual(self.active(), ["active-claude", "active-codex"])
-                self.assertIn("aitp migrate --stop-for-update failed (exit ", output)
-                self.assertIn("nothing was replaced and the local proxies it reported stopped were started again", output)
-                self.assertIn("then run the setup command again", output)
-                if outcome != "kill":
-                    self.assertIn("STUB stop-for-update failed: something still holds 127.0.0.1:1", output)
+                # The failure names its reason (what it wrote), says only
+                # what really happened, and gives no unrelated hint.
+                if outcome == "kill":
+                    self.assertRegex(output, r"aitp migrate --stop-for-update failed \(exit -?\d+\) without a reason\. ")
+                else:
+                    self.assertIn(f"aitp migrate --stop-for-update failed (exit {outcome}):", output)
+                    self.assertRegex(output, rf"failed \(exit {outcome}\):\r?\n{re.escape(STOP_REASON)}\r?\n"
+                                             rf"{re.escape(STOP_NOTE)}\r?\nNothing was replaced")
+                self.assertIn("Nothing was replaced and the local proxies it reported stopped were started again.", output)
+                self.assertIn("Fix what it reported, then run the setup command again.", output)
+                self.assertNotIn("aitp ui", output)
                 self.assertNotIn("Done:", output)
+
+    def test_a_stop_for_update_failing_before_any_stop_says_nothing_was_stopped(self):
+        # The field case: it refuses before stopping anything (an
+        # environment it cannot confirm). Its reason is the message; nothing
+        # is said to be started again and no terminal is named.
+        self.install_old_with_running_proxies()
+        environment = self.environment()
+        environment.update(AITP_STUB_STOP_FOR_UPDATE="1", AITP_STUB_STOP_LIMIT="0")
+        result = self.run_setup(environment=environment)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertEqual(self.installed().read_bytes(), self.old)
+        self.assertEqual(self.actions(program=True), [self.stop_for_update_action()])
+        self.assertEqual(self.active(), ["active-claude", "active-codex"])
+        self.assertIn(f"aitp migrate --stop-for-update failed (exit 1):", output)
+        self.assertIn(STOP_REASON, output)
+        self.assertIn("Nothing was replaced and it reported nothing stopped.", output)
+        self.assertNotIn("started again", output)
+        self.assertNotIn("aitp ui", output)
+        self.assertNotIn("terminal", output)
 
     def install_old_with_a_running_service(self):
         """An installed 0.3 program whose single service runs (no
@@ -1217,7 +1255,7 @@ class PowerShellSetupTests(SetupTests):
                                  [self.stop_for_update_action(), self.service_restore_action()])
                 self.assertEqual(self.active(), ["service-running"])
                 self.assertEqual((self.state / "service-running").read_text(encoding="utf-8"), str(self.stub_root))
-                self.assertIn("nothing was replaced and the local proxies it reported stopped were started again", output)
+                self.assertIn("Nothing was replaced and the local proxies it reported stopped were started again", output)
 
     def test_a_stopped_service_that_cannot_be_started_again_is_reported(self):
         self.install_old_with_a_running_service()
@@ -1284,7 +1322,9 @@ class PowerShellSetupTests(SetupTests):
         self.assertEqual(self.installed().read_bytes(), self.current)
         self.assertEqual(self.actions()[-1], "migrate")
         self.assertFalse(any("start" in action.split() for action in self.actions()), self.actions())
-        self.assertIn("aitp migrate failed (exit 1)", output)
+        # The reason it wrote ends the setup's failure.
+        self.assertIn("aitp migrate failed (exit 1): STUB migrate failed: something still holds 127.0.0.1:1", output)
+        self.assertIn("error: once the reason it reported (above) is fixed, run:", output)
 
     def test_a_failed_init_after_the_update_says_to_run_migrate(self):
         self.install_old_with_running_proxies()
@@ -1397,9 +1437,15 @@ class PowerShellSetupTests(SetupTests):
                 self.assertEqual(self.actions(program=True), [self.stop_for_update_action(), self.check_action()])
                 self.assertIn("The previous program still runs after the update (aitp __check-replaced exited with ",
                               output)
-                self.assertIn("then run the setup command again.", output)
                 if outcome != "kill":
                     self.assertIn("STUB check-replaced failed", output)
+                # Only exit 1 (something runs it) names programs to close.
+                if outcome == "1":
+                    self.assertIn("Close the program it names (an aitp claude, aitp logs or aitp ui terminal", output)
+                    self.assertIn("then run the setup command again.", output)
+                else:
+                    self.assertNotIn("Close the program", output)
+                    self.assertIn("it could not check; see above). Run the setup command again.", output)
                 self.assertIn("run the setup command again (it ends with aitp migrate)", output)
                 self.assertEqual(self.leftovers(), [])
 

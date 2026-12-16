@@ -315,7 +315,9 @@ enum DirProblem {
 /// writable by others. Unix: not writable by everyone, and writable by its
 /// group only when that group is the user's private group
 /// ([`private_group`]). Windows: owner and access list read from its
-/// security descriptor; anything unreadable is unusable.
+/// security descriptor, the owner and every writer this user, SYSTEM or
+/// Administrators ([`crate::private_file::trusted_writer`]); anything
+/// unreadable is unusable.
 fn owned_dir(path: &Path) -> Result<(), DirProblem> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -376,8 +378,11 @@ fn owned_dir(path: &Path) -> Result<(), DirProblem> {
             )));
         }
     }
+    // Owner and every writer this user, SYSTEM or Administrators, as 0.2.1
+    // checked them: an install from an elevated terminal leaves its
+    // directories owned by Administrators.
     #[cfg(windows)]
-    if let Err(error) = crate::private_file::windows::verify_directory_owned_by_user(path) {
+    if let Err(error) = crate::private_file::windows::verify_directory_writers(path) {
         return Err(DirProblem::Unusable(format!("{error:#}")));
     }
     Ok(())
@@ -766,6 +771,54 @@ mod tests {
         let unknown_user = private_group(unsafe { libc::getegid() });
         crate::private_file::TEST_OWNER.with(|owner| owner.set(None));
         assert!(!unknown_user);
+    }
+
+    /// What an install from an elevated terminal leaves: 0.2.1 created the
+    /// environment directory and wrote `product-dir` without an explicit
+    /// owner, so both are owned by Administrators. Confirmed, as 0.2.1
+    /// accepted it. Needs a token that may name Administrators as an owner
+    /// (an administrator's, as on Windows CI); skipped otherwise.
+    #[cfg(windows)]
+    #[test]
+    fn an_environment_an_elevated_install_created_is_confirmed() {
+        use crate::private_file::windows;
+        let fixture = Fixture::new("claude");
+        let dir = fixture.id.dir(&fixture.root);
+        let record = dir.join(PRODUCT_DIR_FILENAME);
+        fs::remove_file(&record).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        let user = windows::process_user_sid().unwrap();
+        let access = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})");
+        if let Err(error) = windows::try_create_directory_with_sddl(&dir, &format!("O:BA{access}"))
+        {
+            // ERROR_INVALID_OWNER: this token may not name Administrators.
+            assert_eq!(error.raw_os_error(), Some(1307), "{error}");
+            eprintln!("skipped: this token may not make Administrators an owner");
+            return;
+        }
+        windows::try_create_file_with_sddl(
+            &record,
+            &format!("O:BA{access}"),
+            fixture.product.to_str().unwrap().as_bytes(),
+        )
+        .unwrap();
+        // Owner of a file or directory (a directory opens only with
+        // FILE_FLAG_BACKUP_SEMANTICS).
+        let owner = |path: &Path| {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let handle = fs::OpenOptions::new()
+                .access_mode(windows::READ_CONTROL)
+                .share_mode(windows::SHARE_ALL)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | windows::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            windows::Security::of(&handle).unwrap().owner_sid().unwrap()
+        };
+        assert_eq!(owner(&dir), "S-1-5-32-544");
+        assert_eq!(owner(&record), "S-1-5-32-544");
+        assert_eq!(owned_if_present(&dir), Ok(true));
+        assert_eq!(fixture.verify().verified, Verified::Confirmed);
     }
 
     #[cfg(unix)]
