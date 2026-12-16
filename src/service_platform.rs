@@ -771,16 +771,35 @@ fn stop_manager() -> Result<StopOutcome> {
 #[cfg(target_os = "macos")]
 fn stop_manager() -> Result<StopOutcome> {
     let target = launchd_target()?;
+    let launchctl = crate::macos_launchctl_command();
     let was_running = registry::manager_main_pid();
-    if crate::macos_launchd_loaded(&target) {
+    let loaded = launchd_loaded(&launchctl, &target);
+    if loaded == Ok(true) {
         crate::run_launchctl(&["bootout", &target])?;
     }
-    // Not started again at the next login.
+    // Not started again at the next login (`launchd_ensure` enables it
+    // again before its bootstrap).
     if definition_path()?.is_some_and(|path| path.exists()) {
         crate::run_launchctl(&["disable", &target])?;
     }
-    if crate::macos_launchd_loaded(&target) {
-        bail!("the background service {target} is still loaded after bootout");
+    if let Err(reason) = loaded {
+        return Ok(StopOutcome::Unknown(reason));
+    }
+    // `bootout` returns before launchd has unloaded the service (about 3 s
+    // measured): wait for it, as the uninstall does.
+    match wait_unloaded(
+        || launchd_loaded(&launchctl, &target),
+        LAUNCHD_UNLOAD_WAIT,
+        LAUNCHD_UNLOAD_POLL,
+    ) {
+        Unloaded::Yes => {}
+        Unloaded::StillLoaded => {
+            return Ok(StopOutcome::Unknown(format!(
+                "the background service {target} is still loaded {} s after bootout",
+                LAUNCHD_UNLOAD_WAIT.as_secs()
+            )));
+        }
+        Unloaded::QueryFailed(reason) => return Ok(StopOutcome::Unknown(reason)),
     }
     match was_running {
         Ok(Some(pid)) => wait_gone(pid, Duration::from_secs(10)),
@@ -792,6 +811,68 @@ fn stop_manager() -> Result<StopOutcome> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn stop_manager() -> Result<StopOutcome> {
     Ok(StopOutcome::NotRunning)
+}
+
+/// How long `stop` waits for launchd to unload the service after
+/// `bootout` (as `aitp uninstall` does), and how often it asks.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const LAUNCHD_UNLOAD_WAIT: Duration = Duration::from_secs(10);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const LAUNCHD_UNLOAD_POLL: Duration = Duration::from_millis(100);
+
+/// What [`wait_unloaded`] saw.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum Unloaded {
+    Yes,
+    /// Still loaded at the deadline.
+    StillLoaded,
+    /// A query failed (never read as "not loaded").
+    QueryFailed(String),
+}
+
+/// Asks `loaded` (`Ok(true)`: loaded) every `poll` until it says not
+/// loaded, for up to `wait` (at least one query, and one more at the
+/// deadline).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn wait_unloaded(
+    mut loaded: impl FnMut() -> std::result::Result<bool, String>,
+    wait: Duration,
+    poll: Duration,
+) -> Unloaded {
+    let deadline = Instant::now() + wait;
+    loop {
+        match loaded() {
+            Ok(false) => return Unloaded::Yes,
+            Err(reason) => return Unloaded::QueryFailed(reason),
+            Ok(true) => {}
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Unloaded::StillLoaded;
+        }
+        std::thread::sleep(poll.min(deadline - now));
+    }
+}
+
+/// Whether `<launchctl> print <target>` finds the service: exit 0 loaded,
+/// 113 ("Could not find service") not loaded, anything else a failed
+/// query.
+#[cfg(target_os = "macos")]
+fn launchd_loaded(launchctl: &str, target: &str) -> std::result::Result<bool, String> {
+    let output = std::process::Command::new(launchctl)
+        .args(["print", target])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("launchctl: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(113) => Ok(false),
+        _ => Err(format!(
+            "launchctl print {target} exited with {}",
+            output.status
+        )),
+    }
 }
 
 /// Waits up to `wait` for `pid` to exit: `Stopped` once gone, an error
@@ -999,5 +1080,92 @@ WantedBy=default.target\n",
             label.strip_prefix(BRAND.service.launchd_label),
             Some(".service")
         );
+    }
+
+    /// `launchctl bootout` returns before the service is unloaded (the
+    /// field: about 3 s): `stop` waits for it. A query that keeps saying
+    /// loaded for a few polls, then not loaded, is unloaded; still loaded
+    /// at the deadline, or a failed query, is not.
+    #[test]
+    fn stop_waits_for_launchd_to_unload_after_bootout() {
+        let poll = Duration::from_millis(1);
+        let mut calls = 0;
+        let outcome = wait_unloaded(
+            || {
+                calls += 1;
+                Ok(calls <= 3)
+            },
+            Duration::from_secs(10),
+            poll,
+        );
+        assert_eq!((outcome, calls), (Unloaded::Yes, 4));
+        let mut calls = 0;
+        let outcome = wait_unloaded(
+            || {
+                calls += 1;
+                Ok(true)
+            },
+            Duration::from_millis(30),
+            poll,
+        );
+        assert_eq!(outcome, Unloaded::StillLoaded);
+        assert!(calls >= 2, "{calls}");
+        let mut calls = 0;
+        let outcome = wait_unloaded(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Ok(true)
+                } else {
+                    Err("launchctl print exited with 5".to_string())
+                }
+            },
+            Duration::from_secs(10),
+            poll,
+        );
+        assert_eq!(
+            (outcome, calls),
+            (
+                Unloaded::QueryFailed("launchctl print exited with 5".to_string()),
+                3
+            )
+        );
+    }
+
+    /// The same through a fake `launchctl` (macOS): `print` exits 0 for
+    /// its first 3 calls (still loaded), then 113 (no such service); an
+    /// exit other than 0 and 113 is a failed query.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_fake_launchctl_that_stays_loaded_for_a_few_polls_unloads() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("count");
+        let fake = dir.path().join("launchctl");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = print ] || exit 2\necho x >> '{}'\n\
+                 [ $(( $(wc -l < '{}') )) -gt 3 ] && exit 113\nexit 0\n",
+                count.display(),
+                count.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let fake = fake.to_str().unwrap();
+        let target = "gui/501/example.service";
+        let outcome = wait_unloaded(
+            || launchd_loaded(fake, target),
+            LAUNCHD_UNLOAD_WAIT,
+            Duration::from_millis(10),
+        );
+        assert_eq!(outcome, Unloaded::Yes);
+        assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 4);
+        // Any other exit is never "not loaded".
+        let failing = dir.path().join("failing");
+        fs::write(&failing, "#!/bin/sh\nexit 5\n").unwrap();
+        fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(launchd_loaded(failing.to_str().unwrap(), target).is_err());
     }
 }
