@@ -44,18 +44,19 @@ powershell -c "irm https://github.com/2742zdz/AITP/releases/latest/download/setu
 清单核对大小和 SHA-256 后安装：`~/.local/bin/aitp`，Windows 上是
 `%LOCALAPPDATA%\AITP\bin\aitp.exe`（并加入用户 PATH）。已经是最新版的程序不会重新
 下载；更新的版本会保留。被替换的程序以 `aitp-previous`（`aitp-previous.exe`）的
-名字留在旁边。然后它运行 `aitp init --base-url ... --api-key ...`，配置 Claude
-Code 并启动（或刷新）本地代理服务。再次运行安装程序会更新 AITP 并重新应用给定的
-Gateway。
+名字留在旁边。然后它运行 `aitp init --base-url ... --api-key ...` 配置 Claude
+Code，再运行 `aitp migrate`，确保由一个后台服务运行所有环境（0.3.0 起，见“从 0.2.x
+升级”）。`aitp migrate` 失败时，安装程序会说明安装没有完成，显示原因以及处理后要运行的命令。
+再次运行安装程序会更新 AITP 并重新应用给定的 Gateway。
 
 | bash | PowerShell | |
 | --- | --- | --- |
 | `--base-url URL` | `-BaseUrl URL` | Gateway 地址（必填） |
 | `--api-key KEY` | `-ApiKey KEY` | API Key；省略时以不回显的方式询问 |
 | `--install-dir DIR` | `-InstallDir DIR` | 换一个安装目录（也可用 `AITP_INSTALL_DIR`） |
-| `--no-start` | `-NoStart` | 只配置，不启动本地代理（之后用 `aitp start`） |
+| `--no-start` | `-NoStart` | 只配置，不启动本地代理，也不运行 `aitp migrate`（之后自己运行） |
 | `--codex` | `-Codex` | 同时配置 Codex（`aitp init-codex`） |
-| `--install-only` | `-InstallOnly` | 只安装或更新程序 |
+| `--install-only` | `-InstallOnly` | 只安装或更新程序；不运行 `aitp migrate`（之后自己运行） |
 | `--verbose` | `-Verbose` | 显示每一步和完整的 `aitp init` 输出（默认只显示简短摘要；警告和错误总会显示） |
 | `--proxy URL` | `-Proxy URL` | 通过这个 HTTP 代理下载，`http://host:port` 或 `http://user:password@host:port`（0.2.0 起的安装程序） |
 
@@ -72,8 +73,16 @@ PowerShell 的记录（transcript）里；百分号编码只是编码，不是�
 的双引号里，CMD 会展开 `%…%`，PowerShell 会展开 `$`，这会改变这样的密码。这里最好用
 不需要凭据的代理（例如本机上的代理），或者用过后可以作废的凭据。
 
-Windows 上正在运行的 `aitp.exe` 无法被替换：安装程序会停止正在运行的本地代理，
-替换程序后再启动它们（使用 `-NoStart` 时、以及安装失败时也会这样做）。替换分两次
+Windows 上正在运行的 `aitp.exe` 无法被替换。替换之前，安装程序会让下载的新程序停止
+所有环境的后台服务（或 0.2.x 的本地代理），最后由 `aitp migrate` 重新启动。其他仍在
+运行 `aitp.exe` 的程序不会被停止：开着 `aitp claude` 的终端、`aitp logs`、`aitp ui`
+或前台运行的 `aitp`。安装程序会列出它们的 pid，不替换任何东西并以失败结束：
+**请先关闭这些终端**，再重新运行命令。如果停止到一半失败，安装程序会用已安装的程序
+重新启动它停掉的，并且不替换。程序替换之后，安装程序自己不再启动任何东西：如果接着
+`aitp init` 或 `aitp migrate` 失败，本地代理会保持停止，直到你处理好原因并重新运行
+`aitp migrate`（或安装命令）。使用 `-NoStart`、`-InstallOnly` 或
+`AITP_SKIP_START=1` 时，它停止正在运行的 Claude Code 和 Codex 代理，替换程序后再启动它们，
+有一个启动不了就以失败结束。替换分两次
 重命名（旧程序移开、新程序放到位），不是一个原子操作：如果第二次重命名失败，安装
 程序会把旧程序移回去；如果连这一步也失败（或安装程序在中途被终止），旧程序会以
 `.aitp.replace.*` 的名字留在旁边，错误信息会写明要把哪个文件改回 `aitp.exe`。
@@ -116,7 +125,7 @@ aitp init-codex --base-url https://gateway.example.com --api-key <api_key> [--we
 
 ```sh
 aitp start            # 安装并启动用户服务
-aitp status           # 查看服务状态
+aitp status           # 查看服务和每个环境的状态
 aitp claude           # 通过本地代理启动 Claude Code
 aitp codex            # 通过本地代理启动 Codex
 aitp doctor           # 检查代理和客户端配置
@@ -224,6 +233,9 @@ Claude 路由尚未移进 `providers.json`：两个 list 命令把它标成 `(pe
   修改服务商地址的路径或出口）时，终端里会先询问；其他情况必须带 `--yes`，否则不保存、保持
   当前选择（一键 `init` 也是如此，此时 config.json 的路由保持不变）。
 
+下面两段“回退”都是原地替换程序，只适用于已安装的程序是 **0.2.x** 的情况。从 0.3.0
+起不能原地回退：见“从 0.2.x 升级”下的“回退到 0.2.x”。
+
 **回退到没有模型映射的版本（0.2.x）。** 先用**新**程序运行任一写命令或 `aitp restart`
 （完成未结束的操作），对 `aitp doctor` 在 “store schema” 下列出的每个配置运行
 `aitp profile edit <名称> --reset`，再用 `aitp doctor` 确认存储是 schema 1 且没有待恢复
@@ -264,6 +276,153 @@ Key 时，0.1.x 下换过的 Key 才会被自动导入；其他情况会提示�
 这些步骤在 Linux x86_64 上实际跑过一次（main → v0.1.7 → main，后台代理，模拟
 Gateway，Claude Code 2.1.326 的真实 `claude -p`）：第 5 步之后和再次升级之后请求都
 正常。
+
+## 多个环境（0.3.0 起）
+
+**环境**是 AITP 服务的一个 Claude Code 或 Codex 配置目录，有自己的服务商、本地 CA、
+端口和 Claude Code 设置。**默认**环境服务 `~/.claude` 和 `~/.codex`。把
+`CLAUDE_CONFIG_DIR`（Claude Code）或 `CODEX_HOME`（Codex）指向另一个目录，并在设置
+了它的情况下运行 `aitp init`（或 `aitp init-codex`），就会建立一个独立环境；它的
+id 是 `claude-<24 位十六进制>`（Codex 是 `codex-…`），数据在
+`~/.aitp/environments/<id>`（设置了 `AITP_HOME` 时在它下面）。例如用
+[direnv](https://direnv.net) 让某个项目使用自己的 Claude Code 配置：
+
+```sh
+cd ~/work/project
+echo 'export CLAUDE_CONFIG_DIR="$HOME/.claude-project"' >> .envrc
+direnv allow
+aitp init --base-url https://gateway.example.com --api-key <api_key>
+claude            # 在这个目录里，Claude Code 现在使用这个环境
+```
+
+**一个后台服务。** 0.3.0 起由一个后台服务运行所有环境；每个环境保留自己的端口、CA
+和设置，升级不会改动它们。某个环境出问题（例如端口被占用）只会让这个环境无法服务；
+启动它的命令会指出是哪个环境并以退出码 1 结束。`HTTPS_PROXY`、`NO_PROXY`、
+`SSL_CERT_FILE` 这类变量现在对整个服务生效，取自启动服务的地方（服务管理器；Windows
+和没有 systemd 的 Linux 上是启动服务的那条命令）；`aitp status` 会列出设置了哪些
+（“service inputs”）。改了之后运行 `aitp --environment all restart`。
+
+**命令。** 运行过 `aitp migrate`（见“从 0.2.x 升级”）之后，`start`、`stop`、
+`restart`、`status`、`logs` 和 `doctor` 接受 `--environment
+all|default|claude|codex|<id>`，写在命令前面。`claude` 和 `codex` 指
+`CLAUDE_CONFIG_DIR` / `CODEX_HOME` 选中的环境。不带这个选项时作用于所有环境，除非设置
+了 `CLAUDE_CONFIG_DIR` 或 `CODEX_HOME`（例如 direnv 在项目里设置的）：这时只作用于
+那个环境。`aitp status` 会列出各环境的 id。
+
+```sh
+aitp status                                   # 服务和每个环境的状态
+aitp --environment all restart                # 重启整个服务
+aitp --environment default stop               # 只停止默认环境
+aitp --environment claude-<24 位十六进制> start   # 重新启动某个环境
+aitp --environment claude-<24 位十六进制> logs    # 某个环境的日志
+```
+
+停止某个环境会被记住：之后重启服务或重启电脑，它都保持停止，直到你再启动它
+（`aitp claude` 和 `aitp codex` 需要时会启动它）。停止的环境不能 `restart`，请用
+`start`。`aitp --environment all stop` 停止服务本身，各环境“启动 / 停止”的选择保持
+不变。修改环境配置的命令（`init`、`provider`、`profile`、`upstream-proxy`、
+`rotate-secret`）仍然只作用于一个环境：由 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 选中的
+那个，所以请在项目目录里运行。
+
+**管理页。** 运行 `aitp migrate` 之后，`aitp ui` 列出所有环境，顶部可以切换，每个
+环境都可以启动和停止。Claude Code 环境照旧显示服务商和配置；Codex 环境只显示状态，
+可以启动和停止。“添加目录”（仅 Claude Code）用一个目录、Gateway 地址和 Key 建立一个
+全新的环境，登记并启动它。已经有环境（包括没完成的）的目录会被拒绝，并给出在终端里
+完成它的命令（`CLAUDE_CONFIG_DIR=<目录> aitp init`）；`~/.claude` 以及与其他环境目录
+相同、包含或位于其中的目录也会被拒绝。Claude Code 只在 `CLAUDE_CONFIG_DIR` 指向这个
+目录时才使用新环境，所以请在项目里设置这个变量（如上）。运行 `aitp migrate` 之前，管理页只管理打开它
+的那个环境，并提示运行 `aitp migrate`。
+
+**已打开的会话。** Claude Code 在启动时读取 `CLAUDE_CONFIG_DIR`。在项目的环境添加之前
+就已打开的会话，会继续使用它启动时的配置：请关闭后重新打开。
+
+**已知限制。**
+
+- 所有环境共用一个进程。它崩溃时，systemd（Linux）和 launchd（macOS）会重新拉起；
+  Windows 和没有 systemd 的 Linux 不会，直到 `aitp claude`、`aitp codex` 或
+  `aitp start` 启动它。
+- Windows：在 OpenSSH 会话里启动的后台服务会随会话结束（与 0.2.x 相同）。请在桌面上的
+  终端里启动。
+- 新环境在 `aitp init` 时分到一个空闲端口，但在服务开始监听之前，别的程序可能先占用
+  它。这时这个环境会报告端口被其他程序占用（退出码 1）：停掉那个程序，再运行
+  `aitp --environment <id> restart`。
+- Linux 和 macOS：`aitp update` 替换程序期间，在另一个终端运行的 `start` 或 `stop`
+  可能让服务停在相反的状态。之后运行 `aitp --environment all restart`。
+
+## 从 0.2.x 升级
+
+0.2.x 为每个环境运行一个后台服务。`aitp migrate` 把它们换成 0.3.0 的一个服务：找到
+所有环境的旧服务，停止并删除它们，登记这些环境，再启动新服务。原来在运行的环境会
+重新运行（每个中断几秒）；原来停着的环境登记为停止（需要时
+`aitp --environment <id> start`）。端口、CA 和 Claude Code 设置保持不变。
+`aitp migrate` 作用于所有环境（不接受 `--environment`），随时可以重新运行，每次都从
+它看到的现状开始。
+
+- **用一键命令**（推荐）：它在 `aitp init` 之后运行 `aitp migrate`，不需要再做别的。
+  带 `--no-start` / `-NoStart`、`--install-only` / `-InstallOnly` 或
+  `AITP_SKIP_START=1` 时不运行，最后提示 `Next: aitp migrate`。
+- **用 `aitp update`**：新程序让旧服务照常工作；`aitp status`、`aitp claude`、
+  `aitp codex` 和 `aitp ui` 会提示运行 `aitp migrate`。请自己运行它；在此之前不能统一
+  管理多个环境。迁移之前，0.3.x 的 `aitp update` 会拒绝安装 0.4.0 或更高版本。
+- **Windows 上**，运行一键命令之前，请关闭所有运行着 `aitp claude`（以及 `aitp logs`、
+  `aitp ui`）的终端；见“安装”。
+
+**`aitp migrate` 退出码为 0**，表示一个服务已在运行，且每个应该运行的环境都已确认；
+否则为 **1**，并显示原因和“Fix this, then run `aitp migrate` again”。如果它报告端口
+被占用或某个旧代理停不掉，结束它显示的 pid 对应的进程（`kill <pid>`；Windows 上用任务
+管理器或 `taskkill /PID <pid>`），再运行 `aitp migrate`。`aitp migrate` 被中断时原来
+在运行的环境，在下一次成功之后会重新运行（期间你手动停掉的也一样：之后再停一次）。
+
+**升级之后**，`aitp update` 会重启整个服务：所有环境都会短暂中断，仍在流式返回的响应
+会被切断。
+
+### 回退到 0.2.x
+
+不支持原地降级。0.3.x 的问题通过新版本修复（`aitp update`，或重新运行一键命令）。
+如果必须回退，唯一的办法是完全卸载 0.3，再安装 0.2.1：
+
+1. 记下你的 Gateway 地址和 Key：卸载会连同每个环境的 AITP 数据一起删除它们。关闭
+   Claude Code、Codex 和所有运行着 `aitp claude` 或 `aitp logs` 的终端。
+2. 用 **0.3** 的程序运行 `aitp uninstall`。没能全部删除时它会以失败结束并列出剩下的
+   东西（例如 Windows 上仍在运行的 `aitp logs` 会占住程序文件）：关掉它再运行一次。
+   程序本身必须被删掉，因为 0.2.1 的安装程序会保留已安装的更新版本。
+3. 运行 0.2.1 的一键命令，并把下载地址固定到 v0.2.1。不带 `--download-base` /
+   `-DownloadBase` 的话，即使是 0.2.1 的安装程序也会安装最新发布版；aitp.lol 提供的
+   也是最新版的安装程序。
+
+   ```sh
+   curl -fsSL https://github.com/2742zdz/AITP/releases/download/v0.2.1/setup.sh | bash -s -- \
+       --download-base https://github.com/2742zdz/AITP/releases/download/v0.2.1 \
+       --base-url https://gateway.example.com --api-key '<api_key>'
+   ```
+
+   ```powershell
+   powershell -c "irm https://github.com/2742zdz/AITP/releases/download/v0.2.1/setup.ps1 | iex; Install-Aitp -DownloadBase 'https://github.com/2742zdz/AITP/releases/download/v0.2.1' -BaseUrl 'https://gateway.example.com' -ApiKey '<api_key>'"
+   ```
+
+4. 独立环境：在每个项目里（设置好它的 `CLAUDE_CONFIG_DIR` / `CODEX_HOME`）重新运行
+   `aitp init`。
+
+### 恢复命令
+
+| 状况 | 命令 |
+| --- | --- |
+| 还没迁移、迁移失败或被中断、残留旧服务定义 | `aitp migrate` |
+| `aitp migrate` 报告端口被占用或某个旧代理停不掉 | 结束显示的 pid（或占用该地址的进程），再 `aitp migrate` |
+| 服务属于另一个 AITP 目录（`AITP_HOME`） | `AITP_HOME=<那个目录> aitp --environment all stop`，或带那个 `AITP_HOME` 运行 `aitp uninstall` |
+| 默认环境已停止 | `aitp --environment default start` |
+| 独立环境已停止 | `aitp --environment <id> start` |
+| 某个环境报告端口被其他程序占用 | 停掉那个程序，再 `aitp --environment <id> restart` |
+| 未确认（退出码 3） | `aitp --environment <id> status`，按它的提示处理 |
+| 这个环境之前的 `aitp init` 没有完成 | 在项目目录里重新运行那条 `aitp init` |
+| `aitp uninstall` 没有完成 | 再运行一次 `aitp uninstall` |
+| 服务的文件来自更新的版本 | `aitp update`，或重新运行一键命令 |
+| Windows 上由 0.2.x 发起的更新报告失败 | 在普通终端运行 `aitp status`，按它的提示处理 |
+| 回退到 0.2.x | `aitp uninstall`，再运行固定版本的 0.2.1 一键命令（见上） |
+
+服务类命令（以及迁移之后的 `init` / `init-codex`）的退出码：0 完成，1 失败，3 未确认
+（改动已保存，但服务没有及时确认），4 被覆盖（另一条命令同时改了同一个环境；用
+`aitp status` 查看）。`aitp migrate` 只返回 0 或 1。
 
 ## 更新与签名
 
