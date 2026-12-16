@@ -1,8 +1,7 @@
-# AITP 0.3.0 release notes (draft)
+# AITP 0.3.0 release notes
 
-Draft for the 0.3.0 release; check every item against the final
-implementation before publishing. Details: README, "Several environments"
-and "Upgrading from 0.2.x".
+Released 2026-12-16. Details: README, "Several environments" and
+"Upgrading from 0.2.x".
 
 中文在后面。
 
@@ -96,7 +95,7 @@ and "Upgrading from 0.2.x".
 
 ---
 
-# AITP 0.3.0 发布说明（草稿）
+# AITP 0.3.0 发布说明
 
 ## 变化
 

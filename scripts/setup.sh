@@ -491,7 +491,7 @@ main() {
   elif [ "${started}" = 0 ]; then
     note "Done: Claude Code is set up for the AITP local proxy; setup did not start it."
   else
-    note "Done: AITP is installed and migrated; each environment's state is in the report above."
+    note "Done: AITP is installed and its local service runs; each environment's state (and whether anything was migrated) is in the report above."
   fi
   if [ "${on_path}" = 0 ]; then
     say "${install_dir} is not on your PATH; to run aitp by name, add this line to your shell profile"

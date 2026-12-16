@@ -271,6 +271,13 @@ fn migrates_running_and_stopped_environments() {
     assert_eq!(codex.origin.as_deref(), Some(ORIGIN_MIGRATED_UNKNOWN));
     assert_eq!(written.environments["default"].origin, None);
     assert!(!legacy.intent_path().exists());
+    // The summary says what happened: a migration.
+    let summary = format!(
+        "{} now uses the single {} service: migrated from the older per-environment services (3 environment(s) registered)",
+        legacy.root().display(),
+        BRAND.product_name
+    );
+    assert!(lines.contains(&summary), "{lines:?}");
     // Step 6.
     assert_eq!(legacy.service.starts.get(), 1);
     assert!(
@@ -309,6 +316,18 @@ fn running_it_again_changes_nothing() {
     assert!(!lines.iter().any(|line| line.starts_with("stopped: ")));
     assert!(!legacy.intent_path().exists());
     assert_eq!(legacy.host.signals.borrow().len(), 2);
+    // Nothing older was left (as after a fresh installation's init): the
+    // summary claims no migration.
+    let summary = format!(
+        "{} already uses the single {} service; nothing to migrate (3 environment(s) registered)",
+        legacy.root().display(),
+        BRAND.product_name
+    );
+    assert!(lines.contains(&summary), "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("migrated from")),
+        "{lines:?}"
+    );
 }
 
 #[test]

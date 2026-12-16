@@ -515,6 +515,11 @@ pub(crate) fn migrate(
     for note in &discovery.notes {
         say(&format!("note: {note}"));
     }
+    // What the summary may claim: something older was moved (the old
+    // layout, or an old service definition still found in the new one,
+    // as after an interrupted run) or nothing was (a fresh installation's
+    // init already created the registry).
+    let moved_older = matches!(layout, Layout::Old) || !discovery.definitions.is_empty();
     pause::point("discovered");
 
     // Step 2: the intent is on disk before anything is stopped; a damaged
@@ -665,12 +670,21 @@ pub(crate) fn migrate(
     }
 
     // Step 6: no lock held; the operation layer takes L4 itself.
-    say(&format!(
-        "{} uses the single {} service ({} environment(s) registered)",
-        root.display(),
-        BRAND.product_name,
-        written.environments.len()
-    ));
+    if moved_older {
+        say(&format!(
+            "{} now uses the single {} service: migrated from the older per-environment services ({} environment(s) registered)",
+            root.display(),
+            BRAND.product_name,
+            written.environments.len()
+        ));
+    } else {
+        say(&format!(
+            "{} already uses the single {} service; nothing to migrate ({} environment(s) registered)",
+            root.display(),
+            BRAND.product_name,
+            written.environments.len()
+        ));
+    }
     for line in machine.service.start(root)? {
         say(&line);
     }
