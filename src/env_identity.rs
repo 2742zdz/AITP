@@ -802,7 +802,19 @@ mod tests {
             fixture.product.to_str().unwrap().as_bytes(),
         )
         .unwrap();
-        let owner = |path: &Path| crate::private_file::windows_tests::security_snapshot(path).0;
+        // Owner of a file or directory (a directory opens only with
+        // FILE_FLAG_BACKUP_SEMANTICS).
+        let owner = |path: &Path| {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let handle = fs::OpenOptions::new()
+                .access_mode(windows::READ_CONTROL)
+                .share_mode(windows::SHARE_ALL)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | windows::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            windows::Security::of(&handle).unwrap().owner_sid().unwrap()
+        };
         assert_eq!(owner(&dir), "S-1-5-32-544");
         assert_eq!(owner(&record), "S-1-5-32-544");
         assert_eq!(owned_if_present(&dir), Ok(true));
