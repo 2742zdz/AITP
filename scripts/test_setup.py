@@ -69,7 +69,7 @@ PROXIED_HOST = "releases.aitp.invalid"
 STOP_REASON = "Error: STUB stop-for-update failed: something still holds 127.0.0.1:1"
 STOP_NOTE = "STUB stop-for-update: a line on standard output"
 # The summary after `aitp migrate` succeeded.
-DONE_MIGRATED = "Done: AITP is installed and migrated; each environment's state is in the report above."
+DONE_SERVICE = "Done: AITP is installed and its local service runs; each environment's state (and whether anything was migrated) is in the report above."
 
 # The stub keeps which proxies run as files active-<environment> in
 # AITP_STUB_STATE: `status` reports them, `stop`/`start` change them, `init`
@@ -570,7 +570,7 @@ class SetupTests:
         self.assert_ok(result)
         # Up to date: nothing to install, only the summary.
         self.assertNotIn("Installing AITP", result.stderr)
-        self.assertIn(DONE_MIGRATED, result.stderr)
+        self.assertIn(DONE_SERVICE, result.stderr)
         self.assertEqual(self.mirror.requests, ["/releases/latest/download/aitp-manifest.json",
                                                 f"/releases/download/v{VERSION}/aitp-manifest.json"])
         self.assertEqual(self.calls()[-2:], [self.init_call("0", ""), self.MIGRATE_CALL])
@@ -580,7 +580,7 @@ class SetupTests:
         self.assert_ok(result)
         lines = [line for line in result.stderr.splitlines() if line]
         self.assertEqual(lines[0], f"Installing AITP {VERSION} ...")
-        self.assertIn(DONE_MIGRATED, lines)
+        self.assertIn(DONE_SERVICE, lines)
         self.assertIn("Next: run claude", lines)
         self.assertTrue(any(line.startswith("Manage providers: ") and line.endswith("aitp ui") for line in lines),
                         lines)
@@ -602,7 +602,7 @@ class SetupTests:
         result = self.run_setup(verbose=True)
         self.assert_ok(result)
         for step in ("release manifest", "latest release", "downloading", "configuring Claude Code",
-                     f"installed aitp {VERSION}", "aitp migrate", DONE_MIGRATED):
+                     f"installed aitp {VERSION}", "aitp migrate", DONE_SERVICE):
             self.assertIn(step, result.stderr)
         self.assertNotIn(f"Installing AITP {VERSION} ...", result.stderr)
         self.assertEqual(self.calls(), [self.init_call("1", "", brief=False), self.MIGRATE_CALL])
@@ -856,7 +856,7 @@ class SetupTests:
                 self.assert_ok(result)
                 self.assertFalse(any("migrate" in action for action in self.actions()), self.actions())
                 self.assertRegex(result.stderr, r"(?m)^Next: .*aitp(\.exe)? migrate$")
-                self.assertNotIn(DONE_MIGRATED, result.stderr)
+                self.assertNotIn(DONE_SERVICE, result.stderr)
 
 
 class BashSetupTests(SetupTests, unittest.TestCase):
@@ -1089,7 +1089,7 @@ class PowerShellSetupTests(SetupTests):
         self.assertLessEqual(sum(map(path_hint, lines)), 1, lines)
         self.assertEqual([line for line in lines if not path_hint(line)], [
             f"Installing AITP {VERSION} ...",
-            DONE_MIGRATED,
+            DONE_SERVICE,
             "Next: run claude",
             "Check: aitp doctor    Remove: aitp uninstall",
             "Manage providers: aitp ui",
@@ -1135,6 +1135,38 @@ class PowerShellSetupTests(SetupTests):
         self.assertIn("-BaseUrl is required", result.stderr)
         self.assertIn("Usage: Install-Aitp", result.stdout + result.stderr)
         self.assertFalse(self.installed().exists())
+
+    def test_an_uncaught_failure_shows_its_reason_once(self):
+        # Neither the documented line nor a script run with -File catches
+        # the error: PowerShell shows it. Windows PowerShell 5.1 (NormalView,
+        # its default) repeated the text of a thrown string as the error id
+        # and the category's target.
+        environment = dict(self.environment(), TEST_KEY=KEY)
+        bad_url = "ftp://gateway.example.com"
+        install = str(self.install)
+        runs = {
+            "documented line": ["-Command",
+                                f"$ErrorView = 'NormalView'; irm {self.setup_url()} | iex; "
+                                f"Install-Aitp -BaseUrl '{bad_url}' -ApiKey $env:TEST_KEY "
+                                f"-InstallDir {self.quote(install)}"],
+            "-File": ["-File", str(HERE / "setup.ps1"), "-BaseUrl", bad_url, "-ApiKey", "test-key",
+                      "-InstallDir", install],
+        }
+        for name, arguments in runs.items():
+            with self.subTest(run=name):
+                result = subprocess.run([self.shell, "-NoProfile", "-NonInteractive"] + arguments,
+                                        env=environment, capture_output=True, text=True, encoding="utf-8",
+                                        errors="replace", stdin=subprocess.DEVNULL, timeout=180)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, output)
+                # Without white space: the console may wrap a long line anywhere.
+                shown = re.sub(r"\s", "", output)
+                reason = re.sub(r"\s", "", "-BaseUrl is not an http(s) URL without credentials")
+                self.assertEqual(shown.count(reason), 1, output)
+                if name == "documented line":
+                    self.assertIn("AitpSetupFailed", shown)
+                self.assertFalse(self.installed().exists())
+                self.assertEqual(self.calls(), [])
 
     def test_install_aitp_help(self):
         result = self.powershell(f"irm {self.setup_url()} | iex; Install-Aitp -Help")
@@ -1218,7 +1250,7 @@ class PowerShellSetupTests(SetupTests):
         self.assertEqual(self.active(), ["active-claude"])
         # The `stopped:` lines are not shown on success.
         self.assertNotIn("stopped:", result.stdout + result.stderr)
-        self.assertIn(DONE_MIGRATED, result.stderr)
+        self.assertIn(DONE_SERVICE, result.stderr)
         self.assertEqual(self.leftovers(), [])
 
     def test_a_failed_stop_for_update_replaces_nothing_and_starts_the_stopped_again(self):
@@ -1282,7 +1314,7 @@ class PowerShellSetupTests(SetupTests):
                     self.assertTrue(process_alive(int(pid_file.read_text(encoding="utf-8").strip())),
                                     "the long-lived process ended before setup did; nothing was tested")
                     self.assertLess(elapsed, 60)
-                    self.assertIn(DONE_MIGRATED, result.stderr)
+                    self.assertIn(DONE_SERVICE, result.stderr)
                 finally:
                     # Windows: it runs the installed program, which stays
                     # locked until it has exited.
@@ -1415,6 +1447,7 @@ class PowerShellSetupTests(SetupTests):
         # Its reason reaches the console once (straight from the program).
         self.assertEqual(output.count("STUB migrate failed: something still holds 127.0.0.1:1"), 1, output)
         self.assertIn("aitp migrate failed (exit 1); see the reason it printed above.", output)
+        self.assertEqual(output.count("aitp migrate failed (exit 1)"), 1, output)
 
     def test_a_failed_init_after_the_update_says_to_run_migrate(self):
         self.install_old_with_running_proxies()

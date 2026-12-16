@@ -475,7 +475,7 @@ main() {
   # with --install-only, --no-start or AITP_SKIP_START=1 (nothing is moved
   # then; the summary says to run it).
   if [ "${install_only}" = 0 ] && [ "${started}" = 1 ]; then
-    detail "moving the local proxies onto the single local service (aitp migrate)"
+    detail "checking the single local service and migrating older proxies if needed (aitp migrate)"
     local migrate_status=0
     "${install_path}" migrate </dev/null || migrate_status=$?
     if [ "${migrate_status}" != 0 ]; then
@@ -491,7 +491,7 @@ main() {
   elif [ "${started}" = 0 ]; then
     note "Done: Claude Code is set up for the AITP local proxy; setup did not start it."
   else
-    note "Done: AITP is installed and migrated; each environment's state is in the report above."
+    note "Done: AITP is installed and its local service runs; each environment's state (and whether anything was migrated) is in the report above."
   fi
   if [ "${on_path}" = 0 ]; then
     say "${install_dir} is not on your PATH; to run aitp by name, add this line to your shell profile"

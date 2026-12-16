@@ -880,19 +880,19 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             # Moves every environment's local proxy onto the one local service
             # (and starts again what ran before the update) and reports each
             # environment. Only exit code 0 counts.
-            Write-Detail "moving the local proxies onto the single local service (aitp migrate)"
+            Write-Detail "checking the single local service and migrating older proxies if needed (aitp migrate)"
             # Not through a pipe: the service it starts would inherit the
             # pipe's write end and setup would never finish. Its reason
             # reaches the console directly, once.
             $code = Invoke-Program $installPath @("migrate")
             $State.MigratePending = $false
             if ($code -ne 0) {
-                Write-Setup "error: aitp migrate failed (exit $code); setup is NOT complete."
-                Write-Setup "error: once the reason it printed above is fixed, run:"
+                # The exit code is in the error thrown below, once.
+                Write-Setup "error: setup is NOT complete; once the reason aitp migrate printed above is fixed, run:"
                 Write-Setup "error:   aitp migrate$newTerminal"
                 throw "aitp migrate failed (exit $code); see the reason it printed above."
             }
-            Write-Note "Done: AITP is installed and migrated; each environment's state is in the report above."
+            Write-Note "Done: AITP is installed and its local service runs; each environment's state (and whether anything was migrated) is in the report above."
             $started = $true
         }
         else {
@@ -927,11 +927,25 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     $State = @{ Stopped = New-Object Collections.ArrayList; StoppedServices = New-Object Collections.ArrayList; Program = $null; ByDirectory = $false; MigratePending = $false; Reason = "" }
     # -Proxy given, even empty (an empty value is refused, never ignored).
     $ProxyGiven = $PSBoundParameters.ContainsKey("Proxy")
+    # Windows PowerShell 5.1 shows an uncaught `throw "<text>"` with the text
+    # again as its error id (and as the target in its category line), so the
+    # reason appeared twice. Thrown on as a record with a short id and no
+    # target, it is shown once; the exception (its message) and the failure
+    # of the command are the same.
+    function New-SetupError {
+        param([Exception]$Exception, $Details)
+        $record = New-Object Management.Automation.ErrorRecord -ArgumentList @(
+            $Exception, "AitpSetupFailed", [Management.Automation.ErrorCategory]::NotSpecified, $null)
+        if ($Details) { $record.ErrorDetails = $Details }
+        $record
+    }
     $completed = $false
     try {
         Invoke-AitpSetup
         $completed = $true
     }
+    catch [Management.Automation.PipelineStoppedException] { throw }
+    catch { throw (New-SetupError $_.Exception $_.ErrorDetails) }
     finally {
         # On a failure the error that ended the setup stays the one thrown;
         # a proxy that cannot be started again is shown as well.
@@ -941,7 +955,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             Write-Setup "error: setup is NOT complete and the local proxies stopped for the update are not running; once the problem is fixed, run the setup command again (it ends with aitp migrate)"
         }
         if ($completed -and $failures.Count) {
-            throw "Not every AITP local proxy stopped to replace the program could be started again (see above)."
+            throw (New-SetupError (New-Object Management.Automation.RuntimeException -ArgumentList "Not every AITP local proxy stopped to replace the program could be started again (see above)."))
         }
     }
 }
