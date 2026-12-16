@@ -26,6 +26,7 @@ unsafe extern "system" {
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn TerminateProcess(handle: Handle, exit_code: u32) -> i32;
     fn GetExitCodeProcess(handle: Handle, exit_code: *mut u32) -> i32;
+    fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
     fn QueryFullProcessImageNameW(
         handle: Handle,
         flags: u32,
@@ -35,6 +36,38 @@ unsafe extern "system" {
 }
 
 const PROCESS_TERMINATE: u32 = 0x0001;
+const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+/// Called right before a detached supervisor or background worker is
+/// spawned: this process's own standard handles stop being inheritable.
+///
+/// Rust's `Command::spawn` calls `CreateProcessW` with `bInheritHandles`
+/// set (it has to, to hand the child the standard handles it was given),
+/// so the child receives every inheritable handle of this process, not
+/// only its three standard ones. Our standard handles came from the
+/// caller, inheritable: when the caller reads our output through a pipe
+/// (setup.ps1), a long-lived child would hold that pipe's write end and
+/// the caller's read would never end. The child's own standard handles
+/// are set explicitly (null or the service log), which `std` duplicates
+/// for it regardless of this flag, and so does a later `Stdio::inherit`.
+/// Other inheritable handles a caller passed in cannot be listed here
+/// (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` is not reachable through a stable
+/// `Command`); setup.ps1 therefore never reads through a pipe the output
+/// of a command that may start one.
+pub(crate) fn keep_std_handles_from_children() {
+    use std::os::windows::io::AsRawHandle;
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if !handle.is_null() {
+            // SAFETY: a handle of this process (or an invalid one, which
+            // only makes the call fail); best effort.
+            unsafe { SetHandleInformation(handle as Handle, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const ERROR_INVALID_PARAMETER: i32 = 87;
@@ -252,6 +285,35 @@ impl Drop for Process {
 pub(crate) mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// Our standard handles are made non-inheritable before a detached
+    /// child is spawned (a pipe a caller reads must not reach it).
+    #[test]
+    fn std_handles_stop_being_inheritable() {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
+        }
+        let handle = std::io::stderr().as_raw_handle() as Handle;
+        let inherit = |handle: Handle| {
+            let mut flags = 0u32;
+            // SAFETY: a handle of this process and a valid out pointer.
+            (unsafe { GetHandleInformation(handle, &mut flags) } != 0)
+                .then_some(flags & HANDLE_FLAG_INHERIT != 0)
+        };
+        // SAFETY: as above; made inheritable as a caller's pipe would be.
+        if handle.is_null()
+            || unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                == 0
+        {
+            eprintln!("skipped: standard error is not a handle of this process");
+            return;
+        }
+        assert_eq!(inherit(handle), Some(true));
+        keep_std_handles_from_children();
+        assert_eq!(inherit(handle), Some(false));
+    }
 
     fn os_error(code: i32) -> std::io::Error {
         std::io::Error::from_raw_os_error(code)

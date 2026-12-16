@@ -10677,6 +10677,7 @@ fn start_windows_background_proxy() -> Result<u32> {
         .try_clone()
         .with_context(|| format!("failed to clone {}", log_path.display()))?;
 
+    windows_background::keep_std_handles_from_children();
     let mut child = ProcessCommand::new(exe)
         .arg(WINDOWS_BACKGROUND_COMMAND)
         .arg("--instance-v2")

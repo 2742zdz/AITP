@@ -358,6 +358,29 @@ pub(crate) fn trusted_writer(sid: &str, user: &str) -> bool {
     sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID
 }
 
+/// Windows: a SID as a refusal shows it, with the account's name when it
+/// is a well-known one (`S-1-5-32-545 Users`); other SIDs are not looked up
+/// (that may wait on a domain controller).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn account_shown(sid: &str) -> String {
+    let name = match sid {
+        "S-1-1-0" => "Everyone",
+        "S-1-3-0" => "CREATOR OWNER",
+        "S-1-3-4" => "OWNER RIGHTS",
+        "S-1-5-4" => "INTERACTIVE",
+        "S-1-5-11" => "Authenticated Users",
+        "S-1-5-18" => "SYSTEM",
+        "S-1-5-19" => "LOCAL SERVICE",
+        "S-1-5-20" => "NETWORK SERVICE",
+        "S-1-5-32-544" => "Administrators",
+        "S-1-5-32-545" => "Users",
+        "S-1-5-32-546" => "Guests",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" => "TrustedInstaller",
+        _ => return sid.to_string(),
+    };
+    format!("{sid} {name}")
+}
+
 /// A path that can be written into a copyable command exactly: Unicode,
 /// without control characters.
 fn exact_text(path: &Path) -> Option<String> {
@@ -2040,7 +2063,11 @@ pub(crate) mod windows {
         let trusted = |sid: &str| super::trusted_writer(sid, user);
         let owner = security.owner_sid()?;
         if !trusted(&owner) {
-            bail!("{} is owned by another account ({owner})", dir.display());
+            bail!(
+                "{} is owned by another account ({})",
+                dir.display(),
+                super::account_shown(&owner)
+            );
         }
         let entries = security
             .ace_entries()
@@ -2053,7 +2080,11 @@ pub(crate) mod windows {
                         && mask & WRITE_RIGHTS != 0
                         && !trusted(grantee(&sid, &owner))
                     {
-                        bail!("another account may change {}", dir.display());
+                        bail!(
+                            "another account ({}) may change {}",
+                            super::account_shown(&sid),
+                            dir.display()
+                        );
                     }
                 }
                 _ => bail!("{} has an access entry that is not checked", dir.display()),
@@ -2094,7 +2125,11 @@ pub(crate) mod windows {
         };
         let owner = security.owner_sid()?;
         if !trusted(&owner) {
-            bail!("{} is owned by another account", dir.display());
+            bail!(
+                "{} is owned by another account ({})",
+                dir.display(),
+                super::account_shown(&owner)
+            );
         }
         let entries = security
             .ace_entries()
@@ -2107,7 +2142,11 @@ pub(crate) mod windows {
                         && mask & REPLACE_RIGHTS != 0
                         && !trusted(grantee(&sid, &owner))
                     {
-                        bail!("another account may replace {}", dir.display());
+                        bail!(
+                            "another account ({}) may replace {}",
+                            super::account_shown(&sid),
+                            dir.display()
+                        );
                     }
                 }
                 _ => bail!("{} has an access entry that is not checked", dir.display()),
@@ -2273,6 +2312,16 @@ mod gate_tests {
         );
         require_windows_build(16299).unwrap();
         require_windows_build(26100).unwrap();
+    }
+
+    /// A refusal names the account: its SID, with the name of a
+    /// well-known one; any other SID as it is.
+    #[test]
+    fn refused_accounts_are_shown_by_sid_and_known_name() {
+        assert_eq!(account_shown("S-1-5-32-545"), "S-1-5-32-545 Users");
+        assert_eq!(account_shown("S-1-1-0"), "S-1-1-0 Everyone");
+        assert_eq!(account_shown("S-1-5-11"), "S-1-5-11 Authenticated Users");
+        assert_eq!(account_shown("S-1-5-21-1-2-3-1001"), "S-1-5-21-1-2-3-1001");
     }
 
     /// Windows owners and writers of a state directory: this user, SYSTEM
@@ -2998,7 +3047,9 @@ pub(crate) mod windows_tests {
         );
         let error = check_writers(&security, &user, dir).unwrap_err();
         assert!(
-            error.to_string().contains("another account may change"),
+            error
+                .to_string()
+                .contains("another account (S-1-1-0 Everyone) may change"),
             "{error}"
         );
         // CREATOR OWNER is not mapped: inherit-only is ignored, an

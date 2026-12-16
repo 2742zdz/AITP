@@ -35,8 +35,10 @@
 # installed 0.3 program. If it fails (or anything fails before the
 # replacement), the installed program starts those again
 # (`aitp --instance-dir <directory> start`; `AITP_HOME=<root> aitp
-# --environment all start`) and nothing is replaced. A failed migrate
-# command (either form) ends setup with the reason it reported. With
+# --environment all start`) and nothing is replaced; its failure message
+# carries the reason it reported. `aitp migrate` itself (which starts the
+# service) writes straight to the console: no command that may start a
+# long-lived process is read through a pipe it could inherit. With
 # -InstallOnly, -NoStart or AITP_SKIP_START=1 no migrate command runs: the
 # running Claude and Codex proxies are stopped, the program replaced and the
 # proxies started again (a failure to start one fails the setup), and the
@@ -289,37 +291,26 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     # a detached proxy could keep open) and returns its exit code. -Quiet reads
     # standard output and shows it only on failure: only for commands that
     # start no proxy (`stop`, run by the program being replaced, which may
-    # predate --brief); standard error always reaches the console (with
-    # -KeepErrors once the program has ended).
+    # predate --brief); standard error always reaches the console directly.
+    # A command that may start a long-lived process (init, start, migrate)
+    # never runs with -Quiet or any other redirection: the process it starts
+    # could inherit the pipe's write end, and reading it would never end.
     function Invoke-Program {
-        param([string]$Path, [string[]]$Arguments, [hashtable]$Environment = @{}, [switch]$Quiet, [switch]$KeepErrors)
+        param([string]$Path, [string[]]$Arguments, [hashtable]$Environment = @{}, [switch]$Quiet)
         $startInfo = New-Object Diagnostics.ProcessStartInfo
         $startInfo.FileName = $Path
         $startInfo.UseShellExecute = $false
         $startInfo.RedirectStandardOutput = [bool]$Quiet
         if ($Quiet) { $startInfo.StandardOutputEncoding = New-Object Text.UTF8Encoding -ArgumentList $false }
-        # -KeepErrors: standard error (UTF-8) is read, shown once the program
-        # ends and kept in $State.Reason, so a failure can name the reason.
-        $startInfo.RedirectStandardError = [bool]$KeepErrors
-        if ($KeepErrors) {
-            $State.Reason = ""
-            $startInfo.StandardErrorEncoding = New-Object Text.UTF8Encoding -ArgumentList $false
-        }
         $startInfo.Arguments = [string]::Join(" ", [string[]]@($Arguments | ForEach-Object { ConvertTo-Argument $_ }))
         foreach ($name in $Environment.Keys) {
             $startInfo.EnvironmentVariables[$name] = [string]$Environment[$name]
         }
         $process = [Diagnostics.Process]::Start($startInfo)
         try {
-            $errorRead = if ($KeepErrors) { $process.StandardError.ReadToEndAsync() } else { $null }
             $output = if ($Quiet) { $process.StandardOutput.ReadToEnd() } else { "" }
             $process.WaitForExit()
             $code = [int]$process.ExitCode
-            if ($errorRead) {
-                $errors = $errorRead.Result
-                if ($errors) { [Console]::Error.Write($errors) }
-                $State.Reason = Get-Reason @($errors)
-            }
             if ($code -ne 0 -and $output) { [Console]::Error.Write($output) }
             return $code
         }
@@ -425,7 +416,10 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     # `stopped-service: <program root>` to $State.StoppedServices (started
     # again with the installed program if anything fails before the
     # replacement);
-    # the rest is shown on failure or with -Verbose. Returns its exit code.
+    # its standard error and the rest are the reason of a failure ($State.Reason,
+    # shown once, in the failure message); on success standard error is shown
+    # and the rest only with -Verbose. Returns its exit code. It starts no
+    # process, so reading its output through pipes cannot hang.
     function Invoke-StopForUpdate {
         param([string]$Program, [string]$Installed)
         $startInfo = New-Object Diagnostics.ProcessStartInfo
@@ -454,7 +448,6 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         finally {
             $process.Dispose()
         }
-        if ($errors) { [Console]::Error.Write($errors) }
         $other = New-Object Collections.ArrayList
         # Only complete lines count: the part after the last line break (cut
         # short when the program died) is never taken as a stopped proxy.
@@ -480,12 +473,13 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             }
             elseif ($line.Length -gt 0) { $null = $other.Add($line) }
         }
-        if ($code -ne 0 -or $Verbose) {
-            foreach ($line in $other) { [Console]::Error.WriteLine($line) }
-        }
-        # Its reason, for the failure message: what it wrote to standard
-        # error, and its other output lines.
+        # Its reason, for the failure message (shown there once, not also
+        # here): what it wrote to standard error, and its other output lines.
         $State.Reason = Get-Reason (@($errors) + @($other))
+        if ($code -eq 0) {
+            if ($errors) { [Console]::Error.Write($errors) }
+            if ($Verbose) { foreach ($line in $other) { [Console]::Error.WriteLine($line) } }
+        }
         return $code
     }
 
@@ -887,16 +881,16 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             # (and starts again what ran before the update) and reports each
             # environment. Only exit code 0 counts.
             Write-Detail "moving the local proxies onto the single local service (aitp migrate)"
-            $code = Invoke-Program $installPath @("migrate") -KeepErrors
+            # Not through a pipe: the service it starts would inherit the
+            # pipe's write end and setup would never finish. Its reason
+            # reaches the console directly, once.
+            $code = Invoke-Program $installPath @("migrate")
             $State.MigratePending = $false
             if ($code -ne 0) {
-                $reason = $State.Reason
                 Write-Setup "error: aitp migrate failed (exit $code); setup is NOT complete."
-                if ($reason) { Write-Setup "error: once the reason it reported (above) is fixed, run:" }
-                else { Write-Setup "error: it gave no reason (check aitp status); then run:" }
+                Write-Setup "error: once the reason it printed above is fixed, run:"
                 Write-Setup "error:   aitp migrate$newTerminal"
-                $said = if ($reason) { ": $reason" } else { "" }
-                throw "aitp migrate failed (exit $code)$said"
+                throw "aitp migrate failed (exit $code); see the reason it printed above."
             }
             Write-Note "Done: AITP is installed and migrated; each environment's state is in the report above."
             $started = $true

@@ -650,6 +650,7 @@ fn spawn_detached(root: &Path, program: &Path) -> Result<u32> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        crate::windows_background::keep_std_handles_from_children();
     }
     let mut child = command.spawn().with_context(|| {
         format!(
