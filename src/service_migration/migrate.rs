@@ -515,11 +515,10 @@ pub(crate) fn migrate(
     for note in &discovery.notes {
         say(&format!("note: {note}"));
     }
-    // What the summary may claim: something older was moved (the old
-    // layout, or an old service definition still found in the new one,
-    // as after an interrupted run) or nothing was (a fresh installation's
-    // init already created the registry).
-    let moved_older = matches!(layout, Layout::Old) || !discovery.definitions.is_empty();
+    // Whether the summary may say "migrated": an old service of this root
+    // is stopped now (another root's is never touched); the registry step
+    // adds the old layout and an intent left by an earlier stage.
+    let stops_older = discovery.definitions.iter().any(super::Definition::owned);
     pause::point("discovered");
 
     // Step 2: the intent is on disk before anything is stopped; a damaged
@@ -643,7 +642,8 @@ pub(crate) fn migrate(
     }
 
     // Step 5, the switch point: the registry, then the intent is gone.
-    let written = write_registry(root, &discovery, layout, &say)?;
+    let (written, applied) = write_registry(root, &discovery, layout, &say)?;
+    let moved_older = stops_older || applied;
     pause::point("registry");
     match std::fs::remove_file(root.join(super::INTENT_FILENAME)) {
         Ok(()) => {}
@@ -878,13 +878,16 @@ fn remove_unused_aside_copies(host: &dyn Host, program: &Path) -> Vec<String> {
 
 /// Step 5 under L5: creates the registry (old layout) with every
 /// confirmed environment, enabled when it is in the intent, or (new
-/// layout) only enables what the intent names. Returns what is written.
+/// layout) only enables what the intent names. Returns what is written
+/// and whether a migration was applied: the registry was created from
+/// the old layout, or an intent (of this run or an earlier stage, such
+/// as `--stop-for-update`) named what ran.
 fn write_registry(
     root: &Path,
     discovery: &Discovery,
     layout: Layout,
     say: &dyn Fn(&str),
-) -> Result<Registry> {
+) -> Result<(Registry, bool)> {
     let _services = registry::lock_services(root, Instant::now() + LOCK_WAIT)?;
     // Read again under the lock: stop_environment may have added to it.
     let intent = read_intent(root)?.unwrap_or_default();
@@ -998,7 +1001,8 @@ fn write_registry(
             ));
         }
     }
-    Ok(next)
+    let applied = before.is_none() || !intent.is_empty();
+    Ok((next, applied))
 }
 
 /// A missing environment that ran is dropped only when its directory is

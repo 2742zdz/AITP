@@ -272,12 +272,7 @@ fn migrates_running_and_stopped_environments() {
     assert_eq!(written.environments["default"].origin, None);
     assert!(!legacy.intent_path().exists());
     // The summary says what happened: a migration.
-    let summary = format!(
-        "{} now uses the single {} service: migrated from the older per-environment services (3 environment(s) registered)",
-        legacy.root().display(),
-        BRAND.product_name
-    );
-    assert!(lines.contains(&summary), "{lines:?}");
+    assert!(lines.contains(&summary_line(&legacy, true, 3)), "{lines:?}");
     // Step 6.
     assert_eq!(legacy.service.starts.get(), 1);
     assert!(
@@ -318,12 +313,10 @@ fn running_it_again_changes_nothing() {
     assert_eq!(legacy.host.signals.borrow().len(), 2);
     // Nothing older was left (as after a fresh installation's init): the
     // summary claims no migration.
-    let summary = format!(
-        "{} already uses the single {} service; nothing to migrate (3 environment(s) registered)",
-        legacy.root().display(),
-        BRAND.product_name
+    assert!(
+        lines.contains(&summary_line(&legacy, false, 3)),
+        "{lines:?}"
     );
-    assert!(lines.contains(&summary), "{lines:?}");
     assert!(
         !lines.iter().any(|line| line.contains("migrated from")),
         "{lines:?}"
@@ -592,6 +585,70 @@ fn in_the_new_layout_leftovers_are_cleaned_and_their_intent_applied() {
         Some(ORIGIN_MIGRATED_UNKNOWN)
     );
     assert!(!legacy.intent_path().exists());
+}
+
+fn summary_line(legacy: &Legacy, migrated: bool, registered: usize) -> String {
+    if migrated {
+        format!(
+            "{} now uses the single {} service: migrated from the older per-environment services ({registered} environment(s) registered)",
+            legacy.root().display(),
+            BRAND.product_name
+        )
+    } else {
+        format!(
+            "{} already uses the single {} service; nothing to migrate ({registered} environment(s) registered)",
+            legacy.root().display(),
+            BRAND.product_name
+        )
+    }
+}
+
+#[test]
+fn another_roots_service_is_no_migration() {
+    let legacy = Legacy::new(Platform::Linux);
+    ok(&legacy.run().0, &[]);
+    // Another root's isolated environment runs its own (old) unit: found,
+    // left alone, and nothing of this root moved.
+    let other = (legacy.fixture.home)
+        .join("other-root/environments")
+        .join(format!("claude-{}", "d".repeat(24)));
+    let name = format!(
+        "{}{}.service",
+        BRAND.service.systemd_unit_prefix,
+        service_suffix_for(&legacy.fixture.home.join("other-root"), &other)
+    );
+    fs::create_dir_all(&legacy.host.unit_dir).unwrap();
+    let file = legacy.host.unit_dir.join(&name);
+    fs::write(&file, unit_text("/p", &other, &legacy.fixture.home)).unwrap();
+    (legacy.host.units.borrow_mut()).insert(name, loaded(&other, true, 77));
+    let (result, lines) = legacy.run();
+    ok(&result, &lines);
+    assert!(file.exists());
+    assert!(
+        lines.contains(&summary_line(&legacy, false, 3)),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_migration_resumed_after_stop_for_update_says_migrated() {
+    let legacy = Legacy::new(Platform::Linux);
+    ok(&legacy.run().0, &[]);
+    // In the new layout, an old worker of `codex` runs again; the update's
+    // first stage stops it and records it in the intent only.
+    linux_state(&legacy.codex.1, 203, 1203, Some(&legacy.codex.1));
+    (legacy.host.procs.borrow_mut()).insert(203, FakeProc::worker(1203));
+    let installed = installed_program(&legacy.fixture);
+    let (result, lines) = legacy.run_with(&Mode::StopForUpdate { installed }, &check_listens);
+    ok(&result, &lines);
+    assert!(legacy.pid_files().is_empty());
+    assert!(legacy.intent_path().exists());
+    // The plain run finds no old definition, but applies that intent.
+    let (result, lines) = legacy.run();
+    ok(&result, &lines);
+    assert!(legacy.registry().unwrap().environments[&legacy.codex.0].enabled);
+    assert!(!legacy.intent_path().exists());
+    assert!(lines.contains(&summary_line(&legacy, true, 3)), "{lines:?}");
 }
 
 #[test]

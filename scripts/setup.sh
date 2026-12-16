@@ -475,7 +475,7 @@ main() {
   # with --install-only, --no-start or AITP_SKIP_START=1 (nothing is moved
   # then; the summary says to run it).
   if [ "${install_only}" = 0 ] && [ "${started}" = 1 ]; then
-    detail "moving the local proxies onto the single local service (aitp migrate)"
+    detail "checking the single local service and migrating older proxies if needed (aitp migrate)"
     local migrate_status=0
     "${install_path}" migrate </dev/null || migrate_status=$?
     if [ "${migrate_status}" != 0 ]; then

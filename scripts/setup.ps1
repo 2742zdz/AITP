@@ -880,15 +880,15 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             # Moves every environment's local proxy onto the one local service
             # (and starts again what ran before the update) and reports each
             # environment. Only exit code 0 counts.
-            Write-Detail "moving the local proxies onto the single local service (aitp migrate)"
+            Write-Detail "checking the single local service and migrating older proxies if needed (aitp migrate)"
             # Not through a pipe: the service it starts would inherit the
             # pipe's write end and setup would never finish. Its reason
             # reaches the console directly, once.
             $code = Invoke-Program $installPath @("migrate")
             $State.MigratePending = $false
             if ($code -ne 0) {
-                Write-Setup "error: aitp migrate failed (exit $code); setup is NOT complete."
-                Write-Setup "error: once the reason it printed above is fixed, run:"
+                # The exit code is in the error thrown below, once.
+                Write-Setup "error: setup is NOT complete; once the reason aitp migrate printed above is fixed, run:"
                 Write-Setup "error:   aitp migrate$newTerminal"
                 throw "aitp migrate failed (exit $code); see the reason it printed above."
             }

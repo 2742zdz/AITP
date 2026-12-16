@@ -1137,24 +1137,36 @@ class PowerShellSetupTests(SetupTests):
         self.assertFalse(self.installed().exists())
 
     def test_an_uncaught_failure_shows_its_reason_once(self):
-        # The documented line does not catch the error: PowerShell shows it.
-        # Windows PowerShell 5.1 (NormalView, its default) repeated the text
-        # of a thrown string as the error id and the category's target.
+        # Neither the documented line nor a script run with -File catches
+        # the error: PowerShell shows it. Windows PowerShell 5.1 (NormalView,
+        # its default) repeated the text of a thrown string as the error id
+        # and the category's target.
         environment = dict(self.environment(), TEST_KEY=KEY)
-        command = (f"$ErrorView = 'NormalView'; irm {self.setup_url()} | iex; "
-                   f"Install-Aitp -BaseUrl 'ftp://gateway.example.com' -ApiKey $env:TEST_KEY "
-                   f"-InstallDir {self.quote(str(self.install))}")
-        result = subprocess.run([self.shell, "-NoProfile", "-NonInteractive", "-Command", command],
-                                env=environment, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", stdin=subprocess.DEVNULL, timeout=180)
-        self.assertNotEqual(result.returncode, 0)
-        # Without white space: the console may wrap a long line anywhere.
-        shown = re.sub(r"\s", "", result.stdout + result.stderr)
-        reason = re.sub(r"\s", "", "-BaseUrl is not an http(s) URL without credentials")
-        self.assertEqual(shown.count(reason), 1, result.stdout + result.stderr)
-        self.assertIn("AitpSetupFailed", shown)
-        self.assertFalse(self.installed().exists())
-        self.assertEqual(self.calls(), [])
+        bad_url = "ftp://gateway.example.com"
+        install = str(self.install)
+        runs = {
+            "documented line": ["-Command",
+                                f"$ErrorView = 'NormalView'; irm {self.setup_url()} | iex; "
+                                f"Install-Aitp -BaseUrl '{bad_url}' -ApiKey $env:TEST_KEY "
+                                f"-InstallDir {self.quote(install)}"],
+            "-File": ["-File", str(HERE / "setup.ps1"), "-BaseUrl", bad_url, "-ApiKey", "test-key",
+                      "-InstallDir", install],
+        }
+        for name, arguments in runs.items():
+            with self.subTest(run=name):
+                result = subprocess.run([self.shell, "-NoProfile", "-NonInteractive"] + arguments,
+                                        env=environment, capture_output=True, text=True, encoding="utf-8",
+                                        errors="replace", stdin=subprocess.DEVNULL, timeout=180)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, output)
+                # Without white space: the console may wrap a long line anywhere.
+                shown = re.sub(r"\s", "", output)
+                reason = re.sub(r"\s", "", "-BaseUrl is not an http(s) URL without credentials")
+                self.assertEqual(shown.count(reason), 1, output)
+                if name == "documented line":
+                    self.assertIn("AitpSetupFailed", shown)
+                self.assertFalse(self.installed().exists())
+                self.assertEqual(self.calls(), [])
 
     def test_install_aitp_help(self):
         result = self.powershell(f"irm {self.setup_url()} | iex; Install-Aitp -Help")
@@ -1435,6 +1447,7 @@ class PowerShellSetupTests(SetupTests):
         # Its reason reaches the console once (straight from the program).
         self.assertEqual(output.count("STUB migrate failed: something still holds 127.0.0.1:1"), 1, output)
         self.assertIn("aitp migrate failed (exit 1); see the reason it printed above.", output)
+        self.assertEqual(output.count("aitp migrate failed (exit 1)"), 1, output)
 
     def test_a_failed_init_after_the_update_says_to_run_migrate(self):
         self.install_old_with_running_proxies()

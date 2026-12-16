@@ -5079,10 +5079,11 @@ mod profiles {
             .elapsed();
         assert_eq!(code, Some(3), "{text}");
         assert!(text.contains("did not apply it within 8 s"), "{text}");
-        // 8 s and the program's exit (a loaded macOS runner took 9.58 s).
-        // Probes that each ran their own bounds (1.5 s CONNECT, then a 2 s
-        // handshake, 200 ms apart) would end the third one no earlier than
-        // 10.9 s: those are minimum durations, so load only adds to them.
+        // 8 s and the program's exit; the rest of the bound only absorbs
+        // CI jitter (a loaded macOS runner took 9.58 s). Probes that each
+        // ran their own bounds (1.5 s CONNECT, then a 2 s handshake) would
+        // end the third one at about 10.9 s when it starts in time; this
+        // wall-clock check does not catch every such case under load.
         assert!(waited < Duration::from_millis(10_500), "{waited:?}");
     }
 
