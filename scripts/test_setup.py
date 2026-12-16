@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -92,6 +93,9 @@ DONE_MIGRATED = "Done: AITP is installed and migrated; each environment's state 
 # prints `stopped-service: <AITP_STUB_ROOT>`; `--environment all start`
 # writes it, holding the AITP_HOME it was started with.
 # `stop` stops, then ends as AITP_STUB_STOP_RESULT says (same values).
+# With AITP_STUB_MIGRATE_SPAWN=<file>, `migrate` (not --stop-for-update)
+# first starts a long-lived process that inherits its standard handles (as
+# the service it starts may) and writes that process's pid to <file>.
 STUB_SH = """#!/bin/sh
 # aitp test stub {version} {variant}
 if [ "$1" = --version ]; then echo "aitp {version}"; exit 0; fi
@@ -146,6 +150,10 @@ if [ "$command" = migrate ]; then
       echo "stopped-service: $AITP_STUB_ROOT"
     fi
     finish "${{AITP_STUB_STOP_FOR_UPDATE:-0}}" "stop-for-update"
+  fi
+  if [ -n "${{AITP_STUB_MIGRATE_SPAWN:-}}" ]; then
+    sleep 300 &
+    echo $! > "$AITP_STUB_MIGRATE_SPAWN"
   fi
   finish "${{AITP_STUB_MIGRATE:-0}}" migrate >&2
 fi
@@ -233,6 +241,13 @@ public static class Stub {{
                 }}
                 return 0;
             }}
+            string spawn = Environment.GetEnvironmentVariable("AITP_STUB_MIGRATE_SPAWN");
+            if (!string.IsNullOrEmpty(spawn)) {{
+                // No redirection: it inherits this program's handles.
+                var info = new System.Diagnostics.ProcessStartInfo(System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName, "__test-sleep");
+                info.UseShellExecute = false;
+                File.WriteAllText(spawn, System.Diagnostics.Process.Start(info).Id.ToString());
+            }}
             if (result == "kill") System.Diagnostics.Process.GetCurrentProcess().Kill();
             if (result != "0") {{ Console.Error.WriteLine("STUB migrate failed: something still holds 127.0.0.1:1"); return int.Parse(result); }}
             return 0;
@@ -252,6 +267,27 @@ public static class Stub {{
     }}
 }}
 """
+
+
+def process_alive(pid: int) -> bool:
+    if WINDOWS:
+        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
+        return str(pid) in listed.stdout
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def kill_pid(pid: int) -> None:
+    if WINDOWS:
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        return
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
 
 
 def stub(directory: Path, version: str, variant: str = "") -> bytes:
@@ -991,7 +1027,8 @@ class PowerShellSetupTests(SetupTests):
         return "'" + value.replace("'", "''") + "'"
 
     def run_setup(self, base=BASE_URL, key=KEY, download_base=None, no_start=False,
-                  codex=False, install_only=False, environment=None, verbose=False, proxy=None):
+                  codex=False, install_only=False, environment=None, verbose=False, proxy=None,
+                  to_files=False, timeout=180):
         # Through -Command with every value quoted, so the key arrives intact
         # in both PowerShells (-File re-parses quotes in Windows PowerShell).
         parts = [f"& {self.quote(str(HERE / 'setup.ps1'))}", "-InstallDir", self.quote(str(self.install))]
@@ -1010,7 +1047,7 @@ class PowerShellSetupTests(SetupTests):
             environment = dict(environment or self.environment(), TEST_PROXY=proxy)
         parts += ["-NoStart"] * no_start + ["-Codex"] * codex + ["-InstallOnly"] * install_only
         parts += ["-Verbose"] * verbose
-        return self.powershell(prefix + " ".join(parts), environment)
+        return self.powershell(prefix + " ".join(parts), environment, to_files=to_files, timeout=timeout)
 
     def run_contract(self):
         # Exactly the documented one-liner (plus the test install directory).
@@ -1097,14 +1134,22 @@ class PowerShellSetupTests(SetupTests):
         self.assertIn("Usage: Install-Aitp -BaseUrl URL -ApiKey KEY", result.stdout + result.stderr)
         self.assertFalse(self.installed().exists())
 
-    def powershell(self, command: str, environment=None):
+    def powershell(self, command: str, environment=None, to_files=False, timeout=180):
         environment = dict(environment or self.environment())
         environment["TEST_KEY"] = KEY
         # A failure must fail the process (a thrown error, never `exit`).
         script = f"$ErrorActionPreference = 'Stop'; try {{ {command} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); [Environment]::Exit(1) }}"
-        return subprocess.run([self.shell, "-NoProfile", "-NonInteractive", "-Command", script], env=environment,
-                              capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              stdin=subprocess.DEVNULL, timeout=180)
+        arguments = [self.shell, "-NoProfile", "-NonInteractive", "-Command", script]
+        if not to_files:
+            return subprocess.run(arguments, env=environment, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", stdin=subprocess.DEVNULL, timeout=timeout)
+        # Output into files: only the process's own exit is waited for, not
+        # the end of output a process it left behind may still hold open.
+        with open(self.top / "stdout.txt", "wb") as stdout, open(self.top / "stderr.txt", "wb") as stderr:
+            completed = subprocess.run(arguments, env=environment, stdout=stdout, stderr=stderr,
+                                       stdin=subprocess.DEVNULL, timeout=timeout)
+        read = lambda name: (self.top / name).read_bytes().decode("utf-8", "replace")
+        return subprocess.CompletedProcess(arguments, completed.returncode, read("stdout.txt"), read("stderr.txt"))
 
     def test_the_key_is_asked_for_without_a_terminal_fails(self):
         result = self.run_setup(key=None)
@@ -1202,6 +1247,38 @@ class PowerShellSetupTests(SetupTests):
                 self.assertNotIn("aitp ui", output)
                 self.assertNotIn("Done:", output)
 
+    def test_setup_ends_while_the_service_migrate_started_runs_on(self):
+        # The field hang (E): `aitp migrate` starts the service, which
+        # inherits migrate's handles and runs on. Setup must still end, and
+        # promptly: it never reads migrate's output through a pipe.
+        for update in (False, True):
+            with self.subTest(update=update):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                if update:
+                    self.install_old_with_running_proxies()
+                pid_file = self.top / "grandchild.pid"
+                environment = self.environment()
+                environment["AITP_STUB_MIGRATE_SPAWN"] = str(pid_file)
+                started = time.monotonic()
+                try:
+                    result = self.run_setup(environment=environment, to_files=True, timeout=60)
+                except subprocess.TimeoutExpired:
+                    self.fail("setup did not end while the process migrate started still runs")
+                finally:
+                    elapsed = time.monotonic() - started
+                    if pid_file.exists():
+                        self.addCleanup(kill_pid, int(pid_file.read_text(encoding="utf-8").strip()))
+                self.assert_ok(result)
+                self.assertTrue(pid_file.exists(), "the stub did not start its long-lived process")
+                self.assertTrue(process_alive(int(pid_file.read_text(encoding="utf-8").strip())),
+                                "the long-lived process ended before setup did; nothing was tested")
+                self.assertLess(elapsed, 60)
+                self.assertIn(DONE_MIGRATED, result.stderr)
+                pid_file.unlink()
+
     def test_a_stop_for_update_failing_before_any_stop_says_nothing_was_stopped(self):
         # The field case: it refuses before stopping anything (an
         # environment it cannot confirm). Its reason is the message; nothing
@@ -1216,7 +1293,9 @@ class PowerShellSetupTests(SetupTests):
         self.assertEqual(self.actions(program=True), [self.stop_for_update_action()])
         self.assertEqual(self.active(), ["active-claude", "active-codex"])
         self.assertIn(f"aitp migrate --stop-for-update failed (exit 1):", output)
-        self.assertIn(STOP_REASON, output)
+        # Shown once: in the failure message.
+        self.assertEqual(output.count(STOP_REASON), 1, output)
+        self.assertEqual(output.count(STOP_NOTE), 1, output)
         self.assertIn("Nothing was replaced and it reported nothing stopped.", output)
         self.assertNotIn("started again", output)
         self.assertNotIn("aitp ui", output)
@@ -1322,9 +1401,9 @@ class PowerShellSetupTests(SetupTests):
         self.assertEqual(self.installed().read_bytes(), self.current)
         self.assertEqual(self.actions()[-1], "migrate")
         self.assertFalse(any("start" in action.split() for action in self.actions()), self.actions())
-        # The reason it wrote ends the setup's failure.
-        self.assertIn("aitp migrate failed (exit 1): STUB migrate failed: something still holds 127.0.0.1:1", output)
-        self.assertIn("error: once the reason it reported (above) is fixed, run:", output)
+        # Its reason reaches the console once (straight from the program).
+        self.assertEqual(output.count("STUB migrate failed: something still holds 127.0.0.1:1"), 1, output)
+        self.assertIn("aitp migrate failed (exit 1); see the reason it printed above.", output)
 
     def test_a_failed_init_after_the_update_says_to_run_migrate(self):
         self.install_old_with_running_proxies()
