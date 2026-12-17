@@ -10217,7 +10217,8 @@ fn background_proxy_command(exe: &Path, app_home: &Path) -> ProcessCommand {
         .arg(LINUX_BACKGROUND_COMMAND)
         .env(BRAND.env.home, app_home)
         .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("CODEX_HOME");
+        .env_remove("CODEX_HOME")
+        .env_remove(CLAUDE_GZIP_REQUEST_BODIES_ENV);
     command
 }
 
@@ -10716,6 +10717,7 @@ fn start_windows_background_proxy() -> Result<u32> {
         .env(BRAND.env.home, &app_home)
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove(CLAUDE_GZIP_REQUEST_BODIES_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
@@ -11546,6 +11548,10 @@ mod tests {
             command.get_args().collect::<Vec<_>>(),
             [std::ffi::OsStr::new(LINUX_BACKGROUND_COMMAND)]
         );
+        // The Claude-only request compression never reaches the worker.
+        assert!(command.get_envs().any(|(name, value)| {
+            name == std::ffi::OsStr::new(CLAUDE_GZIP_REQUEST_BODIES_ENV) && value.is_none()
+        }));
     }
 
     // Brand-neutral contracts of the background proxy and its listener:

@@ -60,7 +60,7 @@ impl Features {
 
     /// With provider profiles: the provider `init` creates for a Gateway on
     /// one of `hosts` (exact host names) receives a request Claude Code
-    /// compressed as gzip, never a plain copy. Every other provider receives
+    /// compressed as gzip still compressed. Every other provider receives
     /// plain bodies (Claude Code never compresses for a custom base URL).
     pub const fn with_gzip_request_hosts(self, hosts: &'static [&'static str]) -> Self {
         Self {

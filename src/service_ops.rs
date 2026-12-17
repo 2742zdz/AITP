@@ -1978,9 +1978,17 @@ impl Drop for SingleInit {
 /// (valid receipt, the slot running on that address; Linux: the
 /// listener's owner is the supervisor).
 pub(crate) fn serves_listen(root: &Path, env: EnvId, listen: &str) -> bool {
-    let Some(receipt) = registry::valid_receipt(root) else {
-        return false;
-    };
+    registry::valid_receipt(root)
+        .is_some_and(|receipt| receipt_serves_listen(&receipt, env, listen))
+}
+
+/// [`serves_listen`] for a valid receipt already read (one read for a
+/// caller that also checks the running version).
+pub(crate) fn receipt_serves_listen(
+    receipt: &registry::ServiceReceipt,
+    env: EnvId,
+    listen: &str,
+) -> bool {
     let Some(slot) = receipt.environments.get(&env.to_string()) else {
         return false;
     };

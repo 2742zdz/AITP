@@ -2876,6 +2876,8 @@ where
     // A provider that reads gzip gets a gzip request as gzip: the client's
     // own bytes when the body is unchanged, the mapped body compressed
     // again otherwise. The length is the HTTP client's, from these bytes.
+    // (Compressing an in-memory buffer does not fail in practice; if it
+    // did, the plain body is sent, which every provider reads.)
     let mut upstream_body = pinned.model_plan().body().clone();
     if let Some(compressed) = compressed.filter(|_| route.accepts_gzip) {
         let packed = if pinned.model_plan().renamed().is_none() {
@@ -2883,9 +2885,15 @@ where
         } else {
             encoding::gzip_body(upstream_body.clone()).await
         };
-        if let Some(packed) = packed {
-            upstream_body = bytes::Bytes::from(packed);
-            builder = builder.header("content-encoding", "gzip");
+        match packed {
+            Some(packed) => {
+                upstream_body = bytes::Bytes::from(packed);
+                builder = builder.header("content-encoding", "gzip");
+            }
+            None => svc_log!(
+                "provider request body could not be compressed again; sent plain (provider={})",
+                route.provider_id
+            ),
         }
     }
     let request_method = request_method_text.clone();
@@ -2910,7 +2918,7 @@ where
             request_target,
             route.provider_id,
             upstream_url,
-            pinned.model_plan().body().len(),
+            upstream_body.len(),
             close_after
         );
     }
