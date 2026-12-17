@@ -41,6 +41,9 @@ const ENCODED_BODY_HEADERS: [&str; 6] = [
     "content-digest",
     "repr-digest",
 ];
+/// Request headers that digest the body as the client sent it: wrong for
+/// any other body (a renamed model, a decoded body).
+const DIGEST_HEADERS: [&str; 4] = ["content-md5", "digest", "content-digest", "repr-digest"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Coding {
@@ -57,13 +60,17 @@ pub(super) enum DecodeRefusal {
     Corrupt,
     /// The decoded body is larger than [`MAX_DECODED_BODY_BYTES`].
     TooLarge,
+    /// A coded body whose `Content-Encoding` the request names in
+    /// `Connection`: a hop-by-hop header is dropped before forwarding, so
+    /// the compressed bytes would go on without their coding.
+    HopByHopCoding,
 }
 
 impl DecodeRefusal {
     pub(super) fn status(self) -> StatusCode {
         match self {
             Self::Unsupported => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Self::Corrupt => StatusCode::BAD_REQUEST,
+            Self::Corrupt | Self::HopByHopCoding => StatusCode::BAD_REQUEST,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         }
     }
@@ -74,6 +81,7 @@ impl DecodeRefusal {
             Self::Unsupported => "content_encoding_unsupported",
             Self::Corrupt => "content_encoding_corrupt",
             Self::TooLarge => "content_encoding_too_large",
+            Self::HopByHopCoding => "content_encoding_hop_by_hop",
         }
     }
 
@@ -100,6 +108,13 @@ impl DecodeRefusal {
                     "{}: the decoded request body is larger than {} MiB; the request was not sent",
                     BRAND.binary_name,
                     MAX_DECODED_BODY_BYTES / (1024 * 1024)
+                ),
+            ),
+            Self::HopByHopCoding => (
+                "invalid_request_error",
+                format!(
+                    "{}: the request names Content-Encoding in Connection, so its coding would be dropped; the request was not sent",
+                    BRAND.binary_name
                 ),
             ),
         };
@@ -129,6 +144,14 @@ pub(super) fn request_coding(headers: &[(String, String)]) -> Result<Coding, Dec
         coding = Coding::Gzip;
     }
     Ok(coding)
+}
+
+/// Whether a request forwarded with its own bytes would lose its coding:
+/// `Connection` names `Content-Encoding` (any case, in a list) and the body
+/// is not plain. Plain requests (`identity` only) are unaffected.
+pub(super) fn coding_is_hop_by_hop(headers: &[(String, String)]) -> bool {
+    connection_nominated_headers(headers).contains("content-encoding")
+        && request_coding(headers) != Ok(Coding::Identity)
 }
 
 /// The decoded body of a gzip request; `None` when the body is plain.
@@ -196,6 +219,19 @@ pub(super) fn without_encoded_body_headers(
         .collect()
 }
 
+/// The headers without those that digest the body as it was received (for
+/// a body that was changed).
+pub(super) fn without_digest_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    headers
+        .into_iter()
+        .filter(|(name, _)| {
+            !DIGEST_HEADERS
+                .iter()
+                .any(|digest| name.eq_ignore_ascii_case(digest))
+        })
+        .collect()
+}
+
 /// The whole gzip stream (every member) with at most `limit` bytes of
 /// output. Truncation, a CRC or length mismatch and anything after the last
 /// member are [`DecodeRefusal::Corrupt`].
@@ -232,6 +268,58 @@ mod tests {
             .iter()
             .map(|value| ("Content-Encoding".to_string(), value.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn a_coding_named_in_connection_is_hop_by_hop_unless_plain() {
+        let request = |connection: &str, coding: &str| {
+            vec![
+                ("Connection".to_string(), connection.to_string()),
+                ("Content-Encoding".to_string(), coding.to_string()),
+            ]
+        };
+        for connection in [
+            "content-encoding",
+            "Content-Encoding",
+            "keep-alive, CONTENT-ENCODING",
+            " close ,content-encoding ",
+        ] {
+            assert!(
+                coding_is_hop_by_hop(&request(connection, "gzip")),
+                "{connection}"
+            );
+            // Refused either way: a coding that is not gzip is no better.
+            assert!(
+                coding_is_hop_by_hop(&request(connection, "br")),
+                "{connection}"
+            );
+            assert!(
+                !coding_is_hop_by_hop(&request(connection, "identity")),
+                "{connection}"
+            );
+        }
+        assert!(!coding_is_hop_by_hop(&request("keep-alive", "gzip")));
+        assert!(!coding_is_hop_by_hop(&request("content-encodings", "gzip")));
+        assert!(!coding_is_hop_by_hop(&headers(&["gzip"])));
+    }
+
+    #[test]
+    fn digest_headers_are_dropped_and_nothing_else() {
+        let kept = without_digest_headers(
+            [
+                ("Content-MD5", "a"),
+                ("digest", "b"),
+                ("Content-Digest", "c"),
+                ("REPR-DIGEST", "d"),
+                ("Content-Type", "application/json"),
+                ("Content-Encoding", "gzip"),
+                ("Want-Digest", "sha-256"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .to_vec(),
+        );
+        let names: Vec<&str> = kept.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Content-Type", "Content-Encoding", "Want-Digest"]);
     }
 
     #[test]

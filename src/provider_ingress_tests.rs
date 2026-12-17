@@ -2234,6 +2234,71 @@ async fn gateway_route_forwards_gzip_bodies_as_they_are() {
         );
         assert_eq!(header(&request, "content-type"), ["application/json"]);
     }
+    // A coding named in Connection would be dropped as hop-by-hop and the
+    // compressed bytes forwarded as plain: refused, nothing is sent.
+    for connection in ["close, content-encoding", "Content-Encoding, close"] {
+        let mut request = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nConnection: {connection}\r\nContent-Length: {}\r\n\r\n",
+            packed.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&packed);
+        let response = send(
+            Arc::new(base_state(&default.url, None)),
+            EntryPoint::Main,
+            request,
+        )
+        .await;
+        assert_eq!(status(&response), 400, "{response}");
+        assert!(
+            response.contains("content-encoding") || response.contains("Content-Encoding"),
+            "{response}"
+        );
+        let got: Value =
+            serde_json::from_str(&response[response.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(got["error"]["type"], "invalid_request_error");
+    }
+    assert_eq!(default.requests().len(), 2);
+}
+
+/// A body the mapping renamed is not the one the client digested: the
+/// provider never receives the client's digest headers with it. An
+/// unchanged body keeps them.
+#[tokio::test]
+async fn renamed_bodies_are_sent_without_the_client_digests() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let (store, _, _) = mapping_store(&a.url, &b.url, true);
+    let state = profile_state(&store, &default.url);
+    let secret = secret(&store);
+    let digests = [
+        ("Content-MD5", "MOCK_MD5"),
+        ("Digest", "sha-256=MOCK"),
+        ("Content-Digest", "sha-256=:MOCK:"),
+        ("Repr-Digest", "sha-256=:MOCK:"),
+    ];
+    let renamed = br#"{"max_tokens":8,"model":"claude-opus-5-5","messages":[]}"#;
+    let unchanged = br#"{"model":"claude-sonnet-5-5","messages":[]}"#;
+    for body in [&renamed[..], &unchanged[..]] {
+        let response = send_bytes(
+            Arc::clone(&state),
+            mapped_request(&secret, "/v1/messages", &digests, body),
+        )
+        .await;
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    }
+    let [renamed, unchanged] = a.requests().try_into().unwrap();
+    assert_eq!(
+        renamed.body,
+        br#"{"max_tokens":8,"model":"glm-5","messages":[]}"#
+    );
+    assert_eq!(
+        unchanged.body,
+        br#"{"model":"claude-sonnet-5-5","messages":[]}"#
+    );
+    for (name, value) in digests {
+        assert!(header(&renamed, name).is_empty(), "{name}");
+        assert_eq!(header(&unchanged, name), [value], "{name}");
+    }
 }
 
 /// Provider profiles decode a gzip body before the mapping reads it: the

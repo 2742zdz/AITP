@@ -2586,6 +2586,21 @@ where
         )
         .await;
     }
+    // A Claude body is forwarded with its own bytes; were its coding named
+    // in `Connection`, the header would be dropped as hop-by-hop and the
+    // compressed bytes sent as if plain (the Claude Desktop branch decoded
+    // only a copy). Refused before anything is sent.
+    if gateway == GatewayRoute::Anthropic && encoding::coding_is_hop_by_hop(&request.headers) {
+        let path = request_path(&request.target).unwrap_or_else(|_| "<invalid>".to_string());
+        return write_decode_refusal(
+            state,
+            writer,
+            &path,
+            encoding::DecodeRefusal::HopByHopCoding,
+            close_after,
+        )
+        .await;
+    }
     let route = state.route_for_host(match gateway {
         GatewayRoute::Anthropic => ANTHROPIC_HOST,
         GatewayRoute::OpenAI => OPENAI_HOST,
@@ -2835,6 +2850,13 @@ where
             .await?;
             return Ok(());
         }
+    };
+    // A body that is not the one received (renamed model; a decoded body
+    // already lost them above) is never sent with the client's digests.
+    let request_headers = if pinned.model_plan().renamed().is_some() {
+        encoding::without_digest_headers(request_headers)
+    } else {
+        request_headers
     };
     let route = Arc::clone(pinned.route());
     // A saved key that is a local secret (an earlier version could save

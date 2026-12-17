@@ -2451,6 +2451,31 @@ async fn desktop_message_check_reads_gzip_bodies() {
         assert_eq!(got["type"], "error");
         assert_eq!(got["error"]["type"], error_type, "{encodings:?}");
     }
+    // A body that passes the check but names its coding in Connection would
+    // reach the Gateway without it: refused.
+    let raw = request(&["gzip"], &packed);
+    let head = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap();
+    let mut hop = String::from_utf8(raw[..head].to_vec())
+        .unwrap()
+        .replace("Connection: close", "Connection: close, CONTENT-ENCODING")
+        .into_bytes();
+    hop.extend_from_slice(&raw[head..]);
+    let response = tls_request(
+        Arc::clone(&state),
+        EntryPoint::ClaudeDesktop,
+        ANTHROPIC_HOST,
+        &hop,
+    )
+    .await;
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
+    assert!(
+        text.contains("content_encoding_hop_by_hop") || text.contains("Connection"),
+        "{text}"
+    );
     // Only the first request reached the Gateway, compressed as it came.
     let (captured, _) = server.await.unwrap();
     let [forwarded] = captured.try_into().unwrap();

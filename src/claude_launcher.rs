@@ -113,6 +113,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         }
         Ok(())
     })?;
+    // The address checked above; the request compression needs the proxy
+    // there.
+    let verified_listen = config.listen.clone();
     // The single service: a start may have followed a change by another
     // command; the child gets the configuration and secret read now.
     let reread;
@@ -134,7 +137,11 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         (&config, token)
     };
     apply_environment(&mut command, config, token);
-    if running_proxy_reads_gzip_bodies(&config.listen) {
+    if request_compression_allowed(
+        &verified_listen,
+        &config.listen,
+        running_proxy_reads_gzip_bodies,
+    ) {
         apply_request_compression(&mut command);
     }
     command.args(args);
@@ -271,6 +278,17 @@ fn running_proxy_reads_gzip_bodies(listen: &str) -> bool {
     };
     crate::service_registry::valid_receipt(&root)
         .is_some_and(|receipt| receipt_reads_gzip_bodies(&receipt, env, listen))
+}
+
+/// Whether the child may compress: the address it is given is the one the
+/// launch checked (a configuration changed meanwhile names a listener
+/// nothing verified), and `reads` accepts the proxy there.
+fn request_compression_allowed(
+    verified_listen: &str,
+    listen: &str,
+    reads: impl FnOnce(&str) -> bool,
+) -> bool {
+    verified_listen == listen && reads(listen)
 }
 
 /// One valid receipt shows a supervisor of this version or newer whose slot
@@ -554,6 +572,27 @@ mod tests {
             assert!(!receipt_reads_gzip_bodies(&foreign, env, &listen));
         }
         drop(listener);
+    }
+
+    /// A configuration re-read with another address than the one the launch
+    /// checked never gets the request compression.
+    #[test]
+    fn request_compression_needs_the_verified_address() {
+        assert!(request_compression_allowed(
+            "127.0.0.1:19908",
+            "127.0.0.1:19908",
+            |_| true
+        ));
+        assert!(!request_compression_allowed(
+            "127.0.0.1:19908",
+            "127.0.0.1:19908",
+            |_| false
+        ));
+        assert!(!request_compression_allowed(
+            "127.0.0.1:19908",
+            "127.0.0.1:19909",
+            |_| panic!("not asked")
+        ));
     }
 
     /// Without provider profiles any proxy version forwards gzip bodies;

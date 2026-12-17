@@ -511,3 +511,98 @@ fn uninstall_stops_old_workers_despite_a_damaged_intent() {
         sandbox.bin_entries()
     );
 }
+
+/// `uninstall --dry-run`: whether its plan removes (true) or keeps (false)
+/// `CLAUDE_CODE_GZIP_REQUEST_BODIES` in the Claude directory `claude`. An
+/// uninstall that stops before planning anything removes nothing.
+fn compression_removed(sandbox: &Sandbox, vars: &[(&str, &Path)], claude: &Path) -> bool {
+    let (success, plan) = sandbox.run(&["uninstall", "--dry-run"], vars);
+    if !success {
+        assert!(
+            plan.contains("uninstall stopped before changing anything"),
+            "{plan}"
+        );
+        return false;
+    }
+    let settings = claude.join("settings.json");
+    let listed = |action: &str| {
+        let prefix = format!("{action} {}:", settings.display());
+        plan.lines().any(|line| {
+            line.trim_start().starts_with(&prefix)
+                && line.contains("env.CLAUDE_CODE_GZIP_REQUEST_BODIES")
+        })
+    };
+    let (removed, kept) = (listed("- edit"), listed("= keep"));
+    assert!(removed != kept, "{plan}");
+    removed
+}
+
+fn user_settings(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        br#"{"env":{"CLAUDE_CODE_GZIP_REQUEST_BODIES":"1"}}"#,
+    )
+    .unwrap();
+}
+
+/// The request compression init wrote goes with the program's proxy
+/// settings; the same value a user set where no proxy of this program is
+/// configured stays, whatever AITP root is there: empty, with a broken
+/// configuration, Codex only, or another Claude directory than the one
+/// init configured.
+#[test]
+fn uninstall_removes_only_the_request_compression_init_wrote() {
+    let init = [
+        "init",
+        "--base-url",
+        "http://127.0.0.1:9",
+        "--api-key",
+        "TEST_ONLY_AITP_KEY",
+    ];
+    // Written by init: removed.
+    let sandbox = Sandbox::new();
+    let (success, text) = sandbox.run(&init, &[]);
+    assert!(success, "{text}");
+    let claude = sandbox.home.join(".claude");
+    assert!(compression_removed(&sandbox, &[], &claude));
+
+    // Another Claude directory (CLAUDE_CONFIG_DIR) than the one init
+    // configured: kept.
+    let other = sandbox.root.join("other-claude");
+    user_settings(&other);
+    assert!(!compression_removed(
+        &sandbox,
+        &[("CLAUDE_CONFIG_DIR", other.as_path())],
+        &other
+    ));
+
+    // An empty root, and a root with a broken configuration: kept.
+    for config in [None, Some(b"{broken".as_slice())] {
+        let sandbox = Sandbox::new();
+        std::fs::create_dir_all(sandbox.aitp()).unwrap();
+        if let Some(bytes) = config {
+            std::fs::write(sandbox.aitp().join("config.json"), bytes).unwrap();
+        }
+        let claude = sandbox.home.join(".claude");
+        user_settings(&claude);
+        assert!(!compression_removed(&sandbox, &[], &claude), "{config:?}");
+    }
+
+    // Codex only: kept.
+    let sandbox = Sandbox::new();
+    let (success, text) = sandbox.run(
+        &[
+            "init-codex",
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--api-key",
+            "TEST_ONLY_AITP_KEY",
+        ],
+        &[],
+    );
+    assert!(success, "{text}");
+    let claude = sandbox.home.join(".claude");
+    user_settings(&claude);
+    assert!(!compression_removed(&sandbox, &[], &claude));
+}
