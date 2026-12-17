@@ -330,36 +330,50 @@ fn the_official_agy_is_found_past_the_entry() {
 fn shell_blocks_are_added_once_and_only_as_written() {
     let shims = Path::new("/home/u/.aitp/shims");
     let block = render_shell_block(shims);
-    // Added to an empty file, and after text without a final newline.
+    let ours = Some((block.as_str(), false));
+    // Added to an empty file, and after text without a final newline (the
+    // added line break is recorded and goes again with the block).
     assert_eq!(
         edit_shell_text("", &block, None).unwrap(),
-        Some(block.clone())
+        Some((block.clone(), false))
     );
     let text = "export A=1";
-    let added = edit_shell_text(text, &block, None).unwrap().unwrap();
+    let (added, newline) = edit_shell_text(text, &block, None).unwrap().unwrap();
+    assert!(newline);
     assert_eq!(added, format!("export A=1\n{block}"));
+    assert_eq!(
+        remove_shell_block(&added, Some((&block, true)), &block).unwrap(),
+        Some(text.to_string())
+    );
     // Run again: unchanged.
     assert_eq!(edit_shell_text(&added, &block, None).unwrap(), None);
     let with_tail = format!("{added}alias x=y\n");
-    // Rewritten in place only when it is the recorded block.
+    // Text after the block: the line break stays (it separates them now).
+    assert_eq!(
+        remove_shell_block(&with_tail, Some((&block, true)), &block).unwrap(),
+        Some("export A=1\nalias x=y\n".into())
+    );
+    // Rewritten in place only when it is the recorded block (its line
+    // break record is kept).
     let moved = render_shell_block(Path::new("/srv/aitp/shims"));
     assert!(edit_shell_text(&with_tail, &moved, None).is_err());
-    let replaced = edit_shell_text(&with_tail, &moved, Some(&block))
+    let (replaced, newline) = edit_shell_text(&with_tail, &moved, Some((&block, true)))
         .unwrap()
         .unwrap();
+    assert!(newline);
     assert_eq!(replaced, format!("export A=1\n{moved}alias x=y\n"));
     // Another home's block is neither rewritten nor removed.
-    assert!(remove_shell_block(&replaced, Some(&block), &block).is_err());
+    assert!(remove_shell_block(&replaced, ours, &block).is_err());
     assert!(remove_shell_block(&replaced, None, &block).is_err());
     // A block changed by hand (both directories too) stays.
     let edited = with_tail.replace("/home/u/.aitp/shims", "/home/u/tools");
-    assert!(edit_shell_text(&edited, &block, Some(&block)).is_err());
-    assert!(remove_shell_block(&edited, Some(&block), &block).is_err());
+    assert!(edit_shell_text(&edited, &block, ours).is_err());
+    assert!(remove_shell_block(&edited, ours, &block).is_err());
     assert!(remove_shell_block(&edited, None, &block).is_err());
     // Removal: the recorded block, or without a record the one this root
     // would write; the rest stays byte for byte.
     assert_eq!(
-        remove_shell_block(&with_tail, Some(&block), &block).unwrap(),
+        remove_shell_block(&with_tail, ours, &block).unwrap(),
         Some("export A=1\nalias x=y\n".into())
     );
     assert_eq!(
@@ -370,6 +384,8 @@ fn shell_blocks_are_added_once_and_only_as_written() {
         remove_shell_block("export A=1\n", None, &block).unwrap(),
         None
     );
+    // Windows line endings: not edited.
+    assert!(edit_shell_text("export A=1\r\n", &block, None).is_err());
     // Damaged markers: refused.
     let (start, end) = markers();
     for damaged in [
@@ -382,11 +398,11 @@ fn shell_blocks_are_added_once_and_only_as_written() {
         format!("# >>> {} agy entry\n", BRAND.binary_name),
     ] {
         assert!(
-            edit_shell_text(&damaged, &block, Some(&block)).is_err(),
+            edit_shell_text(&damaged, &block, ours).is_err(),
             "{damaged}"
         );
         assert!(
-            remove_shell_block(&damaged, Some(&block), &block).is_err(),
+            remove_shell_block(&damaged, ours, &block).is_err(),
             "{damaged}"
         );
     }
@@ -399,18 +415,33 @@ fn the_shell_block_puts_the_entry_first_once() {
     let shims = dir.path().join("it's a dir").join(SHIMS_DIR);
     let rc = dir.path().join("rc");
     std::fs::write(&rc, render_shell_block(&shims)).unwrap();
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(r#". "$1"; . "$1"; printf %s "$PATH""#)
-        .arg("sh")
-        .arg(&rc)
-        .env("PATH", "/usr/bin:/bin")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    let path_after = |path: String| {
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#". "$1"; . "$1"; printf %s "$PATH""#)
+            .arg("sh")
+            .arg(&rc)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let shims = shims.display().to_string();
     assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        format!("{}:/usr/bin:/bin", shims.display())
+        path_after("/usr/bin:/bin".into()),
+        format!("{shims}:/usr/bin:/bin")
+    );
+    // Already first: unchanged.
+    assert_eq!(
+        path_after(format!("{shims}:/usr/bin")),
+        format!("{shims}:/usr/bin")
+    );
+    assert_eq!(path_after(shims.clone()), shims);
+    // Further back: put in front all the same.
+    assert_eq!(
+        path_after(format!("/usr/bin:{shims}")),
+        format!("{shims}:/usr/bin:{shims}")
     );
 }
 
@@ -420,24 +451,29 @@ fn shell_files_are_edited_in_place_never_through_links() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let shims = dir.path().join(SHIMS_DIR);
+    let apply = |path: &Path, create: bool| {
+        let plan = plan_shell_block(path, &shims, None, create).unwrap();
+        if let ShellPlan::Write {
+            text,
+            next,
+            mode,
+            create,
+            ..
+        } = &plan
+        {
+            commit_shell_block(path, text, next, *mode, *create).unwrap();
+        }
+        plan
+    };
     // A login profile that does not exist is skipped; an rc file is created.
     let profile = dir.path().join(".profile");
-    assert_eq!(
-        apply_shell_block(&profile, &shims, None, false).unwrap(),
-        ShellEdit::Skipped
-    );
+    assert!(matches!(apply(&profile, false), ShellPlan::Skipped));
     let bashrc = dir.path().join(".bashrc");
-    assert!(matches!(
-        apply_shell_block(&bashrc, &shims, None, true).unwrap(),
-        ShellEdit::Written(_)
-    ));
+    assert!(matches!(apply(&bashrc, true), ShellPlan::Write { .. }));
     // The mode is kept.
     std::fs::write(&profile, "umask 022\n").unwrap();
     std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(matches!(
-        apply_shell_block(&profile, &shims, None, false).unwrap(),
-        ShellEdit::Written(_)
-    ));
+    assert!(matches!(apply(&profile, false), ShellPlan::Write { .. }));
     let meta = std::fs::metadata(&profile).unwrap();
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     assert!(
@@ -445,18 +481,29 @@ fn shell_files_are_edited_in_place_never_through_links() {
             .unwrap()
             .starts_with("umask 022\n# >>>")
     );
-    assert!(matches!(
-        apply_shell_block(&profile, &shims, None, false).unwrap(),
-        ShellEdit::Unchanged(_)
-    ));
+    assert!(matches!(apply(&profile, false), ShellPlan::Unchanged(_)));
+    // Changed between the read and the write: not replaced.
+    let ShellPlan::Write {
+        text,
+        next,
+        mode,
+        create,
+        ..
+    } = plan_shell_block(&dir.path().join(".zprofile"), &shims, None, true).unwrap()
+    else {
+        panic!("a new file is written");
+    };
+    std::fs::write(dir.path().join(".zprofile"), "mine\n").unwrap();
+    assert!(commit_shell_block(&dir.path().join(".zprofile"), &text, &next, mode, create).is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".zprofile")).unwrap(),
+        "mine\n"
+    );
     // A symbolic link is not followed.
     let zshrc = dir.path().join(".zshrc");
     std::os::unix::fs::symlink(&bashrc, &zshrc).unwrap();
     let before = std::fs::read(&bashrc).unwrap();
-    assert!(matches!(
-        apply_shell_block(&zshrc, &shims, None, true).unwrap(),
-        ShellEdit::Refused(_)
-    ));
+    assert!(matches!(apply(&zshrc, true), ShellPlan::Refused(_)));
     assert_eq!(std::fs::read(&bashrc).unwrap(), before);
 }
 
@@ -546,11 +593,254 @@ fn a_failed_login_closes_only_its_window() {
     creds::cancel_login(&store, &first).unwrap();
     let file = store.load().unwrap().unwrap();
     assert!(file.pending.is_some() && file.pending_login.is_some());
+    let pending = file.pending.unwrap().placeholder;
     creds::cancel_login(&store, &second).unwrap();
     let file = store.load().unwrap().unwrap();
     assert!(file.pending.is_none() && file.pending_login.is_none());
     assert_eq!(file.state, CredState::Active);
+    // agy may hold the dropped placeholder: still this root's.
+    assert!(is_recorded_placeholder(&pending, Some(&file)));
     assert_eq!(file.active.unwrap().refresh_token, "1//first");
+}
+
+/// Retired placeholders: from a dropped pending login, a cancelled one and
+/// a logout; at most [`creds::MAX_RETIRED`], the newest kept; never a
+/// sign-in.
+#[test]
+fn retired_placeholders_stay_this_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CredentialStore::new(dir.path().to_path_buf());
+    let mut seen = Vec::new();
+    for round in 0..(creds::MAX_RETIRED + 3) {
+        let login = creds::arm_login(&store).unwrap();
+        let (placeholder, _) = creds::record_pending(&store, &login, "1//x").unwrap();
+        let placeholder = placeholder.unwrap();
+        if round % 2 == 0 {
+            // Left pending: the next arm drops (and retires) it.
+            seen.push(placeholder);
+            continue;
+        }
+        creds::promote(&store, &login, &placeholder, true).unwrap();
+        creds::forget(&store).unwrap();
+        seen.push(placeholder);
+    }
+    creds::forget(&store).unwrap();
+    let file = store.load().unwrap().unwrap();
+    assert!(file.active.is_none() && file.pending.is_none());
+    assert_eq!(file.retired.len(), creds::MAX_RETIRED);
+    for (index, placeholder) in seen.iter().enumerate() {
+        assert_eq!(
+            is_recorded_placeholder(placeholder, Some(&file)),
+            index >= seen.len() - creds::MAX_RETIRED,
+            "{index}"
+        );
+    }
+    // Damaged records are refused as a whole.
+    let mut bad = file.clone();
+    bad.retired.push("1//real".into());
+    let bytes = serde_json::to_vec(&bad).unwrap();
+    std::fs::write(store.path(), bytes).unwrap();
+    assert!(store.load().is_err());
+}
+
+#[cfg(unix)]
+fn sandbox_paths(dir: &Path) -> Paths {
+    let root = dir.join("root");
+    crate::private_file::create_state_dir(&root).unwrap();
+    Paths {
+        root,
+        home: dir.join("home"),
+    }
+}
+
+/// A stand-in for `agy login`: once the login window is armed, records a
+/// pending credential (as the proxy does on the code exchange) and lets
+/// the script write it to agy's file; `exit` and `session` shape how the
+/// script ends.
+#[cfg(unix)]
+fn fake_agy_login(
+    paths: &Paths,
+    exit: u8,
+    session: bool,
+) -> (std::process::Command, std::thread::JoinHandle<String>) {
+    let handoff = paths.root.join("placeholder.txt");
+    let script = r#"i=0
+while [ ! -s "$HANDOFF" ]; do i=$((i+1)); [ $i -gt 400 ] && exit 9; sleep 0.05; done
+mkdir -p "$(dirname "$TOKEN")"
+printf '{"token":{"access_token":"a","token_type":"Bearer","refresh_token":"%s","expiry":"2026-01-01T00:00:00Z"},"auth_method":"consumer","unified":true}' "$(cat "$HANDOFF")" > "$TOKEN"
+[ "$SESSION" = 1 ] && : > "$TOKEN-session"
+exit "$CODE""#;
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(script)
+        .env("HANDOFF", &handoff)
+        .env("TOKEN", paths.agy_token())
+        .env("SESSION", if session { "1" } else { "0" })
+        .env("CODE", exit.to_string());
+    let root = paths.root.clone();
+    let proxy = std::thread::spawn(move || {
+        let store = CredentialStore::new(root);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(window) = store.load().ok().flatten().and_then(|f| f.pending_login) {
+                let (placeholder, _) =
+                    creds::record_pending(&store, &window.login_id, "1//0gREAL").unwrap();
+                let placeholder = placeholder.unwrap();
+                std::fs::write(&handoff, &placeholder).unwrap();
+                return placeholder;
+            }
+            assert!(Instant::now() < deadline, "no login window");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    (command, proxy)
+}
+
+/// agy wrote this login's placeholder, then the login failed (agy exited
+/// with an error, left no session marker, or the promotion could not be
+/// written): the placeholder in agy's file is still this root's; a plain
+/// login may replace it and the logout removes it.
+#[cfg(unix)]
+#[test]
+fn a_placeholder_left_by_a_failed_login_stays_this_roots() {
+    for case in ["exit 1", "no session", "promotion fails"] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = sandbox_paths(dir.path());
+        let store = paths.store();
+        let (mut command, proxy) = match case {
+            "exit 1" => fake_agy_login(&paths, 1, true),
+            "no session" => fake_agy_login(&paths, 0, false),
+            _ => fake_agy_login(&paths, 0, true),
+        };
+        let fault = case == "promotion fails";
+        let result = if fault {
+            // The promotion's write fails (and the cancel's with it).
+            let watcher = {
+                let handoff = paths.root.join("placeholder.txt");
+                let store = &store;
+                std::thread::scope(|scope| {
+                    let waiter = scope.spawn(|| {
+                        while !handoff.exists() {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        *store.fault.lock().unwrap() = Some(creds::WriteFault::BeforeRename);
+                    });
+                    let result = finish_login(&paths, store, &mut command);
+                    waiter.join().unwrap();
+                    result
+                })
+            };
+            *store.fault.lock().unwrap() = None;
+            watcher
+        } else {
+            finish_login(&paths, &store, &mut command)
+        };
+        assert!(result.is_err(), "{case}");
+        let placeholder = proxy.join().unwrap();
+        assert_eq!(
+            read_agy_token(&paths.agy_token()),
+            AgyToken::RefreshToken(placeholder.clone()),
+            "{case}"
+        );
+        let file = store.load().unwrap();
+        assert!(
+            is_recorded_placeholder(&placeholder, file.as_ref()),
+            "{case}"
+        );
+        assert!(
+            file.as_ref().is_none_or(|file| file.active.is_none()),
+            "{case}"
+        );
+        may_replace_agy_token(&paths, file.as_ref(), false).unwrap();
+        logout(&paths).unwrap();
+        assert_eq!(
+            read_agy_token(&paths.agy_token()),
+            AgyToken::Missing,
+            "{case}"
+        );
+        assert_eq!(
+            read_session(&agy_session_path(&paths.agy_token())),
+            Session::Missing,
+            "{case}"
+        );
+    }
+}
+
+/// An interrupt from the terminal during `agy login` ends agy, not this
+/// process: the login is cancelled afterwards.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_agy_login_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let store = paths.store();
+    // The terminal sends SIGINT to the whole foreground group: here to
+    // this process (the parent) and to agy.
+    let mut command = std::process::Command::new("sh");
+    command.arg("-c").arg(
+        "kill -INT $PPID; sleep 0.2; kill -QUIT $PPID; sleep 0.2; kill -INT $$; sleep 5; exit 0",
+    );
+    let result = finish_login(&paths, &store, &mut command);
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("did not finish"), "{error}");
+    let file = store.load().unwrap().unwrap();
+    assert!(file.pending_login.is_none() && file.pending.is_none());
+}
+
+/// One `agy login`/`agy logout` at a time: another one fails at once.
+#[cfg(unix)]
+#[test]
+fn agy_commands_take_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let held = lock_command(&paths.root).unwrap();
+    let started = Instant::now();
+    let error = format!("{:#}", logout(&paths).unwrap_err());
+    assert!(error.contains("in progress"), "{error}");
+    assert!(lock_command(&paths.root).is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // The credential file was not touched.
+    assert!(paths.store().load().unwrap().is_none());
+    drop(held);
+    logout(&paths).unwrap();
+}
+
+/// agy's session marker as this program knows it is an empty file;
+/// anything else blocks a login (also with --replace) and is never
+/// removed.
+#[cfg(unix)]
+#[test]
+fn only_an_empty_session_marker_is_agys() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let token = paths.agy_token();
+    let session = agy_session_path(&token);
+    std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+    assert_eq!(read_session(&session), Session::Missing);
+    std::fs::write(&session, b"").unwrap();
+    assert_eq!(read_session(&session), Session::Empty);
+    may_replace_agy_token(&paths, None, false).unwrap();
+    for other in ["content", "dir", "link"] {
+        let _ = std::fs::remove_file(&session);
+        let _ = std::fs::remove_dir(&session);
+        match other {
+            "content" => std::fs::write(&session, b"x").unwrap(),
+            "dir" => std::fs::create_dir(&session).unwrap(),
+            _ => std::os::unix::fs::symlink("/dev/null", &session).unwrap(),
+        }
+        assert_eq!(read_session(&session), Session::Other, "{other}");
+        assert!(
+            may_replace_agy_token(&paths, None, true).is_err(),
+            "{other}"
+        );
+        // The logout removes this root's placeholder but not the marker.
+        let file = recorded(&creds::new_placeholder(), None);
+        write_token(&token, &file.active.as_ref().unwrap().placeholder);
+        remove_agy_files_if_ours(&token, Some(&file)).unwrap();
+        assert_eq!(read_agy_token(&token), AgyToken::Missing, "{other}");
+        assert_eq!(read_session(&session), Session::Other, "{other}");
+    }
 }
 
 #[test]
@@ -577,16 +867,31 @@ fn the_entry_never_replaces_what_this_program_did_not_make() {
     let root = dir.path().join("root");
     let shims = root.join(SHIMS_DIR);
     std::fs::create_dir_all(&shims).unwrap();
+    assert_eq!(entry_owner(&shims), EntryOwner::Absent);
     // A program of the user's in the entry's place: kept.
     executable(&shims.join("agy"));
-    assert!(!entry_is_ours(&shims));
+    assert_eq!(entry_owner(&shims), EntryOwner::Foreign);
     assert!(write_entry(&shims, &root).is_err());
     assert_eq!(std::fs::read(shims.join("agy")).unwrap(), b"#!/bin/sh\n");
-    // A link (an older entry): replaced.
+    // A link to another program: kept as well.
     std::fs::remove_file(shims.join("agy")).unwrap();
     std::os::unix::fs::symlink("/bin/true", shims.join("agy")).unwrap();
-    assert!(entry_is_ours(&shims));
+    assert_eq!(entry_owner(&shims), EntryOwner::Foreign);
+    assert!(write_entry(&shims, &root).is_err());
+    assert_eq!(
+        std::fs::read_link(shims.join("agy")).unwrap(),
+        Path::new("/bin/true")
+    );
+    // A link to a program of this name (an older install): replaced.
+    std::fs::remove_file(shims.join("agy")).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("old").join(BRAND.binary_name),
+        shims.join("agy"),
+    )
+    .unwrap();
+    assert_eq!(entry_owner(&shims), EntryOwner::Ours);
     assert!(write_entry(&shims, &root).unwrap());
+    assert_eq!(entry_owner(&shims), EntryOwner::Ours);
     assert!(entry_is_current(&shims));
     assert!(!write_entry(&shims, &root).unwrap());
     // An entry directory reached through a link: not written through.

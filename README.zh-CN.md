@@ -354,7 +354,8 @@ aitp --environment claude-<24 位十六进制> logs    # 某个环境的日志
 `aitp agy login` 让 agy 经 AITP 登录：agy 只保存占位值，真实的 Google refresh
 token 由 AITP 保管并代为刷新 access token。它还会把 `agy` 入口放到 `PATH` 最前面
 （新开终端生效），直接运行 `agy` 就经过 AITP；不依赖 `PATH` 时用
-`aitp agy -- <参数>`。另有 `aitp agy status`、`aitp agy logout`。IDE、cron、systemd
+`aitp agy -- <参数>`。另有 `aitp agy status`、`aitp agy logout`。第一次登录会重启
+一次后台服务（进行中的请求可能被中断）。IDE、cron、systemd
 需要显式设置 `PATH`。详情、自定义 `AITP_HOME` 和已知限制（遥测也可以在 agy 的
 `/config` 里关闭）见 [docs/agy.md](docs/agy.md)。
 

@@ -481,6 +481,10 @@ impl RootLocks {
         self.held.push((path, file));
     }
 
+    pub(super) fn holds_path(&self, path: &Path) -> bool {
+        self.held.iter().any(|(held, _)| held == path)
+    }
+
     /// Releases the lock held through `path` (closing its file).
     pub(super) fn release(&mut self, path: &Path) {
         self.held.retain(|(held, _)| held != path);
@@ -514,6 +518,20 @@ pub(super) fn lock_root(root: &Path) -> Result<RootLocks> {
     locks.push(root.join(INITIALIZATION_LOCK), initialization);
     let control = lock_service_control(root)?;
     locks.push(root.join(registry::SERVICE_CONTROL_LOCK), control);
+    // An `agy login`/`agy logout` in progress: refused at once. Only an
+    // existing lock file is taken (creating it would change the plan).
+    let agy = root.join(crate::agy_cli::COMMAND_LOCK);
+    if fs::symlink_metadata(&agy).is_ok() {
+        match crate::agy_cli::try_lock_command(&agy)
+            .context("uninstall stopped before changing anything")?
+        {
+            Some(file) => locks.push(agy, file),
+            None => bail!(
+                "an `{bin} agy login` or `{bin} agy logout` is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
+                bin = BRAND.binary_name
+            ),
+        }
+    }
     Ok(locks)
 }
 

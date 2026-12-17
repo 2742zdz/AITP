@@ -1592,15 +1592,21 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
                 },
             );
             let session = agy_cli::agy_session_path(&token);
-            if agy_cli::is_regular_file(&session) {
-                plan.act(
+            match agy_cli::read_session(&session) {
+                agy_cli::Session::Missing => {}
+                agy_cli::Session::Empty => plan.act(
                     Area::Agy,
                     format!("remove {}", session.display()),
                     Action::RemoveFileAfter {
                         path: session,
                         after: index,
                     },
-                );
+                ),
+                agy_cli::Session::Other => plan.note(
+                    Area::Agy,
+                    session.display().to_string(),
+                    Outcome::Kept("a link, a directory or not empty; not agy's marker".into()),
+                ),
             }
         }
         (AgyToken::RefreshToken(_), _) => plan.note(
@@ -1628,7 +1634,11 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
                 };
                 let text = String::from_utf8_lossy(&original);
                 let rendered = agy_cli::render_shell_block(&root.join(agy_cli::SHIMS_DIR));
-                match agy_cli::remove_shell_block(&text, Some(&record.block), &rendered) {
+                match agy_cli::remove_shell_block(
+                    &text,
+                    Some((&record.block, record.added_newline)),
+                    &rendered,
+                ) {
                     Ok(None) => {}
                     Ok(Some(next)) if String::from_utf8(original.clone()).is_ok() => plan.act(
                         Area::Agy,
@@ -1657,26 +1667,40 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
     let shims = root.join(agy_cli::SHIMS_DIR);
     match fs::symlink_metadata(&shims) {
         Ok(meta) if meta.is_dir() => {
-            // Only an entry this program made (a link on Unix, a copy with
-            // its record on Windows).
-            if agy_cli::entry_is_ours(&shims) {
-                for name in ["agy", "agy.exe", agy_cli::SHIM_RECORD] {
-                    let path = shims.join(name);
-                    if fs::symlink_metadata(&path).is_ok() {
-                        plan.remove_file(Area::Agy, path);
+            // Only this platform's entry, and only one this program made;
+            // the Windows record goes with it, or alone when it is a
+            // record for this root and there is no entry.
+            let entry = shims.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+            match agy_cli::entry_owner(&shims) {
+                agy_cli::EntryOwner::Ours => {
+                    plan.remove_file(Area::Agy, entry);
+                    #[cfg(windows)]
+                    if fs::symlink_metadata(shims.join(agy_cli::SHIM_RECORD)).is_ok() {
+                        plan.remove_file(Area::Agy, shims.join(agy_cli::SHIM_RECORD));
                     }
                 }
-            } else {
-                plan.note(
+                agy_cli::EntryOwner::Absent =>
+                {
+                    #[cfg(windows)]
+                    if agy_cli::record_for(&shims).is_some() {
+                        plan.remove_file(Area::Agy, shims.join(agy_cli::SHIM_RECORD));
+                    }
+                }
+                agy_cli::EntryOwner::Foreign => plan.note(
                     Area::Agy,
-                    shims.display().to_string(),
+                    entry.display().to_string(),
                     Outcome::Kept(format!(
-                        "its agy is not an entry {brand_product} made",
+                        "not an entry {brand_product} made",
                         brand_product = BRAND.product_name
                     )),
-                );
+                ),
             }
-            for path in matching_files(&shims, agy_cli::is_entry_leftover)? {
+            // Windows' set-aside copies are Windows' only.
+            let leftover = |name: &str| {
+                agy_cli::is_entry_leftover(name)
+                    && (cfg!(windows) || !name.starts_with(agy_cli::SET_ASIDE_PREFIX))
+            };
+            for path in matching_files(&shims, leftover)? {
                 plan.remove_file(Area::Agy, path);
             }
             plan.remove_empty_dir(Area::Agy, shims.clone());
@@ -2941,8 +2965,9 @@ fn plan_windows_user_path_in(directory: &Path, area: Area, plan: &mut Plan) -> R
     Ok(())
 }
 
-/// What [`prepend_user_path`] did.
-#[cfg(windows)]
+/// What `prepend_user_path` (Windows) did.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PathChange {
     Added,
     /// It was there already, further back.
@@ -3389,12 +3414,14 @@ fn execute_item(action: &Action, args: &Args) -> Result<Outcome> {
             private,
         } => execute_edit(path, original, replacement.as_deref(), *private),
         Action::RemoveFile(path) | Action::RemoveIntent(path) => execute_remove_file(path, args),
-        Action::RemoveFileAfter { path, .. } => {
-            if !crate::agy_cli::is_regular_file(path) {
-                return Ok(Outcome::Absent);
-            }
-            execute_remove_file(path, args)
-        }
+        // agy's session marker: only the empty file agy writes.
+        Action::RemoveFileAfter { path, .. } => match crate::agy_cli::read_session(path) {
+            crate::agy_cli::Session::Missing => Ok(Outcome::Absent),
+            crate::agy_cli::Session::Other => Ok(Outcome::Kept(
+                "a link, a directory or not empty; not agy's marker".into(),
+            )),
+            crate::agy_cli::Session::Empty => execute_remove_file(path, args),
+        },
         Action::RemoveTree(path) => match fs::symlink_metadata(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Outcome::Absent),
             Ok(meta) if !meta.is_dir() => {
@@ -3637,6 +3664,11 @@ fn execute(
                         root_locks.release(path);
                         execute_remove_lock_file(path)
                     }
+                    // The agy command lock: removed with the agy files.
+                    Action::RemoveFile(path) if root_locks.holds_path(path) => {
+                        root_locks.release(path);
+                        execute_remove_lock_file(path)
+                    }
                     Action::StopSupervisor(supervisor) => {
                         single::stop_supervisor(supervisor, root_locks)
                     }
@@ -3873,7 +3905,7 @@ mod tests {
         let root = &discovery.root;
         let shims = root.join(agy_cli::SHIMS_DIR);
         std::fs::create_dir_all(&shims).unwrap();
-        std::os::unix::fs::symlink("/bin/true", shims.join("agy")).unwrap();
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), shims.join("agy")).unwrap();
         let block = agy_cli::render_shell_block(&shims);
         let bashrc = home.join(".bashrc");
         std::fs::write(&bashrc, format!("alias a=b\n{block}export X=1\n")).unwrap();
@@ -3881,6 +3913,7 @@ mod tests {
             files: vec![agy_cli::ShellRecord {
                 path: bashrc.clone(),
                 block: block.clone(),
+                added_newline: false,
             }],
             windows_path_entry: None,
         };
@@ -3974,6 +4007,166 @@ mod tests {
         );
         assert!(token.exists() && session.exists());
         assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), edited);
+
+        // A session marker with content is not agy's: kept.
+        write_token(&placeholder);
+        std::fs::write(&session, b"x").unwrap();
+        std::fs::write(&bashrc, "alias a=b\n").unwrap();
+        let mut plan = Plan::default();
+        plan_agy(&discovery, &mut plan).unwrap();
+        assert!(matches!(plan.items[1].outcome, Outcome::Kept(_)));
+        std::fs::remove_file(&session).unwrap();
+    }
+
+    /// Only this platform's entry name, and only an entry this program
+    /// made; Windows names in the entry directory are not touched on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn agy_entries_go_only_when_this_programs() {
+        use crate::agy_cli;
+        let dir = tempfile::tempdir().unwrap();
+        let discovery = agy_discovery(dir.path());
+        let shims = discovery.root.join(agy_cli::SHIMS_DIR);
+        std::fs::create_dir_all(&shims).unwrap();
+        let removed = |plan: &Plan| {
+            plan.items
+                .iter()
+                .filter_map(|item| match &item.action {
+                    Action::RemoveFile(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // No entry: a Windows record or copy here is the user's.
+        std::fs::write(shims.join(agy_cli::SHIM_RECORD), b"{}").unwrap();
+        std::fs::write(shims.join("agy.exe"), b"MZ").unwrap();
+        let mut plan = Plan::default();
+        plan_agy(&discovery, &mut plan).unwrap();
+        assert!(removed(&plan).is_empty());
+        // A link to another program: kept and reported.
+        std::os::unix::fs::symlink("/bin/true", shims.join("agy")).unwrap();
+        let mut plan = Plan::default();
+        plan_agy(&discovery, &mut plan).unwrap();
+        assert!(removed(&plan).is_empty());
+        assert!(
+            plan.items
+                .iter()
+                .any(|item| matches!(item.outcome, Outcome::Kept(_)))
+        );
+        // A link to this program: only `agy` goes.
+        std::fs::remove_file(shims.join("agy")).unwrap();
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), shims.join("agy")).unwrap();
+        let mut plan = Plan::default();
+        plan_agy(&discovery, &mut plan).unwrap();
+        assert_eq!(removed(&plan), vec![shims.join("agy")]);
+    }
+
+    /// The shell records are written before the shell files: a change that
+    /// failed leaves the earlier record, one that was interrupted after the
+    /// file was written is still recorded; either way the uninstall removes
+    /// exactly what is in the file, and a file without a final newline
+    /// comes back byte for byte.
+    #[cfg(unix)]
+    #[test]
+    fn agy_shell_records_come_before_the_shell_files() {
+        use crate::agy_cli;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let discovery = agy_discovery(home);
+        let root = &discovery.root;
+        let shims = root.join(agy_cli::SHIMS_DIR);
+        std::fs::create_dir_all(root).unwrap();
+        let rc = home.join(".bashrc");
+        let original = "alias a=b";
+        std::fs::write(&rc, original).unwrap();
+        let uninstall = || {
+            let mut plan = Plan::default();
+            plan_agy(&discovery, &mut plan).unwrap();
+            for item in &plan.items {
+                assert!(
+                    !matches!(item.outcome, Outcome::Manual(_) | Outcome::Failed(_)),
+                    "{}",
+                    item.text
+                );
+                if item.outcome == Outcome::Pending {
+                    execute_item(&item.action, &Args::default()).unwrap();
+                }
+            }
+        };
+        let planned = || match agy_cli::plan_shell_block(&rc, &shims, None, true).unwrap() {
+            agy_cli::ShellPlan::Write {
+                text,
+                next,
+                mode,
+                create,
+                record,
+            } => (text, next, mode, create, record),
+            other => panic!("{other:?}"),
+        };
+
+        // Recorded, then the file write failed: the record is taken back
+        // and nothing in the file is touched.
+        let (_, _, _, _, record) = planned();
+        let mut state = agy_cli::ShellState::default();
+        let failed = agy_cli::record_then_write(root, &mut state, record, || {
+            anyhow::bail!("injected write failure")
+        });
+        assert!(failed.is_err());
+        assert!(agy_cli::read_shell_state(root).files.is_empty());
+        uninstall();
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), original);
+
+        // Written, then the process was interrupted: already recorded, so
+        // the uninstall takes the block (and the added line break) away.
+        let (text, next, mode, create, record) = planned();
+        assert!(record.added_newline);
+        let mut state = agy_cli::ShellState::default();
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            agy_cli::record_then_write(root, &mut state, record, || {
+                agy_cli::commit_shell_block(&rc, &text, &next, mode, create).unwrap();
+                panic!("interrupted");
+            })
+        }));
+        assert!(interrupted.is_err());
+        assert_eq!(agy_cli::read_shell_state(root).files.len(), 1);
+        assert_ne!(std::fs::read_to_string(&rc).unwrap(), original);
+        uninstall();
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), original);
+
+        // The user PATH record (Windows) follows the same order: taken
+        // back when the change failed or the entry was there already.
+        use crate::uninstall::PathChange;
+        let mut state = agy_cli::ShellState::default();
+        assert!(
+            agy_cli::record_then_prepend(root, &mut state, "C:\\x", || {
+                anyhow::bail!("injected")
+            })
+            .is_err()
+        );
+        assert_eq!(agy_cli::read_shell_state(root).windows_path_entry, None);
+        agy_cli::record_then_prepend(root, &mut state, "C:\\x", || Ok(PathChange::Unchanged))
+            .unwrap();
+        assert_eq!(agy_cli::read_shell_state(root).windows_path_entry, None);
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            agy_cli::record_then_prepend(root, &mut state, "C:\\x", || panic!("interrupted"))
+        }));
+        assert!(interrupted.is_err());
+        assert_eq!(
+            agy_cli::read_shell_state(root)
+                .windows_path_entry
+                .as_deref(),
+            Some("C:\\x")
+        );
+        // Once this program's, a later login that finds it keeps the record.
+        let mut state = agy_cli::read_shell_state(root);
+        agy_cli::record_then_prepend(root, &mut state, "C:\\x", || Ok(PathChange::Unchanged))
+            .unwrap();
+        assert_eq!(
+            agy_cli::read_shell_state(root)
+                .windows_path_entry
+                .as_deref(),
+            Some("C:\\x")
+        );
     }
 
     /// The explicit installation directory: absolute and without `..`,

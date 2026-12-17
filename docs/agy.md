@@ -27,58 +27,92 @@ aitp agy -- -p "hello"       # the same without relying on PATH
 aitp agy logout              # forget the sign-in
 ```
 
-- `aitp agy login` turns on AITP's agy port (the background service of the
-  default environment restarts once to bind it), runs the official
-  `agy login` with AITP's settings, and keeps the new sign-in only when agy
-  saved exactly this login's placeholder. A failed or cancelled login keeps
-  the previous sign-in.
+- `aitp agy login` turns on AITP's agy port, runs the official
+  `agy login` with AITP's settings, and adopts the new sign-in only when
+  agy saved exactly this login's placeholder (and its empty `-session`
+  marker).
+- The first `aitp agy login` (while AITP has no agy port yet) restarts the
+  default environment's background service so that it binds the port:
+  Claude Code or Codex requests running through AITP at that moment may be
+  cut off. Later logins find the port and do not restart anything.
+- A failed or cancelled login (agy exits with an error, Ctrl+C, no
+  placeholder saved) is not adopted. AITP's previous credential stays, but
+  agy may already have written this login's placeholder over its own file;
+  `agy` then says the login did not finish. Run `aitp agy login` again (no
+  `--replace` needed), or `aitp agy logout` to remove it.
 - It also creates the `agy` entry (`<AITP home>/shims/agy`, a link to AITP;
-  on Windows `agy.exe`, a copy of AITP) and puts that directory first on
-  `PATH`: a marked block in `~/.bashrc` plus the first existing
-  `~/.bash_profile`/`~/.bash_login`/`~/.profile` (bash), `${ZDOTDIR:-~}/.zshrc`
-  (zsh) or an existing `~/.profile` (other shells); on Windows the user
-  `PATH`. Running it again changes nothing. A block you edited, damaged
-  markers or a startup file that is a symbolic link are left alone and
-  reported. Open a new terminal afterwards.
+  on Windows `agy.exe`, a copy of AITP with a checksum record) and puts
+  that directory first on `PATH`: a marked block in `~/.bashrc` plus the
+  first existing `~/.bash_profile`/`~/.bash_login`/`~/.profile` (bash),
+  `${ZDOTDIR:-~}/.zshrc` (zsh) or an existing `~/.profile` (other shells);
+  on Windows the front of the user `PATH`. The block puts the directory in
+  front unless `PATH` already starts with it (also when it is further
+  back); sourcing it again does not grow `PATH`. Running the login again
+  changes nothing. A block you edited, damaged markers, a startup file that
+  is a symbolic link or has Windows (CRLF) line endings are left alone and
+  reported. An `agy` in the entry's place that AITP did not make (another
+  program, a link elsewhere) is never replaced. Open a new terminal
+  afterwards.
 - `agy login` / `agy logout` through the entry are refused: use
   `aitp agy login` / `aitp agy logout`. `agy login --status` still works.
 - If agy already holds its own Google sign-in, another AITP home's
   sign-in, or a token file AITP cannot check, `aitp agy login` refuses;
   `aitp agy login --replace` replaces it (that sign-in is not kept). A
-  token file that is a link or not a regular file is never written
-  through. A failed or cancelled login closes its login window.
-- `aitp agy logout` forgets AITP's credential first and removes agy's token
-  file only when it holds a placeholder this AITP home recorded. Nothing is
-  revoked at Google.
+  token file that is a link or not a regular file, or a `-session` marker
+  that is a link, a directory or not empty, is never written through or
+  replaced, also with `--replace`: move it away yourself.
+- One `aitp agy login` / `aitp agy logout` (or `aitp uninstall`) at a time;
+  another one fails at once.
+- `aitp agy logout` forgets AITP's credential first (a refresh in flight is
+  void) and then removes agy's token file only when it holds a placeholder
+  of this AITP home (current, from a login that did not finish, or
+  forgotten); the `-session` marker only while it is empty. If the removal
+  fails, run it again. Nothing is revoked at Google.
 - `aitp uninstall` removes AITP's credential, the entry (only one AITP
-  made), the `PATH` blocks (only as written for this home), the user `PATH`
-  entry on Windows (only if AITP added it) and agy's token file only while
-  it holds this home's placeholder; agy itself stays.
-- `agy --version` and `agy --help` run without these checks.
+  made), the `PATH` blocks (only as written for this home; a line break
+  AITP added before the block goes too, so the file is as before), the user
+  `PATH` entry on Windows (only if AITP added it) and agy's token file only
+  while it holds this home's placeholder; agy itself stays.
+- `agy --version` and `agy --help` run without these checks (also before
+  AITP is set up).
 
 中文要点：
 
-- `aitp agy login` 打开 AITP 的 agy 端口（默认环境的后台服务为绑定端口会重启
-  一次），用 AITP 的设置运行官方 `agy login`；只有 agy 保存的正好是这次登录的
-  占位值，才采用新登录。登录失败或取消时，旧登录不变。
+- `aitp agy login` 打开 AITP 的 agy 端口，用 AITP 的设置运行官方
+  `agy login`；只有 agy 保存的正好是这次登录的占位值（以及空的 `-session`
+  标记），才采用新登录。
+- 第一次 `aitp agy login`（AITP 还没有 agy 端口时）会重启默认环境的后台服务以
+  绑定该端口：此刻经 AITP 进行中的 Claude Code / Codex 长请求可能被中断。之后
+  再登录时端口已在，不会重启。
+- 登录失败或取消（agy 报错退出、Ctrl+C、没保存占位值）时不采用新登录。AITP
+  原有的凭据还在，但 agy 可能已经用这次的占位值覆盖了它自己的文件；这时运行
+  `agy` 会提示“登录未完成”。重新运行 `aitp agy login`（不需要 `--replace`），
+  或用 `aitp agy logout` 删掉它。
 - 同时创建 `agy` 入口（`<AITP 数据目录>/shims/agy`，指向 AITP 的符号链接；
-  Windows 是 AITP 的副本 `agy.exe`），并把这个目录放到 `PATH` 最前面：bash 写
-  `~/.bashrc` 和已存在的第一个 `~/.bash_profile`/`~/.bash_login`/`~/.profile`，
-  zsh 写 `${ZDOTDIR:-~}/.zshrc`，其他 shell 只写已存在的 `~/.profile`；Windows 改
-  用户 `PATH`。重复执行不会再改。被你改过的块、损坏的标记、符号链接形式的配置
-  文件都不动，只提示。改完请新开终端。
+  Windows 是 AITP 的副本 `agy.exe`，并记录其校验和），并把这个目录放到 `PATH`
+  最前面：bash 写 `~/.bashrc` 和已存在的第一个
+  `~/.bash_profile`/`~/.bash_login`/`~/.profile`，zsh 写 `${ZDOTDIR:-~}/.zshrc`，
+  其他 shell 只写已存在的 `~/.profile`；Windows 放到用户 `PATH` 最前。这个块在
+  `PATH` 不是以该目录开头时把它放到最前（即使它已经在后面）；重复 source 不会让
+  `PATH` 变长。重复登录不会再改。被你改过的块、损坏的标记、符号链接形式或 Windows
+  换行（CRLF）的配置文件都不动，只提示。入口位置上不是 AITP 创建的 `agy`（别的
+  程序、指向别处的链接）一律不替换。改完请新开终端。
 - 通过入口运行 `agy login` / `agy logout` 会被拒绝，请用 `aitp agy login` /
   `aitp agy logout`；`agy login --status` 照常可用。
 - agy 已经有它自己的 Google 登录、另一个 AITP 数据目录的登录，或 token 文件
   无法核对时，`aitp agy login` 会拒绝；`aitp agy login --replace` 才会替换（原
-  登录不保留）。token 文件是符号链接或不是普通文件时，一律不经它写入。登录失败
-  或取消时会关闭这次的登录窗口。
-- `aitp agy logout` 先作废 AITP 的凭据，再删除 agy 的 token 文件——仅当里面是
-  本 AITP 数据目录记录过的占位值。不会去 Google 撤销。
+  登录不保留）。token 文件是符号链接或不是普通文件，或 `-session` 是符号链接、
+  目录或非空文件时，一律不经它写入、不替换（`--replace` 也不行），请自己移走。
+- 同一时间只能有一个 `aitp agy login` / `aitp agy logout`（或 `aitp uninstall`），
+  另一个会立即失败。
+- `aitp agy logout` 先作废 AITP 的凭据（进行中的刷新作废），再删除 agy 的 token
+  文件——仅当里面是本 AITP 数据目录的占位值（当前的、未完成登录的或已作废的）；
+  `-session` 只在为空时删除。删除失败可以重试。不会去 Google 撤销。
 - `aitp uninstall` 删除 AITP 的凭据、入口（仅 AITP 创建的）、`PATH` 标记块（仅
-  本数据目录原样写入的块）、Windows 用户 `PATH` 项（仅 AITP 新增的），以及 agy
-  的 token 文件（仅当里面是本数据目录的占位值）；agy 本身保留。
-- `agy --version`、`agy --help` 不做上述检查。
+  本数据目录原样写入的块；AITP 为它补的换行也一并去掉，文件恢复原样）、Windows
+  用户 `PATH` 项（仅 AITP 新增的），以及 agy 的 token 文件（仅当里面是本数据目录
+  的占位值）；agy 本身保留。
+- `agy --version`、`agy --help` 不做上述检查（AITP 还没设置时也能用）。
 
 ## PATH outside a terminal / 终端以外的 PATH
 

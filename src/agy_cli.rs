@@ -403,12 +403,13 @@ fn known_placeholders(file: Option<&CredentialFile>) -> Vec<String> {
                         .iter()
                         .map(|pending| pending.placeholder.clone()),
                 )
+                .chain(file.retired.iter().cloned())
         })
         .collect()
 }
 
 /// Whether `token` (from agy's file) is a placeholder this program root
-/// recorded (active or pending) and of the generated shape: the only
+/// recorded (active, pending or retired) and of the generated shape: the only
 /// proof that the file is this root's to replace or remove. Another root's
 /// placeholder or a forged one never is.
 pub(crate) fn is_recorded_placeholder(token: &str, file: Option<&CredentialFile>) -> bool {
@@ -463,8 +464,9 @@ fn remove_agy_files_if_ours(token_path: &Path, file: Option<&CredentialFile>) ->
                 ));
             }
             creds::remove_if_present(&aside)?;
+            // Only agy's marker as this program knows it: an empty file.
             let session = agy_session_path(token_path);
-            if is_regular_file(&session) {
+            if read_session(&session) == Session::Empty {
                 creds::remove_if_present(&session)?;
             }
             Ok("removed agy's saved placeholder sign-in".into())
@@ -691,11 +693,16 @@ pub(crate) fn probe(address: SocketAddr, ca_pem: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a published agy address may be probed at all: only this
+/// machine, a real port.
+fn probed_address(listen: SocketAddr) -> bool {
+    listen.ip().is_loopback() && listen.port() != 0
+}
+
 /// The published agy address, once it answers as this program.
 fn ready_endpoint(root: &Path, ca_pem: &str) -> Option<SocketAddr> {
     let endpoint = creds::read_endpoint(root)?;
-    // Only this machine, a real port.
-    if !endpoint.listen.ip().is_loopback() || endpoint.listen.port() == 0 {
+    if !probed_address(endpoint.listen) {
         return None;
     }
     probe(endpoint.listen, ca_pem)
@@ -775,12 +782,9 @@ fn configured() -> Result<crate::AppConfig> {
     })
 }
 
-/// The agy child: the real agy with this program's environment.
-fn agy_command(
-    paths: &Paths,
-    endpoint: Option<SocketAddr>,
-    config: &crate::AppConfig,
-) -> Result<std::process::Command> {
+/// The agy child: the real agy with this program's environment; `route`
+/// (the agy listener and the CA file) when it goes through this program.
+fn agy_command(paths: &Paths, route: Option<(SocketAddr, &str)>) -> Result<std::process::Command> {
     let search = std::env::var_os("PATH").unwrap_or_default();
     let depth = current_depth();
     if depth >= MAX_DEPTH {
@@ -793,14 +797,8 @@ fn agy_command(
         )
     })?;
     let mut command = std::process::Command::new(real);
-    let (remove, set) = match endpoint {
-        Some(endpoint) => child_environment(
-            endpoint,
-            &config.ca_cert_path,
-            &search,
-            &paths.shims(),
-            depth,
-        ),
+    let (remove, set) = match route {
+        Some((endpoint, ca)) => child_environment(endpoint, ca, &search, &paths.shims(), depth),
         None => (
             CONFLICTING_ENV.to_vec(),
             vec![
@@ -829,61 +827,61 @@ fn informational(args: &[String]) -> bool {
 }
 
 fn launch(paths: &Paths, args: &[String]) -> Result<()> {
+    if informational(args) {
+        // Nothing to sign in or refresh (also before the setup): agy as it
+        // is, never this program's route nor another sign-in.
+        let mut command = agy_command(paths, None)?;
+        command.args(args);
+        return run_agy(command);
+    }
     let bin = BRAND.binary_name;
     let config = configured()?;
-    if !informational(args) {
-        let file = paths.store().load().ok().flatten();
-        let active = file
-            .as_ref()
-            .and_then(|file| file.active.as_ref().map(|active| (file.state, active)));
-        let placeholder = match active {
-            Some((CredState::Active, active)) => active.placeholder.clone(),
-            Some((CredState::ReauthRequired, _)) => {
-                bail!("Google refused the saved agy sign-in; run `{bin} agy login`")
-            }
-            _ => bail!(
-                "agy is not signed in through {}; run `{bin} agy login`",
-                BRAND.product_name
-            ),
-        };
-        match read_agy_token(&paths.agy_token()) {
-            AgyToken::RefreshToken(token) if creds::constant_time_eq(&token, &placeholder) => {}
-            AgyToken::RefreshToken(token) if is_recorded_placeholder(&token, file.as_ref()) => {
-                bail!(
-                    "agy holds an unfinished {product} sign-in; run `{bin} agy login`",
-                    product = BRAND.product_name
-                )
-            }
-            AgyToken::RefreshToken(token) if creds::is_placeholder_shape(&token) => bail!(
-                "agy holds a sign-in of another {product} home; run `{bin} agy login --replace` to sign in through this one",
-                product = BRAND.product_name
-            ),
-            AgyToken::RefreshToken(_) => bail!(
-                "agy is signed in with its own Google login, which {product} does not route; run `{bin} agy login --replace` to sign in through {product}",
-                product = BRAND.product_name
-            ),
-            AgyToken::Missing => bail!("agy has no saved sign-in; run `{bin} agy login`"),
-            AgyToken::NotRegular => bail!(
-                "agy's token file {} is not a regular file; remove it yourself, then run `{bin} agy login`",
-                paths.agy_token().display()
-            ),
-            AgyToken::Unusable(why) => bail!(
-                "agy's token file {} cannot be checked ({why}); run `{bin} agy login --replace`",
-                paths.agy_token().display()
-            ),
+    let file = paths.store().load().ok().flatten();
+    let token = read_agy_token(&paths.agy_token());
+    let active = file
+        .as_ref()
+        .and_then(|file| file.active.as_ref().map(|active| (file.state, active)));
+    match (&token, active) {
+        (AgyToken::RefreshToken(token), Some((CredState::Active, active)))
+            if creds::constant_time_eq(token, &active.placeholder) => {}
+        (_, Some((CredState::ReauthRequired, _))) => {
+            bail!("Google refused the saved agy sign-in; run `{bin} agy login`")
         }
+        (AgyToken::RefreshToken(token), _) if is_recorded_placeholder(token, file.as_ref()) => {
+            bail!("the agy login did not finish; run `{bin} agy login`")
+        }
+        (_, None | Some((CredState::Pending, _))) => bail!(
+            "agy is not signed in through {}; run `{bin} agy login`",
+            BRAND.product_name
+        ),
+        (AgyToken::RefreshToken(token), _) if creds::is_placeholder_shape(token) => bail!(
+            "agy holds a sign-in of another {product} home; run `{bin} agy login --replace` to sign in through this one",
+            product = BRAND.product_name
+        ),
+        (AgyToken::RefreshToken(_), _) => bail!(
+            "agy is signed in with its own Google login, which {product} does not route; run `{bin} agy login --replace` to sign in through {product}",
+            product = BRAND.product_name
+        ),
+        (AgyToken::Missing, _) => bail!("agy has no saved sign-in; run `{bin} agy login`"),
+        (AgyToken::NotRegular, _) => bail!(
+            "agy's token file {} is not a regular file; remove it yourself, then run `{bin} agy login`",
+            paths.agy_token().display()
+        ),
+        (AgyToken::Unusable(why), _) => bail!(
+            "agy's token file {} cannot be checked ({why}); run `{bin} agy login --replace`",
+            paths.agy_token().display()
+        ),
     }
     #[cfg(windows)]
     refresh_entry(&paths.root);
-    let mut command = if informational(args) {
-        // Nothing to sign in or refresh: agy as it is, never this
-        // program's route nor another sign-in.
-        agy_command(paths, None, &config)?
-    } else {
-        let endpoint = ensure_ready(paths, &config, false)?;
-        agy_command(paths, Some(endpoint), &config)?
-    };
+    let endpoint = ensure_ready(paths, &config, false)?;
+    let mut command = agy_command(paths, Some((endpoint, &config.ca_cert_path)))?;
     command.args(args);
+    run_agy(command)
+}
+
+/// Becomes agy (Unix) or runs it to its end and exits with its code.
+fn run_agy(mut command: std::process::Command) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -896,9 +894,10 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
     }
 }
 
-/// Runs `command` to its end; on Windows this process swallows console
-/// interrupts meanwhile with its own handler (a handler is not inherited,
-/// unlike the "ignore" flag, so the child gets Ctrl+C as usual).
+/// Runs `command` to its end while this process outlives a terminal
+/// interrupt (Ctrl+C, Ctrl+\), as a shell does for its foreground job: the
+/// child still gets it as usual (a handler is not inherited, unlike the
+/// "ignore" disposition), and this process goes on to clean up after it.
 fn run_waiting(command: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(windows)]
     {
@@ -908,8 +907,117 @@ fn run_waiting(command: &mut std::process::Command) -> std::io::Result<std::proc
         unsafe {
             windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(swallow), 1);
         }
+        let status = command.status();
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(swallow), 0);
+        }
+        status
     }
-    command.status()
+    #[cfg(unix)]
+    {
+        let _interrupts = InterruptsDeferred::install();
+        command.status()
+    }
+}
+
+/// Unix: SIGINT and SIGQUIT reach a no-op handler while it lives (the
+/// previous handlers come back when it is dropped). One at a time.
+#[cfg(unix)]
+struct InterruptsDeferred {
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl InterruptsDeferred {
+    fn install() -> Self {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        extern "C" fn ignore(_signal: libc::c_int) {}
+        let serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut previous = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            // SAFETY: a zeroed sigaction is a valid value; the handler does
+            // nothing (async-signal-safe); `old` is written by sigaction.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, &action, &mut old) == 0 {
+                    previous.push((signal, old));
+                }
+            }
+        }
+        Self {
+            previous,
+            _serial: serial,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InterruptsDeferred {
+    fn drop(&mut self) {
+        for (signal, old) in &self.previous {
+            // SAFETY: restores the action saved by `install`.
+            unsafe {
+                libc::sigaction(*signal, old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the command lock
+
+/// Held by `aitp agy login` and `aitp agy logout` (and the uninstall) for
+/// their whole run; never by the proxy.
+pub(crate) const COMMAND_LOCK: &str = "agy-command.lock";
+
+/// The command lock, or an error at once when another command holds it.
+fn lock_command(root: &Path) -> Result<std::fs::File> {
+    crate::private_file::create_state_dir(root)
+        .with_context(|| format!("failed to create {}", root.display()))?;
+    try_lock_command(&root.join(COMMAND_LOCK))?.with_context(|| {
+        format!(
+            "another `{bin} agy login` or `{bin} agy logout` (or `{bin} uninstall`) is in progress; let it finish first",
+            bin = BRAND.binary_name
+        )
+    })
+}
+
+/// `Ok(None)`: another process holds the lock.
+pub(crate) fn try_lock_command(path: &Path) -> Result<Option<std::fs::File>> {
+    let file = crate::private_file::open_lock(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
+// ------------------------------------------------------------------ agy's session marker
+
+/// agy's `-session` marker (agy 1.5.32 writes an empty regular file).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Session {
+    Missing,
+    Empty,
+    /// A link, a directory or a file with content: not agy's marker as
+    /// this program knows it; never replaced or removed.
+    Other,
+}
+
+pub(crate) fn read_session(path: &Path) -> Session {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Session::Missing,
+        Ok(meta) if meta.is_file() && meta.len() == 0 => Session::Empty,
+        _ => Session::Other,
+    }
 }
 
 // ------------------------------------------------------------------ login
@@ -921,6 +1029,7 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
     if crate::service_ops::active_single()?.is_none() {
         bail!("agy needs the single background service; run `{bin} migrate` first");
     }
+    let _lock = lock_command(&paths.root)?;
     let store = paths.store();
     let file = store
         .load()
@@ -941,7 +1050,7 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
         creds::enable_listener(&paths.root)?;
     }
     let endpoint = ensure_ready(paths, &config, true)?;
-    let mut command = agy_command(paths, Some(endpoint), &config)?;
+    let mut command = agy_command(paths, Some((endpoint, &config.ca_cert_path)))?;
     command.arg("login");
     if no_browser {
         command.arg("--no-browser");
@@ -949,22 +1058,32 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
     // Again right before agy may write its file (time passed).
     let file = store.load().ok().flatten();
     may_replace_agy_token(paths, file.as_ref(), replace)?;
-    let login_id = creds::arm_login(&store)?;
-    let result = run_login(paths, &store, &login_id, &mut command);
-    if result.is_err() {
-        // This login's window and pending credential go; the active
-        // credential stays.
-        let _ = creds::cancel_login(&store, &login_id);
-    }
-    result?;
+    finish_login(paths, &store, &mut command)?;
     println!("agy is signed in through {product}. Run `agy` (new terminals) or `{bin} agy`.");
     Ok(())
+}
+
+/// Arms a login window, runs the official `agy login` and promotes it; on
+/// any failure the window closes and its placeholder is retired (agy may
+/// hold it already: it stays this root's to replace or remove).
+fn finish_login(
+    paths: &Paths,
+    store: &CredentialStore,
+    command: &mut std::process::Command,
+) -> Result<()> {
+    let login_id = creds::arm_login(store)?;
+    let result = run_login(paths, store, &login_id, command);
+    if result.is_err() {
+        // The active credential stays.
+        let _ = creds::cancel_login(store, &login_id);
+    }
+    result
 }
 
 /// Refuses a login that would let agy write over a sign-in that is not
 /// this root's: agy's own or another home's (unless `replace`), or a file
 /// that cannot be checked (unless `replace`; never a link or other
-/// non-regular file).
+/// non-regular file, nor a session marker that is not agy's empty file).
 fn may_replace_agy_token(
     paths: &Paths,
     file: Option<&CredentialFile>,
@@ -973,6 +1092,13 @@ fn may_replace_agy_token(
     let bin = BRAND.binary_name;
     let product = BRAND.product_name;
     let path = paths.agy_token();
+    let session = agy_session_path(&path);
+    if read_session(&session) == Session::Other {
+        bail!(
+            "agy's session file {} is a link, a directory or not empty; {product} does not replace it. Move it away yourself and run `{bin} agy login` again",
+            session.display()
+        );
+    }
     match read_agy_token(&path) {
         AgyToken::Missing => Ok(()),
         AgyToken::RefreshToken(token) if is_recorded_placeholder(&token, file) => Ok(()),
@@ -1003,32 +1129,31 @@ fn run_login(
     login_id: &str,
     command: &mut std::process::Command,
 ) -> Result<()> {
-    let kept = "the previous sign-in of this program is kept";
+    let bin = BRAND.binary_name;
+    let retry = format!("run `{bin} agy login` again");
     let status = run_waiting(command).context("failed to run agy login")?;
     if !status.success() {
-        bail!("agy login did not finish ({status}); {kept}");
+        bail!("agy login did not finish ({status}); {retry}");
     }
     let token_path = paths.agy_token();
-    let session = is_regular_file(&agy_session_path(&token_path));
+    let session = read_session(&agy_session_path(&token_path)) == Session::Empty;
     let token = match read_agy_token(&token_path) {
         AgyToken::RefreshToken(token) => token,
-        other => bail!("agy finished without a saved sign-in ({other:?}); {kept}"),
+        other => bail!("agy finished without a saved sign-in ({other:?}); {retry}"),
     };
-    creds::promote(store, login_id, &token, session).with_context(|| {
-        format!(
-            "the login did not complete through this program; {kept}, but agy's own file may have changed: run `{} agy login` again",
-            BRAND.binary_name
-        )
-    })
+    creds::promote(store, login_id, &token, session)
+        .with_context(|| format!("the login did not complete through this program; {retry}"))
 }
 
 // ------------------------------------------------------------------ logout
 
 fn logout(paths: &Paths) -> Result<()> {
+    let _lock = lock_command(&paths.root)?;
     let store = paths.store();
-    let file = store.load().ok().flatten();
-    // The generation moves first: a refresh in flight is void.
+    // The generation moves first (a refresh in flight is void); the
+    // placeholders are retired, so a removal that fails can be retried.
     creds::forget(&store)?;
+    let file = store.load().ok().flatten();
     println!(
         "{}",
         remove_agy_files_if_ours(&paths.agy_token(), file.as_ref())?
@@ -1099,16 +1224,19 @@ fn status(paths: &Paths) -> Result<()> {
     );
     match creds::read_endpoint(&paths.root) {
         Some(endpoint) => {
-            let ready = crate::app_config::read_app_config_if_present()
+            let verdict = if !probed_address(endpoint.listen) {
+                "not a local address; not probed"
+            } else if crate::app_config::read_app_config_if_present()
                 .ok()
                 .flatten()
                 .and_then(|config| std::fs::read_to_string(config.ca_cert_path).ok())
-                .is_some_and(|ca| probe(endpoint.listen, &ca).is_ok());
-            println!(
-                "agy listener address: {} ({})",
-                endpoint.listen,
-                if ready { "ready" } else { "not answering" }
-            );
+                .is_some_and(|ca| probe(endpoint.listen, &ca).is_ok())
+            {
+                "ready"
+            } else {
+                "not answering"
+            };
+            println!("agy listener address: {} ({verdict})", endpoint.listen);
         }
         None => println!("agy listener address: none published"),
     }
@@ -1151,7 +1279,7 @@ fn status(paths: &Paths) -> Result<()> {
             if current {
                 format!("{product}'s placeholder (current)")
             } else if is_recorded_placeholder(&value, file.as_ref()) {
-                format!("an unfinished {product} login; run `{bin} agy login`")
+                format!("the login did not finish; run `{bin} agy login`")
             } else if creds::is_placeholder_shape(&value) {
                 format!("another {product} home's placeholder (not this home's)")
             } else {
@@ -1204,8 +1332,10 @@ fn entry_is_current(shims: &Path) -> bool {
         let root = shims
             .parent()
             .and_then(|root| dunce::canonicalize(root).ok());
-        same && read_shim_record(&shims.join(SHIM_RECORD))
-            .is_some_and(|record| root.is_some() && dunce::canonicalize(&record.root).ok() == root)
+        same && entry_owner(shims) == EntryOwner::Ours
+            && read_shim_record(&shims.join(SHIM_RECORD)).is_some_and(|record| {
+                root.is_some() && dunce::canonicalize(&record.root).ok() == root
+            })
             && read_shim_record(&shims.join(SHIM_RECORD)).is_some_and(|record| {
                 own.as_ref().is_some_and(|own| {
                     dunce::canonicalize(own).ok() == dunce::canonicalize(&record.program).ok()
@@ -1221,6 +1351,21 @@ pub(crate) struct ShimRecord {
     pub(crate) version: u64,
     pub(crate) program: PathBuf,
     pub(crate) root: PathBuf,
+    /// SHA-256 (hex) of the entry as it was written.
+    pub(crate) sha256: String,
+}
+
+/// SHA-256 (lowercase hex) of the file at `path`.
+#[cfg_attr(not(windows), allow(dead_code))] // the Windows entry's record
+pub(crate) fn file_sha256(path: &Path) -> Option<String> {
+    use sha2::Digest;
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
 }
 
 #[cfg(windows)]
@@ -1265,40 +1410,46 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
                 .files
                 .iter()
                 .find(|record| record.path == file.path)
-                .map(|record| record.block.clone());
-            match apply_shell_block(&file.path, &shims, recorded.as_deref(), file.create) {
-                Ok(ShellEdit::Written(block)) => {
-                    placed = true;
-                    lines.push(format!(
-                        "added the agy entry to PATH in {}",
-                        file.path.display()
-                    ));
-                    state.files.retain(|record| record.path != file.path);
-                    state.files.push(ShellRecord {
-                        path: file.path.clone(),
-                        block,
-                    });
-                }
-                Ok(ShellEdit::Unchanged(block)) => {
-                    placed = true;
-                    if !state.files.iter().any(|record| record.path == file.path) {
-                        state.files.push(ShellRecord {
-                            path: file.path.clone(),
-                            block,
-                        });
-                    }
-                }
-                Ok(ShellEdit::Skipped) => {}
-                Ok(ShellEdit::Refused(why)) => lines.push(format!(
+                .cloned();
+            let warn = |why: &str| {
+                format!(
                     "warning: {} was not changed ({why}); put {} first on PATH yourself",
                     file.path.display(),
                     shims.display()
-                )),
-                Err(error) => lines.push(format!(
-                    "warning: {} was not changed ({error:#}); put {} first on PATH yourself",
-                    file.path.display(),
-                    shims.display()
-                )),
+                )
+            };
+            match plan_shell_block(&file.path, &shims, recorded.as_ref(), file.create) {
+                Ok(ShellPlan::Write {
+                    text,
+                    next,
+                    mode,
+                    create,
+                    record,
+                }) => {
+                    // Recorded first: a change on disk is never unrecorded.
+                    match record_then_write(&paths.root, &mut state, record, || {
+                        commit_shell_block(&file.path, &text, &next, mode, create)
+                    }) {
+                        Ok(()) => {
+                            placed = true;
+                            lines.push(format!(
+                                "added the agy entry to PATH in {}",
+                                file.path.display()
+                            ));
+                        }
+                        Err(error) => lines.push(warn(&format!("{error:#}"))),
+                    }
+                }
+                Ok(ShellPlan::Unchanged(record)) => {
+                    placed = true;
+                    if recorded.as_ref() != Some(&record) {
+                        state.files.retain(|known| known.path != file.path);
+                        state.files.push(record);
+                    }
+                }
+                Ok(ShellPlan::Skipped) => {}
+                Ok(ShellPlan::Refused(why)) => lines.push(warn(why)),
+                Err(error) => lines.push(warn(&format!("{error:#}"))),
             }
         }
         if !placed {
@@ -1316,11 +1467,12 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
             lines.push("open a new terminal so that `agy` runs through the entry".into());
         }
     }
+    // Recorded first (only an entry this program added is removed again).
     #[cfg(windows)]
-    match crate::uninstall::prepend_user_path(&shims) {
+    match record_then_prepend(&paths.root, &mut state, &shims.to_string_lossy(), || {
+        crate::uninstall::prepend_user_path(&shims)
+    }) {
         Ok(crate::uninstall::PathChange::Added) => {
-            // Only an entry this program added is removed again.
-            state.windows_path_entry = Some(shims.to_string_lossy().into_owned());
             lines.push(format!(
                 "added {} to the front of your user PATH (new terminals)",
                 shims.display()
@@ -1352,7 +1504,7 @@ fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
     if entry_is_current(shims) {
         return Ok(false);
     }
-    if !entry_is_ours(shims) {
+    if entry_owner(shims) == EntryOwner::Foreign {
         bail!(
             "{} is not an entry {} made; remove it yourself and run the login again",
             entry_path(shims).display(),
@@ -1380,6 +1532,8 @@ fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
             version: 1,
             program: exe,
             root: root.to_path_buf(),
+            sha256: file_sha256(&temporary)
+                .with_context(|| format!("failed to read {}", temporary.display()))?,
         };
         crate::private_file::write(&shims.join(SHIM_RECORD), &serde_json::to_vec(&record)?)?;
         // A running entry cannot be replaced, only renamed: set it aside
@@ -1422,18 +1576,56 @@ pub(crate) fn is_entry_leftover(name: &str) -> bool {
             .is_some_and(hex)
 }
 
-/// Whether the entry in `shims` is one this program made, or there is
-/// none: on Unix a symbolic link (never followed), on Windows a file with a
-/// readable record next to it.
-pub(crate) fn entry_is_ours(shims: &Path) -> bool {
+/// Whose the entry in `shims` is.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EntryOwner {
+    Absent,
+    /// One this program made: on Unix a symbolic link to this program (the
+    /// same file, or a file named like it); on Windows a file whose record
+    /// (for this root) names it by its SHA-256 or its program.
+    Ours,
+    /// Anything else (also what cannot be inspected): never replaced or
+    /// removed.
+    Foreign,
+}
+
+pub(crate) fn entry_owner(shims: &Path) -> EntryOwner {
     let entry = entry_path(shims);
-    match std::fs::symlink_metadata(&entry) {
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-        #[cfg(unix)]
-        Ok(meta) => meta.file_type().is_symlink(),
-        #[cfg(windows)]
-        Ok(meta) => meta.is_file() && read_shim_record(&shims.join(SHIM_RECORD)).is_some(),
+    let meta = match std::fs::symlink_metadata(&entry) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return EntryOwner::Absent,
+        Err(_) => return EntryOwner::Foreign,
+        Ok(meta) => meta,
+    };
+    #[cfg(unix)]
+    let ours = meta.file_type().is_symlink() && {
+        let named = std::fs::read_link(&entry)
+            .ok()
+            .is_some_and(|target| target.file_name() == Some(OsStr::new(BRAND.binary_name)));
+        let own = std::env::current_exe().ok().and_then(|exe| identity(&exe));
+        named || (own.is_some() && identity(&entry) == own)
+    };
+    #[cfg(windows)]
+    let ours = meta.is_file()
+        && record_for(shims).is_some_and(|record| {
+            (identity(&entry).is_some() && identity(&entry) == identity(&record.program))
+                || file_sha256(&entry).is_some_and(|sha| sha.eq_ignore_ascii_case(&record.sha256))
+        });
+    if ours {
+        EntryOwner::Ours
+    } else {
+        EntryOwner::Foreign
     }
+}
+
+/// Windows: the entry record in `shims` when it is one for the root that
+/// holds `shims`.
+#[cfg(windows)]
+pub(crate) fn record_for(shims: &Path) -> Option<ShimRecord> {
+    let record = read_shim_record(&shims.join(SHIM_RECORD))?;
+    let here = dunce::canonicalize(shims).ok()?;
+    (record.root.is_absolute()
+        && dunce::canonicalize(record.root.join(SHIMS_DIR)).ok() == Some(here))
+    .then_some(record)
 }
 
 #[cfg(windows)]
@@ -1474,11 +1666,15 @@ pub(crate) struct ShellState {
     pub(crate) windows_path_entry: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShellRecord {
     pub(crate) path: PathBuf,
     pub(crate) block: String,
+    /// A line break was added before the block (the file did not end with
+    /// one); the removal takes it away again.
+    #[serde(default)]
+    pub(crate) added_newline: bool,
 }
 
 pub(crate) fn read_shell_state(root: &Path) -> ShellState {
@@ -1490,7 +1686,7 @@ pub(crate) fn read_shell_state(root: &Path) -> ShellState {
     }
 }
 
-fn write_shell_state(root: &Path, state: &ShellState) -> Result<()> {
+pub(crate) fn write_shell_state(root: &Path, state: &ShellState) -> Result<()> {
     crate::private_file::write(
         &root.join(SHELL_STATE_FILE),
         &serde_json::to_vec_pretty(state)?,
@@ -1562,24 +1758,16 @@ fn single_quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// The block that puts `shims` first on `PATH` (once).
+/// The block that puts `shims` first on `PATH`: skipped when `PATH`
+/// already starts with it (so sourcing it again does not grow `PATH`),
+/// otherwise put in front (also when it is further back).
 #[cfg_attr(windows, allow(dead_code))] // the shell files are Unix only
 pub(crate) fn render_shell_block(shims: &Path) -> String {
     let (start, end) = markers();
     let directory = single_quoted(&shims.to_string_lossy());
     format!(
-        "{start}\ncase \":${{PATH}}:\" in\n  *:{directory}:*) ;;\n  *) PATH={directory}:\"${{PATH}}\"; export PATH ;;\nesac\n{end}\n"
+        "{start}\ncase \"${{PATH}}:\" in\n  {directory}:*) ;;\n  *) PATH={directory}:\"${{PATH}}\"; export PATH ;;\nesac\n{end}\n"
     )
-}
-
-#[cfg_attr(windows, allow(dead_code))] // the shell files are Unix only
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ShellEdit {
-    Written(String),
-    Unchanged(String),
-    /// A login profile that does not exist.
-    Skipped,
-    Refused(&'static str),
 }
 
 /// Where this program's block is in `text`: `Ok(None)` none, `Err` markers
@@ -1618,21 +1806,29 @@ fn find_block(text: &str) -> std::result::Result<Option<(usize, usize)>, &'stati
     }
 }
 
-/// The new text of a shell file: this program's block added or updated.
+/// The new text of a shell file: this program's block added or updated,
+/// and whether a line break now stands before the block only because this
+/// program added it (`recorded`: the block this root recorded and that
+/// flag). `Ok(None)`: the block is there as it is.
 #[cfg_attr(windows, allow(dead_code))] // the shell files are Unix only
 pub(crate) fn edit_shell_text(
     text: &str,
     block: &str,
-    recorded: Option<&str>,
-) -> std::result::Result<Option<String>, &'static str> {
+    recorded: Option<(&str, bool)>,
+) -> std::result::Result<Option<(String, bool)>, &'static str> {
+    // A block with other line endings would not be found again.
+    if text.contains('\r') {
+        return Err("it has Windows (CRLF) line endings");
+    }
     match find_block(text)? {
         None => {
             let mut next = text.to_string();
-            if !next.is_empty() && !next.ends_with('\n') {
+            let added_newline = !next.is_empty() && !next.ends_with('\n');
+            if added_newline {
                 next.push('\n');
             }
             next.push_str(block);
-            Ok(Some(next))
+            Ok(Some((next, added_newline)))
         }
         Some((begin, stop)) => {
             let current = &text[begin..stop];
@@ -1641,52 +1837,79 @@ pub(crate) fn edit_shell_text(
             }
             // Only the block this root recorded is rewritten (another
             // home's or one changed by hand stays).
-            if !recorded.is_some_and(|recorded| recorded == current) {
+            let Some((_, added_newline)) = recorded.filter(|(recorded, _)| *recorded == current)
+            else {
                 return Err("its entry block was changed by hand or belongs to another home");
-            }
-            Ok(Some(format!("{}{block}{}", &text[..begin], &text[stop..])))
+            };
+            Ok(Some((
+                format!("{}{block}{}", &text[..begin], &text[stop..]),
+                added_newline,
+            )))
         }
     }
 }
 
 /// The text without this program's block; `Err` when the block is not
 /// exactly the one recorded for this root (or, without a record, the one
-/// it would write: `rendered`).
+/// it would write: `rendered`). A line break this program added before the
+/// block goes too while the block still ends the file.
 pub(crate) fn remove_shell_block(
     text: &str,
-    recorded: Option<&str>,
+    recorded: Option<(&str, bool)>,
     rendered: &str,
 ) -> std::result::Result<Option<String>, &'static str> {
     let Some((begin, stop)) = find_block(text)? else {
         return Ok(None);
     };
     let current = &text[begin..stop];
-    let ours = match recorded {
-        Some(recorded) => recorded == current,
-        None => rendered == current,
+    let (ours, added_newline) = match recorded {
+        Some((recorded, added_newline)) => (recorded == current, added_newline),
+        None => (rendered == current, false),
     };
     if !ours {
         return Err("its entry block was changed by hand or belongs to another home");
     }
-    Ok(Some(format!("{}{}", &text[..begin], &text[stop..])))
+    let mut before = &text[..begin];
+    if added_newline && stop == text.len() {
+        before = before.strip_suffix('\n').unwrap_or(before);
+    }
+    Ok(Some(format!("{before}{}", &text[stop..])))
 }
 
-/// Adds or updates the block in `path` (never through a symbolic link;
-/// mode and trailing newline kept).
+/// What placing the block in a shell file takes.
+#[cfg_attr(windows, allow(dead_code))] // the shell files are Unix only
+#[derive(Debug)]
+pub(crate) enum ShellPlan {
+    /// Replace the file's `text` with `next`; `record` is what it holds then.
+    Write {
+        text: String,
+        next: String,
+        mode: u32,
+        create: bool,
+        record: ShellRecord,
+    },
+    Unchanged(ShellRecord),
+    /// A login profile that does not exist.
+    Skipped,
+    Refused(&'static str),
+}
+
+/// Reads `path` and works out how the block goes in (never through a
+/// symbolic link).
 #[cfg(unix)]
-pub(crate) fn apply_shell_block(
+pub(crate) fn plan_shell_block(
     path: &Path,
     shims: &Path,
-    recorded: Option<&str>,
+    recorded: Option<&ShellRecord>,
     create: bool,
-) -> Result<ShellEdit> {
+) -> Result<ShellPlan> {
     use std::os::unix::fs::PermissionsExt;
     let block = render_shell_block(shims);
     let (text, mode, existed) = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Ok(ShellEdit::Refused("it is a symbolic link"));
+            return Ok(ShellPlan::Refused("it is a symbolic link"));
         }
-        Ok(meta) if !meta.is_file() => return Ok(ShellEdit::Refused("it is not a regular file")),
+        Ok(meta) if !meta.is_file() => return Ok(ShellPlan::Refused("it is not a regular file")),
         Ok(meta) => (
             std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read {}", path.display()))?,
@@ -1695,7 +1918,7 @@ pub(crate) fn apply_shell_block(
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if !create {
-                return Ok(ShellEdit::Skipped);
+                return Ok(ShellPlan::Skipped);
             }
             (String::new(), 0o644, false)
         }
@@ -1703,17 +1926,95 @@ pub(crate) fn apply_shell_block(
             return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
         }
     };
-    let next = match edit_shell_text(&text, &block, recorded) {
-        Ok(Some(next)) => next,
-        Ok(None) => return Ok(ShellEdit::Unchanged(block)),
-        Err(why) => return Ok(ShellEdit::Refused(why)),
+    let record = |added_newline| ShellRecord {
+        path: path.to_path_buf(),
+        block: block.clone(),
+        added_newline,
     };
-    write_keeping_mode(path, next.as_bytes(), mode, !existed, || {
-        // Not replaced when it changed since it was read.
+    match edit_shell_text(
+        &text,
+        &block,
+        recorded.map(|recorded| (recorded.block.as_str(), recorded.added_newline)),
+    ) {
+        Ok(Some((next, added_newline))) => Ok(ShellPlan::Write {
+            text,
+            next,
+            mode,
+            create: !existed,
+            record: record(added_newline),
+        }),
+        Ok(None) => Ok(ShellPlan::Unchanged(record(recorded.is_some_and(
+            |recorded| recorded.block == block && recorded.added_newline,
+        )))),
+        Err(why) => Ok(ShellPlan::Refused(why)),
+    }
+}
+
+/// Writes a planned change (not when the file changed since it was read).
+#[cfg(unix)]
+pub(crate) fn commit_shell_block(
+    path: &Path,
+    text: &str,
+    next: &str,
+    mode: u32,
+    create: bool,
+) -> Result<()> {
+    write_keeping_mode(path, next.as_bytes(), mode, create, || {
         std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
-            && std::fs::read_to_string(path).ok().as_deref() == Some(text.as_str())
-    })?;
-    Ok(ShellEdit::Written(block))
+            && std::fs::read_to_string(path).ok().as_deref() == Some(text)
+    })
+}
+
+/// Records `record` before `write` changes the file (so a change on disk
+/// is never left unrecorded); when `write` fails the earlier record comes
+/// back.
+#[cfg_attr(windows, allow(dead_code))] // the shell files are Unix only
+pub(crate) fn record_then_write(
+    root: &Path,
+    state: &mut ShellState,
+    record: ShellRecord,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let earlier = state
+        .files
+        .iter()
+        .find(|known| known.path == record.path)
+        .cloned();
+    let path = record.path.clone();
+    state.files.retain(|known| known.path != path);
+    state.files.push(record);
+    write_shell_state(root, state)?;
+    if let Err(error) = write() {
+        state.files.retain(|known| known.path != path);
+        state.files.extend(earlier);
+        let _ = write_shell_state(root, state);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Records the user `PATH` entry `entry` as this program's before
+/// `prepend` changes the user `PATH`; the record is taken back when it
+/// fails or finds the entry there already (not this program's).
+#[cfg_attr(not(windows), allow(dead_code))] // the user PATH is Windows only
+pub(crate) fn record_then_prepend(
+    root: &Path,
+    state: &mut ShellState,
+    entry: &str,
+    prepend: impl FnOnce() -> Result<crate::uninstall::PathChange>,
+) -> Result<crate::uninstall::PathChange> {
+    let earlier = state.windows_path_entry.clone();
+    if earlier.is_none() {
+        state.windows_path_entry = Some(entry.to_string());
+        write_shell_state(root, state)?;
+    }
+    let change = prepend();
+    let ours = matches!(change, Ok(crate::uninstall::PathChange::Added)) || earlier.is_some();
+    if !ours {
+        state.windows_path_entry = None;
+        let _ = write_shell_state(root, state);
+    }
+    change
 }
 
 #[cfg(unix)]
