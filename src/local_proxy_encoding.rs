@@ -18,7 +18,13 @@ use super::*;
 use std::io::Read;
 
 /// The largest decoded body: the largest plain body the proxy reads.
-pub(super) const MAX_DECODED_BODY_BYTES: usize = MAX_REQUEST_BODY_BYTES;
+/// Tests use 8 MiB, so the over-limit cases do not inflate 256 MiB in a
+/// debug build (too slow on the Windows runner).
+pub(super) const MAX_DECODED_BODY_BYTES: usize = if cfg!(test) {
+    8 * 1024 * 1024
+} else {
+    MAX_REQUEST_BODY_BYTES
+};
 /// Gzip decodes running at once (each may hold up to the limit).
 const DECODE_CONCURRENCY: usize = 2;
 static DECODE_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
