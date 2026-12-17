@@ -242,3 +242,31 @@ fn the_plain_kernel_uninstalls_as_before() {
         "the plain kernel's uninstall changed.\n--- recorded\n{recorded}\n--- now\n{transcript}"
     );
 }
+
+/// agy is AITP's alone: the plain kernel has no `agy` command, no help
+/// line, and does not turn into the agy entry when started as `agy`.
+#[test]
+fn the_plain_kernel_has_no_agy_command() {
+    let sandbox = Sandbox::new();
+    let (code, out, err) = sandbox.run(&["agy", "status"], &[]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(err.contains("Unknown command: agy"), "{out}{err}");
+    let (code, out, err) = sandbox.run(&["--help"], &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!out.to_ascii_lowercase().contains("agy"), "{out}");
+    // Started through a link named `agy`: still the plain kernel.
+    let link = sandbox.bin.join("agy");
+    std::os::unix::fs::symlink(program(), &link).unwrap();
+    let output = Command::new(&link)
+        .arg("--help")
+        .env_clear()
+        .env("HOME", &sandbox.home)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(out.contains("init"), "{out}");
+    assert!(!out.to_ascii_lowercase().contains("agy"), "{out}");
+}

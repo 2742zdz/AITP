@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use tokio::sync::watch;
 
-pub(super) const OAUTH_HOST: &str = "oauth2.googleapis.com";
+pub(crate) const OAUTH_HOST: &str = "oauth2.googleapis.com";
 /// agy's telemetry intake (measured: agy 1.5.32 posts installation and
 /// conversation ids there, mostly with the user's OAuth bearer).
 const TELEMETRY_HOSTS: &[&str] = &["play.googleapis.com"];

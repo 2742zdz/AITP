@@ -5870,3 +5870,48 @@ mod profiles {
         assert!(!sandbox.aitp_dir().join("providers.json").exists());
     }
 }
+
+/// `aitp agy`: listed in the help, always on the program root's default
+/// environment (no selector, whatever CLAUDE_CONFIG_DIR says), and the
+/// `agy` entry keeps sign-in for `aitp agy login`.
+#[test]
+fn agy_commands_use_the_default_environment() {
+    let sandbox = Sandbox::new();
+    let help = sandbox.run(&["--help"]);
+    assert!(help.contains("aitp agy login"), "{help}");
+    let (success, text) =
+        sandbox.output(&mut sandbox.command(&["--environment", "claude", "agy", "status"]));
+    assert!(!success, "{text}");
+    assert!(text.contains("default environment"), "{text}");
+    let elsewhere = sandbox.root.join("claude-config");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let (success, text) = sandbox.output(
+        sandbox
+            .command(&["agy", "status"])
+            .env("CLAUDE_CONFIG_DIR", &elsewhere),
+    );
+    assert!(success, "{text}");
+    let shims = canonical(&sandbox.home).join(".aitp").join("shims");
+    assert!(text.contains(&shims.display().to_string()), "{text}");
+    assert!(text.contains("sign-in: none"), "{text}");
+    assert!(!text.contains("environment:"), "{text}");
+    // The launcher needs a configuration first.
+    let (success, text) = sandbox.output(&mut sandbox.command(&["agy", "-p", "hi"]));
+    assert!(!success, "{text}");
+    assert!(text.contains("not set up yet"), "{text}");
+    // Started as `agy`: sign-in belongs to `aitp agy login`.
+    #[cfg(unix)]
+    {
+        let entry = sandbox.root.join("entry").join("agy");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&sandbox.program, &entry).unwrap();
+        for args in [&["login"][..], &["logout"][..]] {
+            let (success, text) = sandbox.output(&mut sandbox.command_with(&entry, args));
+            assert!(!success, "{text}");
+            assert!(text.contains("aitp agy"), "{text}");
+        }
+    }
+    for text in sandbox.printed.lock().unwrap().iter() {
+        assert_eq!(foreign_name_in(text), None, "{text}");
+    }
+}

@@ -1669,6 +1669,56 @@ async fn literal_local_targets_are_refused_on_the_agy_entry() {
     }
 }
 
+/// The readiness probe of `aitp agy` passes on this entry and only with
+/// this program's CA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_readiness_probe_needs_this_entry_and_this_ca() {
+    let (ca_cert_pem, ca_key_pem) = test_ca();
+    let state = {
+        let mut state = State::for_process(Config {
+            listen: "127.0.0.1:0".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            api_key: "MOCK_GATEWAY".into(),
+            claude: None,
+            codex: None,
+            ca_cert_pem: ca_cert_pem.clone(),
+            ca_key_pem,
+            verbose: false,
+            chatgpt_chat_passthrough: false,
+            desktop_browser_use: false,
+            gateway_state_dir: None,
+            desktop_config_root: None,
+            upstream_proxy: None,
+        })
+        .unwrap();
+        state.agy = None;
+        Arc::new(state)
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = Arc::clone(&state);
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let state = Arc::clone(&serving);
+            tokio::spawn(handle_client_on(state, stream, peer, EntryPoint::Agy));
+        }
+    });
+    let ca = ca_cert_pem.clone();
+    tokio::task::spawn_blocking(move || crate::agy_cli::probe(address, &ca))
+        .await
+        .unwrap()
+        .unwrap();
+    let (other_ca, _) = test_ca();
+    assert!(
+        tokio::task::spawn_blocking(move || crate::agy_cli::probe(address, &other_ca))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    server.abort();
+}
+
 // ------------------------------------------------------------------ the wire
 
 fn agy_state(broker: Option<Arc<Broker>>, upstream: Option<String>) -> Arc<State> {

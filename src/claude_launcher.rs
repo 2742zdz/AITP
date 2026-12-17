@@ -10,7 +10,7 @@ use crate::{
     read_app_config, read_runtime_ca, warn_claude_settings_overrides,
 };
 
-const LOCAL_NO_PROXY: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,fe80::/10,.local";
+pub(crate) const LOCAL_NO_PROXY: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,fe80::/10,.local";
 
 pub(crate) const CONFLICTING_ENV: &[&str] = &[
     "ANTHROPIC_BASE_URL",

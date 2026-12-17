@@ -257,9 +257,10 @@ fn entries_of(action: &Action) -> Vec<Entry> {
         {
             Entry::Temporaries(raw(file.parent().unwrap_or(file)))
         }
-        Action::RemoveFile(file) | Action::RemoveRootLock(file) | Action::RemoveIntent(file) => {
-            Entry::RemoveFile(raw(file))
-        }
+        Action::RemoveFile(file)
+        | Action::RemoveFileAfter { path: file, .. }
+        | Action::RemoveRootLock(file)
+        | Action::RemoveIntent(file) => Entry::RemoveFile(raw(file)),
         Action::RemoveTree(dir) => Entry::RemoveTree(raw(dir)),
         Action::RemoveEmptyDir(dir) => Entry::RemoveEmptyDir(raw(dir)),
         Action::RemoveRoot(dir) => Entry::RemoveRoot(raw(dir)),

@@ -38,22 +38,30 @@ const MAX_FILE_BYTES: usize = 64 * 1024;
 /// bytes); with two credentials the file stays far below its size limit.
 pub(crate) const MAX_REFRESH_TOKEN_BYTES: usize = 2048;
 const MAX_PLACEHOLDER_BYTES: usize = 256;
+/// How many retired placeholders are remembered (newest kept).
+pub(crate) const MAX_RETIRED: usize = 8;
 /// How long an armed login window accepts an authorization code.
-#[cfg_attr(not(test), allow(dead_code))] // the login command (next change)
 pub(crate) const LOGIN_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// Files of this feature in the default environment directory (uninstall
 /// owns them).
 pub(crate) fn is_agy_file(name: &str) -> bool {
-    [CREDENTIALS_FILE, LOCK_FILE, ENABLED_FILE, ENDPOINT_FILE]
-        .iter()
-        .any(|file| {
-            name == *file
-                || name.starts_with(&format!(
-                    ".{file}.{}-",
-                    crate::brand::BRAND.config.temp_file_infix
-                ))
-        })
+    [
+        CREDENTIALS_FILE,
+        LOCK_FILE,
+        ENABLED_FILE,
+        ENDPOINT_FILE,
+        crate::agy_cli::SHELL_STATE_FILE,
+        crate::agy_cli::COMMAND_LOCK,
+    ]
+    .iter()
+    .any(|file| {
+        name == *file
+            || name.starts_with(&format!(
+                ".{file}.{}-",
+                crate::brand::BRAND.config.temp_file_infix
+            ))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +115,12 @@ pub(crate) struct CredentialFile {
     pub(crate) active: Option<Credential>,
     pub(crate) pending: Option<PendingCredential>,
     pub(crate) pending_login: Option<LoginWindow>,
+    /// Placeholders of logins that did not finish and of credentials that
+    /// were forgotten: agy's file may still hold one, and only this list
+    /// proves it is this root's (to replace or remove). Never accepted as
+    /// a sign-in; no token is kept with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) retired: Vec<String>,
 }
 
 // Never print a token, a placeholder or a login id.
@@ -131,6 +145,7 @@ impl fmt::Debug for CredentialFile {
             .field("active", &self.active.is_some())
             .field("pending", &self.pending.is_some())
             .field("pending_login", &self.pending_login.is_some())
+            .field("retired", &self.retired.len())
             .finish()
     }
 }
@@ -144,7 +159,22 @@ impl CredentialFile {
             active: None,
             pending: None,
             pending_login: None,
+            retired: Vec::new(),
         }
+    }
+
+    /// Remembers `placeholder` as retired (the oldest go past
+    /// [`MAX_RETIRED`]).
+    fn retire(&mut self, placeholder: &str) {
+        // Only what this program generates is ever matched against agy's
+        // file.
+        if !is_placeholder_shape(placeholder) {
+            return;
+        }
+        self.retired.retain(|known| known != placeholder);
+        self.retired.push(placeholder.to_string());
+        let excess = self.retired.len().saturating_sub(MAX_RETIRED);
+        self.retired.drain(..excess);
     }
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -192,6 +222,14 @@ impl CredentialFile {
             .is_some_and(|window| window.login_id.is_empty())
         {
             return Err("empty_field");
+        }
+        if self.retired.len() > MAX_RETIRED
+            || !self
+                .retired
+                .iter()
+                .all(|placeholder| is_placeholder_shape(placeholder))
+        {
+            return Err("invalid_retired");
         }
         Ok(())
     }
@@ -367,6 +405,21 @@ pub(crate) fn new_placeholder() -> String {
     )
 }
 
+/// Whether `token` has the shape of [`new_placeholder`] (this program's
+/// name, `-agy-`, 43 base64url characters): a real Google refresh token
+/// never does.
+pub(crate) fn is_placeholder_shape(token: &str) -> bool {
+    token
+        .strip_prefix(crate::brand::BRAND.binary_name)
+        .and_then(|rest| rest.strip_prefix("-agy-"))
+        .is_some_and(|random| {
+            random.len() == 43
+                && random
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        })
+}
+
 pub(crate) fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -385,12 +438,15 @@ fn require_written(persisted: Persist) -> Result<()> {
 
 /// Arms a login window (the login command, before it runs `agy login`);
 /// returns its id. A pending credential of an earlier window is dropped.
-#[cfg_attr(not(test), allow(dead_code))] // the login command (next change)
 pub(crate) fn arm_login(store: &CredentialStore) -> Result<String> {
     let login_id = uuid::Uuid::new_v4().simple().to_string();
     let (_, persisted) = store.update(|current| {
         let mut next = current.cloned().unwrap_or_else(CredentialFile::empty);
-        next.pending = None;
+        // agy may hold the dropped one (an earlier login that did not
+        // finish).
+        if let Some(pending) = next.pending.take() {
+            next.retire(&pending.placeholder);
+        }
         next.pending_login = Some(LoginWindow {
             login_id: login_id.clone(),
             expires_at: now_unix() + LOGIN_WINDOW.as_secs() as i64,
@@ -444,7 +500,6 @@ pub(crate) fn record_pending(
 /// token read from agy's token file, `session_marker` whether agy's
 /// `-session` file exists. Bumps the generation. Anything else is a failed
 /// login and leaves the active credential as it was.
-#[cfg_attr(not(test), allow(dead_code))] // the login command (next change)
 pub(crate) fn promote(
     store: &CredentialStore,
     login_id: &str,
@@ -483,13 +538,57 @@ pub(crate) fn promote(
     require_written(persisted)
 }
 
+/// Closes the login window `login_id` and drops its pending credential
+/// (a login that did not finish; its placeholder is retired); a newer login
+/// is left alone. The active credential is kept.
+pub(crate) fn cancel_login(store: &CredentialStore, login_id: &str) -> Result<()> {
+    let (_, persisted) = store.update(|current| {
+        let Some(current) = current else {
+            return Ok((None, ()));
+        };
+        let window = current
+            .pending_login
+            .as_ref()
+            .is_some_and(|window| window.login_id == login_id);
+        let pending = current
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.login_id == login_id);
+        if !window && !pending {
+            return Ok((None, ()));
+        }
+        let mut next = current.clone();
+        if window {
+            next.pending_login = None;
+        }
+        if pending && let Some(dropped) = next.pending.take() {
+            // agy may already hold it (it wrote its file, then failed).
+            next.retire(&dropped.placeholder);
+        }
+        Ok((Some(next), ()))
+    })?;
+    require_written(persisted)
+}
+
 /// Forgets every credential and bumps the generation, so a refresh in
-/// flight in a running proxy is discarded (the logout command, next change).
-#[cfg_attr(not(test), allow(dead_code))]
+/// flight in a running proxy is discarded (`aitp agy logout`). Their
+/// placeholders are retired: agy's file is removed afterwards, and a
+/// removal that failed can be retried.
 pub(crate) fn forget(store: &CredentialStore) -> Result<()> {
     let (_, persisted) = store.update(|current| {
         let mut next = CredentialFile::empty();
         next.generation = next_generation(current.map_or(0, |file| file.generation))?;
+        if let Some(current) = current {
+            next.retired = current.retired.clone();
+            for placeholder in current
+                .active
+                .iter()
+                .map(|active| &active.placeholder)
+                .chain(current.pending.iter().map(|pending| &pending.placeholder))
+            {
+                next.retire(placeholder);
+            }
+        }
         Ok((Some(next), ()))
     })?;
     require_written(persisted)
@@ -602,7 +701,6 @@ struct Enabled {
 
 /// Turns the agy entry on for the default environment (the login command);
 /// a running service binds it from its next generation on.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn enable_listener(dir: &Path) -> Result<()> {
     let bytes = serde_json::to_vec(&Enabled {
         version: VERSION,

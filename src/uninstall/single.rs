@@ -90,10 +90,22 @@ fn lock_files() -> [&'static str; 4] {
     ]
 }
 
+/// The lock files this run holds, in the order they are released and
+/// removed: the agy command lock (AITP; held while the agy files go, so no
+/// `agy login`/`agy logout` runs meanwhile), then L7, L5, L4, L2.
+fn held_lock_files() -> Vec<&'static str> {
+    let mut files = Vec::new();
+    if crate::policy().cli == crate::Cli::Multi {
+        files.push(crate::agy_cli::COMMAND_LOCK);
+    }
+    files.extend(lock_files());
+    files
+}
+
 /// Whether a root file is one the generic plan must leave to this module
 /// (a lock file this run holds).
 pub(super) fn is_held_lock_file(name: &str) -> bool {
-    lock_files().contains(&name)
+    held_lock_files().contains(&name)
 }
 
 /// Whether `base` is a root file this program replaces atomically.
@@ -377,7 +389,7 @@ pub(super) fn plan_root(root: &Path, plan: &mut Plan) {
         ),
         Action::RemoveTemporaries(root.to_path_buf()),
     );
-    for name in lock_files() {
+    for name in held_lock_files() {
         let path = root.join(name);
         if plan.planned_paths.insert(path.clone()) {
             plan.act(
@@ -514,6 +526,21 @@ pub(super) fn lock_root(root: &Path) -> Result<RootLocks> {
     locks.push(root.join(INITIALIZATION_LOCK), initialization);
     let control = lock_service_control(root)?;
     locks.push(root.join(registry::SERVICE_CONTROL_LOCK), control);
+    // An `agy login`/`agy logout` in progress: refused at once; none can
+    // start until the agy files are gone (the lock is planned whether or
+    // not its file existed, so taking it does not change the plan).
+    if crate::policy().cli == crate::Cli::Multi {
+        let agy = root.join(crate::agy_cli::COMMAND_LOCK);
+        match crate::agy_cli::try_lock_command(&agy)
+            .context("uninstall stopped before changing anything")?
+        {
+            Some(file) => locks.push(agy, file),
+            None => bail!(
+                "an `{bin} agy login` or `{bin} agy logout` is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
+                bin = BRAND.binary_name
+            ),
+        }
+    }
     Ok(locks)
 }
 

@@ -1164,6 +1164,30 @@ pub(crate) fn start_active() -> Result<()> {
     report.into_result()
 }
 
+/// The active environment made to run with its configuration read anew:
+/// restarted when enabled (a running generation reloads), started
+/// otherwise; confirmed (`aitp agy login` after it turns the agy listener
+/// on).
+pub(crate) fn reload_active() -> Result<()> {
+    let (root, env) = active_single()?.context("not a single-service environment")?;
+    let ctx = Ctx {
+        root,
+        home: home()?,
+    };
+    let enabled = read_for_change(&ctx.root)?
+        .environments
+        .get(&env.to_string())
+        .is_some_and(|entry| entry.enabled);
+    let target = Target::Envs(vec![env]);
+    let report = if enabled {
+        restart(&ctx, &target)?
+    } else {
+        start(&ctx, &target)?
+    };
+    report.print();
+    report.into_result()
+}
+
 /// After a write of the active environment's proxy configuration (the
 /// A-class rule): an enabled environment is restarted and confirmed, a
 /// stopped one gets the hint. `false`: not a single-service environment
