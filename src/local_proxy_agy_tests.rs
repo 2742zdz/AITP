@@ -1506,6 +1506,169 @@ fn the_final_answer_check_refuses_a_cached_secret_in_any_encoding() {
     }
 }
 
+/// A credential that changes while Google's answer is handled (a logout or
+/// promotion) voids it: agy and every waiter get a 502, nothing is cached.
+#[tokio::test]
+async fn a_credential_changed_before_the_answer_is_published_voids_it() {
+    let bump = |dir: std::path::PathBuf| {
+        move || {
+            store(&dir)
+                .update(|current| {
+                    let mut next = current.unwrap().clone();
+                    next.generation += 1;
+                    Ok((Some(next), ()))
+                })
+                .unwrap();
+        }
+    };
+    // The change lands just before Google answers 200 (a hook in the mock)…
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let change = std::sync::Mutex::new(Some(bump(dir.path().to_path_buf())));
+    let answer = reply(200, &token_body(ACCESS, 3599));
+    let early = self::mock(
+        Arc::new(move |_, _: &IncomingRequest| {
+            if let Some(change) = change.lock().unwrap().take() {
+                change();
+            }
+            answer.clone()
+        }),
+        true,
+    )
+    .await;
+    let broker = self::broker(dir.path(), &early);
+    // …and, separately, after every earlier check, just before publishing.
+    let late_dir = tempfile::tempdir().unwrap();
+    write_active(late_dir.path());
+    let late = self::mock(ok_token(), true).await;
+    let late_broker = self::broker(late_dir.path(), &late);
+    *lock(&late_broker.before_publish) = Some(Box::new(bump(late_dir.path().to_path_buf())));
+    for (broker, mock) in [(&broker, &early), (&late_broker, &late)] {
+        let tasks = (0..5)
+            .map(|_| {
+                let broker = Arc::clone(broker);
+                tokio::spawn(async move { broker.handle(&refresh_request(Some(SCOPES))).await })
+            })
+            .collect::<Vec<_>>();
+        mock.wait_for_requests(1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        mock.release();
+        for task in tasks {
+            let got = task.await.unwrap();
+            assert_eq!((got.status, got.reason), (502, "stale_generation"));
+            assert!(got.body.is_empty());
+        }
+        assert_eq!(mock.count(), 1);
+        assert!(lock(&broker.cache).is_none());
+    }
+    assert_logs_clean();
+}
+
+#[test]
+fn a_failed_bind_or_write_removes_the_published_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(creds::ENDPOINT_FILE);
+    let stale = || {
+        std::fs::write(&path, b"{}").unwrap();
+    };
+    let write = |path: &std::path::Path, bytes: &[u8]| crate::private_file::write(path, bytes);
+    let remove = |path: &std::path::Path| creds::remove_if_present(path);
+    // Bound and written: published.
+    let address: SocketAddr = "127.0.0.1:4555".parse().unwrap();
+    assert!(publish_endpoint(
+        dir.path(),
+        Some(address),
+        "127.0.0.1:1",
+        write,
+        remove
+    ));
+    assert_eq!(creds::read_endpoint(dir.path()).unwrap().listen, address);
+    // The bind failed: the old address goes.
+    assert!(!publish_endpoint(
+        dir.path(),
+        None,
+        "127.0.0.1:1",
+        write,
+        remove
+    ));
+    assert!(!path.exists());
+    // Nothing there and nothing to publish: no error.
+    assert!(!publish_endpoint(
+        dir.path(),
+        None,
+        "127.0.0.1:1",
+        write,
+        remove
+    ));
+    // The write failed: the old address goes too.
+    stale();
+    let failing = |_: &std::path::Path, _: &[u8]| -> Result<()> { bail!("injected") };
+    assert!(!publish_endpoint(
+        dir.path(),
+        Some(address),
+        "127.0.0.1:1",
+        failing,
+        remove
+    ));
+    assert!(!path.exists());
+}
+
+/// A blind tunnel never reaches this machine: literal local targets are
+/// refused before any connection (agy reaches local addresses directly).
+#[tokio::test]
+async fn literal_local_targets_are_refused_on_the_agy_entry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = agy_state(None, None);
+    let hosts = [
+        "localhost".to_string(),
+        "LOCALHOST.".to_string(),
+        "x.localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "127.1.2.3".to_string(),
+        "[::1]".to_string(),
+        "[0:0:0:0:0:0:0:1]".to_string(),
+        "0.0.0.0".to_string(),
+        "[::]".to_string(),
+        "[::ffff:127.0.0.1]".to_string(),
+        "[::ffff:7f00:1]".to_string(),
+        "[::ffff:0.0.0.0]".to_string(),
+        "127.1".to_string(),
+        "2130706433".to_string(),
+        "0x7f.0.0.1".to_string(),
+        "0177.0.0.1".to_string(),
+        "[::1%lo]".to_string(),
+    ];
+    for host in &hosts {
+        let request = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+        let answer = connect_answer(Arc::clone(&state), EntryPoint::Agy, &request).await;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{host}: {answer}");
+        let canonical = canonical_host(host);
+        assert_eq!(agy_route(&canonical, port), AgyRoute::Deny, "{host}");
+    }
+    // Nothing was dialled.
+    assert!(
+        timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err()
+    );
+    // Private and public addresses and other names still tunnel.
+    for host in [
+        "10.0.0.1",
+        "192.168.1.8",
+        "8.8.8.8",
+        "[2001:db8::1]",
+        "1e100.net",
+        "example.com",
+    ] {
+        assert_eq!(
+            agy_route(&canonical_host(host), 443),
+            AgyRoute::Tunnel,
+            "{host}"
+        );
+    }
+}
+
 // ------------------------------------------------------------------ the wire
 
 fn agy_state(broker: Option<Arc<Broker>>, upstream: Option<String>) -> Arc<State> {

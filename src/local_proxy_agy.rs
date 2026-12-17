@@ -85,6 +85,38 @@ pub(crate) fn enabled_dir(env: &EnvContext) -> Option<std::path::PathBuf> {
     creds::listener_enabled(&dir).then_some(dir)
 }
 
+/// Tests: directories whose agy bind fails.
+#[cfg(test)]
+pub(crate) static TEST_BIND_FAILS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Publishes the agy listener's `address` in `dir`, or, when there is none
+/// (the bind failed) or the write fails, removes the address published
+/// before: the launcher must never read a dead one. `write` and `remove`
+/// are the caller's state writes (the single service guards them by its
+/// generation). Whether it was published.
+pub(super) fn publish_endpoint(
+    dir: &std::path::Path,
+    address: Option<SocketAddr>,
+    main_listen: &str,
+    write: impl FnOnce(&std::path::Path, &[u8]) -> Result<()>,
+    remove: impl FnOnce(&std::path::Path) -> Result<()>,
+) -> bool {
+    let path = dir.join(creds::ENDPOINT_FILE);
+    if let Some(address) = address {
+        match creds::endpoint_bytes(address, main_listen).and_then(|bytes| write(&path, &bytes)) {
+            Ok(()) => {
+                eprintln!("agy listener on http://{address}");
+                return true;
+            }
+            Err(error) => eprintln!("agy listener unavailable: {error:#}"),
+        }
+    }
+    if let Err(error) = remove(&path) {
+        eprintln!("the stale agy listener address could not be removed: {error:#}");
+    }
+    false
+}
+
 /// Tests: default environment directories treated as AITP's (`Cli::Multi`
 /// is process-wide and unit tests run without it).
 #[cfg(test)]
@@ -94,6 +126,10 @@ pub(crate) static TEST_MULTI_ROOTS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(
 /// is free and not reserved, else a free one outside `reserved` (every
 /// environment's main port and the Desktop port).
 pub(super) async fn bind_listener(dir: &std::path::Path, reserved: &[u16]) -> Result<TcpListener> {
+    #[cfg(test)]
+    if lock(&TEST_BIND_FAILS).iter().any(|failing| failing == dir) {
+        bail!("injected agy bind failure");
+    }
     let preferred = creds::read_endpoint(dir)
         .map(|endpoint| endpoint.listen)
         .filter(|address| {
@@ -138,7 +174,45 @@ pub(super) fn agy_route(host: &str, port: u16) -> AgyRoute {
             AgyRoute::Deny
         };
     }
+    // agy reaches this machine directly (NO_PROXY): a tunnel to it would
+    // only reach this program's own ports.
+    if is_local_target(host) {
+        return AgyRoute::Deny;
+    }
     AgyRoute::Tunnel
+}
+
+/// Whether canonical `host` names this machine literally: `localhost`, a
+/// `.localhost` name, a loopback or unspecified address (IPv4-mapped too),
+/// or an IP literal in a form this program does not read plainly (agy never
+/// sends one).
+fn is_local_target(host: &str) -> bool {
+    let local_v4 = |address: std::net::Ipv4Addr| address.is_loopback() || address.octets()[0] == 0;
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if host.contains(':') {
+        return match host.parse::<std::net::Ipv6Addr>() {
+            Ok(address) => {
+                address.is_loopback()
+                    || address.is_unspecified()
+                    || address.to_ipv4_mapped().is_some_and(local_v4)
+                    || address.to_ipv4().is_some_and(local_v4)
+            }
+            Err(_) => true,
+        };
+    }
+    let numeric = host.split('.').all(|label| {
+        let hex = label
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x"))
+            && label[2..].bytes().all(|byte| byte.is_ascii_hexdigit());
+        !label.is_empty() && (label.bytes().all(|byte| byte.is_ascii_digit()) || hex)
+    });
+    if numeric {
+        return host.parse::<std::net::Ipv4Addr>().map_or(true, local_v4);
+    }
+    false
 }
 
 // ------------------------------------------------------------------ wire
@@ -1035,6 +1109,9 @@ pub(crate) struct Broker {
     warned: Mutex<Option<Instant>>,
     #[cfg(test)]
     upstream_calls: std::sync::atomic::AtomicUsize,
+    /// Tests: runs once just before the last check of a refresh.
+    #[cfg(test)]
+    before_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1148,6 +1225,8 @@ impl Broker {
             warned: Mutex::new(None),
             #[cfg(test)]
             upstream_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            before_publish: Mutex::new(None),
         }
     }
 
@@ -1468,6 +1547,21 @@ impl Broker {
         secrets.extend(remembered.iter().map(|token| token.as_str()));
         if token_leaks(&token, &secrets) {
             return Outcome::status(502, "secret_in_response");
+        }
+        // Last check before anything is cached or handed to the waiters: the
+        // credential is still the one refreshed (a logout or promotion while
+        // the answer was handled makes it void).
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.before_publish).take() {
+            hook();
+        }
+        let expected: &str = rotated.map_or(refresh_token.as_str(), |rotated| rotated.as_str());
+        match self.load().await {
+            Ok(Some(now))
+                if current_token(&now, key, placeholder)
+                    .is_some_and(|token| constant_time_eq(token, expected)) => {}
+            Ok(_) => return Outcome::status(502, "stale_generation"),
+            Err(_) => return Outcome::status(503, "storage_unreadable"),
         }
         let cached = Arc::new(Cached {
             key: key.clone(),

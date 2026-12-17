@@ -638,6 +638,16 @@ pub(crate) fn endpoint_bytes(listen: std::net::SocketAddr, main_listen: &str) ->
     })?)
 }
 
+/// Removes `path`; a file that is not there is no error.
+pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("failed to remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The address published by the last bind (a preferred port for the next).
 pub(crate) fn read_endpoint(dir: &Path) -> Option<Endpoint> {
     match crate::private_file::read(&dir.join(ENDPOINT_FILE), 4096) {

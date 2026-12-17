@@ -579,17 +579,18 @@ where
             None
         }
     };
-    // Published only after both binds.
-    if let (Some(dir), Some(address)) = (&agy_dir, agy_address) {
-        match crate::agy_credentials::endpoint_bytes(address, &state.listen).and_then(|bytes| {
-            state.private_state_write(&dir.join(crate::agy_credentials::ENDPOINT_FILE), &bytes)
-        }) {
-            Ok(()) => eprintln!("agy listener on http://{address}"),
-            Err(error) => {
-                eprintln!("agy listener unavailable: {error:#}");
-                agy_listener = None;
-            }
-        }
+    // Published only after both binds; a failed bind or write removes the
+    // address published before.
+    if let Some(dir) = &agy_dir
+        && !agy::publish_endpoint(
+            dir,
+            agy_address,
+            &state.listen,
+            |path, bytes| state.private_state_write(path, bytes),
+            |path| state.private_state_remove(path),
+        )
+    {
+        agy_listener = None;
     }
     eprintln!(
         "{brand_binary} local proxy listening on http://{}",
@@ -881,6 +882,15 @@ impl State {
         match &self.desktop_guard {
             None => crate::private_file::write(path, bytes),
             Some(guard) => guard.guarded(|| crate::private_file::write(path, bytes)),
+        }
+    }
+
+    /// Removes a state file under the same guard (a retired generation never
+    /// removes what the current one wrote); absent is no error.
+    fn private_state_remove(&self, path: &std::path::Path) -> Result<()> {
+        match &self.desktop_guard {
+            None => crate::agy_credentials::remove_if_present(path),
+            Some(guard) => guard.guarded(|| crate::agy_credentials::remove_if_present(path)),
         }
     }
 

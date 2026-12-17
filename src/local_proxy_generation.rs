@@ -572,16 +572,14 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         start_failure(crate::service_registry::reason::CONFIG_UNREADABLE, error)
     })?;
     state.profiles = profiles.map(Arc::new);
-    let agy = match (agy_dir, agy_listener) {
-        (Some(dir), Some(listener)) => {
-            state.agy = Some(Arc::new(agy::Broker::new(
-                crate::agy_credentials::CredentialStore::new(dir.clone()),
-                agy::Upstream::Clients(Arc::clone(&state.http)),
-            )));
-            Some((dir, listener))
-        }
-        _ => None,
-    };
+    if let (Some(dir), Some(_)) = (&agy_dir, &agy_listener) {
+        state.agy = Some(Arc::new(agy::Broker::new(
+            crate::agy_credentials::CredentialStore::new(dir.clone()),
+            agy::Upstream::Clients(Arc::clone(&state.http)),
+        )));
+    }
+    // Kept without a listener too: `run` then removes the stale address.
+    let agy = agy_dir.map(|dir| (dir, agy_listener));
     if let Some(profiles) = &state.profiles {
         let retire = Arc::clone(&retire);
         profiles.watch_retirement(move || retire.is_retired());
@@ -732,7 +730,7 @@ async fn run(
     retire: &Arc<Retire>,
     status: &StatusCell,
     ca_pem: String,
-    agy: Option<(std::path::PathBuf, TcpListener)>,
+    agy: Option<(std::path::PathBuf, Option<TcpListener>)>,
 ) -> Result<()> {
     eprintln!(
         "upstream proxy: {}",
@@ -818,7 +816,8 @@ async fn run(
             let mut reserved = reserved.unwrap_or_default().to_vec();
             reserved.extend(
                 agy.as_ref()
-                    .and_then(|(_, listener)| listener.local_addr().ok())
+                    .and_then(|(_, listener)| listener.as_ref())
+                    .and_then(|listener| listener.local_addr().ok())
                     .map(|address| address.port()),
             );
             match crate::claude_desktop::bind_if_initialized_avoiding(
@@ -851,19 +850,21 @@ async fn run(
     };
     // The agy address is published only once it is bound and the main
     // listener runs (the launcher reads it).
+    // A failed bind or write removes the address published before, under
+    // this generation's guard.
     let mut agy_listener = None;
-    if let Some((dir, listener)) = agy
-        && let Ok(address) = listener.local_addr()
-    {
-        let path = dir.join(crate::agy_credentials::ENDPOINT_FILE);
-        match crate::agy_credentials::endpoint_bytes(address, &state.listen)
-            .and_then(|bytes| state.private_state_write(&path, &bytes))
-        {
-            Ok(()) => {
-                eprintln!("agy listener on http://{address}");
-                agy_listener = Some(listener);
-            }
-            Err(error) => eprintln!("agy listener unavailable: {error:#}"),
+    if let Some((dir, listener)) = agy {
+        let address = listener
+            .as_ref()
+            .and_then(|listener| listener.local_addr().ok());
+        if agy::publish_endpoint(
+            &dir,
+            address,
+            &state.listen,
+            |path, bytes| state.private_state_write(path, bytes),
+            |path| state.private_state_remove(path),
+        ) {
+            agy_listener = listener;
         }
     }
     eprintln!(
@@ -1039,6 +1040,40 @@ mod tests {
         shared.current_generation.store(2, Ordering::SeqCst);
         assert!(old.write(&path, b"three").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"one");
+    }
+
+    /// The agy endpoint published by a new generation is never removed by
+    /// a retired or superseded one.
+    #[test]
+    fn a_retired_generation_never_removes_the_agy_endpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(crate::agy_credentials::ENDPOINT_FILE);
+        let shared = EnvShared::new();
+        shared.current_generation.store(2, Ordering::SeqCst);
+        let old = DesktopGuard {
+            shared: Arc::clone(&shared),
+            generation: 1,
+            retire: Retire::new(),
+        };
+        fs::write(&path, b"new").unwrap();
+        assert!(
+            old.guarded(|| crate::agy_credentials::remove_if_present(&path))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let current = DesktopGuard {
+            shared: Arc::clone(&shared),
+            generation: 2,
+            retire: Retire::new(),
+        };
+        current
+            .guarded(|| crate::agy_credentials::remove_if_present(&path))
+            .unwrap();
+        assert!(!path.exists());
+        // Already gone: no error.
+        current
+            .guarded(|| crate::agy_credentials::remove_if_present(&path))
+            .unwrap();
     }
 
     /// Log lines carry the environment only inside its tasks and blocking

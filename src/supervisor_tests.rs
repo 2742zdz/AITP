@@ -1144,3 +1144,34 @@ fn the_agy_listener_is_bound_with_the_default_environment_once_enabled() {
     running.stop();
     assert!(TcpStream::connect(endpoint.listen).is_err());
 }
+
+/// A failed agy bind removes the address published before (the launcher
+/// would read a dead one).
+#[test]
+fn a_failed_agy_bind_removes_the_stale_endpoint() {
+    let root = Root::new();
+    let a = root.environment(None, "127.0.0.1:0");
+    crate::local_proxy::agy::TEST_MULTI_ROOTS
+        .lock()
+        .unwrap()
+        .push(root.root.clone());
+    crate::local_proxy::agy::TEST_BIND_FAILS
+        .lock()
+        .unwrap()
+        .push(root.root.clone());
+    crate::agy_credentials::enable_listener(&root.root).unwrap();
+    let stale = root.root.join(crate::agy_credentials::ENDPOINT_FILE);
+    crate::private_file::write(
+        &stale,
+        &crate::agy_credentials::endpoint_bytes("127.0.0.1:9".parse().unwrap(), "127.0.0.1:0")
+            .unwrap(),
+    )
+    .unwrap();
+    root.registry(1, &[(a, true, 0)]);
+    let mut running = Running::start(root.supervisor());
+    root.wait("running", |receipt| {
+        state_of(receipt, a) == Some(SlotState::Running)
+    });
+    assert!(!stale.exists(), "the stale agy endpoint is still there");
+    running.stop();
+}
