@@ -56,6 +56,7 @@ pub(crate) fn is_store_file(name: &str) -> bool {
                 crate::brand::BRAND.config.temp_file_infix
             ))
     }) || name == RECONCILE_FILE
+        || crate::agy_credentials::is_agy_file(name)
 }
 
 /// A base URL for messages: scheme, host, port and path only (no userinfo,
