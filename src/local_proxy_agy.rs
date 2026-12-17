@@ -390,8 +390,24 @@ pub(super) async fn serve_connection(state: Arc<State>, stream: TcpStream) -> Re
         AgyRoute::Telemetry => refuse(&mut stream, "telemetry").await,
         AgyRoute::Deny => refuse(&mut stream, "denied_host").await,
         AgyRoute::Tunnel => tunnel(&state, stream, &host, port).await,
-        AgyRoute::OAuth => serve_oauth(state, stream).await,
+        AgyRoute::OAuth => {
+            // The CONNECT's own Host names the same authority, once.
+            let hosts = header_values(&head.headers, "host");
+            let same = matches!(hosts.as_slice(), [value] if split_host_port(value)
+                .is_ok_and(|(named, named_port)| canonical_host(&named) == host && named_port == port));
+            if !same || !strict_authority(&head.target) {
+                log_event("oauth reason=connect_host_mismatch".to_string());
+                return Ok(());
+            }
+            serve_oauth(state, stream).await
+        }
     }
+}
+
+/// The OAuth CONNECT target spelled exactly as agy does:
+/// `oauth2.googleapis.com:443` (any letter case).
+fn strict_authority(target: &str) -> bool {
+    target.eq_ignore_ascii_case(&format!("{OAUTH_HOST}:443"))
 }
 
 /// A blind tunnel, routed like the program's other egress (never refused
@@ -611,9 +627,12 @@ fn form_content_type(value: &str) -> bool {
             let Some((name, charset)) = param.trim().split_once('=') else {
                 return false;
             };
-            let charset = charset.trim().trim_matches('"');
-            name.trim().eq_ignore_ascii_case("charset")
-                && (charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("utf8"))
+            let charset = charset.trim();
+            let charset = charset
+                .strip_prefix('"')
+                .and_then(|quoted| quoted.strip_suffix('"'))
+                .unwrap_or(charset);
+            name.trim().eq_ignore_ascii_case("charset") && charset.eq_ignore_ascii_case("utf-8")
         }
         _ => false,
     }
@@ -835,6 +854,93 @@ fn leaks(bytes: &[u8], secrets: &[&str]) -> bool {
         })
 }
 
+/// `value` and its percent-decodings (up to three layers; any mix of
+/// encoded and plain bytes, either hex case), `+` also read as a space.
+fn decodings(value: &str) -> Vec<Vec<u8>> {
+    fn percent_decode(bytes: &[u8]) -> Vec<u8> {
+        let hex = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%'
+                && let (Some(high), Some(low)) = (
+                    bytes.get(index + 1).copied().and_then(hex),
+                    bytes.get(index + 2).copied().and_then(hex),
+                )
+            {
+                out.push(high << 4 | low);
+                index += 3;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+        out
+    }
+    let mut layers = vec![value.as_bytes().to_vec()];
+    for _ in 0..3 {
+        let next = percent_decode(layers.last().expect("one layer"));
+        if next == *layers.last().expect("one layer") {
+            break;
+        }
+        layers.push(next);
+    }
+    let spaced = layers
+        .iter()
+        .filter(|layer| layer.contains(&b'+'))
+        .map(|layer| {
+            let plain = layer
+                .iter()
+                .map(|byte| if *byte == b'+' { b' ' } else { *byte })
+                .collect::<Vec<_>>();
+            percent_decode(&plain)
+        })
+        .collect::<Vec<_>>();
+    layers.extend(spaced);
+    layers
+}
+
+/// Whether the text `value` carries any of `secrets`, plainly or
+/// percent-encoded in any way.
+fn text_leaks(value: &str, secrets: &[&str]) -> bool {
+    let layers = decodings(value);
+    secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .any(|secret| {
+            layers.iter().any(|layer| {
+                layer
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes())
+            })
+        })
+}
+
+/// Whether any key or string in `value` carries one of `secrets`.
+fn json_leaks(value: &Value, secrets: &[&str]) -> bool {
+    match value {
+        Value::String(text) => text_leaks(text, secrets),
+        Value::Array(items) => items.iter().any(|item| json_leaks(item, secrets)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| text_leaks(key, secrets) || json_leaks(item, secrets)),
+        _ => false,
+    }
+}
+
+/// Whether a token answer's fields agy would get carry one of `secrets`.
+fn token_leaks(token: &TokenJson, secrets: &[&str]) -> bool {
+    [
+        Some(token.access_token.as_str()),
+        token.token_type.as_deref(),
+        token.scope.as_deref(),
+        token.id_token.as_ref().map(|id_token| id_token.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|text| text_leaks(text, secrets))
+}
+
 // ------------------------------------------------------------------ the broker
 
 /// Where token requests go: Google through the program's egress policy (its
@@ -893,12 +999,22 @@ impl Outcome {
     }
 }
 
-/// A refresh token Google rotated whose write did not succeed: used and
-/// written again until it is on disk.
+enum Rotation {
+    Stored,
+    /// The credential is not the one refreshed any more.
+    MovedOn,
+    /// Kept in memory, written again later.
+    Failed,
+}
+
+/// A refresh token Google rotated whose write did not succeed: written
+/// again before the next refresh of its credential (which gets a 503 until
+/// it is on disk).
 struct Rotated {
     generation: u64,
-    slot: Slot,
     placeholder: String,
+    /// The refresh token it replaces (the one sent to Google).
+    replaces: Zeroizing<String>,
     refresh_token: Zeroizing<String>,
 }
 
@@ -912,7 +1028,10 @@ pub(crate) struct Broker {
     flights: Mutex<Flights>,
     /// One refresh at a time for the credential file.
     serial: tokio::sync::Mutex<()>,
-    rotated: Mutex<Option<Rotated>>,
+    rotated: Mutex<HashMap<Slot, Rotated>>,
+    /// Refresh tokens rotation replaced (Google may still honour them):
+    /// scanned for like the stored ones; the last few only.
+    retired: Mutex<std::collections::VecDeque<Zeroizing<String>>>,
     warned: Mutex<Option<Instant>>,
     #[cfg(test)]
     upstream_calls: std::sync::atomic::AtomicUsize,
@@ -1024,7 +1143,8 @@ impl Broker {
             cache: Mutex::new(None),
             flights: Mutex::new(HashMap::new()),
             serial: tokio::sync::Mutex::new(()),
-            rotated: Mutex::new(None),
+            rotated: Mutex::new(HashMap::new()),
+            retired: Mutex::new(std::collections::VecDeque::new()),
             warned: Mutex::new(None),
             #[cfg(test)]
             upstream_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -1082,7 +1202,11 @@ impl Broker {
             .as_ref()
             .filter(|cached| {
                 cached.key == *key
-                    && cached.expires_at.saturating_duration_since(Instant::now()) > MIN_REUSE
+                    && cached
+                        .expires_at
+                        .saturating_duration_since(Instant::now())
+                        .as_secs()
+                        > MIN_REUSE.as_secs()
             })
             .cloned()
     }
@@ -1117,7 +1241,7 @@ impl Broker {
     /// `body` as JSON, or an empty 502 when it carries a secret.
     fn checked(status: u16, body: Value, secrets: &[&str], reason: &'static str) -> Reply {
         let bytes = Zeroizing::new(serde_json::to_vec(&body).unwrap_or_default());
-        if bytes.is_empty() || leaks(&bytes, secrets) {
+        if bytes.is_empty() || leaks(&bytes, secrets) || json_leaks(&body, secrets) {
             return Reply::empty(502, "secret_in_response");
         }
         Reply {
@@ -1129,10 +1253,11 @@ impl Broker {
     }
 
     async fn refresh(self: &Arc<Self>, form: RefreshForm, deadline: tokio::time::Instant) -> Reply {
-        let file = match self.load().await {
-            Ok(Some(file)) => file,
-            Ok(None) => return self.not_ours(),
-            Err(_) => return Reply::empty(503, "storage_unreadable"),
+        let file = match timeout_at(deadline, self.load()).await {
+            Ok(Ok(Some(file))) => file,
+            Ok(Ok(None)) => return self.not_ours(),
+            Ok(Err(_)) => return Reply::empty(503, "storage_unreadable"),
+            Err(_) => return Reply::empty(504, "timeout"),
         };
         let slot = match named_by(&file, &form.refresh_token) {
             Some(Named::Active) => Slot::Active,
@@ -1148,12 +1273,8 @@ impl Broker {
         };
         let mut secrets = file_secrets(&file);
         secrets.push(form.client_secret.as_str());
-        let rotated = lock(&self.rotated)
-            .as_ref()
-            .map(|rotated| Zeroizing::new(rotated.refresh_token.to_string()));
-        if let Some(rotated) = &rotated {
-            secrets.push(rotated.as_str());
-        }
+        let remembered = self.remembered_secrets();
+        secrets.extend(remembered.iter().map(|token| token.as_str()));
         let outcome = match self.cached(&key) {
             Some(cached) => Arc::new(Outcome::Token(cached)),
             None => self.join_flight(key, form.clone(), deadline).await,
@@ -1248,9 +1369,15 @@ impl Broker {
     async fn refresh_upstream(&self, key: &FlightKey, form: &RefreshForm) -> Outcome {
         let _serial = self.serial.lock().await;
         let placeholder: &str = &form.refresh_token;
-        // A rotated token whose write failed is written again first, so the
-        // file read below holds it when that succeeds.
+        // A rotated token whose write failed is written first; until it is
+        // on disk its credential is not refreshed (503).
         self.retry_rotated().await;
+        if lock(&self.rotated).get(&key.slot).is_some_and(|rotated| {
+            rotated.generation == key.generation
+                && constant_time_eq(&rotated.placeholder, placeholder)
+        }) {
+            return Outcome::status(503, "storage_write_failed");
+        }
         let file = match self.load().await {
             Ok(Some(file)) => file,
             Ok(None) => return Outcome::status(502, "stale_generation"),
@@ -1263,15 +1390,7 @@ impl Broker {
         if let Some(cached) = self.cached(key) {
             return Outcome::Token(cached);
         }
-        let refresh_token = lock(&self.rotated)
-            .as_ref()
-            .filter(|rotated| {
-                rotated.generation == key.generation
-                    && rotated.slot == key.slot
-                    && constant_time_eq(&rotated.placeholder, placeholder)
-            })
-            .map(|rotated| Zeroizing::new(rotated.refresh_token.to_string()))
-            .unwrap_or_else(|| Zeroizing::new(stored.to_string()));
+        let refresh_token = Zeroizing::new(stored.to_string());
         let mut fields: Vec<(&str, &str)> = vec![
             ("client_id", form.client_id.as_str()),
             ("client_secret", form.client_secret.as_str()),
@@ -1283,14 +1402,18 @@ impl Broker {
         }
         let started = Instant::now();
         let reply = self.post(&fields).await;
-        // The credential may have changed while Google answered: a result
-        // for an older generation is never written nor cached.
+        // The credential may have changed while Google answered (a new
+        // generation, or another proxy generation stored a rotated token): a
+        // result for a credential that is not the one sent is never written
+        // nor cached.
         let after = match self.load().await {
             Ok(Some(file)) => file,
             Ok(None) => return Outcome::status(502, "stale_generation"),
             Err(_) => return Outcome::status(503, "storage_unreadable"),
         };
-        if current_token(&after, key, placeholder).is_none() {
+        if !current_token(&after, key, placeholder)
+            .is_some_and(|now| constant_time_eq(now, &refresh_token))
+        {
             return Outcome::status(502, "stale_generation");
         }
         let reply = match reply {
@@ -1298,7 +1421,7 @@ impl Broker {
             Err(reason) => return Outcome::status(502, reason),
         };
         if reply.status == 400 && is_invalid_grant(&reply.body) {
-            return self.refused(key, placeholder).await;
+            return self.refused(key, placeholder, &refresh_token).await;
         }
         if reply.status != 200 {
             return upstream_failure(&reply);
@@ -1313,13 +1436,38 @@ impl Broker {
         else {
             return Outcome::status(502, "bad_expires_in");
         };
-        if let Some(rotated) = token
+        let rotated = token
             .refresh_token
             .as_ref()
-            .filter(|rotated| !constant_time_eq(rotated, &refresh_token))
-            && !self.store_rotation(key, placeholder, rotated).await
-        {
-            return Outcome::status(502, "stale_generation");
+            .filter(|rotated| !constant_time_eq(rotated, &refresh_token));
+        if let Some(rotated) = rotated {
+            if rotated.is_empty() || rotated.len() > creds::MAX_REFRESH_TOKEN_BYTES {
+                return Outcome::status(502, "bad_refresh_token");
+            }
+            self.retire(&refresh_token);
+            // Stored before anything else: Google may have retired the old
+            // one.
+            match self
+                .store_rotation(key, placeholder, &refresh_token, rotated)
+                .await
+            {
+                Rotation::Stored => {}
+                Rotation::MovedOn => return Outcome::status(502, "stale_generation"),
+                Rotation::Failed => return Outcome::status(503, "storage_write_failed"),
+            }
+        }
+        // Nothing reusable unless it is clean of every secret of this
+        // refresh (the waiters and the cache's later readers may have
+        // other ones).
+        let mut secrets = file_secrets(&after);
+        secrets.extend([refresh_token.as_str(), form.client_secret.as_str()]);
+        if let Some(rotated) = rotated {
+            secrets.push(rotated.as_str());
+        }
+        let remembered = self.remembered_secrets();
+        secrets.extend(remembered.iter().map(|token| token.as_str()));
+        if token_leaks(&token, &secrets) {
+            return Outcome::status(502, "secret_in_response");
         }
         let cached = Arc::new(Cached {
             key: key.clone(),
@@ -1335,15 +1483,17 @@ impl Broker {
 
     /// Google refused the credential: the active one is marked (agy then
     /// gets `invalid_grant` and the user logs in again); a pending one is a
-    /// failed login only.
-    async fn refused(&self, key: &FlightKey, placeholder: &str) -> Outcome {
+    /// failed login only, and agy gets no 4xx for it.
+    async fn refused(&self, key: &FlightKey, placeholder: &str, sent: &str) -> Outcome {
         if key.slot != Slot::Active {
-            return Outcome::InvalidGrant;
+            return Outcome::status(502, "pending_refused");
         }
         let generation = key.generation;
-        let placeholder = placeholder.to_string();
+        let (placeholder, sent) = (placeholder.to_string(), Zeroizing::new(sent.to_string()));
         match self
-            .blocking(move |store| creds::mark_reauth_required(store, generation, &placeholder))
+            .blocking(move |store| {
+                creds::mark_reauth_required(store, generation, &placeholder, &sent)
+            })
             .await
         {
             Ok((true, Persist::Written)) => {
@@ -1355,57 +1505,104 @@ impl Broker {
         }
     }
 
-    /// Writes a rotated refresh token; on a failed write it stays in memory
-    /// and is used and written again. `false`: the credential moved on.
-    async fn store_rotation(&self, key: &FlightKey, placeholder: &str, rotated: &str) -> bool {
+    /// Writes a rotated refresh token in place of `replaces`; on a failed
+    /// write it stays in memory and is written again before the next
+    /// refresh of its credential.
+    async fn store_rotation(
+        &self,
+        key: &FlightKey,
+        placeholder: &str,
+        replaces: &str,
+        rotated: &str,
+    ) -> Rotation {
         let (generation, slot) = (key.generation, key.slot.clone());
-        let (owned_placeholder, owned_token) =
-            (placeholder.to_string(), Zeroizing::new(rotated.to_string()));
+        let owned = (
+            placeholder.to_string(),
+            Zeroizing::new(replaces.to_string()),
+            Zeroizing::new(rotated.to_string()),
+        );
         let written = self
             .blocking(move |store| {
-                creds::store_rotated(store, generation, &slot, &owned_placeholder, &owned_token)
+                let (placeholder, replaces, rotated) = &owned;
+                creds::store_rotated(store, generation, &slot, placeholder, replaces, rotated)
             })
             .await;
         match written {
-            Ok((false, _)) => false,
-            Ok((true, Persist::Written)) => {
-                *lock(&self.rotated) = None;
-                true
-            }
+            Ok((false, _)) => Rotation::MovedOn,
+            Ok((true, Persist::Written)) => Rotation::Stored,
             _ => {
                 log_event("warning: storage reason=rotation_write_failed".to_string());
-                *lock(&self.rotated) = Some(Rotated {
-                    generation: key.generation,
-                    slot: key.slot.clone(),
-                    placeholder: placeholder.to_string(),
-                    refresh_token: Zeroizing::new(rotated.to_string()),
-                });
-                true
+                lock(&self.rotated).insert(
+                    key.slot.clone(),
+                    Rotated {
+                        generation: key.generation,
+                        placeholder: placeholder.to_string(),
+                        replaces: Zeroizing::new(replaces.to_string()),
+                        refresh_token: Zeroizing::new(rotated.to_string()),
+                    },
+                );
+                Rotation::Failed
             }
         }
     }
 
-    /// Writes a rotated refresh token kept in memory again.
+    /// The refresh tokens only this process knows of: rotated ones not on
+    /// disk yet and the ones rotation replaced.
+    fn remembered_secrets(&self) -> Vec<Zeroizing<String>> {
+        let mut all = lock(&self.rotated)
+            .values()
+            .flat_map(|rotated| [&rotated.refresh_token, &rotated.replaces])
+            .map(|token| Zeroizing::new(token.to_string()))
+            .collect::<Vec<_>>();
+        all.extend(
+            lock(&self.retired)
+                .iter()
+                .map(|token| Zeroizing::new(token.to_string())),
+        );
+        all
+    }
+
+    fn retire(&self, token: &str) {
+        const KEPT: usize = 8;
+        let mut retired = lock(&self.retired);
+        if retired.len() == KEPT {
+            retired.pop_front();
+        }
+        retired.push_back(Zeroizing::new(token.to_string()));
+    }
+
+    /// Writes the rotated refresh tokens kept in memory again; each leaves
+    /// memory once written or once its credential moved on.
     async fn retry_rotated(&self) {
-        let pending = lock(&self.rotated).as_ref().map(|rotated| {
-            (
-                rotated.generation,
-                rotated.slot.clone(),
-                rotated.placeholder.clone(),
-                Zeroizing::new(rotated.refresh_token.to_string()),
-            )
-        });
-        let Some((generation, slot, placeholder, token)) = pending else {
-            return;
-        };
-        let written = self
-            .blocking(move |store| {
-                creds::store_rotated(store, generation, &slot, &placeholder, &token)
+        let pending = lock(&self.rotated)
+            .iter()
+            .map(|(slot, rotated)| {
+                (
+                    slot.clone(),
+                    rotated.generation,
+                    rotated.placeholder.clone(),
+                    Zeroizing::new(rotated.replaces.to_string()),
+                    Zeroizing::new(rotated.refresh_token.to_string()),
+                )
             })
-            .await;
-        match written {
-            Ok((true, Persist::Written)) | Ok((false, _)) => *lock(&self.rotated) = None,
-            _ => {}
+            .collect::<Vec<_>>();
+        for (slot, generation, placeholder, replaces, token) in pending {
+            let target = slot.clone();
+            let written = self
+                .blocking(move |store| {
+                    creds::store_rotated(
+                        store,
+                        generation,
+                        &target,
+                        &placeholder,
+                        &replaces,
+                        &token,
+                    )
+                })
+                .await;
+            if matches!(written, Ok((true, Persist::Written)) | Ok((false, _))) {
+                lock(&self.rotated).remove(&slot);
+            }
         }
     }
 
@@ -1413,10 +1610,11 @@ impl Broker {
     /// refresh token is written as pending before agy gets the placeholder;
     /// a refused code fails this login and nothing else.
     async fn exchange(&self, form: CodeForm, deadline: tokio::time::Instant) -> Reply {
-        let file = match self.load().await {
-            Ok(Some(file)) => file,
-            Ok(None) => return Reply::empty(502, "no_login_window"),
-            Err(_) => return Reply::empty(503, "storage_unreadable"),
+        let file = match timeout_at(deadline, self.load()).await {
+            Ok(Ok(Some(file))) => file,
+            Ok(Ok(None)) => return Reply::empty(502, "no_login_window"),
+            Ok(Err(_)) => return Reply::empty(503, "storage_unreadable"),
+            Err(_) => return Reply::empty(504, "timeout"),
         };
         let Some(window) = file
             .pending_login
@@ -1474,6 +1672,22 @@ impl Broker {
         else {
             return Reply::empty(502, "no_refresh_token");
         };
+        if refresh_token.len() > creds::MAX_REFRESH_TOKEN_BYTES {
+            return Reply::empty(502, "bad_refresh_token");
+        }
+        let mut secrets: Vec<&str> = file_secrets(&file);
+        secrets.extend([
+            refresh_token.as_str(),
+            form.client_secret.as_str(),
+            form.code.as_str(),
+        ]);
+        if let Some(verifier) = &form.code_verifier {
+            secrets.push(verifier.as_str());
+        }
+        // Checked before anything is recorded.
+        if token_leaks(&token, &secrets) {
+            return Reply::empty(502, "secret_in_response");
+        }
         let login_id = window.login_id.clone();
         let real = Zeroizing::new(refresh_token.to_string());
         let recorded = timeout_at(
@@ -1503,15 +1717,6 @@ impl Broker {
         }
         if let Some(id_token) = &token.id_token {
             body.insert("id_token".into(), Value::String(id_token.to_string()));
-        }
-        let mut secrets: Vec<&str> = file_secrets(&file);
-        secrets.extend([
-            refresh_token.as_str(),
-            form.client_secret.as_str(),
-            form.code.as_str(),
-        ]);
-        if let Some(verifier) = &form.code_verifier {
-            secrets.push(verifier.as_str());
         }
         Self::checked(200, Value::Object(body), &secrets, "ok")
     }

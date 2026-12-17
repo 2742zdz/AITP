@@ -967,8 +967,8 @@ async fn a_refused_code_or_pending_credential_fails_only_this_login() {
     let file = read_file(dir.path());
     assert_eq!(file.state, CredState::Active);
     assert!(file.pending.is_none());
-    // A pending credential Google refuses: agy hears invalid_grant, the
-    // active credential is not marked.
+    // A pending credential Google refuses: a failed login only, agy gets
+    // no 4xx and the active credential is not marked.
     let login = file.pending_login.unwrap().login_id;
     let (placeholder, _) = creds::record_pending(&store(dir.path()), &login, CODE_RT).unwrap();
     let got = broker
@@ -977,8 +977,11 @@ async fn a_refused_code_or_pending_credential_fails_only_this_login() {
             Some(SCOPES),
         )))
         .await;
-    assert_eq!(got.status, 400);
-    assert_eq!(read_file(dir.path()).state, CredState::Active);
+    assert_eq!((got.status, got.reason), (502, "pending_refused"));
+    assert!(got.body.is_empty());
+    let file = read_file(dir.path());
+    assert_eq!(file.state, CredState::Active);
+    assert_eq!(file.active.unwrap().refresh_token, REAL_RT);
     assert_logs_clean();
 }
 
@@ -1003,7 +1006,7 @@ async fn a_new_generation_discards_the_refresh_in_flight() {
     let got = task.await.unwrap();
     assert_eq!((got.status, got.reason), (502, "stale_generation"));
     assert!(lock(&broker.cache).is_none());
-    assert!(lock(&broker.rotated).is_none());
+    assert!(lock(&broker.rotated).is_empty());
     let bytes = std::fs::read(store(dir.path()).path()).unwrap();
     assert!(!leaks(&bytes, &[ROTATED_RT, REAL_RT]));
     // The old placeholder is not this program's any more.
@@ -1182,15 +1185,16 @@ async fn the_cache_is_reused_only_for_the_same_key_with_time_left() {
     let fields = refresh_fields(PLACEHOLDER, Some(SCOPES));
     broker.handle(&form_request(&fields)).await;
     assert_eq!(mock.count(), 5);
-    set_left(Duration::from_secs(301));
+    set_left(Duration::from_secs(302));
     let reused = broker.handle(&form_request(&fields)).await;
     assert_eq!(mock.count(), 5);
+    // Reused only when agy hears more than 300 s (it refreshes at 300).
     assert!(
-        (299..=301).contains(&expires_in(&reused)),
+        (301..=302).contains(&expires_in(&reused)),
         "{}",
         expires_in(&reused)
     );
-    set_left(Duration::from_secs(299));
+    set_left(Duration::from_millis(300_500));
     broker.handle(&form_request(&fields)).await;
     assert_eq!(mock.count(), 6);
     // Another generation (same placeholder): not reused.
@@ -1203,6 +1207,9 @@ async fn the_cache_is_reused_only_for_the_same_key_with_time_left() {
         .unwrap();
     broker.handle(&form_request(&fields)).await;
     assert_eq!(mock.count(), 7);
+    set_left(Duration::from_secs(299));
+    broker.handle(&form_request(&fields)).await;
+    assert_eq!(mock.count(), 8);
     assert_logs_clean();
 }
 
@@ -1227,19 +1234,26 @@ async fn a_rotated_refresh_token_is_stored_never_returned_and_survives_a_failed_
         ("refresh_token".into(), ROTATED_RT.into())
     );
 
-    // The write fails: kept in memory, used, and written on the next try.
+    // The write fails: 503, kept in memory, nothing cached; while the disk
+    // keeps failing nothing more goes to Google; then written before the
+    // next refresh, which sends the rotated token.
     let second = mock_rotating().await;
     let dir = tempfile::tempdir().unwrap();
     write_active(dir.path());
     let broker = broker(dir.path(), &second);
     *broker.store.fault.lock().unwrap() = Some(WriteFault::BeforeRename);
     let got = broker.handle(&refresh_request(Some(SCOPES))).await;
-    assert_eq!(got.status, 200, "{}", got.reason);
-    assert!(!body_json(&got).contains_key("refresh_token"));
+    assert_eq!((got.status, got.reason), (503, "storage_write_failed"));
+    assert!(got.body.is_empty());
     assert_eq!(read_file(dir.path()).active.unwrap().refresh_token, REAL_RT);
-    assert!(lock(&broker.rotated).is_some());
+    assert_eq!(lock(&broker.rotated).len(), 1);
+    assert!(lock(&broker.cache).is_none());
+    let got = broker.handle(&refresh_request(Some(SCOPES))).await;
+    assert_eq!((got.status, got.reason), (503, "storage_write_failed"));
+    assert_eq!(second.count(), 1);
     *broker.store.fault.lock().unwrap() = None;
-    broker.handle(&refresh_request(Some("openid"))).await;
+    let got = broker.handle(&refresh_request(Some("openid"))).await;
+    assert_eq!(got.status, 200, "{}", got.reason);
     assert_eq!(
         second.form(1)[3],
         ("refresh_token".into(), ROTATED_RT.into())
@@ -1248,7 +1262,19 @@ async fn a_rotated_refresh_token_is_stored_never_returned_and_survives_a_failed_
         read_file(dir.path()).active.unwrap().refresh_token,
         ROTATED_RT
     );
-    assert!(lock(&broker.rotated).is_none());
+    assert!(lock(&broker.rotated).is_empty());
+
+    // An empty "rotated" token is a bad answer, never stored.
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let empty =
+        json!({"access_token": ACCESS, "expires_in": 3599, "refresh_token": ""}).to_string();
+    let third = mock(always(reply(200, &empty)), false).await;
+    let broker = self::broker(dir.path(), &third);
+    let got = broker.handle(&refresh_request(Some(SCOPES))).await;
+    assert_eq!((got.status, got.reason), (502, "bad_refresh_token"));
+    assert_eq!(read_file(dir.path()).active.unwrap().refresh_token, REAL_RT);
+    assert!(lock(&broker.rotated).is_empty());
     assert_logs_clean();
 }
 
@@ -1267,6 +1293,217 @@ async fn mock_rotating() -> Mock {
         false,
     )
     .await
+}
+
+/// Encodings of `secret` built here, independent of the scanner: every
+/// byte escaped in mixed hex case, only some bytes escaped, and twice.
+fn hostile_encodings(secret: &str) -> Vec<String> {
+    let mut mixed = String::new();
+    let mut partial = String::new();
+    for (index, byte) in secret.bytes().enumerate() {
+        let hex = format!("{byte:02x}");
+        mixed.push('%');
+        if index % 2 == 0 {
+            mixed.push_str(&hex.to_uppercase());
+        } else {
+            mixed.push_str(&hex);
+        }
+        if index % 3 == 0 {
+            partial.push_str(&format!("%{byte:02X}"));
+        } else {
+            partial.push(byte as char);
+        }
+    }
+    let twice = partial.replace('%', "%25");
+    vec![mixed, partial, twice]
+}
+
+#[tokio::test]
+async fn secrets_echoed_in_any_encoding_or_the_rotated_token_never_reach_agy_nor_the_cache() {
+    let mut cases: Vec<(String, String)> = Vec::new();
+    for secret in [REAL_RT, CLIENT_SECRET] {
+        for (index, encoded) in hostile_encodings(secret).into_iter().enumerate() {
+            for field in ["access_token", "id_token", "scope", "token_type"] {
+                let mut body = json!({"access_token": ACCESS, "expires_in": 3599});
+                body[field] = Value::String(format!("x{encoded}x"));
+                cases.push((
+                    format!("{field} {index} {}", &secret[..6]),
+                    body.to_string(),
+                ));
+            }
+        }
+    }
+    // Google rotates and echoes the new token in an allowed field.
+    cases.push((
+        "rotated token as the access token".into(),
+        json!({"access_token": ROTATED_RT, "expires_in": 3599, "refresh_token": ROTATED_RT})
+            .to_string(),
+    ));
+    // Google rotates and echoes the old one.
+    cases.push((
+        "old token in the id token while rotating".into(),
+        json!({"access_token": ACCESS, "expires_in": 3599, "refresh_token": ROTATED_RT, "id_token": REAL_RT})
+            .to_string(),
+    ));
+    for (name, body) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        write_active(dir.path());
+        let mock = mock(always(reply(200, &body)), false).await;
+        let broker = broker(dir.path(), &mock);
+        let got = broker.handle(&refresh_request(Some(SCOPES))).await;
+        assert_eq!(
+            (got.status, got.reason),
+            (502, "secret_in_response"),
+            "{name}"
+        );
+        assert!(got.body.is_empty(), "{name}");
+        assert!(lock(&broker.cache).is_none(), "{name}: cached");
+        // A second request does not get it from anywhere either.
+        let again = broker.handle(&refresh_request(Some(SCOPES))).await;
+        assert!(again.body.is_empty(), "{name}: second answer");
+    }
+    // The rotated token itself is still stored (Google may have retired the
+    // old one).
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let body = json!({"access_token": ROTATED_RT, "expires_in": 3599, "refresh_token": ROTATED_RT})
+        .to_string();
+    let mock = mock(always(reply(200, &body)), false).await;
+    broker(dir.path(), &mock)
+        .handle(&refresh_request(Some(SCOPES)))
+        .await;
+    assert_eq!(
+        read_file(dir.path()).active.unwrap().refresh_token,
+        ROTATED_RT
+    );
+    // The code exchange: an echoed code verifier is refused before anything
+    // is recorded.
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let echo = json!({"access_token": ACCESS, "expires_in": 3599, "refresh_token": CODE_RT, "scope": hostile_encodings(VERIFIER)[0]}).to_string();
+    let mock = self::mock(always(reply(200, &echo)), false).await;
+    let broker = broker(dir.path(), &mock);
+    creds::arm_login(&store(dir.path())).unwrap();
+    let got = broker.handle(&code_request()).await;
+    assert_eq!((got.status, got.reason), (502, "secret_in_response"));
+    assert!(read_file(dir.path()).pending.is_none());
+    assert_logs_clean();
+}
+
+#[tokio::test]
+async fn a_credential_changed_by_another_writer_meanwhile_discards_the_result() {
+    // Another proxy generation stored a rotated token while this refresh
+    // waited for Google: this result (and its rotation) is dropped.
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let rotated =
+        json!({"access_token": ACCESS, "expires_in": 3599, "refresh_token": "1//0gTHIRD-refresh"})
+            .to_string();
+    let mock = mock(always(reply(200, &rotated)), true).await;
+    let broker = broker(dir.path(), &mock);
+    let task = {
+        let broker = Arc::clone(&broker);
+        tokio::spawn(async move { broker.handle(&refresh_request(Some(SCOPES))).await })
+    };
+    mock.wait_for_requests(1).await;
+    let (moved, _) = creds::store_rotated(
+        &store(dir.path()),
+        1,
+        &Slot::Active,
+        PLACEHOLDER,
+        REAL_RT,
+        ROTATED_RT,
+    )
+    .unwrap();
+    assert!(moved);
+    mock.release();
+    let got = task.await.unwrap();
+    assert_eq!((got.status, got.reason), (502, "stale_generation"));
+    assert!(lock(&broker.cache).is_none());
+    assert_eq!(
+        read_file(dir.path()).active.unwrap().refresh_token,
+        ROTATED_RT
+    );
+    // A refusal of a token that is not the stored one marks nothing.
+    let (marked, _) =
+        creds::mark_reauth_required(&store(dir.path()), 1, PLACEHOLDER, REAL_RT).unwrap();
+    assert!(!marked);
+    assert_eq!(read_file(dir.path()).state, CredState::Active);
+    assert_logs_clean();
+}
+
+#[tokio::test]
+async fn an_oversized_or_second_refresh_token_from_a_login_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let huge = "r".repeat(creds::MAX_REFRESH_TOKEN_BYTES + 1);
+    let body =
+        json!({"access_token": ACCESS, "expires_in": 3599, "refresh_token": huge}).to_string();
+    let mock = mock(always(reply(200, &body)), false).await;
+    let broker = broker(dir.path(), &mock);
+    creds::arm_login(&store(dir.path())).unwrap();
+    let got = broker.handle(&code_request()).await;
+    assert_eq!((got.status, got.reason), (502, "bad_refresh_token"));
+    assert!(read_file(dir.path()).pending.is_none());
+
+    // One code per window.
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let body =
+        json!({"access_token": ACCESS, "expires_in": 3599, "refresh_token": CODE_RT}).to_string();
+    let mock = self::mock(always(reply(200, &body)), false).await;
+    let broker = self::broker(dir.path(), &mock);
+    creds::arm_login(&store(dir.path())).unwrap();
+    let got = broker.handle(&code_request()).await;
+    assert_eq!(got.status, 200, "{}", got.reason);
+    let placeholder = body_json(&got)["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let got = broker.handle(&code_request()).await;
+    assert_eq!((got.status, got.reason), (502, "no_login_window"));
+    assert_eq!(
+        read_file(dir.path()).pending.unwrap().placeholder,
+        placeholder
+    );
+    assert_logs_clean();
+}
+
+/// The last check before anything is sent (it also guards cache hits):
+/// any secret in any field, in any encoding, gives an empty 502.
+#[test]
+fn the_final_answer_check_refuses_a_cached_secret_in_any_encoding() {
+    let key = FlightKey {
+        generation: 1,
+        slot: Slot::Active,
+        client_id: CLIENT_ID.into(),
+        scope: None,
+    };
+    let cached = |access: &str, id_token: Option<&str>| Cached {
+        key: key.clone(),
+        access_token: Zeroizing::new(access.to_string()),
+        token_type: None,
+        scope: None,
+        id_token: id_token.map(|value| Zeroizing::new(value.to_string())),
+        expires_at: Instant::now() + Duration::from_secs(3000),
+    };
+    let clean = Broker::token_reply(&cached(ACCESS, Some("h.p.s")), &SECRETS);
+    assert_eq!(clean.status, 200);
+    let mut leaky = vec![cached(REAL_RT, None), cached(ACCESS, Some(CLIENT_SECRET))];
+    for secret in [REAL_RT, CLIENT_SECRET] {
+        for encoded in hostile_encodings(secret) {
+            leaky.push(cached(ACCESS, Some(&format!("a.{encoded}.b"))));
+        }
+    }
+    for (index, cached) in leaky.iter().enumerate() {
+        let got = Broker::token_reply(cached, &SECRETS);
+        assert_eq!(
+            (got.status, got.reason),
+            (502, "secret_in_response"),
+            "{index}"
+        );
+        assert!(got.body.is_empty(), "{index}");
+    }
 }
 
 // ------------------------------------------------------------------ the wire
@@ -1716,6 +1953,35 @@ async fn an_sni_other_than_the_connect_authority_is_closed_without_an_answer() {
         assert!(
             answer.is_empty(),
             "{name}: {}",
+            String::from_utf8_lossy(&answer)
+        );
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(mock.count(), 0);
+}
+
+/// The CONNECT's own Host must name the OAuth authority once, and the
+/// authority must be spelled plainly: otherwise closed before TLS.
+#[tokio::test]
+async fn a_connect_host_other_than_its_authority_is_closed_before_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let mock = mock(ok_token(), false).await;
+    let state = agy_state(Some(broker(dir.path(), &mock)), None);
+    for request in [
+        "CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: other.example:443\r\n\r\n",
+        "CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\n\r\n",
+        "CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\nHost: oauth2.googleapis.com:443\r\n\r\n",
+        "CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:444\r\n\r\n",
+        "CONNECT oauth2.googleapis.com.:443 HTTP/1.1\r\nHost: oauth2.googleapis.com.:443\r\n\r\n",
+        "CONNECT [oauth2.googleapis.com]:443 HTTP/1.1\r\nHost: [oauth2.googleapis.com]:443\r\n\r\n",
+    ] {
+        let (mut stream, task) = connection(Arc::clone(&state), EntryPoint::Agy).await;
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let answer = read_all(&mut stream).await;
+        assert!(
+            answer.is_empty(),
+            "{request:?}: {}",
             String::from_utf8_lossy(&answer)
         );
         task.await.unwrap().unwrap();

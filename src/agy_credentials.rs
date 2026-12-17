@@ -34,6 +34,10 @@ pub(crate) const ENABLED_FILE: &str = "agy-listener.json";
 pub(crate) const ENDPOINT_FILE: &str = "agy-endpoint.json";
 const VERSION: u64 = 1;
 const MAX_FILE_BYTES: usize = 64 * 1024;
+/// The longest refresh token accepted from Google (theirs are about 100
+/// bytes); with two credentials the file stays far below its size limit.
+pub(crate) const MAX_REFRESH_TOKEN_BYTES: usize = 2048;
+const MAX_PLACEHOLDER_BYTES: usize = 256;
 /// How long an armed login window accepts an authorization code.
 #[cfg_attr(not(test), allow(dead_code))] // the login command (next change)
 pub(crate) const LOGIN_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -153,15 +157,34 @@ impl CredentialFile {
                 if active.refresh_token.is_empty() || active.placeholder.is_empty() {
                     return Err("empty_field");
                 }
+                check_lengths(&active.refresh_token, &active.placeholder)?;
             }
             _ => return Err("inconsistent_state"),
         }
-        if let Some(pending) = &self.pending
-            && (pending.refresh_token.is_empty()
+        if let Some(pending) = &self.pending {
+            if pending.refresh_token.is_empty()
                 || pending.placeholder.is_empty()
-                || pending.login_id.is_empty())
-        {
-            return Err("empty_field");
+                || pending.login_id.is_empty()
+            {
+                return Err("empty_field");
+            }
+            check_lengths(&pending.refresh_token, &pending.placeholder)?;
+            // A pending credential belongs to the login window it was
+            // recorded in (arming a window or promoting clears it).
+            if self
+                .pending_login
+                .as_ref()
+                .is_none_or(|window| window.login_id != pending.login_id)
+            {
+                return Err("inconsistent_state");
+            }
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.placeholder == pending.placeholder)
+            {
+                return Err("inconsistent_state");
+            }
         }
         if self
             .pending_login
@@ -281,6 +304,10 @@ impl CredentialStore {
             anyhow::anyhow!("refusing to write an invalid agy credential ({why})")
         })?;
         let bytes = serde_json::to_vec_pretty(&next).context("failed to encode agy credential")?;
+        // Never written larger than it can be read back.
+        if bytes.len() > MAX_FILE_BYTES {
+            bail!("refusing to write an agy credential file over its size limit");
+        }
         let persisted = self.persist(current.as_ref().map(|(_, bytes)| bytes.as_slice()), &bytes);
         drop(lock);
         Ok((value, persisted))
@@ -319,6 +346,13 @@ impl CredentialStore {
         }
         crate::private_file::write(path, bytes)
     }
+}
+
+fn check_lengths(refresh_token: &str, placeholder: &str) -> Result<(), &'static str> {
+    if refresh_token.len() > MAX_REFRESH_TOKEN_BYTES || placeholder.len() > MAX_PLACEHOLDER_BYTES {
+        return Err("field_too_long");
+    }
+    Ok(())
 }
 
 /// A new placeholder refresh token (never a real one): the program name and
@@ -384,7 +418,14 @@ pub(crate) fn record_pending(
             .pending_login
             .as_ref()
             .is_some_and(|window| window.login_id == login_id && window.is_open(now_unix()));
-        if !open {
+        // One authorization code per window: a second one would reuse the
+        // first one's login id for another credential.
+        if !open
+            || current
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.login_id == login_id)
+        {
             return Ok((None, None));
         }
         let mut next = current.clone();
@@ -431,7 +472,7 @@ pub(crate) fn promote(
             created_at: pending.created_at.clone(),
         });
         next.state = CredState::Active;
-        next.generation += 1;
+        next.generation = next_generation(current.generation)?;
         next.pending = None;
         next.pending_login = None;
         Ok((Some(next), true))
@@ -448,18 +489,26 @@ pub(crate) fn promote(
 pub(crate) fn forget(store: &CredentialStore) -> Result<()> {
     let (_, persisted) = store.update(|current| {
         let mut next = CredentialFile::empty();
-        next.generation = current.map_or(0, |file| file.generation) + 1;
+        next.generation = next_generation(current.map_or(0, |file| file.generation))?;
         Ok((Some(next), ()))
     })?;
     require_written(persisted)
 }
 
-/// Marks the active credential of `generation` as refused by Google;
+fn next_generation(generation: u64) -> Result<u64> {
+    generation
+        .checked_add(1)
+        .context("the agy credential generation is exhausted")
+}
+
+/// Marks the active credential of `generation` as refused by Google, when
+/// it still holds the refresh token `refused` that Google refused;
 /// `Ok(false)` when the file moved on meanwhile (nothing written).
 pub(crate) fn mark_reauth_required(
     store: &CredentialStore,
     generation: u64,
     placeholder: &str,
+    refused: &str,
 ) -> Result<(bool, Persist)> {
     store.update(|current| {
         let Some(current) = current else {
@@ -467,10 +516,10 @@ pub(crate) fn mark_reauth_required(
         };
         let same = current.generation == generation
             && current.state == CredState::Active
-            && current
-                .active
-                .as_ref()
-                .is_some_and(|active| constant_time_eq(&active.placeholder, placeholder));
+            && current.active.as_ref().is_some_and(|active| {
+                constant_time_eq(&active.placeholder, placeholder)
+                    && constant_time_eq(&active.refresh_token, refused)
+            });
         if !same {
             return Ok((None, false));
         }
@@ -487,13 +536,15 @@ pub(crate) enum Slot {
     Pending(String),
 }
 
-/// Stores a refresh token Google rotated for `slot` of `generation`;
-/// `Ok(false)` when the file moved on meanwhile (nothing written).
+/// Stores a refresh token Google rotated for `slot` of `generation` in place
+/// of `replaces` (the one sent to Google); `Ok(false)` when the file moved on
+/// meanwhile (another credential, state or token: nothing written).
 pub(crate) fn store_rotated(
     store: &CredentialStore,
     generation: u64,
     slot: &Slot,
     placeholder: &str,
+    replaces: &str,
     refresh_token: &str,
 ) -> Result<(bool, Persist)> {
     store.update(|current| {
@@ -503,20 +554,27 @@ pub(crate) fn store_rotated(
         if current.generation != generation {
             return Ok((None, false));
         }
+        let open = current.open_pending(now_unix()).is_some();
+        let state = current.state;
         let mut next = current.clone();
         let replaced = match slot {
             Slot::Active => next
                 .active
                 .as_mut()
-                .filter(|active| constant_time_eq(&active.placeholder, placeholder))
+                .filter(|active| {
+                    state == CredState::Active
+                        && constant_time_eq(&active.placeholder, placeholder)
+                        && constant_time_eq(&active.refresh_token, replaces)
+                })
                 .map(|active| active.refresh_token = refresh_token.to_string())
                 .is_some(),
             Slot::Pending(login_id) => next
                 .pending
                 .as_mut()
                 .filter(|pending| {
-                    &pending.login_id == login_id
+                    open && &pending.login_id == login_id
                         && constant_time_eq(&pending.placeholder, placeholder)
+                        && constant_time_eq(&pending.refresh_token, replaces)
                 })
                 .map(|pending| pending.refresh_token = refresh_token.to_string())
                 .is_some(),
@@ -667,20 +725,55 @@ mod tests {
             file.pending.unwrap().placeholder,
             placeholder.clone().unwrap()
         );
+        // One code per window.
+        assert!(record_pending(&store, &login, "RT-B").unwrap().0.is_none());
+        let again = arm_login(&store).unwrap();
         *store.fault.lock().unwrap() = Some(WriteFault::BeforeRename);
-        let (_, persisted) = record_pending(&store, &login, "RT-B").unwrap();
+        let (_, persisted) = record_pending(&store, &again, "RT-B").unwrap();
         assert_eq!(persisted, Persist::NotWritten);
         *store.fault.lock().unwrap() = None;
+        assert!(store.load().unwrap().unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn writes_never_exceed_what_can_be_read_and_compare_the_replaced_token() {
+        let (_dir, store) = store();
+        let login = arm_login(&store).unwrap();
+        // Over the field limit: refused, nothing pending.
+        let huge = "r".repeat(MAX_REFRESH_TOKEN_BYTES + 1);
+        assert!(record_pending(&store, &login, &huge).is_err());
+        assert!(store.load().unwrap().unwrap().pending.is_none());
+        let (placeholder, _) = record_pending(&store, &login, "RT1").unwrap();
+        promote(&store, &login, &placeholder.clone().unwrap(), true).unwrap();
+        let placeholder = placeholder.unwrap();
+        // A rotation in place of a token that is not the stored one, or of a
+        // refused credential, writes nothing.
+        let (stored, _) =
+            store_rotated(&store, 1, &Slot::Active, &placeholder, "OTHER", "RT2").unwrap();
+        assert!(!stored);
+        let (stored, _) =
+            store_rotated(&store, 1, &Slot::Active, &placeholder, "RT1", "RT2").unwrap();
+        assert!(stored);
+        let (marked, _) = mark_reauth_required(&store, 1, &placeholder, "RT1").unwrap();
+        assert!(!marked);
+        let (marked, _) = mark_reauth_required(&store, 1, &placeholder, "RT2").unwrap();
+        assert!(marked);
+        let (stored, _) =
+            store_rotated(&store, 1, &Slot::Active, &placeholder, "RT2", "RT3").unwrap();
+        assert!(!stored);
         assert_eq!(
-            store
-                .load()
-                .unwrap()
-                .unwrap()
-                .pending
-                .unwrap()
-                .refresh_token,
-            "RT"
+            store.load().unwrap().unwrap().active.unwrap().refresh_token,
+            "RT2"
         );
+        // The generation never wraps.
+        store
+            .update(|current| {
+                let mut next = current.unwrap().clone();
+                next.generation = u64::MAX;
+                Ok((Some(next), ()))
+            })
+            .unwrap();
+        assert!(forget(&store).is_err());
     }
 
     #[test]
@@ -691,6 +784,8 @@ mod tests {
             r#"{"version":2,"generation":0,"state":"pending","active":null,"pending":null,"pending_login":null}"#,
             r#"{"version":1,"generation":0,"state":"active","active":null,"pending":null,"pending_login":null}"#,
             r#"{"version":1,"generation":0,"state":"pending","active":null,"pending":null,"pending_login":null,"x":1}"#,
+            // A pending credential without its login window.
+            r#"{"version":1,"generation":0,"state":"pending","active":null,"pending":{"login_id":"a","refresh_token":"r","placeholder":"p","created_at":"t"},"pending_login":null}"#,
         ] {
             crate::private_file::write(&dir.path().join(CREDENTIALS_FILE), content.as_bytes())
                 .unwrap();
