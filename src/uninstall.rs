@@ -1109,6 +1109,16 @@ fn claude_settings_removal(settings: &Map<String, Value>, owned: &ClaudeOwned) -
     let Some(env) = settings.get("env").and_then(Value::as_object) else {
         return result;
     };
+    // The request compression is a generic Claude Code variable a user may
+    // set; it counts as ours only next to this program's own proxy and CA
+    // in the same env (init writes all three together).
+    let has_owned = |key: &str, owned_values: &[String]| {
+        env.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| owned_values.iter().any(|owned| owned == value))
+    };
+    let compression_is_ours = has_owned("https_proxy", &owned.proxies)
+        && has_owned("NODE_EXTRA_CA_CERTS", &owned.ca_paths);
     let mut remaining = env.clone();
     let mut check = |key: &str, owned_values: &[String]| {
         let Some(value) = env.get(key) else {
@@ -1136,8 +1146,15 @@ fn claude_settings_removal(settings: &Map<String, Value>, owned: &ClaudeOwned) -
         ],
     );
     check("NODE_EXTRA_CA_CERTS", &owned.ca_paths);
+    // Removed with this program's proxy (left behind it would make Claude
+    // Code compress for an endpoint that may not read gzip); otherwise kept
+    // as a generic setting.
+    if compression_is_ours {
+        check(crate::CLAUDE_GZIP_REQUEST_BODIES_ENV, &["1".to_string()]);
+    }
     result.generic = CLAUDE_GENERIC_ENV
         .iter()
+        .chain((!compression_is_ours).then_some(&crate::CLAUDE_GZIP_REQUEST_BODIES_ENV))
         .filter(|key| remaining.contains_key(**key))
         .map(|key| key.to_string())
         .collect();
@@ -4593,6 +4610,82 @@ mod tests {
                 }
             })
         );
+    }
+
+    /// The request compression goes only together with this program's
+    /// proxy and CA in the same env; alone (a user's own setting, or with
+    /// another proxy) it stays, listed as generic.
+    #[test]
+    fn claude_env_removes_the_request_compression_only_next_to_our_proxy() {
+        let ours = json!({
+            "env": {
+                "CLAUDE_CODE_OAUTH_TOKEN": "TEST_ONLY_KTEST_CLAUDE_KEY",
+                "https_proxy": "http://127.0.0.1:41000",
+                "NODE_EXTRA_CA_CERTS": "/home/u/.claude/ktest-ca.crt",
+                "CLAUDE_CODE_GZIP_REQUEST_BODIES": "1",
+                "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "600000"
+            }
+        });
+        let removal = claude_settings_removal(ours.as_object().unwrap(), &owned());
+        assert_eq!(
+            removal.removed,
+            [
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "https_proxy",
+                "NODE_EXTRA_CA_CERTS",
+                "CLAUDE_CODE_GZIP_REQUEST_BODIES"
+            ]
+        );
+        assert_eq!(removal.generic, ["CLAUDE_STREAM_IDLE_TIMEOUT_MS"]);
+        assert_eq!(
+            Value::Object(removal.settings),
+            json!({"env": {"CLAUDE_STREAM_IDLE_TIMEOUT_MS": "600000"}})
+        );
+        // Our proxy and CA with another value: changed by the user, kept.
+        let changed = json!({"env": {
+            "https_proxy": "http://127.0.0.1:41000",
+            "NODE_EXTRA_CA_CERTS": "/home/u/.claude/ktest-ca.crt",
+            "CLAUDE_CODE_GZIP_REQUEST_BODIES": "0"
+        }});
+        let removal = claude_settings_removal(changed.as_object().unwrap(), &owned());
+        assert_eq!(removal.modified, ["CLAUDE_CODE_GZIP_REQUEST_BODIES"]);
+        for alone in [
+            json!({"env": {"CLAUDE_CODE_GZIP_REQUEST_BODIES": "1"}}),
+            json!({"env": {
+                "CLAUDE_CODE_OAUTH_TOKEN": "TEST_ONLY_KTEST_CLAUDE_KEY",
+                "CLAUDE_CODE_GZIP_REQUEST_BODIES": "1"
+            }}),
+            json!({"env": {
+                "https_proxy": "http://127.0.0.1:7890",
+                "NODE_EXTRA_CA_CERTS": "/home/u/.claude/ktest-ca.crt",
+                "CLAUDE_CODE_GZIP_REQUEST_BODIES": "1"
+            }}),
+            json!({"env": {
+                "https_proxy": "http://127.0.0.1:41000",
+                "NODE_EXTRA_CA_CERTS": "/other/ca.crt",
+                "CLAUDE_CODE_GZIP_REQUEST_BODIES": "1"
+            }}),
+        ] {
+            let removal = claude_settings_removal(alone.as_object().unwrap(), &owned());
+            assert!(
+                !removal
+                    .removed
+                    .iter()
+                    .any(|key| key == "CLAUDE_CODE_GZIP_REQUEST_BODIES"),
+                "{alone}"
+            );
+            assert!(
+                removal
+                    .generic
+                    .iter()
+                    .any(|key| key == "CLAUDE_CODE_GZIP_REQUEST_BODIES"),
+                "{alone}"
+            );
+            assert_eq!(
+                removal.settings["env"]["CLAUDE_CODE_GZIP_REQUEST_BODIES"], "1",
+                "{alone}"
+            );
+        }
     }
 
     #[test]

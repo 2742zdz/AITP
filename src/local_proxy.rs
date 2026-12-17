@@ -36,6 +36,8 @@ use zeroize::Zeroizing;
 mod auth;
 #[path = "local_proxy_claude.rs"]
 mod claude_desktop;
+#[path = "local_proxy_encoding.rs"]
+mod encoding;
 #[cfg(test)]
 #[path = "local_proxy_ingress_tests.rs"]
 mod ingress_tests;
@@ -1751,10 +1753,35 @@ async fn serve_managed_tls_on(
                             }
                         }
                     };
-                    if policy == CredentialPolicy::DesktopPlaceholder
+                    // A gzip body is checked as a decoded copy and forwarded
+                    // as it came; one that cannot be decoded is refused,
+                    // never forwarded unchecked.
+                    let inspected = if policy == CredentialPolicy::DesktopPlaceholder
                         && path == "/v1/messages"
-                        && let Err(error) = claude_desktop::inspect_message(&request.body)
                     {
+                        match encoding::decoded_body(&request.headers, &request.body).await {
+                            Ok(decoded) => Some(claude_desktop::inspect_message(
+                                decoded.as_deref().unwrap_or(&request.body),
+                            )),
+                            Err(refusal) => {
+                                write_decode_refusal(
+                                    &state,
+                                    reader.get_mut(),
+                                    &path,
+                                    refusal,
+                                    close_after,
+                                )
+                                .await?;
+                                if close_after {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(Err(error)) = inspected {
                         let body = serde_json::to_vec(
                             &json!({"error":{"type":"desktop_identity_invalid","message":error.to_string()}}),
                         )?;
@@ -2559,6 +2586,21 @@ where
         )
         .await;
     }
+    // A Claude body is forwarded with its own bytes; were its coding named
+    // in `Connection`, the header would be dropped as hop-by-hop and the
+    // compressed bytes sent as if plain (the Claude Desktop branch decoded
+    // only a copy). Refused before anything is sent.
+    if gateway == GatewayRoute::Anthropic && encoding::coding_is_hop_by_hop(&request.headers) {
+        let path = request_path(&request.target).unwrap_or_else(|_| "<invalid>".to_string());
+        return write_decode_refusal(
+            state,
+            writer,
+            &path,
+            encoding::DecodeRefusal::HopByHopCoding,
+            close_after,
+        )
+        .await;
+    }
     let route = state.route_for_host(match gateway {
         GatewayRoute::Anthropic => ANTHROPIC_HOST,
         GatewayRoute::OpenAI => OPENAI_HOST,
@@ -2739,6 +2781,25 @@ where
         body: request_body,
         ..
     } = request;
+    // A gzip body is decoded before anything reads it: model mapping sees
+    // plain JSON, without the headers that described the compressed bytes.
+    // The provider receives it plain (Claude Code never compresses for a
+    // custom base URL) unless it reads gzip (below). A plain request is
+    // unchanged.
+    let decoded = encoding::decoded_body(&request_headers, &request_body).await;
+    let (request_headers, request_body, compressed) = match decoded {
+        Ok(None) => (request_headers, request_body, None),
+        Ok(Some(plain)) => (
+            encoding::without_encoded_body_headers(request_headers),
+            plain,
+            Some(request_body),
+        ),
+        Err(refusal) => {
+            let path =
+                request_path(&request_target_text).unwrap_or_else(|_| "<invalid>".to_string());
+            return write_decode_refusal(state, writer, &path, refusal, close_after).await;
+        }
+    };
     // The URL the credential is sent to is checked after normalization
     // (dot segments and their encodings), and exactly that URL is used.
     let pinned = match grant.pin(
@@ -2790,6 +2851,13 @@ where
             return Ok(());
         }
     };
+    // A body that is not the one received (renamed model; a decoded body
+    // already lost them above) is never sent with the client's digests.
+    let request_headers = if pinned.model_plan().renamed().is_some() {
+        encoding::without_digest_headers(request_headers)
+    } else {
+        request_headers
+    };
     let route = Arc::clone(pinned.route());
     // A saved key that is a local secret (an earlier version could save
     // one) is never sent; only requests to that provider are refused.
@@ -2827,6 +2895,29 @@ where
     }
     let (name, value) = provider_credential_header(route.auth_style, &route.credential)?;
     builder = builder.header(name, value);
+    // A provider that reads gzip gets a gzip request as gzip: the client's
+    // own bytes when the body is unchanged, the mapped body compressed
+    // again otherwise. The length is the HTTP client's, from these bytes.
+    // (Compressing an in-memory buffer does not fail in practice; if it
+    // did, the plain body is sent, which every provider reads.)
+    let mut upstream_body = pinned.model_plan().body().clone();
+    if let Some(compressed) = compressed.filter(|_| route.accepts_gzip) {
+        let packed = if pinned.model_plan().renamed().is_none() {
+            Some(compressed)
+        } else {
+            encoding::gzip_body(upstream_body.clone()).await
+        };
+        match packed {
+            Some(packed) => {
+                upstream_body = bytes::Bytes::from(packed);
+                builder = builder.header("content-encoding", "gzip");
+            }
+            None => svc_log!(
+                "provider request body could not be compressed again; sent plain (provider={})",
+                route.provider_id
+            ),
+        }
+    }
     let request_method = request_method_text.clone();
     // Logs and errors never carry the query.
     let request_target = request_target_text
@@ -2849,14 +2940,14 @@ where
             request_target,
             route.provider_id,
             upstream_url,
-            pinned.model_plan().body().len(),
+            upstream_body.len(),
             close_after
         );
     }
     let started = Instant::now();
     let full_url = url_with_query(&request_target_text, &upstream_url);
     let response = builder
-        .body(pinned.model_plan().body().clone())
+        .body(upstream_body)
         .send()
         .await
         // The client error carries the full URL (with the query).
@@ -2886,6 +2977,36 @@ where
     drop(route);
     drop(pinned);
     Ok(())
+}
+
+/// A request body that could not be decoded: an Anthropic error Claude Code
+/// shows at once instead of retrying; nothing is forwarded.
+async fn write_decode_refusal<W>(
+    state: &State,
+    writer: &mut W,
+    path: &str,
+    refusal: encoding::DecodeRefusal,
+    close_after: bool,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if state.verbose {
+        eprintln!(
+            "request refused path={path} reason={} status={}",
+            refusal.kind(),
+            refusal.status().as_u16()
+        );
+    }
+    write_static_response_with_headers(
+        writer,
+        refusal.status(),
+        "application/json",
+        &refusal.body(),
+        close_after,
+        &[("x-should-retry", "false")],
+    )
+    .await
 }
 
 /// `upstream` with the target's query, when it has one.

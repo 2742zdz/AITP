@@ -47,6 +47,10 @@ anyhow = "1"
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", default-features = true, features = ["clock"] }
+# Gzip request bodies Claude Code sends (CLAUDE_CODE_GZIP_REQUEST_BODIES),
+# decoded only where the proxy reads a Claude body; the pure-Rust backend
+# (no C compiler, same on every target).
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 hkdf = "0.12"
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "std"] }

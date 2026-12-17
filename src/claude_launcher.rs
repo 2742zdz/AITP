@@ -52,6 +52,9 @@ pub(crate) const CONFLICTING_ENV: &[&str] = &[
     "CLAUDE_CODE_CLIENT_CERT",
     "CLAUDE_CODE_CLIENT_KEY",
     "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    // Set again for the Claude child only when the running proxy reads gzip
+    // bodies (`apply_request_compression`); the service never gets it.
+    crate::CLAUDE_GZIP_REQUEST_BODIES_ENV,
 ];
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
@@ -110,6 +113,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         }
         Ok(())
     })?;
+    // The address checked above; the request compression needs the proxy
+    // there.
+    let verified_listen = config.listen.clone();
     // The single service: a start may have followed a change by another
     // command; the child gets the configuration and secret read now.
     let reread;
@@ -131,6 +137,13 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         (&config, token)
     };
     apply_environment(&mut command, config, token);
+    if request_compression_allowed(
+        &verified_listen,
+        &config.listen,
+        running_proxy_reads_gzip_bodies,
+    ) {
+        apply_request_compression(&mut command);
+    }
     command.args(args);
     eprintln!(
         "Starting Claude with {brand_product} child environment; explicit Claude settings still apply.",
@@ -234,6 +247,69 @@ fn apply_environment(command: &mut Command, config: &AppConfig, token: &str) {
         .env("https_proxy", &proxy)
         .env("all_proxy", &proxy)
         .env("no_proxy", LOCAL_NO_PROXY);
+}
+
+/// Asks the Claude child to gzip its request bodies (see
+/// `CLAUDE_GZIP_REQUEST_BODIES_ENV`). Only the child: the service start
+/// clears it with the other child variables.
+fn apply_request_compression(command: &mut Command) {
+    command.env(crate::CLAUDE_GZIP_REQUEST_BODIES_ENV, "1");
+}
+
+/// Whether the proxy now listening accepts gzip request bodies on every
+/// route this launcher's child uses. An already-listening proxy is not
+/// replaced by the launch, so it may be an older version:
+///
+/// - Without provider profiles every Claude request takes the Gateway route,
+///   which has always forwarded the body bytes and `Content-Encoding` as
+///   they are: any version does.
+/// - With provider profiles an older proxy refuses a gzip body under a
+///   mapping profile (`mapping_content_encoding`) and sends it compressed to
+///   a provider otherwise: only a single service of this version or newer
+///   that serves this environment on `listen` qualifies
+///   ([`receipt_reads_gzip_bodies`]). An old-layout service, or a receipt
+///   that cannot be read or does not match the running process, does not.
+fn running_proxy_reads_gzip_bodies(listen: &str) -> bool {
+    if crate::policy().claude_routing != crate::ClaudeRouting::Store {
+        return true;
+    }
+    let Ok(Some((root, env))) = crate::service_ops::active_single() else {
+        return false;
+    };
+    crate::service_registry::valid_receipt(&root)
+        .is_some_and(|receipt| receipt_reads_gzip_bodies(&receipt, env, listen))
+}
+
+/// Whether the child may compress: the address it is given is the one the
+/// launch checked (a configuration changed meanwhile names a listener
+/// nothing verified), and `reads` accepts the proxy there.
+fn request_compression_allowed(
+    verified_listen: &str,
+    listen: &str,
+    reads: impl FnOnce(&str) -> bool,
+) -> bool {
+    verified_listen == listen && reads(listen)
+}
+
+/// One valid receipt shows a supervisor of this version or newer whose slot
+/// for `env` runs on `listen` (Linux: the supervisor owns that listener).
+fn receipt_reads_gzip_bodies(
+    receipt: &crate::service_registry::ServiceReceipt,
+    env: crate::env_identity::EnvId,
+    listen: &str,
+) -> bool {
+    receipt
+        .run
+        .as_ref()
+        .is_some_and(|run| version_reads_gzip_bodies(&run.version))
+        && crate::service_ops::receipt_serves_listen(receipt, env, listen)
+}
+
+/// `version` is this program's version or newer (the first that decodes
+/// gzip bodies on the provider route is the one this code ships in).
+fn version_reads_gzip_bodies(version: &str) -> bool {
+    crate::compare_versions(version, crate::runtime::version())
+        .is_ok_and(|order| order != std::cmp::Ordering::Less)
 }
 
 #[cfg(not(windows))]
@@ -362,6 +438,179 @@ mod tests {
             child_env(&child, "https_proxy"),
             Some("http://127.0.0.1:19908".into())
         );
+    }
+
+    /// The Claude child asks for gzip bodies; the service never gets the
+    /// variable, inherited or not.
+    #[test]
+    fn request_compression_is_set_for_the_claude_child_only() {
+        let name = crate::CLAUDE_GZIP_REQUEST_BODIES_ENV;
+        assert_eq!(name, "CLAUDE_CODE_GZIP_REQUEST_BODIES");
+        let config = config();
+        let mut start = Command::new("ktest");
+        start.env(name, "1");
+        apply_environment(&mut start, &config, "token");
+        restore_user_proxy_environment(&mut start);
+        assert_child_environment(&start, name, None);
+
+        let mut child = Command::new("claude");
+        child.env(name, "0");
+        apply_environment(&mut child, &config, "token");
+        assert_child_environment(&child, name, None);
+        apply_request_compression(&mut child);
+        assert_child_environment(&child, name, Some("1"));
+
+        // Source-order guard: the start callback never applies it, the
+        // child gets it after its environment.
+        let source = include_str!("claude_launcher.rs");
+        let run = source
+            .split("pub(crate) fn run(")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        let start_callback = run
+            .split("ensure_local_proxy_running_with_start(")
+            .nth(1)
+            .unwrap()
+            .split("\n    })?;")
+            .next()
+            .unwrap();
+        assert!(!start_callback.contains("apply_request_compression"));
+        let child_env = run
+            .find("apply_environment(&mut command, config, token);")
+            .unwrap();
+        let compression = run
+            .find("apply_request_compression(&mut command);")
+            .unwrap();
+        assert!(child_env < compression);
+        assert!(compression < run.find("command.args(args);").unwrap());
+    }
+
+    /// With provider profiles the receipt must show a supervisor of this
+    /// version or newer serving this environment on the launcher's address.
+    #[test]
+    fn request_compression_needs_the_receipt_of_the_serving_supervisor() {
+        use crate::service_registry::{
+            DesktopState, EnvReceipt, RegistryState, RunInfo, ServiceReceipt, SlotState,
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let env = crate::env_identity::EnvId::parse("claude-0123456789abcdef01234567").unwrap();
+        let receipt = |version: &str, state: SlotState, slot_listen: &str| ServiceReceipt {
+            schema: 1,
+            run: Some(RunInfo {
+                id: "run-1".to_string(),
+                pid: std::process::id(),
+                started: String::new(),
+                program: String::new(),
+                version: version.to_string(),
+                inputs: Vec::new(),
+            }),
+            registry: RegistryState {
+                instance: Some("instance-1".to_string()),
+                observed_revision: Some(1),
+                status: "ok".to_string(),
+                reason: None,
+            },
+            environments: std::collections::BTreeMap::from([(
+                env.to_string(),
+                EnvReceipt {
+                    generation: 1,
+                    profile_run_id: None,
+                    enabled_seen: true,
+                    applied_restart: 0,
+                    state,
+                    reason: None,
+                    listen: Some(slot_listen.to_string()),
+                    desktop: DesktopState::None,
+                    desktop_listen: None,
+                    since: String::new(),
+                },
+            )]),
+        };
+        let current = crate::runtime::version();
+        assert!(receipt_reads_gzip_bodies(
+            &receipt(current, SlotState::Running, &listen),
+            env,
+            &listen
+        ));
+        // An older supervisor, another state, another address, another
+        // environment, no run.
+        assert!(!receipt_reads_gzip_bodies(
+            &receipt("0.0.1", SlotState::Running, &listen),
+            env,
+            &listen
+        ));
+        for state in [SlotState::Starting, SlotState::Draining, SlotState::Held] {
+            assert!(!receipt_reads_gzip_bodies(
+                &receipt(current, state, &listen),
+                env,
+                &listen
+            ));
+        }
+        assert!(!receipt_reads_gzip_bodies(
+            &receipt(current, SlotState::Running, "127.0.0.1:1"),
+            env,
+            &listen
+        ));
+        let other = crate::env_identity::EnvId::parse("claude-fedcba9876543210fedcba98").unwrap();
+        assert!(!receipt_reads_gzip_bodies(
+            &receipt(current, SlotState::Running, &listen),
+            other,
+            &listen
+        ));
+        let mut stopped = receipt(current, SlotState::Running, &listen);
+        stopped.run = None;
+        assert!(!receipt_reads_gzip_bodies(&stopped, env, &listen));
+        // Linux: a listener this supervisor does not own.
+        #[cfg(target_os = "linux")]
+        {
+            let mut foreign = receipt(current, SlotState::Running, &listen);
+            foreign.run.as_mut().unwrap().pid = u32::MAX;
+            assert!(!receipt_reads_gzip_bodies(&foreign, env, &listen));
+        }
+        drop(listener);
+    }
+
+    /// A configuration re-read with another address than the one the launch
+    /// checked never gets the request compression.
+    #[test]
+    fn request_compression_needs_the_verified_address() {
+        assert!(request_compression_allowed(
+            "127.0.0.1:19908",
+            "127.0.0.1:19908",
+            |_| true
+        ));
+        assert!(!request_compression_allowed(
+            "127.0.0.1:19908",
+            "127.0.0.1:19908",
+            |_| false
+        ));
+        assert!(!request_compression_allowed(
+            "127.0.0.1:19908",
+            "127.0.0.1:19909",
+            |_| panic!("not asked")
+        ));
+    }
+
+    /// Without provider profiles any proxy version forwards gzip bodies;
+    /// with them only a running service of this version or newer does.
+    #[test]
+    fn request_compression_needs_a_proxy_that_reads_it() {
+        assert_eq!(
+            crate::policy().claude_routing,
+            crate::ClaudeRouting::Preserve
+        );
+        assert!(running_proxy_reads_gzip_bodies("127.0.0.1:1"));
+        let current = crate::runtime::version();
+        assert!(version_reads_gzip_bodies(current));
+        assert!(version_reads_gzip_bodies(&format!("{current}.1")));
+        assert!(version_reads_gzip_bodies("999.0.0"));
+        assert!(!version_reads_gzip_bodies("0.0.1"));
+        assert!(!version_reads_gzip_bodies(""));
+        assert!(!version_reads_gzip_bodies("not a version"));
     }
 
     #[test]

@@ -568,6 +568,8 @@ fn initialization_writes_only_aitp_names() {
     );
     let listen = config["listen"].as_str().unwrap();
     assert_eq!(env["https_proxy"], format!("http://{listen}"), "{settings}");
+    // Claude Code compresses its request bodies behind the proxy.
+    assert_eq!(env["CLAUDE_CODE_GZIP_REQUEST_BODIES"], "1", "{settings}");
 
     sandbox.run(&[
         "init-codex",
@@ -3809,14 +3811,26 @@ mod profiles {
     #[cfg(target_os = "linux")]
     /// One HTTPS request through the program's proxy (its own CA).
     fn through_proxy(sandbox: &Sandbox, host: &str, request: &str) -> String {
+        through_proxy_bytes(sandbox, host, request.as_bytes())
+    }
+
+    #[cfg(target_os = "linux")]
+    /// [`through_proxy`] with raw request bytes.
+    fn through_proxy_bytes(sandbox: &Sandbox, host: &str, request: &[u8]) -> String {
         let config = sandbox.config();
         let listen = config["listen"].as_str().unwrap().to_string();
-        through_listen(sandbox, &listen, host, request)
+        through_listen_bytes(sandbox, &listen, host, request)
     }
 
     #[cfg(target_os = "linux")]
     /// [`through_proxy`] to an explicit listener address.
     fn through_listen(sandbox: &Sandbox, listen: &str, host: &str, request: &str) -> String {
+        through_listen_bytes(sandbox, listen, host, request.as_bytes())
+    }
+
+    #[cfg(target_os = "linux")]
+    /// [`through_listen`] with raw request bytes.
+    fn through_listen_bytes(sandbox: &Sandbox, listen: &str, host: &str, request: &[u8]) -> String {
         let config = sandbox.config();
         let ca = config["ca_cert_path"].as_str().unwrap();
         let mut tcp = std::net::TcpStream::connect(listen).unwrap();
@@ -3855,7 +3869,7 @@ mod profiles {
         )
         .unwrap();
         let mut tls = rustls::StreamOwned::new(connection, tcp);
-        tls.write_all(request.as_bytes()).unwrap();
+        tls.write_all(request).unwrap();
         let mut response = Vec::new();
         let _ = tls.read_to_end(&mut response);
         String::from_utf8_lossy(&response).into_owned()
@@ -4068,6 +4082,46 @@ mod profiles {
             std::thread::sleep(Duration::from_millis(300));
         }
         sandbox.assert_only_aitp_names();
+    }
+
+    /// A gzip body that decodes to more than the 8 MiB the unit tests use
+    /// (the shipped limit is the plain-body limit) reaches the provider
+    /// decoded, in full.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_gzip_body_reaches_the_provider_decoded() {
+        use std::io::Write as _;
+        let a = gateway("A");
+        let sandbox = Sandbox::new();
+        let _background = Background(&sandbox);
+        sandbox.run_managed(&[
+            "init",
+            "--base-url",
+            &a.url,
+            "--api-key",
+            "TEST_ONLY_KEY_A1",
+        ]);
+        let secret = sandbox.token();
+        let plain = format!(
+            r#"{{"model":"claude-opus-5-5","messages":[{{"role":"user","content":"{}"}}]}}"#,
+            "x".repeat(9 * 1024 * 1024)
+        );
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(plain.as_bytes()).unwrap();
+        let packed = encoder.finish().unwrap();
+        let mut request = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {secret}\r\nanthropic-beta: oauth-2025-04-20\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            packed.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&packed);
+        let response = through_proxy_bytes(&sandbox, "api.anthropic.com", &request);
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+        let bodies = a.bodies.lock().unwrap();
+        let [body] = bodies.as_slice() else {
+            panic!("{} requests", bodies.len());
+        };
+        assert!(body.as_slice() == plain.as_bytes(), "{} bytes", body.len());
     }
 
     /// B2 hot switch: `provider add --use` and `profile use` are applied by

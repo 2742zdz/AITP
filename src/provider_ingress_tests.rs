@@ -158,11 +158,16 @@ fn profile_state(store: &Store, default_url: &str) -> Arc<State> {
 }
 
 /// One request over the managed TLS entry; the full response bytes.
-async fn send(state: Arc<State>, entry: EntryPoint, request: String) -> String {
+async fn send(state: Arc<State>, entry: EntryPoint, request: impl AsRef<[u8]>) -> String {
     send_to(state, entry, "api.anthropic.com", request).await
 }
 
-async fn send_to(state: Arc<State>, entry: EntryPoint, host: &str, request: String) -> String {
+async fn send_to(
+    state: Arc<State>,
+    entry: EntryPoint,
+    host: &str,
+    request: impl AsRef<[u8]>,
+) -> String {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(&state.ca_cert_pem)) {
         roots.add(cert.unwrap()).unwrap();
@@ -189,7 +194,7 @@ async fn send_to(state: Arc<State>, entry: EntryPoint, host: &str, request: Stri
     }
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
     let mut tls = connector.connect(name, stream).await.unwrap();
-    tls.write_all(request.as_bytes()).await.unwrap();
+    tls.write_all(request.as_ref()).await.unwrap();
     let mut response = Vec::new();
     let result = timeout(Duration::from_secs(10), tls.read_to_end(&mut response))
         .await
@@ -2008,7 +2013,6 @@ async fn mapping_refusals_are_local_and_reach_no_provider() {
         tier,
         model: model.to_string(),
     };
-    let opus = br#"{"model":"claude-opus-5-5"}"#.to_vec();
     let cases: Vec<Case> = vec![
         (
             not_mapped(MapTier::Sonnet, "claude-sonnet-5-5"),
@@ -2048,20 +2052,9 @@ async fn mapping_refusals_are_local_and_reach_no_provider() {
             br#"{"model":7}"#.to_vec(),
         ),
         (Rejection::TooDeep, vec![], deep.into_bytes()),
-        (
-            Rejection::ContentEncoding,
-            vec![("Content-Encoding", "gzip")],
-            opus.clone(),
-        ),
-        (
-            Rejection::ContentEncoding,
-            vec![
-                ("Content-Encoding", "identity"),
-                ("Content-Encoding", "identity, br"),
-            ],
-            opus,
-        ),
     ];
+    // (A Content-Encoding is decoded before mapping reads the body, or
+    // refused: `provider_routes_decode_gzip_bodies`.)
     for (rejection, headers, body) in cases {
         let kind = rejection.kind();
         let expected =
@@ -2134,9 +2127,10 @@ async fn legacy_grants_and_models_are_never_mapped() {
     assert!(default.requests().is_empty());
 }
 
-/// The off state and a trivial profile never read the body: invalid JSON
-/// and an encoded body go out byte for byte (profiles never enabled: the
-/// default route; a trivial profile: its provider).
+/// The off state and a trivial profile never parse the body: invalid JSON
+/// goes out byte for byte (profiles never enabled: the default route, where
+/// an encoded body also goes out as it is; a trivial profile: its provider,
+/// which receives a gzip body decoded and refuses one that is not gzip).
 #[tokio::test]
 async fn preserve_and_trivial_profiles_never_parse_the_body() {
     let (a, default) = (mock("A").await, mock("D").await);
@@ -2169,6 +2163,13 @@ async fn preserve_and_trivial_profiles_never_parse_the_body() {
     send(
         Arc::clone(&state),
         EntryPoint::Main,
+        messages(&[("Authorization", &bearer(&secret))], body),
+    )
+    .await;
+    assert_eq!(a.requests()[0].body, body.as_bytes());
+    let response = send(
+        Arc::clone(&state),
+        EntryPoint::Main,
         messages(
             &[
                 ("Authorization", &bearer(&secret)),
@@ -2178,8 +2179,246 @@ async fn preserve_and_trivial_profiles_never_parse_the_body() {
         ),
     )
     .await;
-    assert_eq!(a.requests()[0].body, body.as_bytes());
-    assert_eq!(header(&a.requests()[0], "content-encoding"), ["gzip"]);
+    assert_eq!(status(&response), 400, "{response}");
+    assert_eq!(a.requests().len(), 1);
+    let packed = encoding::gzip(body.as_bytes());
+    let response = send_bytes(
+        Arc::clone(&state),
+        mapped_request(
+            &secret,
+            "/v1/messages",
+            &[("Content-Encoding", "gzip")],
+            &packed,
+        ),
+    )
+    .await;
+    assert_eq!(status(&response), 200, "{response}");
+    let [_, decoded] = a.requests().try_into().unwrap();
+    assert_eq!(decoded.body, body.as_bytes());
+    assert!(header(&decoded, "content-encoding").is_empty());
+    assert_eq!(header(&decoded, "content-length"), [body.len().to_string()]);
+}
+
+/// The Gateway route (profiles off or inactive) forwards a gzip body and its
+/// `Content-Encoding` as they are; only the length is the proxy's.
+#[tokio::test]
+async fn gateway_route_forwards_gzip_bodies_as_they_are() {
+    let default = mock("D").await;
+    let plain = br#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}"#;
+    let packed = encoding::gzip(plain);
+    for state in [
+        Arc::new(base_state(&default.url, None)),
+        with_routes(
+            base_state(&default.url, None),
+            ActiveRoutes::with_status(StoreStatus::Inactive),
+            None,
+        ),
+    ] {
+        let mut request = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            packed.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&packed);
+        let response = send(state, EntryPoint::Main, request).await;
+        assert_eq!(status(&response), 200, "{response}");
+    }
+    let seen = default.requests();
+    assert_eq!(seen.len(), 2);
+    for request in seen {
+        assert_eq!(request.body, packed);
+        assert_eq!(header(&request, "content-encoding"), ["gzip"]);
+        assert_eq!(
+            header(&request, "content-length"),
+            [packed.len().to_string()]
+        );
+        assert_eq!(header(&request, "content-type"), ["application/json"]);
+    }
+    // A coding named in Connection would be dropped as hop-by-hop and the
+    // compressed bytes forwarded as plain: refused, nothing is sent.
+    for connection in ["close, content-encoding", "Content-Encoding, close"] {
+        let mut request = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nConnection: {connection}\r\nContent-Length: {}\r\n\r\n",
+            packed.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&packed);
+        let response = send(
+            Arc::new(base_state(&default.url, None)),
+            EntryPoint::Main,
+            request,
+        )
+        .await;
+        assert_eq!(status(&response), 400, "{response}");
+        assert!(
+            response.contains("content-encoding") || response.contains("Content-Encoding"),
+            "{response}"
+        );
+        let got: Value =
+            serde_json::from_str(&response[response.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(got["error"]["type"], "invalid_request_error");
+    }
+    assert_eq!(default.requests().len(), 2);
+}
+
+/// A body the mapping renamed is not the one the client digested: the
+/// provider never receives the client's digest headers with it. An
+/// unchanged body keeps them.
+#[tokio::test]
+async fn renamed_bodies_are_sent_without_the_client_digests() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let (store, _, _) = mapping_store(&a.url, &b.url, true);
+    let state = profile_state(&store, &default.url);
+    let secret = secret(&store);
+    let digests = [
+        ("Content-MD5", "MOCK_MD5"),
+        ("Digest", "sha-256=MOCK"),
+        ("Content-Digest", "sha-256=:MOCK:"),
+        ("Repr-Digest", "sha-256=:MOCK:"),
+    ];
+    let renamed = br#"{"max_tokens":8,"model":"claude-opus-5-5","messages":[]}"#;
+    let unchanged = br#"{"model":"claude-sonnet-5-5","messages":[]}"#;
+    for body in [&renamed[..], &unchanged[..]] {
+        let response = send_bytes(
+            Arc::clone(&state),
+            mapped_request(&secret, "/v1/messages", &digests, body),
+        )
+        .await;
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    }
+    let [renamed, unchanged] = a.requests().try_into().unwrap();
+    assert_eq!(
+        renamed.body,
+        br#"{"max_tokens":8,"model":"glm-5","messages":[]}"#
+    );
+    assert_eq!(
+        unchanged.body,
+        br#"{"model":"claude-sonnet-5-5","messages":[]}"#
+    );
+    for (name, value) in digests {
+        assert!(header(&renamed, name).is_empty(), "{name}");
+        assert_eq!(header(&unchanged, name), [value], "{name}");
+    }
+}
+
+/// Provider profiles decode a gzip body before the mapping reads it: the
+/// provider receives the plain, mapped body without the headers that
+/// described the compressed bytes. A body that cannot be decoded is
+/// refused at once and reaches no provider.
+#[tokio::test]
+async fn provider_routes_decode_gzip_bodies() {
+    let (a, b, default) = (mock("A").await, mock("B").await, mock("D").await);
+    let (store, _, _) = mapping_store(&a.url, &b.url, false);
+    let state = profile_state(&store, &default.url);
+    let secret = secret(&store);
+    let body = br#"{"max_tokens":8,"model":"claude-opus-5-5","messages":[]}"#;
+    let expected = br#"{"max_tokens":8,"model":"glm-5","messages":[]}"#;
+    let packed = encoding::gzip(body);
+    let encoded_headers = [
+        ("Content-Encoding", "gzip"),
+        ("Content-MD5", "MOCK_MD5"),
+        ("Digest", "sha-256=MOCK"),
+        ("Content-Digest", "sha-256=:MOCK:"),
+        ("Repr-Digest", "sha-256=:MOCK:"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    for path in [
+        "/v1/messages?beta=true",
+        "/v1/messages/count_tokens?beta=true",
+    ] {
+        let response = send_bytes(
+            Arc::clone(&state),
+            mapped_request(&secret, path, &encoded_headers, &packed),
+        )
+        .await;
+        assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    }
+    let seen = a.requests();
+    assert_eq!(seen.len(), 2);
+    for request in &seen {
+        assert_eq!(request.body, expected);
+        assert_eq!(
+            header(request, "content-length"),
+            [expected.len().to_string()]
+        );
+        for name in [
+            "content-encoding",
+            "content-md5",
+            "digest",
+            "content-digest",
+            "repr-digest",
+        ] {
+            assert!(header(request, name).is_empty(), "{name}");
+        }
+        assert_eq!(header(request, "content-type"), ["application/json"]);
+        assert_eq!(header(request, "anthropic-version"), ["2023-06-01"]);
+        assert_eq!(header(request, "authorization"), [bearer(KEY_A)]);
+    }
+    // Refused locally: not gzip, truncated, another coding, two codings.
+    let not_mapped = br#"{"model":"claude-sonnet-5-5"}"#;
+    type Headers<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(Headers, Vec<u8>, u16); 6] = [
+        (&[("Content-Encoding", "gzip")], body.to_vec(), 400),
+        (
+            &[("Content-Encoding", "gzip")],
+            packed[..packed.len() - 4].to_vec(),
+            400,
+        ),
+        (&[("Content-Encoding", "br")], packed.clone(), 415),
+        (&[("Content-Encoding", "gzip, gzip")], packed.clone(), 415),
+        (
+            &[("Content-Encoding", "gzip"), ("Content-Encoding", "gzip")],
+            packed.clone(),
+            415,
+        ),
+        (
+            &[
+                ("Content-Encoding", "identity"),
+                ("Content-Encoding", "identity, br"),
+            ],
+            not_mapped.to_vec(),
+            415,
+        ),
+    ];
+    for (headers, request_body, code) in cases {
+        let response = send_bytes(
+            Arc::clone(&state),
+            mapped_request(&secret, "/v1/messages", headers, &request_body),
+        )
+        .await;
+        assert_eq!(status(&response), code, "{headers:?}: {response}");
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains("x-should-retry: false"),
+            "{response}"
+        );
+        let got: Value =
+            serde_json::from_str(&response[response.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(got["type"], "error");
+        assert_eq!(got["error"]["type"], "invalid_request_error");
+    }
+    // A gzip body over the limit once decoded: 413 request_too_large.
+    let member = encoding::gzip(&vec![0u8; 1024 * 1024]);
+    let oversize = member.repeat(encoding::MAX_DECODED_BODY_BYTES / (1024 * 1024) + 1);
+    let response = send_bytes(
+        Arc::clone(&state),
+        mapped_request(
+            &secret,
+            "/v1/messages",
+            &[("Content-Encoding", "gzip")],
+            &oversize,
+        ),
+    )
+    .await;
+    assert_eq!(status(&response), 413, "{response}");
+    assert!(
+        response.contains(r#""type":"request_too_large""#),
+        "{response}"
+    );
+    assert_eq!(a.requests().len(), 2);
+    assert!(b.requests().is_empty() && default.requests().is_empty());
+    assert_secret_stays(&[&a, &b, &default], &secret);
 }
 
 /// §4.3 "a switch during classification": the plan comes from the
@@ -2573,4 +2812,112 @@ async fn a_saved_local_secret_key_refuses_only_its_provider() {
     assert!(b.requests().is_empty(), "B never received anything");
     assert_eq!(a.requests().len(), 2);
     assert!(default.requests().is_empty());
+}
+
+/// A store whose active profile is the one-click provider `init` creates
+/// for `url`; with `mapped`, the Opus tier renames to `glm-5`.
+fn one_click_store(url: &str, mapped: bool) -> Store {
+    let mut store = new_store();
+    let provider = store.new_provider(
+        "A",
+        Template::Custom,
+        url,
+        KEY_A,
+        AuthStyle::Bearer,
+        EgressSetting::inherit(),
+        Source::one_click(url),
+    );
+    let id = provider.id.clone();
+    let profile = store.add_provider_with_profile(provider);
+    if mapped {
+        let entry = store
+            .profiles
+            .iter_mut()
+            .find(|entry| entry.id == profile)
+            .unwrap();
+        entry.tiers.opus = Some(StoreTier {
+            provider: id,
+            model: Some("glm-5".into()),
+        });
+    }
+    store.active.claude = Some(profile);
+    store.validate(None).unwrap();
+    store
+}
+
+/// [`profile_state`] with `hosts` as the distribution's gzip hosts.
+fn gzip_host_state(store: &Store, default_url: &str, hosts: &'static [&'static str]) -> Arc<State> {
+    crate::provider_profiles::TEST_GZIP_REQUEST_HOSTS.with(|cell| cell.set(Some(hosts)));
+    let state = profile_state(store, default_url);
+    crate::provider_profiles::TEST_GZIP_REQUEST_HOSTS.with(|cell| cell.set(None));
+    state
+}
+
+/// The provider `init` created for a gzip host receives a gzip request as
+/// gzip: the client's own bytes when the body is unchanged, the mapped body
+/// compressed again otherwise, with one `Content-Encoding` and the length
+/// of the bytes sent. A plain request stays plain; any other provider (or
+/// the same one-click provider on another host) receives plain bodies.
+#[tokio::test]
+async fn gzip_provider_receives_gzip_and_others_plain() {
+    let (a, default) = (mock("A").await, mock("D").await);
+    let body = br#"{"model":"claude-opus-5-5","messages":[]}"#;
+    let mapped = br#"{"model":"glm-5","messages":[]}"#;
+    let packed = encoding::gzip(body);
+    let gzip_headers: &[(&str, &str)] = &[
+        ("Content-Encoding", "gzip"),
+        ("Content-Digest", "sha-256=:MOCK:"),
+    ];
+    let send_one = |state: &Arc<State>, secret: &str, headers: &[(&str, &str)], body: &[u8]| {
+        send_bytes(
+            Arc::clone(state),
+            mapped_request(secret, "/v1/messages", headers, body),
+        )
+    };
+    // Unmapped: the client's compressed bytes, unchanged.
+    let store = one_click_store(&a.url, false);
+    let secret_plain = secret(&store);
+    let state = gzip_host_state(&store, &default.url, &["127.0.0.1"]);
+    let response = send_one(&state, &secret_plain, gzip_headers, &packed).await;
+    assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    // Mapped: the renamed body, compressed again.
+    let store = one_click_store(&a.url, true);
+    let secret_mapped = secret(&store);
+    let state_mapped = gzip_host_state(&store, &default.url, &["127.0.0.1"]);
+    let response = send_one(&state_mapped, &secret_mapped, gzip_headers, &packed).await;
+    assert!(response.contains(r#"{"gw":"A"}"#), "{response}");
+    // Plain inbound stays plain (mapped).
+    send_one(&state_mapped, &secret_mapped, &[], body).await;
+    // Another host: the same one-click provider receives plain bodies.
+    let state_other = gzip_host_state(&store, &default.url, &["ccyou.dev"]);
+    send_one(&state_other, &secret_mapped, gzip_headers, &packed).await;
+    let [unchanged, renamed, plain, other] = a.requests().try_into().unwrap();
+    assert_eq!(unchanged.body, packed);
+    assert_eq!(header(&unchanged, "content-encoding"), ["gzip"]);
+    assert_eq!(
+        header(&unchanged, "content-length"),
+        [packed.len().to_string()]
+    );
+    assert!(header(&unchanged, "content-digest").is_empty());
+    assert_eq!(
+        encoding::gunzip(&renamed.body, 1024).unwrap(),
+        mapped.as_slice()
+    );
+    assert_eq!(header(&renamed, "content-encoding"), ["gzip"]);
+    assert_eq!(
+        header(&renamed, "content-length"),
+        [renamed.body.len().to_string()]
+    );
+    assert!(header(&renamed, "content-digest").is_empty());
+    for request in [&plain, &other] {
+        assert_eq!(request.body, mapped);
+        assert!(header(request, "content-encoding").is_empty());
+        assert_eq!(
+            header(request, "content-length"),
+            [mapped.len().to_string()]
+        );
+    }
+    assert!(default.requests().is_empty());
+    assert_secret_stays(&[&a, &default], &secret_plain);
+    assert_secret_stays(&[&a, &default], &secret_mapped);
 }

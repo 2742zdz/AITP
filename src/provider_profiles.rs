@@ -13,8 +13,8 @@ use crate::brand::BRAND;
 use crate::model_map::plan::{ModelPlan, Operation, RoutePlan, plan as model_plan};
 use crate::model_map::{MappingProfile, Tier as MapTier};
 use crate::provider_store::{
-    self as store, AppliedBlock, AuthStyle, FloorCheck, Loaded, Receipt, RefusedBlock, Store,
-    StoreCtx, Template, Trusted, sha256_bytes, sha256_hex,
+    self as store, AppliedBlock, AuthStyle, FloorCheck, Loaded, Provider, Receipt, RefusedBlock,
+    Store, StoreCtx, Template, Trusted, sha256_bytes, sha256_hex,
 };
 use crate::upstream_proxy::EgressChoice;
 use anyhow::{Result, bail};
@@ -33,6 +33,10 @@ use zeroize::Zeroizing;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Features {
     pub(crate) provider_profiles: bool,
+    /// Hosts of the Gateways the distribution's own installer configures
+    /// that read gzip request bodies (provider profiles only; see
+    /// [`accepts_gzip_request_bodies`]).
+    pub(crate) gzip_request_hosts: &'static [&'static str],
 }
 
 impl Features {
@@ -40,6 +44,7 @@ impl Features {
     pub const fn none() -> Self {
         Self {
             provider_profiles: false,
+            gzip_request_hosts: &[],
         }
     }
 
@@ -49,6 +54,18 @@ impl Features {
     pub const fn provider_profiles() -> Self {
         Self {
             provider_profiles: true,
+            gzip_request_hosts: &[],
+        }
+    }
+
+    /// With provider profiles: the provider `init` creates for a Gateway on
+    /// one of `hosts` (exact host names) receives a request Claude Code
+    /// compressed as gzip still compressed. Every other provider receives
+    /// plain bodies (Claude Code never compresses for a custom base URL).
+    pub const fn with_gzip_request_hosts(self, hosts: &'static [&'static str]) -> Self {
+        Self {
+            gzip_request_hosts: hosts,
+            ..self
         }
     }
 }
@@ -72,6 +89,38 @@ pub(crate) fn enabled() -> bool {
     FEATURES
         .get()
         .is_some_and(|features| features.provider_profiles)
+}
+
+/// The installed [`Features::with_gzip_request_hosts`] (none before an
+/// install; tests may set their own on the current thread).
+fn gzip_request_hosts() -> &'static [&'static str] {
+    #[cfg(test)]
+    if let Some(hosts) = TEST_GZIP_REQUEST_HOSTS.with(std::cell::Cell::get) {
+        return hosts;
+    }
+    FEATURES
+        .get()
+        .map_or(&[], |features| features.gzip_request_hosts)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_GZIP_REQUEST_HOSTS: std::cell::Cell<Option<&'static [&'static str]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether `provider` receives gzip request bodies as gzip: only the
+/// provider `init` created (its one-click source; its address is locked
+/// to the one init wrote) for a Gateway on one of `hosts`. Derived from
+/// the stored provider, never stored: an older version reading the store
+/// sees nothing new, an edit cannot drop it, and existing stores need no
+/// migration.
+pub(crate) fn accepts_gzip_request_bodies(provider: &Provider, hosts: &[&str]) -> bool {
+    provider.source.slot() == Some(provider.base_url.as_str())
+        && url::Url::parse(&provider.base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|host| hosts.iter().any(|candidate| host == *candidate))
 }
 
 /// The program name, for profile text (a positional argument, never a
@@ -129,6 +178,9 @@ pub(crate) struct ProviderRoute {
     pub(crate) credential: Zeroizing<String>,
     pub(crate) auth_style: AuthStyle,
     pub(crate) egress: EgressChoice,
+    /// A gzip request body is sent to it as gzip
+    /// ([`accepts_gzip_request_bodies`]).
+    pub(crate) accepts_gzip: bool,
 }
 
 impl std::fmt::Debug for ProviderRoute {
@@ -139,6 +191,7 @@ impl std::fmt::Debug for ProviderRoute {
             .field("base_url", &self.base_url)
             .field("credential", &"[redacted]")
             .field("auth_style", &self.auth_style)
+            .field("accepts_gzip", &self.accepts_gzip)
             .finish_non_exhaustive()
     }
 }
@@ -218,6 +271,7 @@ impl ActiveRoutes {
     }
 
     fn build(store: &Store, settings_local_token: bool) -> Result<Self> {
+        let gzip_hosts = gzip_request_hosts();
         let route = |id: &str| -> Result<Arc<ProviderRoute>> {
             let provider = store
                 .provider(id)
@@ -229,6 +283,7 @@ impl ActiveRoutes {
                 credential: Zeroizing::new(provider.credential.expose().to_string()),
                 auth_style: provider.auth_style,
                 egress: provider.egress.choice()?,
+                accepts_gzip: accepts_gzip_request_bodies(provider, gzip_hosts),
             }))
         };
         let Some(secret) = store.local_secret.as_ref() else {
@@ -1664,6 +1719,91 @@ pub(crate) fn desktop_block(
 mod tests {
     use super::*;
 
+    /// Only the provider init created (one-click, its locked address) on a
+    /// listed host reads gzip bodies. The flag is derived, never stored: the
+    /// store's bytes do not change (an older version still reads them), and
+    /// it survives a write, a read back and an edit of name and key.
+    #[test]
+    fn gzip_request_bodies_follow_the_init_provider_on_a_listed_host() {
+        use crate::provider_store::{EgressSetting, Source};
+        let hosts: &[&str] = &["ccyou.dev"];
+        let mut store = Store::new_empty();
+        let new = |store: &Store, url: &str, source: Source| {
+            store.new_provider(
+                "P",
+                Template::Custom,
+                url,
+                "TEST_ONLY_KEY_0001",
+                AuthStyle::Bearer,
+                EgressSetting::inherit(),
+                source,
+            )
+        };
+        let init = new(
+            &store,
+            "https://ccyou.dev",
+            Source::one_click("https://ccyou.dev"),
+        );
+        assert!(accepts_gzip_request_bodies(&init, hosts));
+        assert!(!accepts_gzip_request_bodies(&init, &[]));
+        assert!(!accepts_gzip_request_bodies(&init, &["other.example"]));
+        let upper = new(
+            &store,
+            "https://CCYOU.dev/",
+            Source::one_click("https://CCYOU.dev/"),
+        );
+        assert!(accepts_gzip_request_bodies(&upper, hosts));
+        assert!(!accepts_gzip_request_bodies(
+            &new(&store, "https://ccyou.dev", Source::manual()),
+            hosts
+        ));
+        for url in [
+            "https://other.example",
+            "https://ccyou.dev.other.example",
+            "https://other.example/ccyou.dev",
+            "https://www.ccyou.dev",
+        ] {
+            assert!(
+                !accepts_gzip_request_bodies(&new(&store, url, Source::one_click(url)), hosts),
+                "{url}"
+            );
+        }
+        let id = init.id.clone();
+        store.add_provider_with_profile(init);
+        store.ensure_local_secret();
+        store.revision = 1;
+        let bytes = store.to_bytes().unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes)
+                .to_ascii_lowercase()
+                .contains("gzip")
+        );
+        let read: Store = serde_json::from_slice(&bytes).unwrap();
+        assert!(accepts_gzip_request_bodies(
+            read.provider(&id).unwrap(),
+            hosts
+        ));
+        #[cfg(feature = "ui")]
+        {
+            let edited = crate::provider_tx::edit(
+                &read,
+                &id,
+                crate::provider_tx::EditInput {
+                    name: Some("renamed".into()),
+                    base_url: None,
+                    auth: None,
+                    credential: Some(crate::provider_store::Secret::new("TEST_ONLY_KEY_0002")),
+                    egress: None,
+                },
+                None,
+            )
+            .unwrap();
+            let provider = edited.provider(&id).unwrap();
+            assert_eq!(provider.name, "renamed");
+            assert!(accepts_gzip_request_bodies(provider, hosts));
+        }
+    }
+
     #[test]
     fn features_install_once_and_refuse_another_set() {
         let slot = OnceLock::new();
@@ -1672,6 +1812,10 @@ mod tests {
         assert!(install_into(&slot, Features::none()).is_err());
         assert_eq!(slot.get(), Some(&Features::provider_profiles()));
         assert_eq!(Features::default(), Features::none());
+        let hosts = Features::provider_profiles().with_gzip_request_hosts(&["ccyou.dev"]);
+        assert!(hosts.provider_profiles);
+        assert_eq!(hosts.gzip_request_hosts, ["ccyou.dev"]);
+        assert_eq!(Features::provider_profiles().gzip_request_hosts.len(), 0);
     }
 
     /// Provider profiles need a distribution without a Gateway extension;

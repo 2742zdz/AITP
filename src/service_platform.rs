@@ -622,6 +622,7 @@ fn spawn_detached(root: &Path, program: &Path) -> Result<u32> {
         .env(BRAND.env.home, root)
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove(crate::CLAUDE_GZIP_REQUEST_BODIES_ENV)
         .env_remove(BRAND.env.skip_start)
         .env_remove(BRAND.env.binary_updated)
         .current_dir(crate::home_dir().unwrap_or_else(|| root.to_path_buf()))
