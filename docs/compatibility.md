@@ -69,6 +69,27 @@ CI 在每个 PR 上做的是：在 Linux x86_64、macOS x86_64 和 arm64、Windo
 arm64 和 Linux aarch64 的程序由发布工作流构建和检查，不在 PR 的 CI 里。这些都不使用
 真实的 Claude Code。
 
+## agy (Google Antigravity CLI)
+
+See [agy.md](agy.md). `aitp agy status` prints the version of the official
+agy it found. / 用法见 [agy.md](agy.md)；`aitp agy status` 会显示找到的官方 agy
+版本。
+
+| agy | AITP | OS | Account | Last verified (UTC) | What was checked |
+| --- | --- | --- | --- | --- | --- |
+| 1.5.32 | main `3204370` (in 0.4.0) | Linux x86_64 | none (mock Google) | 2026-12-17 | offline run of `scripts/agy-offline-e2e` (real agy program, mock Google endpoints on a private Docker network): `aitp agy login --no-browser` (code exchange through AITP), the entry on `PATH`, a forced refresh through AITP, telemetry refused, the service started by the entry, logout, uninstall |
+| 1.5.32 | main `3204370` (in 0.4.0) | macOS 15.8 arm64 | real Google account | 2026-12-17 | login, the entry, a forced refresh, telemetry refused, logout, uninstall |
+| 1.5.32 | main `3204370` (in 0.4.0) | Windows 11 x64 | real Google account | 2026-12-17 | login, the entry, a forced refresh, telemetry refused, logout, uninstall; the user `PATH` byte for byte as before after the uninstall |
+
+Other agy versions are **not verified**. When agy is updated, run
+`scripts/agy-offline-e2e` (see its README) before adding a row; a refusal
+such as `unknown_field` in `aitp agy status` means agy changed its refresh
+request.
+
+其他 agy 版本都**未验证**。agy 升级后，先按 `scripts/agy-offline-e2e` 的 README 跑
+一遍离线联调再加行；`aitp agy status` 里出现 `unknown_field` 之类的拒绝，说明 agy
+改了刷新请求的格式。
+
 ## Adding a row / 添加一行
 
 Run the real client against AITP in a throwaway profile (for example

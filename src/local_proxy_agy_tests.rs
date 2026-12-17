@@ -614,6 +614,132 @@ async fn a_refresh_sends_only_validated_fields_and_rebuilds_the_answer() {
     assert_logs_clean();
 }
 
+/// The outcome file once `done` holds for it (the writer runs on its own).
+async fn outcome_when(
+    dir: &std::path::Path,
+    done: impl Fn(&creds::LastRefresh) -> bool,
+) -> creds::LastRefresh {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(outcome) = creds::read_last_refresh(dir).filter(|outcome| done(outcome)) {
+            return outcome;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no such outcome");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Each answered token request leaves its outcome for `aitp agy status`:
+/// enumerated values and the generation only (no secret), written again
+/// only when it changes (or a minute later).
+#[tokio::test]
+async fn the_last_outcome_is_kept_without_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let mock = mock(ok_token(), false).await;
+    let broker = broker(dir.path(), &mock);
+    assert_eq!(creds::read_last_refresh(dir.path()), None);
+    let answer = broker.handle(&refresh_request(Some(SCOPES))).await;
+    assert_eq!(answer.status, 200, "{}", answer.reason);
+    let first = outcome_when(dir.path(), |_| true).await;
+    assert_eq!(
+        (
+            first.grant.as_str(),
+            first.status,
+            first.reason.as_str(),
+            first.generation
+        ),
+        ("refresh_token", 200, "ok", Some(1))
+    );
+    // The same outcome again: not rewritten.
+    std::fs::remove_file(dir.path().join(creds::LAST_REFRESH_FILE)).unwrap();
+    broker.handle(&refresh_request(Some(SCOPES))).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(creds::read_last_refresh(dir.path()), None);
+    // A field agy never sent before: refused (strictly), and said so; the
+    // credential was not read, so no generation.
+    let mut fields = refresh_fields(PLACEHOLDER, Some(SCOPES));
+    fields.push(("new_field", "1"));
+    let answer = broker.handle(&form_request(&fields)).await;
+    assert_eq!((answer.status, answer.reason), (502, "unknown_field"));
+    let refused = outcome_when(dir.path(), |_| true).await;
+    assert_eq!(
+        (
+            refused.grant.as_str(),
+            refused.status,
+            refused.reason.as_str(),
+            refused.generation
+        ),
+        ("none", 502, "unknown_field", None)
+    );
+    let bytes = std::fs::read(dir.path().join(creds::LAST_REFRESH_FILE)).unwrap();
+    assert_no_secret(&bytes, &SECRETS, "the outcome file");
+    assert!(!String::from_utf8_lossy(&bytes).contains(SCOPES));
+    assert_logs_clean();
+}
+
+/// The outcome is written off the answer's path: a writer held up does not
+/// delay agy's answer, and when it goes on it writes the newest outcome.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // holding up the writer is the point
+async fn a_slow_outcome_write_never_delays_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let mock = mock(ok_token(), false).await;
+    let broker = broker(dir.path(), &mock);
+    let hold = Arc::clone(&broker.write_hold);
+    let held = hold.lock().unwrap();
+    let started = Instant::now();
+    let answer = broker.handle(&refresh_request(Some(SCOPES))).await;
+    assert_eq!(answer.status, 200, "{}", answer.reason);
+    let mut fields = refresh_fields(PLACEHOLDER, Some(SCOPES));
+    fields.push(("new_field", "1"));
+    let answer = broker.handle(&form_request(&fields)).await;
+    assert_eq!(answer.reason, "unknown_field");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(creds::read_last_refresh(dir.path()), None);
+    drop(held);
+    // A, then B: B is what stays.
+    outcome_when(dir.path(), |outcome| outcome.reason == "unknown_field").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        creds::read_last_refresh(dir.path()).unwrap().reason,
+        "unknown_field"
+    );
+}
+
+/// The same outcome under a new sign-in is written at once (the generation
+/// is part of what counts as "the same"); an outcome of an earlier sign-in
+/// arriving late is dropped.
+#[tokio::test]
+async fn outcomes_follow_the_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let mock = mock(ok_token(), false).await;
+    let broker = broker(dir.path(), &mock);
+    let ok = |generation| creds::LastRefresh::new("refresh_token", 200, "ok", Some(generation));
+    broker.note_outcome(ok(1));
+    outcome_when(dir.path(), |outcome| outcome.generation == Some(1)).await;
+    store(dir.path())
+        .update(|current| {
+            let mut next = current.unwrap().clone();
+            next.generation = 2;
+            Ok((Some(next), ()))
+        })
+        .unwrap();
+    broker.note_outcome(ok(2));
+    outcome_when(dir.path(), |outcome| outcome.generation == Some(2)).await;
+    broker.note_outcome(creds::LastRefresh::new(
+        "refresh_token",
+        502,
+        "upstream_5xx",
+        Some(1),
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let last = creds::read_last_refresh(dir.path()).unwrap();
+    assert_eq!((last.status, last.generation), (200, Some(2)));
+}
+
 #[tokio::test]
 async fn answers_are_rebuilt_and_scanned_so_no_secret_reaches_agy() {
     let leaky_access =

@@ -53,6 +53,9 @@ const EXPIRES_IN_RANGE: std::ops::RangeInclusive<u64> = 60..=86_400;
 const RETRY_AFTER_DEFAULT: u64 = 30;
 const RETRY_AFTER_MAX: u64 = 300;
 const WARN_INTERVAL: Duration = Duration::from_secs(3600);
+/// The last outcome is written again after this long when it did not
+/// change (`aitp agy status` shows when it was).
+const OUTCOME_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Tests: every agy log line, for the secret scans.
 #[cfg(test)]
@@ -1107,8 +1110,15 @@ pub(crate) struct Broker {
     /// scanned for like the stored ones; the last few only.
     retired: Mutex<std::collections::VecDeque<Zeroizing<String>>>,
     warned: Mutex<Option<Instant>>,
+    /// The latest outcome for `aitp agy status` (only the newest is kept);
+    /// one writer task, started with the first one, writes it.
+    outcomes: watch::Sender<Option<creds::LastRefresh>>,
+    outcome_writer: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     upstream_calls: std::sync::atomic::AtomicUsize,
+    /// Taken by the outcome writer before each write (tests hold it to
+    /// hold the writer up).
+    write_hold: Arc<Mutex<()>>,
     /// Tests: runs once just before the last check of a refresh.
     #[cfg(test)]
     before_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1201,9 +1211,59 @@ fn upstream_failure(reply: &UpstreamReply) -> Outcome {
         503 => Outcome::status(503, "upstream_503"),
         504 => Outcome::status(504, "upstream_504"),
         500..=599 => Outcome::status(502, "upstream_5xx"),
-        401 | 403 | 407 => Outcome::status(502, "upstream_denied"),
+        401 | 403 => Outcome::status(502, "upstream_denied"),
+        407 => Outcome::status(502, "upstream_proxy_auth"),
         400 => Outcome::status(502, "upstream_400"),
         _ => Outcome::status(502, "upstream_status"),
+    }
+}
+
+/// What makes two outcomes "the same" for [`OUTCOME_INTERVAL`]: grant,
+/// status, reason and credential generation.
+type OutcomeKey = (String, u16, String, Option<u64>);
+
+/// The outcome writer: writes the newest outcome, one at a time, until the
+/// broker is gone. Skipped: an outcome of another credential generation
+/// than the current one (re-read right before), and the same outcome again
+/// within [`OUTCOME_INTERVAL`]. A failed write is only logged.
+async fn write_outcomes(
+    mut changes: watch::Receiver<Option<creds::LastRefresh>>,
+    store: Arc<CredentialStore>,
+    hold: Arc<Mutex<()>>,
+) {
+    let mut written: Option<(Instant, OutcomeKey)> = None;
+    while changes.changed().await.is_ok() {
+        let Some(outcome) = changes.borrow_and_update().clone() else {
+            continue;
+        };
+        let key = (
+            outcome.grant.clone(),
+            outcome.status,
+            outcome.reason.clone(),
+            outcome.generation,
+        );
+        if written
+            .as_ref()
+            .is_some_and(|(at, last)| *last == key && at.elapsed() < OUTCOME_INTERVAL)
+        {
+            continue;
+        }
+        let store = Arc::clone(&store);
+        let hold = Arc::clone(&hold);
+        let result = generation::spawn_blocking_env(move || {
+            let _held = lock(&hold);
+            let current = store.load().ok().flatten().map(|file| file.generation);
+            if outcome.generation.is_some() && outcome.generation != current {
+                return Ok(false);
+            }
+            creds::write_last_refresh(store.dir(), &outcome).map(|()| true)
+        })
+        .await;
+        match result {
+            Ok(Ok(true)) => written = Some((Instant::now(), key)),
+            Ok(Ok(false)) => {}
+            _ => log_event("warning: storage reason=status_write_failed".to_string()),
+        }
     }
 }
 
@@ -1223,6 +1283,9 @@ impl Broker {
             rotated: Mutex::new(HashMap::new()),
             retired: Mutex::new(std::collections::VecDeque::new()),
             warned: Mutex::new(None),
+            outcomes: watch::Sender::new(None),
+            outcome_writer: std::sync::atomic::AtomicBool::new(false),
+            write_hold: Arc::new(Mutex::new(())),
             #[cfg(test)]
             upstream_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -1233,10 +1296,24 @@ impl Broker {
     pub(crate) async fn handle(self: &Arc<Self>, request: &TokenRequest) -> Reply {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + self.total;
-        let (grant, reply) = match validate(request) {
-            Err(reason) => ("none", Reply::empty(502, reason)),
-            Ok(Grant::Refresh(form)) => ("refresh_token", self.refresh(form, deadline).await),
-            Ok(Grant::Code(form)) => ("authorization_code", self.exchange(form, deadline).await),
+        let (grant, generation, reply) = match validate(request) {
+            // Refused before the credential was read: no generation.
+            Err(reason) => ("none", None, Reply::empty(502, reason)),
+            Ok(grant) => {
+                let generation = self.load().await.ok().flatten().map(|file| file.generation);
+                match grant {
+                    Grant::Refresh(form) => (
+                        "refresh_token",
+                        generation,
+                        self.refresh(form, deadline).await,
+                    ),
+                    Grant::Code(form) => (
+                        "authorization_code",
+                        generation,
+                        self.exchange(form, deadline).await,
+                    ),
+                }
+            }
         };
         log_event(format!(
             "token grant={grant} status={} reason={} ms={}",
@@ -1244,7 +1321,26 @@ impl Broker {
             reply.reason,
             started.elapsed().as_millis()
         ));
+        self.note_outcome(creds::LastRefresh::new(
+            grant,
+            reply.status,
+            reply.reason,
+            generation,
+        ));
         reply
+    }
+
+    /// Hands the outcome to the writer and returns at once (the answer to
+    /// agy never waits for the disk).
+    fn note_outcome(&self, outcome: creds::LastRefresh) {
+        use std::sync::atomic::Ordering;
+        if !self.outcome_writer.swap(true, Ordering::SeqCst) {
+            let changes = self.outcomes.subscribe();
+            let store = Arc::clone(&self.store);
+            let hold = Arc::clone(&self.write_hold);
+            tokio::spawn(write_outcomes(changes, store, hold));
+        }
+        self.outcomes.send_replace(Some(outcome));
     }
 
     async fn load(&self) -> std::result::Result<Option<CredentialFile>, creds::LoadError> {

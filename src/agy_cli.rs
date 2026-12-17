@@ -1084,6 +1084,10 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
     // Again right before agy may write its file (time passed).
     let file = store.load().ok().flatten();
     may_replace_agy_token(paths, file.as_ref(), replace)?;
+    // agy gives up after 5 minutes without an authorization code.
+    println!(
+        "Finish signing in within 5 minutes: agy stops waiting for the authorization code after that (run `{bin} agy login` again then)."
+    );
     finish_login(paths, &store, &mut command)?;
     println!("agy is signed in through {product}. Run `agy` (new terminals) or `{bin} agy`.");
     Ok(())
@@ -1217,7 +1221,11 @@ fn status(paths: &Paths) -> Result<()> {
         }
     );
     match find_real_agy(&search, &paths.home, &paths.shims()) {
-        Some(real) => println!("official agy: {}", real.display()),
+        Some(real) => println!(
+            "official agy: {} (version {})",
+            real.display(),
+            agy_version(paths).unwrap_or_else(|| "unknown".into())
+        ),
         None => println!("official agy: not found"),
     }
     match first_on_path(&search) {
@@ -1322,7 +1330,142 @@ fn status(paths: &Paths) -> Result<()> {
         }
     };
     println!("agy token file {}: {verdict}", token.display());
+    let generation = file.as_ref().map_or(0, |file| file.generation);
+    println!(
+        "last refresh: {}",
+        describe_last_refresh(creds::read_last_refresh(&paths.root), generation)
+    );
     Ok(())
+}
+
+/// The status line of the last token request the proxy answered, for the
+/// sign-in of `generation`, with what it means.
+pub(crate) fn describe_last_refresh(last: Option<creds::LastRefresh>, generation: u64) -> String {
+    // A request refused before the credential was read belongs to none.
+    let Some(last) = last.filter(|last| last.generation.is_none_or(|of| of == generation)) else {
+        return "none since this sign-in".into();
+    };
+    let what = match last.grant.as_str() {
+        "refresh_token" => "refresh",
+        "authorization_code" => "sign-in code exchange",
+        _ => "token request",
+    };
+    if last.status == 200 {
+        return format!("{} {what} succeeded", last.at);
+    }
+    format!(
+        "{} {what} failed ({} {}): {}",
+        last.at,
+        last.status,
+        last.reason,
+        refresh_hint(&last.reason)
+    )
+}
+
+/// What a refused or failed token request means, in plain words.
+fn refresh_hint(reason: &str) -> String {
+    let bin = BRAND.binary_name;
+    let product = BRAND.product_name;
+    match reason {
+        "unknown_field" => format!(
+            "agy sent a refresh field {product} does not know (agy was probably updated); update {product}. The sign-in is kept"
+        ),
+        "duplicate_field" | "form_encoding" | "form_empty" | "form_pair" | "missing_field"
+        | "grant_type" | "content_type" | "method" | "path" | "header_refused" => format!(
+            "agy's request was not in the form {product} knows (agy was probably updated); update {product}. The sign-in is kept"
+        ),
+        "invalid_grant" | "reauth_required" => {
+            format!("Google refused the saved sign-in; run `{bin} agy login`")
+        }
+        "not_placeholder" => {
+            format!("agy sent a sign-in that is not this {product} home's; run `{bin} agy login`")
+        }
+        "no_login_window" | "code_rejected" | "pending_refused" => {
+            format!("a sign-in outside a running `{bin} agy login`; run it again")
+        }
+        "stale_generation" => {
+            "the sign-in changed meanwhile (a login or logout); agy retries".into()
+        }
+        "storage_unreadable" | "storage_write_failed" => {
+            format!("{product} could not read or write its agy credential file; see `{bin} logs`")
+        }
+        "secret_in_response" => {
+            format!("Google's answer was withheld because it repeated a secret; see `{bin} logs`")
+        }
+        "upstream_denied" => format!(
+            "Google refused {product}'s request (401/403): an account or permission problem; signing in again may help: `{bin} agy login`"
+        ),
+        "upstream_proxy_auth" => format!(
+            "a proxy between {product} and Google asked for authentication (407); check the proxy settings"
+        ),
+        "upstream_rate_limited"
+        | "upstream_503"
+        | "upstream_504"
+        | "upstream_5xx"
+        | "timeout"
+        | "leader_gone" => {
+            "Google was busy or slow (429/5xx); temporary, agy tries again later".into()
+        }
+        "upstream_network" | "upstream_route" => format!(
+            "{product} could not reach Google (network, proxy or TLS); check the connection"
+        ),
+        reason if reason.starts_with("upstream_") => {
+            format!("Google answered in a way {product} does not accept; see `{bin} logs`")
+        }
+        _ => format!("see `{bin} logs`"),
+    }
+}
+
+/// The official agy's own `--version` (its first line), run without this
+/// program's route and without a console window; `None` unless agy ends
+/// and its output is read within one 5-second deadline (a process it left
+/// behind holding the output does not hold this up).
+fn agy_version(paths: &Paths) -> Option<String> {
+    use std::io::Read;
+    let mut command = agy_command(paths, None).ok()?;
+    command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = String::new();
+        let read = stdout
+            .take(4096)
+            .read_to_string(&mut output)
+            .map(|_| output);
+        let _ = sender.send(read);
+    });
+    let output = receiver.recv_timeout(left()).ok().and_then(Result::ok);
+    let ended = output.is_some()
+        && loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break true,
+                Ok(None) if !left().is_zero() => std::thread::sleep(Duration::from_millis(20)),
+                _ => break false,
+            }
+        };
+    if !ended {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    output?
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(80).collect())
 }
 
 fn first_on_path(search: &OsStr) -> Option<PathBuf> {
@@ -1461,7 +1604,7 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
                     record,
                 }) => {
                     // Recorded first: a change on disk is never unrecorded.
-                    match record_then_write(&paths.root, &mut state, record, || {
+                    match record_then_write(&paths.root, &mut state, record, create, || {
                         commit_shell_block(&file.path, &text, &next, mode, create)
                     }) {
                         Ok(()) => {
@@ -1720,6 +1863,10 @@ pub(crate) struct ShellRecord {
     /// one); the removal takes it away again.
     #[serde(default)]
     pub(crate) added_newline: bool,
+    /// The file did not exist and this program created it for the block:
+    /// the uninstall removes it when nothing else is in it.
+    #[serde(default)]
+    pub(crate) created: bool,
 }
 
 pub(crate) fn read_shell_state(root: &Path) -> ShellState {
@@ -1971,10 +2118,22 @@ pub(crate) fn plan_shell_block(
             return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
         }
     };
+    // Created by an earlier run of this program, and still the file it
+    // created: its recorded block is there as written. A file created now
+    // counts only once the write succeeded (`record_then_write`).
+    let created = existed
+        && recorded.is_some_and(|recorded| {
+            recorded.created
+                && find_block(&text)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(begin, stop)| text[begin..stop] == recorded.block)
+        });
     let record = |added_newline| ShellRecord {
         path: path.to_path_buf(),
         block: block.clone(),
         added_newline,
+        created,
     };
     match edit_shell_text(
         &text,
@@ -2012,12 +2171,15 @@ pub(crate) fn commit_shell_block(
 
 /// Records `record` before `write` changes the file (so a change on disk
 /// is never left unrecorded); when `write` fails the earlier record comes
-/// back.
+/// back. `creates`: the write creates the file; it is recorded as created
+/// by this program only after the write succeeded (interrupted before that,
+/// the file counts as the user's).
 #[cfg_attr(windows, allow(dead_code))] // the shell files are Unix only
 pub(crate) fn record_then_write(
     root: &Path,
     state: &mut ShellState,
     record: ShellRecord,
+    creates: bool,
     write: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let earlier = state
@@ -2034,6 +2196,13 @@ pub(crate) fn record_then_write(
         state.files.extend(earlier);
         let _ = write_shell_state(root, state);
         return Err(error);
+    }
+    if creates {
+        for known in state.files.iter_mut().filter(|known| known.path == path) {
+            known.created = true;
+        }
+        // Not confirmed: the file stays the user's (kept by the uninstall).
+        let _ = write_shell_state(root, state);
     }
     Ok(())
 }
