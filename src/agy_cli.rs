@@ -426,7 +426,16 @@ pub(crate) fn is_recorded_placeholder(token: &str, file: Option<&CredentialFile>
 fn remove_agy_files_if_ours(token_path: &Path, file: Option<&CredentialFile>) -> Result<String> {
     let (token, checked) = read_agy_token_bytes(token_path);
     match token {
-        AgyToken::Missing => Ok("agy has no saved sign-in".into()),
+        AgyToken::Missing => {
+            // An empty marker left by an earlier removal that stopped
+            // between the two files.
+            let session = agy_session_path(token_path);
+            if read_session(&session) == Session::Empty {
+                creds::remove_if_present(&session)?;
+                return Ok(format!("removed agy's leftover {}", session.display()));
+            }
+            Ok("agy has no saved sign-in".into())
+        }
         AgyToken::NotRegular => Ok(format!(
             "agy's token file {} is not a regular file; left as it is",
             token_path.display()
@@ -895,72 +904,85 @@ fn run_agy(mut command: std::process::Command) -> Result<()> {
 }
 
 /// Runs `command` to its end while this process outlives a terminal
-/// interrupt (Ctrl+C, Ctrl+\), as a shell does for its foreground job: the
-/// child still gets it as usual (a handler is not inherited, unlike the
-/// "ignore" disposition), and this process goes on to clean up after it.
+/// interrupt (see [`InterruptsDeferred`]).
+#[cfg_attr(unix, allow(dead_code))] // Unix becomes agy instead
 fn run_waiting(command: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
-    #[cfg(windows)]
-    {
-        unsafe extern "system" fn swallow(_event: u32) -> windows_sys::core::BOOL {
-            1
-        }
-        unsafe {
-            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(swallow), 1);
-        }
-        let status = command.status();
-        unsafe {
-            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(swallow), 0);
-        }
-        status
-    }
-    #[cfg(unix)]
-    {
-        let _interrupts = InterruptsDeferred::install();
-        command.status()
-    }
+    let _interrupts = InterruptsDeferred::install();
+    command.status()
 }
 
-/// Unix: SIGINT and SIGQUIT reach a no-op handler while it lives (the
-/// previous handlers come back when it is dropped). One at a time.
-#[cfg(unix)]
+/// While it lives, a terminal interrupt (Ctrl+C, Ctrl+\, Ctrl+Break) does
+/// not end this process, as a shell does for its foreground job: a child
+/// still gets it as usual (a handler is not inherited, unlike the "ignore"
+/// disposition), and this process goes on to clean up after it. One at a
+/// time; the previous handling comes back when it is dropped.
 struct InterruptsDeferred {
+    #[cfg(unix)]
     previous: Vec<(libc::c_int, libc::sigaction)>,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+unsafe extern "system" fn swallow_console_interrupt(_event: u32) -> windows_sys::core::BOOL {
+    1
+}
+
 impl InterruptsDeferred {
     fn install() -> Self {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        extern "C" fn ignore(_signal: libc::c_int) {}
         let serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut previous = Vec::new();
-        for signal in [libc::SIGINT, libc::SIGQUIT] {
-            // SAFETY: a zeroed sigaction is a valid value; the handler does
-            // nothing (async-signal-safe); `old` is written by sigaction.
+        #[cfg(windows)]
+        {
+            // SAFETY: adds a handler that only returns TRUE.
             unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
-                action.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&mut action.sa_mask);
-                let mut old: libc::sigaction = std::mem::zeroed();
-                if libc::sigaction(signal, &action, &mut old) == 0 {
-                    previous.push((signal, old));
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
+                    Some(swallow_console_interrupt),
+                    1,
+                );
+            }
+            Self { _serial: serial }
+        }
+        #[cfg(unix)]
+        {
+            extern "C" fn ignore(_signal: libc::c_int) {}
+            let mut previous = Vec::new();
+            for signal in [libc::SIGINT, libc::SIGQUIT] {
+                // SAFETY: a zeroed sigaction is a valid value; the handler
+                // does nothing (async-signal-safe); `old` is written by
+                // sigaction.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction =
+                        ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                    action.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(signal, &action, &mut old) == 0 {
+                        previous.push((signal, old));
+                    }
                 }
             }
-        }
-        Self {
-            previous,
-            _serial: serial,
+            Self {
+                previous,
+                _serial: serial,
+            }
         }
     }
 }
 
-#[cfg(unix)]
 impl Drop for InterruptsDeferred {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: removes the handler `install` added.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
+                Some(swallow_console_interrupt),
+                0,
+            );
+        }
+        #[cfg(unix)]
         for (signal, old) in &self.previous {
             // SAFETY: restores the action saved by `install`.
             unsafe {
@@ -969,6 +991,10 @@ impl Drop for InterruptsDeferred {
         }
     }
 }
+
+/// Tests: runs right after agy exits, while the login is checked.
+#[cfg(test)]
+pub(crate) static AFTER_AGY_LOGIN: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
 
 // ------------------------------------------------------------------ the command lock
 
@@ -1071,6 +1097,9 @@ fn finish_login(
     store: &CredentialStore,
     command: &mut std::process::Command,
 ) -> Result<()> {
+    // From the window to its promotion or cancellation: an interrupt
+    // meanwhile ends agy, never this check.
+    let _interrupts = InterruptsDeferred::install();
     let login_id = creds::arm_login(store)?;
     let result = run_login(paths, store, &login_id, command);
     if result.is_err() {
@@ -1131,7 +1160,12 @@ fn run_login(
 ) -> Result<()> {
     let bin = BRAND.binary_name;
     let retry = format!("run `{bin} agy login` again");
-    let status = run_waiting(command).context("failed to run agy login")?;
+    // The caller defers interrupts until the login is settled.
+    let status = command.status().context("failed to run agy login")?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_AGY_LOGIN.lock().unwrap().take() {
+        hook();
+    }
     if !status.success() {
         bail!("agy login did not finish ({status}); {retry}");
     }
@@ -1469,20 +1503,31 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
     }
     // Recorded first (only an entry this program added is removed again).
     #[cfg(windows)]
-    match record_then_prepend(&paths.root, &mut state, &shims.to_string_lossy(), || {
-        crate::uninstall::prepend_user_path(&shims)
-    }) {
-        Ok(crate::uninstall::PathChange::Added) => {
-            lines.push(format!(
-                "added {} to the front of your user PATH (new terminals)",
-                shims.display()
-            ));
+    match record_then_prepend(
+        &paths.root,
+        &mut state,
+        &shims.to_string_lossy(),
+        || crate::uninstall::user_path_contains(&shims),
+        || crate::uninstall::prepend_user_path(&shims),
+    ) {
+        Ok((change, warning)) => {
+            match change {
+                crate::uninstall::PathChange::Added => lines.push(format!(
+                    "added {} to the front of your user PATH (new terminals)",
+                    shims.display()
+                )),
+                crate::uninstall::PathChange::Moved => lines.push(format!(
+                    "moved {} to the front of your user PATH (new terminals)",
+                    shims.display()
+                )),
+                crate::uninstall::PathChange::Unchanged => {}
+            }
+            if let Some(warning) = warning {
+                lines.push(format!(
+                    "warning: the user PATH was changed, but telling running programs failed ({warning:#}); sign out and in again if a new terminal does not see it"
+                ));
+            }
         }
-        Ok(crate::uninstall::PathChange::Moved) => lines.push(format!(
-            "moved {} to the front of your user PATH (new terminals)",
-            shims.display()
-        )),
-        Ok(crate::uninstall::PathChange::Unchanged) => {}
         Err(error) => lines.push(format!(
             "warning: the user PATH was not changed ({error:#}); put {} first on PATH yourself",
             shims.display()
@@ -1993,28 +2038,43 @@ pub(crate) fn record_then_write(
     Ok(())
 }
 
-/// Records the user `PATH` entry `entry` as this program's before
-/// `prepend` changes the user `PATH`; the record is taken back when it
-/// fails or finds the entry there already (not this program's).
+/// Puts the user `PATH` entry `entry` in front with `prepend`, recording
+/// it as this program's first when it is not there yet (`contains` reads
+/// the user `PATH`; an entry that was there is the user's and never
+/// recorded). Whether the change took is what the user `PATH` holds
+/// afterwards, not how `prepend` ended (it may fail after writing, e.g.
+/// telling other programs): then the change comes back with that error as
+/// a warning. The record is taken back only when the entry is not there.
 #[cfg_attr(not(windows), allow(dead_code))] // the user PATH is Windows only
 pub(crate) fn record_then_prepend(
     root: &Path,
     state: &mut ShellState,
     entry: &str,
+    contains: impl Fn() -> Result<bool>,
     prepend: impl FnOnce() -> Result<crate::uninstall::PathChange>,
-) -> Result<crate::uninstall::PathChange> {
-    let earlier = state.windows_path_entry.clone();
-    if earlier.is_none() {
-        state.windows_path_entry = Some(entry.to_string());
-        write_shell_state(root, state)?;
+) -> Result<(crate::uninstall::PathChange, Option<anyhow::Error>)> {
+    use crate::uninstall::PathChange;
+    let fresh = state.windows_path_entry.is_none() && !contains()?;
+    if !fresh {
+        return prepend().map(|change| (change, None));
     }
+    state.windows_path_entry = Some(entry.to_string());
+    write_shell_state(root, state)?;
     let change = prepend();
-    let ours = matches!(change, Ok(crate::uninstall::PathChange::Added)) || earlier.is_some();
-    if !ours {
-        state.windows_path_entry = None;
-        let _ = write_shell_state(root, state);
+    // Unreadable afterwards: kept (it was not there before, so if it is
+    // there now it is this program's).
+    if contains().unwrap_or(true) {
+        return Ok(match change {
+            Ok(change) => (change, None),
+            Err(error) => (PathChange::Added, Some(error)),
+        });
     }
-    change
+    state.windows_path_entry = None;
+    let _ = write_shell_state(root, state);
+    match change {
+        Ok(_) => bail!("the user PATH does not hold {entry} after the change"),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(unix)]

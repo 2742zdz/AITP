@@ -152,6 +152,9 @@ agy 命令总是使用程序根目录的默认环境：`~/.aitp`，设置了 `AI
 - AITP's local port speaks HTTP/1.1 to agy; agy falls back to it.
 - agy's telemetry is refused on AITP's port. You can also turn it off in
   agy: `/config` → "Enable Telemetry".
+- The one-at-a-time rule holds within one AITP home. Two AITP homes
+  (different `AITP_HOME`) share agy's own files; their logins and logouts
+  are not kept apart, so do not run them at the same time.
 - Windows: the `agy.exe` entry is refreshed by `aitp agy login` and, after an
   update, the next time it runs. Windows puts the system `PATH` before the
   user `PATH`, so an `agy` on the system `PATH` runs instead of the entry;
@@ -164,6 +167,8 @@ agy 命令总是使用程序根目录的默认环境：`~/.aitp`，设置了 `AI
 - AITP 本机端口对 agy 只支持 HTTP/1.1，agy 会自动退回。
 - agy 的遥测在 AITP 端口上被拒绝；也可以在 agy 里关闭：`/config` →
   "Enable Telemetry"。
+- “同一时间只能有一个”只在同一个 AITP 数据目录内成立。两个 AITP 数据目录（不同的
+  `AITP_HOME`）共用 agy 自己的文件，它们的登录、退出不互斥，请不要同时运行。
 - Windows：`agy.exe` 入口由 `aitp agy login` 刷新，更新后会在下次运行时刷新。
   Windows 把系统 `PATH` 放在用户 `PATH` 前面，所以系统 `PATH` 里的 `agy` 会先于
   入口运行；用 `aitp agy status` 查看实际运行的是哪个 `agy`。

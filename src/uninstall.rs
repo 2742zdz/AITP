@@ -2891,6 +2891,14 @@ fn remove_path_entries(value: &str, directory: &str) -> Option<String> {
     (kept.len() != parts.len()).then(|| kept.join(";"))
 }
 
+/// Whether the user PATH holds `directory` (as one entry).
+#[cfg(windows)]
+pub(crate) fn user_path_contains(directory: &Path) -> Result<bool> {
+    Ok(read_user_path()?.is_some_and(|(value, _)| {
+        remove_path_entries(&value, &directory.to_string_lossy()).is_some()
+    }))
+}
+
 /// The user PATH value and its registry kind (`None`: no value).
 #[cfg(windows)]
 fn read_user_path() -> Result<Option<(String, String)>> {
@@ -3664,11 +3672,6 @@ fn execute(
                         root_locks.release(path);
                         execute_remove_lock_file(path)
                     }
-                    // The agy command lock: removed with the agy files.
-                    Action::RemoveFile(path) if root_locks.holds_path(path) => {
-                        root_locks.release(path);
-                        execute_remove_lock_file(path)
-                    }
                     Action::StopSupervisor(supervisor) => {
                         single::stop_supervisor(supervisor, root_locks)
                     }
@@ -4133,40 +4136,61 @@ mod tests {
         uninstall();
         assert_eq!(std::fs::read_to_string(&rc).unwrap(), original);
 
-        // The user PATH record (Windows) follows the same order: taken
-        // back when the change failed or the entry was there already.
+        // The user PATH record (Windows): checked first (an entry that was
+        // there is the user's), recorded before the change, kept by what
+        // the user PATH holds afterwards.
         use crate::uninstall::PathChange;
+        let entry = "C:\\x";
+        let recorded = || agy_cli::read_shell_state(root).windows_path_entry;
+        let holds = |held: bool| move || -> anyhow::Result<bool> { Ok(held) };
+        // There already: never recorded, only moved.
         let mut state = agy_cli::ShellState::default();
-        assert!(
-            agy_cli::record_then_prepend(root, &mut state, "C:\\x", || {
-                anyhow::bail!("injected")
+        let (change, _) =
+            agy_cli::record_then_prepend(root, &mut state, entry, holds(true), || {
+                Ok(PathChange::Moved)
             })
-            .is_err()
-        );
-        assert_eq!(agy_cli::read_shell_state(root).windows_path_entry, None);
-        agy_cli::record_then_prepend(root, &mut state, "C:\\x", || Ok(PathChange::Unchanged))
             .unwrap();
-        assert_eq!(agy_cli::read_shell_state(root).windows_path_entry, None);
+        assert_eq!(change, PathChange::Moved);
+        assert_eq!(recorded(), None);
+        // The change failed and the entry is not there: taken back.
+        let failed = agy_cli::record_then_prepend(root, &mut state, entry, holds(false), || {
+            anyhow::bail!("injected")
+        });
+        assert!(failed.is_err());
+        assert_eq!(recorded(), None);
+        // Written, but telling other programs failed: kept, with a warning.
+        let seen = std::cell::Cell::new(0);
+        let (change, warning) = agy_cli::record_then_prepend(
+            root,
+            &mut state,
+            entry,
+            || {
+                seen.set(seen.get() + 1);
+                Ok(seen.get() > 1)
+            },
+            || anyhow::bail!("broadcast failed"),
+        )
+        .unwrap();
+        assert_eq!(change, PathChange::Added);
+        assert!(warning.is_some());
+        assert_eq!(recorded().as_deref(), Some(entry));
+        // Interrupted right after the change: already recorded.
+        let mut state = agy_cli::ShellState::default();
+        agy_cli::write_shell_state(root, &state).unwrap();
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            agy_cli::record_then_prepend(root, &mut state, "C:\\x", || panic!("interrupted"))
+            agy_cli::record_then_prepend(root, &mut state, entry, holds(false), || {
+                panic!("interrupted")
+            })
         }));
         assert!(interrupted.is_err());
-        assert_eq!(
-            agy_cli::read_shell_state(root)
-                .windows_path_entry
-                .as_deref(),
-            Some("C:\\x")
-        );
+        assert_eq!(recorded().as_deref(), Some(entry));
         // Once this program's, a later login that finds it keeps the record.
         let mut state = agy_cli::read_shell_state(root);
-        agy_cli::record_then_prepend(root, &mut state, "C:\\x", || Ok(PathChange::Unchanged))
-            .unwrap();
-        assert_eq!(
-            agy_cli::read_shell_state(root)
-                .windows_path_entry
-                .as_deref(),
-            Some("C:\\x")
-        );
+        agy_cli::record_then_prepend(root, &mut state, entry, holds(true), || {
+            Ok(PathChange::Unchanged)
+        })
+        .unwrap();
+        assert_eq!(recorded().as_deref(), Some(entry));
     }
 
     /// The explicit installation directory: absolute and without `..`,

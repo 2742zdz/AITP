@@ -207,6 +207,15 @@ fn logout_removes_only_a_placeholder_sign_in() {
     assert!(!path.exists() && session.is_dir());
     // Nothing there: no error.
     remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    // An empty marker left without its token file (a removal that stopped
+    // between the two): removed on the retry; one with content stays.
+    std::fs::remove_dir(&session).unwrap();
+    std::fs::write(&session, b"").unwrap();
+    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    assert!(!session.exists());
+    std::fs::write(&session, b"x").unwrap();
+    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    assert!(session.exists());
 }
 
 #[test]
@@ -784,6 +793,25 @@ fn an_interrupted_agy_login_is_cancelled() {
     let result = finish_login(&paths, &store, &mut command);
     let error = format!("{:#}", result.unwrap_err());
     assert!(error.contains("did not finish"), "{error}");
+    let file = store.load().unwrap().unwrap();
+    assert!(file.pending_login.is_none() && file.pending.is_none());
+
+    // An interrupt after agy exited, while the login is checked: this
+    // process still settles it (an ended process would leave it open).
+    static RAISED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn interrupt() {
+        // SAFETY: raise has no preconditions.
+        unsafe {
+            libc::raise(libc::SIGINT);
+            libc::raise(libc::SIGQUIT);
+        }
+        RAISED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    *AFTER_AGY_LOGIN.lock().unwrap() = Some(interrupt);
+    let mut command = std::process::Command::new("sh");
+    command.arg("-c").arg("exit 1");
+    assert!(finish_login(&paths, &store, &mut command).is_err());
+    assert!(RAISED.load(std::sync::atomic::Ordering::SeqCst));
     let file = store.load().unwrap().unwrap();
     assert!(file.pending_login.is_none() && file.pending.is_none());
 }
