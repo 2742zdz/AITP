@@ -61,11 +61,28 @@ fn the_entry_keeps_sign_in_for_this_program() {
     );
 }
 
+fn recorded(active: &str, pending: Option<&str>) -> CredentialFile {
+    let mut file = CredentialFile::empty();
+    file.active = Some(Credential {
+        refresh_token: "1//real".into(),
+        placeholder: active.into(),
+        created_at: "2026-12-17T00:00:00Z".into(),
+    });
+    file.pending = pending.map(|pending| PendingCredential {
+        login_id: "id".into(),
+        refresh_token: "1//pending".into(),
+        placeholder: pending.into(),
+        created_at: "2026-12-17T00:00:00Z".into(),
+    });
+    file
+}
+
+/// Only a placeholder this root recorded (and of the generated shape)
+/// proves the file is this root's: a forged or another home's one never.
 #[test]
-fn placeholders_are_recognized_by_shape_or_record() {
+fn only_recorded_placeholders_are_this_roots() {
     let placeholder = creds::new_placeholder();
     assert!(creds::is_placeholder_shape(&placeholder));
-    assert!(is_own_placeholder(&placeholder, None));
     for other in [
         "1//0gREALGOOGLEREFRESHTOKEN",
         "",
@@ -80,23 +97,23 @@ fn placeholders_are_recognized_by_shape_or_record() {
     bad.pop();
     bad.push('+');
     assert!(!creds::is_placeholder_shape(&bad));
-    // A recorded placeholder of another shape still counts.
-    let mut file = CredentialFile::empty();
-    file.active = Some(Credential {
-        refresh_token: "1//real".into(),
-        placeholder: "recorded-placeholder".into(),
-        created_at: "2026-12-17T00:00:00Z".into(),
-    });
-    file.pending = Some(PendingCredential {
-        login_id: "id".into(),
-        refresh_token: "1//pending".into(),
-        placeholder: "pending-placeholder".into(),
-        created_at: "2026-12-17T00:00:00Z".into(),
-    });
-    assert!(is_own_placeholder("recorded-placeholder", Some(&file)));
-    assert!(is_own_placeholder("pending-placeholder", Some(&file)));
-    // The real token is never "ours".
-    assert!(!is_own_placeholder("1//real", Some(&file)));
+    // The shape alone (another home, forged, no record) is not enough.
+    assert!(!is_recorded_placeholder(&placeholder, None));
+    let pending = creds::new_placeholder();
+    let file = recorded(&placeholder, Some(&pending));
+    assert!(is_recorded_placeholder(&placeholder, Some(&file)));
+    assert!(is_recorded_placeholder(&pending, Some(&file)));
+    assert!(!is_recorded_placeholder(
+        &creds::new_placeholder(),
+        Some(&file)
+    ));
+    // A record that is not of the generated shape (damaged) proves nothing.
+    let damaged = recorded("1//0gREALGOOGLEREFRESHTOKEN", None);
+    assert!(!is_recorded_placeholder(
+        "1//0gREALGOOGLEREFRESHTOKEN",
+        Some(&damaged)
+    ));
+    assert!(!is_recorded_placeholder("1//real", Some(&file)));
 }
 
 fn write_token(path: &Path, refresh_token: &str) {
@@ -127,13 +144,28 @@ fn agy_token_files_are_read_strictly() {
     assert!(matches!(read_agy_token(&path), AgyToken::Unusable(_)));
     std::fs::write(&path, vec![b' '; AGY_TOKEN_MAX + 1]).unwrap();
     assert!(matches!(read_agy_token(&path), AgyToken::Unusable(_)));
+    // A key given twice is refused (the last one would otherwise win).
+    std::fs::write(
+        &path,
+        br#"{"token":{"refresh_token":"1//native","refresh_token":"aitp-agy-x"}}"#,
+    )
+    .unwrap();
+    assert!(matches!(read_agy_token(&path), AgyToken::Unusable(_)));
+    std::fs::write(
+        &path,
+        br#"{"token":{"refresh_token":"1//native"},"token":{"refresh_token":"x"}}"#,
+    )
+    .unwrap();
+    assert!(matches!(read_agy_token(&path), AgyToken::Unusable(_)));
+    std::fs::create_dir_all(dir.path().join("d")).unwrap();
+    assert_eq!(read_agy_token(&dir.path().join("d")), AgyToken::NotRegular);
     #[cfg(unix)]
     {
         let real = dir.path().join("real");
         write_token(&real, "abc");
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&real, &path).unwrap();
-        assert!(matches!(read_agy_token(&path), AgyToken::Unusable(_)));
+        assert_eq!(read_agy_token(&path), AgyToken::NotRegular);
     }
 }
 
@@ -142,21 +174,39 @@ fn logout_removes_only_a_placeholder_sign_in() {
     let dir = tempfile::tempdir().unwrap();
     let path = agy_token_path(dir.path());
     let session = agy_session_path(&path);
+    let ours = creds::new_placeholder();
+    let file = recorded(&ours, None);
     // agy's own sign-in: kept, marker too.
     write_token(&path, "1//0gREAL");
     std::fs::write(&session, b"").unwrap();
-    remove_agy_files_if_ours(&path, None).unwrap();
+    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
     assert!(path.exists() && session.exists());
     // Unreadable: kept.
     std::fs::write(&path, b"{").unwrap();
+    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    assert!(path.exists() && session.exists());
+    // Another home's placeholder (or a forged one): kept.
+    write_token(&path, &creds::new_placeholder());
+    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    assert!(path.exists() && session.exists());
+    // No record at all: kept.
+    write_token(&path, &ours);
     remove_agy_files_if_ours(&path, None).unwrap();
     assert!(path.exists() && session.exists());
-    // A placeholder: both go.
-    write_token(&path, &creds::new_placeholder());
-    remove_agy_files_if_ours(&path, None).unwrap();
+    // This root's placeholder: both go, nothing set aside is left.
+    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
     assert!(!path.exists() && !session.exists());
+    assert_eq!(
+        std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+        0
+    );
+    // A session marker that is not a regular file stays.
+    write_token(&path, &ours);
+    std::fs::create_dir_all(&session).unwrap();
+    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    assert!(!path.exists() && session.is_dir());
     // Nothing there: no error.
-    remove_agy_files_if_ours(&path, None).unwrap();
+    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
 }
 
 #[test]
@@ -280,7 +330,6 @@ fn the_official_agy_is_found_past_the_entry() {
 fn shell_blocks_are_added_once_and_only_as_written() {
     let shims = Path::new("/home/u/.aitp/shims");
     let block = render_shell_block(shims);
-    assert!(is_rendered_block(&block));
     // Added to an empty file, and after text without a final newline.
     assert_eq!(
         edit_shell_text("", &block, None).unwrap(),
@@ -291,20 +340,35 @@ fn shell_blocks_are_added_once_and_only_as_written() {
     assert_eq!(added, format!("export A=1\n{block}"));
     // Run again: unchanged.
     assert_eq!(edit_shell_text(&added, &block, None).unwrap(), None);
-    // Another root: the block is replaced in place, text around it kept.
-    let moved = render_shell_block(Path::new("/srv/aitp/shims"));
     let with_tail = format!("{added}alias x=y\n");
-    let replaced = edit_shell_text(&with_tail, &moved, None).unwrap().unwrap();
+    // Rewritten in place only when it is the recorded block.
+    let moved = render_shell_block(Path::new("/srv/aitp/shims"));
+    assert!(edit_shell_text(&with_tail, &moved, None).is_err());
+    let replaced = edit_shell_text(&with_tail, &moved, Some(&block))
+        .unwrap()
+        .unwrap();
     assert_eq!(replaced, format!("export A=1\n{moved}alias x=y\n"));
-    // A block changed by hand is never rewritten nor removed.
-    let edited = with_tail.replace("export PATH ;;", "export PATH; echo hi ;;");
-    assert!(edit_shell_text(&edited, &moved, None).is_err());
-    assert!(remove_shell_block(&edited, None).is_err());
-    // ... unless it is exactly what was recorded.
-    let recorded = &edited[edited.find("# >>>").unwrap()..edited.find("alias").unwrap()];
+    // Another home's block is neither rewritten nor removed.
+    assert!(remove_shell_block(&replaced, Some(&block), &block).is_err());
+    assert!(remove_shell_block(&replaced, None, &block).is_err());
+    // A block changed by hand (both directories too) stays.
+    let edited = with_tail.replace("/home/u/.aitp/shims", "/home/u/tools");
+    assert!(edit_shell_text(&edited, &block, Some(&block)).is_err());
+    assert!(remove_shell_block(&edited, Some(&block), &block).is_err());
+    assert!(remove_shell_block(&edited, None, &block).is_err());
+    // Removal: the recorded block, or without a record the one this root
+    // would write; the rest stays byte for byte.
     assert_eq!(
-        remove_shell_block(&edited, Some(recorded)).unwrap(),
+        remove_shell_block(&with_tail, Some(&block), &block).unwrap(),
         Some("export A=1\nalias x=y\n".into())
+    );
+    assert_eq!(
+        remove_shell_block(&with_tail, None, &block).unwrap(),
+        Some("export A=1\nalias x=y\n".into())
+    );
+    assert_eq!(
+        remove_shell_block("export A=1\n", None, &block).unwrap(),
+        None
     );
     // Damaged markers: refused.
     let (start, end) = markers();
@@ -313,19 +377,19 @@ fn shell_blocks_are_added_once_and_only_as_written() {
         format!("{end}\n{start}\n"),
         format!("{block}{block}"),
         format!("x\n{end}\n"),
+        format!("x{block}"),
+        block.replace(&end, &format!("{end} x")),
+        format!("# >>> {} agy entry\n", BRAND.binary_name),
     ] {
         assert!(
-            edit_shell_text(&damaged, &block, None).is_err(),
+            edit_shell_text(&damaged, &block, Some(&block)).is_err(),
             "{damaged}"
         );
-        assert!(remove_shell_block(&damaged, None).is_err(), "{damaged}");
+        assert!(
+            remove_shell_block(&damaged, Some(&block), &block).is_err(),
+            "{damaged}"
+        );
     }
-    // Removal leaves the rest byte for byte.
-    assert_eq!(
-        remove_shell_block(&with_tail, None).unwrap(),
-        Some("export A=1\nalias x=y\n".into())
-    );
-    assert_eq!(remove_shell_block("export A=1\n", None).unwrap(), None);
 }
 
 #[cfg(unix)]
@@ -465,4 +529,106 @@ fn probe_refuses_what_is_not_this_programs_agy_listener() {
     let address = closed.local_addr().unwrap();
     drop(closed);
     assert!(probe(address, &ca).is_err());
+}
+
+/// A login that did not finish closes its window and drops its pending
+/// credential; the active one stays, a newer login is not touched.
+#[test]
+fn a_failed_login_closes_only_its_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CredentialStore::new(dir.path().to_path_buf());
+    let first = creds::arm_login(&store).unwrap();
+    let (placeholder, _) = creds::record_pending(&store, &first, "1//first").unwrap();
+    creds::promote(&store, &first, &placeholder.unwrap(), true).unwrap();
+    let second = creds::arm_login(&store).unwrap();
+    creds::record_pending(&store, &second, "1//second").unwrap();
+    // Another login's id: nothing changes.
+    creds::cancel_login(&store, &first).unwrap();
+    let file = store.load().unwrap().unwrap();
+    assert!(file.pending.is_some() && file.pending_login.is_some());
+    creds::cancel_login(&store, &second).unwrap();
+    let file = store.load().unwrap().unwrap();
+    assert!(file.pending.is_none() && file.pending_login.is_none());
+    assert_eq!(file.state, CredState::Active);
+    assert_eq!(file.active.unwrap().refresh_token, "1//first");
+}
+
+#[test]
+fn entry_leftovers_are_matched_exactly() {
+    let id = "0123456789abcdef0123456789abcdef";
+    assert!(is_entry_leftover(&format!(".agy.{id}.tmp")));
+    assert!(is_entry_leftover(&format!(".agy-old-{id}.exe")));
+    for name in [
+        ".agy-old-notes",
+        ".agy-old-backup.exe",
+        ".agy.personal.tmp",
+        &format!(".agy.{id}x.tmp"),
+        &format!(".agy-old-{id}.exe.bak"),
+        "agy",
+    ] {
+        assert!(!is_entry_leftover(name), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_entry_never_replaces_what_this_program_did_not_make() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let shims = root.join(SHIMS_DIR);
+    std::fs::create_dir_all(&shims).unwrap();
+    // A program of the user's in the entry's place: kept.
+    executable(&shims.join("agy"));
+    assert!(!entry_is_ours(&shims));
+    assert!(write_entry(&shims, &root).is_err());
+    assert_eq!(std::fs::read(shims.join("agy")).unwrap(), b"#!/bin/sh\n");
+    // A link (an older entry): replaced.
+    std::fs::remove_file(shims.join("agy")).unwrap();
+    std::os::unix::fs::symlink("/bin/true", shims.join("agy")).unwrap();
+    assert!(entry_is_ours(&shims));
+    assert!(write_entry(&shims, &root).unwrap());
+    assert!(entry_is_current(&shims));
+    assert!(!write_entry(&shims, &root).unwrap());
+    // An entry directory reached through a link: not written through.
+    let other = dir.path().join("other");
+    let tools = dir.path().join("tools");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&tools).unwrap();
+    std::os::unix::fs::symlink(&tools, other.join(SHIMS_DIR)).unwrap();
+    assert!(write_entry(&other.join(SHIMS_DIR), &other).is_err());
+    assert_eq!(std::fs::read_dir(&tools).unwrap().count(), 0);
+}
+
+/// Another program root's entry (another copy of this program) is not the
+/// official agy and is not on the agy child's PATH.
+#[cfg(unix)]
+#[test]
+fn other_roots_entries_are_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let shims = dir.path().join("root").join(SHIMS_DIR);
+    std::fs::create_dir_all(&shims).unwrap();
+    let other_root = dir.path().join("other");
+    let other_shims = other_root.join(SHIMS_DIR);
+    executable(&other_shims.join("agy"));
+    std::fs::write(other_root.join(SHELL_STATE_FILE), b"{}").unwrap();
+    let real = dir.path().join("real");
+    executable(&real.join("agy"));
+    let search = std::env::join_paths([&other_shims, &real]).unwrap();
+    assert_eq!(
+        find_real_agy(&search, &home, &shims),
+        Some(real.join("agy"))
+    );
+    assert_eq!(
+        path_without(&search, &shims),
+        std::env::join_paths([&real]).unwrap()
+    );
+    // A directory merely called `shims` (no root state next to it) counts.
+    let plain = dir.path().join("plain").join(SHIMS_DIR);
+    executable(&plain.join("agy"));
+    let search = std::env::join_paths([&plain, &real]).unwrap();
+    assert_eq!(
+        find_real_agy(&search, &home, &shims),
+        Some(plain.join("agy"))
+    );
 }

@@ -501,8 +501,39 @@ pub(crate) fn promote(
     require_written(persisted)
 }
 
+/// Closes the login window `login_id` and drops its pending credential
+/// (a login that did not finish); a newer login is left alone. The active
+/// credential is kept.
+pub(crate) fn cancel_login(store: &CredentialStore, login_id: &str) -> Result<()> {
+    let (_, persisted) = store.update(|current| {
+        let Some(current) = current else {
+            return Ok((None, ()));
+        };
+        let window = current
+            .pending_login
+            .as_ref()
+            .is_some_and(|window| window.login_id == login_id);
+        let pending = current
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.login_id == login_id);
+        if !window && !pending {
+            return Ok((None, ()));
+        }
+        let mut next = current.clone();
+        if window {
+            next.pending_login = None;
+        }
+        if pending {
+            next.pending = None;
+        }
+        Ok((Some(next), ()))
+    })?;
+    require_written(persisted)
+}
+
 /// Forgets every credential and bumps the generation, so a refresh in
-/// flight in a running proxy is discarded (the logout command, next change).
+/// flight in a running proxy is discarded (`aitp agy logout`).
 pub(crate) fn forget(store: &CredentialStore) -> Result<()> {
     let (_, persisted) = store.update(|current| {
         let mut next = CredentialFile::empty();

@@ -153,6 +153,12 @@ enum Action {
         private: bool,
     },
     RemoveFile(PathBuf),
+    /// A file removed only once the step `after` removed what it belongs
+    /// to (agy's `-session` marker after agy's token file).
+    RemoveFileAfter {
+        path: PathBuf,
+        after: usize,
+    },
     RemoveTree(PathBuf),
     RemoveEmptyDir(PathBuf),
     /// The single service's supervisor (`single`).
@@ -1541,40 +1547,69 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
         .load()
         .ok()
         .flatten();
+    if discovery.home_is_link {
+        plan.note(
+            Area::Agy,
+            format!("agy sign-in and entry of {}", root.display()),
+            Outcome::Kept(format!(
+                "{brand_product} home is reached through a symbolic link; kept with it",
+                brand_product = BRAND.product_name
+            )),
+        );
+        return Ok(());
+    }
     let token = agy_cli::agy_token_path(&discovery.home);
-    match agy_cli::read_agy_token(&token) {
-        AgyToken::Missing => {}
-        AgyToken::Unusable(why) => plan.note(
+    // One read: what is checked is what the removal compares against.
+    let (read, bytes) = agy_cli::read_agy_token_bytes(&token);
+    match (read, bytes) {
+        (AgyToken::Missing, _) => {}
+        (AgyToken::NotRegular, _) => plan.note(
+            Area::Agy,
+            token.display().to_string(),
+            Outcome::Kept("not a regular file; nothing is removed through it".into()),
+        ),
+        (AgyToken::Unusable(why), _) => plan.note(
             Area::Agy,
             token.display().to_string(),
             Outcome::Kept(format!("not checked ({why}); agy's own file")),
         ),
-        AgyToken::RefreshToken(value) if agy_cli::is_own_placeholder(&value, file.as_ref()) => {
-            if let Some(original) = read_existing(&token)? {
+        (AgyToken::RefreshToken(value), Some(original))
+            if agy_cli::is_recorded_placeholder(&value, file.as_ref()) =>
+        {
+            let index = plan.items.len();
+            plan.act(
+                Area::Agy,
+                format!(
+                    "remove {} (agy's sign-in through {brand_product})",
+                    token.display(),
+                    brand_product = BRAND.product_name
+                ),
+                Action::Edit {
+                    path: token.clone(),
+                    original,
+                    replacement: None,
+                    private: false,
+                },
+            );
+            let session = agy_cli::agy_session_path(&token);
+            if agy_cli::is_regular_file(&session) {
                 plan.act(
                     Area::Agy,
-                    format!(
-                        "remove {} (agy's sign-in through {brand_product})",
-                        token.display(),
-                        brand_product = BRAND.product_name
-                    ),
-                    Action::Edit {
-                        path: token.clone(),
-                        original,
-                        replacement: None,
-                        private: false,
+                    format!("remove {}", session.display()),
+                    Action::RemoveFileAfter {
+                        path: session,
+                        after: index,
                     },
                 );
             }
-            let session = agy_cli::agy_session_path(&token);
-            if fs::symlink_metadata(&session).is_ok_and(|meta| meta.is_file()) {
-                plan.remove_file(Area::Agy, session);
-            }
         }
-        AgyToken::RefreshToken(_) => plan.note(
+        (AgyToken::RefreshToken(_), _) => plan.note(
             Area::Agy,
             token.display().to_string(),
-            Outcome::Kept("agy's own sign-in".into()),
+            Outcome::Kept(format!(
+                "not this {brand_product} home's sign-in",
+                brand_product = BRAND.product_name
+            )),
         ),
     }
     let state = agy_cli::read_shell_state(root);
@@ -1592,7 +1627,8 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
                     continue;
                 };
                 let text = String::from_utf8_lossy(&original);
-                match agy_cli::remove_shell_block(&text, Some(&record.block)) {
+                let rendered = agy_cli::render_shell_block(&root.join(agy_cli::SHIMS_DIR));
+                match agy_cli::remove_shell_block(&text, Some(&record.block), &rendered) {
                     Ok(None) => {}
                     Ok(Some(next)) if String::from_utf8(original.clone()).is_ok() => plan.act(
                         Area::Agy,
@@ -1621,11 +1657,24 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
     let shims = root.join(agy_cli::SHIMS_DIR);
     match fs::symlink_metadata(&shims) {
         Ok(meta) if meta.is_dir() => {
-            for name in ["agy", "agy.exe", agy_cli::SHIM_RECORD] {
-                let path = shims.join(name);
-                if fs::symlink_metadata(&path).is_ok() {
-                    plan.remove_file(Area::Agy, path);
+            // Only an entry this program made (a link on Unix, a copy with
+            // its record on Windows).
+            if agy_cli::entry_is_ours(&shims) {
+                for name in ["agy", "agy.exe", agy_cli::SHIM_RECORD] {
+                    let path = shims.join(name);
+                    if fs::symlink_metadata(&path).is_ok() {
+                        plan.remove_file(Area::Agy, path);
+                    }
                 }
+            } else {
+                plan.note(
+                    Area::Agy,
+                    shims.display().to_string(),
+                    Outcome::Kept(format!(
+                        "its agy is not an entry {brand_product} made",
+                        brand_product = BRAND.product_name
+                    )),
+                );
             }
             for path in matching_files(&shims, agy_cli::is_entry_leftover)? {
                 plan.remove_file(Area::Agy, path);
@@ -1640,8 +1689,9 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
         Err(_) => {}
     }
     // Also when the directory is already gone, so a rerun converges.
+    // Only an entry this program added (one that was there is left).
     #[cfg(windows)]
-    if state.windows_path_entry.is_some() || shims.exists() {
+    if state.windows_path_entry.is_some() {
         plan_windows_user_path_in(&shims, Area::Agy, plan)?;
     }
     Ok(())
@@ -2891,21 +2941,39 @@ fn plan_windows_user_path_in(directory: &Path, area: Area, plan: &mut Plan) -> R
     Ok(())
 }
 
-/// Puts `directory` first on the user PATH (the agy entry); `false`: it
-/// already is. A user without a PATH value is refused (the caller tells
-/// them to add it).
+/// What [`prepend_user_path`] did.
 #[cfg(windows)]
-pub(crate) fn prepend_user_path(directory: &Path) -> Result<bool> {
-    let (value, kind) = read_user_path()?.context("the user has no PATH value")?;
+pub(crate) enum PathChange {
+    Added,
+    /// It was there already, further back.
+    Moved,
+    Unchanged,
+}
+
+/// Puts `directory` first on the user PATH (the agy entry). A user
+/// without a PATH value, or a directory that cannot be one PATH entry
+/// (`;`, `%`), is refused (the caller tells them to add it).
+#[cfg(windows)]
+pub(crate) fn prepend_user_path(directory: &Path) -> Result<PathChange> {
     let entry = directory.to_string_lossy();
-    let rest = remove_path_entries(&value, &entry).unwrap_or_else(|| value.clone());
+    if entry.contains([';', '%', '\n', '\r']) {
+        bail!("{} cannot be one PATH entry", directory.display());
+    }
+    let (value, kind) = read_user_path()?.context("the user has no PATH value")?;
+    let rest = remove_path_entries(&value, &entry);
+    let change = if rest.is_some() {
+        PathChange::Moved
+    } else {
+        PathChange::Added
+    };
+    let rest = rest.unwrap_or_else(|| value.clone());
     let next = if rest.is_empty() {
         entry.to_string()
     } else {
         format!("{entry};{rest}")
     };
     if next == value {
-        return Ok(false);
+        return Ok(PathChange::Unchanged);
     }
     powershell(
         &crate::script_brand::render(USER_PATH_SCRIPT),
@@ -2925,7 +2993,7 @@ pub(crate) fn prepend_user_path(directory: &Path) -> Result<bool> {
         ],
         Duration::from_secs(30),
     )?;
-    Ok(true)
+    Ok(change)
 }
 
 /// Replaces the user PATH value and broadcasts the change (brand template).
@@ -3321,6 +3389,12 @@ fn execute_item(action: &Action, args: &Args) -> Result<Outcome> {
             private,
         } => execute_edit(path, original, replacement.as_deref(), *private),
         Action::RemoveFile(path) | Action::RemoveIntent(path) => execute_remove_file(path, args),
+        Action::RemoveFileAfter { path, .. } => {
+            if !crate::agy_cli::is_regular_file(path) {
+                return Ok(Outcome::Absent);
+            }
+            execute_remove_file(path, args)
+        }
         Action::RemoveTree(path) => match fs::symlink_metadata(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Outcome::Absent),
             Ok(meta) if !meta.is_dir() => {
@@ -3533,7 +3607,9 @@ fn execute(
                 continue;
             }
             let dependency_failed = matches!(&item.action, Action::RecordProductDir { after, .. }
-                if plan.items[after.clone()].iter().any(|other| !other.outcome.succeeded()));
+                if plan.items[after.clone()].iter().any(|other| !other.outcome.succeeded()))
+                || matches!(&item.action, Action::RemoveFileAfter { after, .. }
+                    if plan.items[*after].outcome != Outcome::Done);
             let outcome = if stopped_short
                 || dependency_failed
                 || (gated && gate_blocked(&plan.items, item.area))
@@ -3822,7 +3898,19 @@ mod tests {
             )
             .unwrap()
         };
+        // A placeholder of another home (or a forged one) is never removed.
         write_token(&crate::agy_credentials::new_placeholder());
+        let mut plan = Plan::default();
+        plan_agy(&discovery, &mut plan).unwrap();
+        assert!(matches!(plan.items[0].outcome, Outcome::Kept(_)));
+        // This root's recorded placeholder.
+        let store = crate::agy_credentials::CredentialStore::new(root.clone());
+        let login = crate::agy_credentials::arm_login(&store).unwrap();
+        let (placeholder, _) =
+            crate::agy_credentials::record_pending(&store, &login, "1//0gREAL").unwrap();
+        let placeholder = placeholder.unwrap();
+        crate::agy_credentials::promote(&store, &login, &placeholder, true).unwrap();
+        write_token(&placeholder);
         let session = agy_cli::agy_session_path(&token);
         std::fs::write(&session, b"").unwrap();
 
@@ -3840,6 +3928,29 @@ mod tests {
             "alias a=b\nexport X=1\n"
         );
         assert!(!shims.exists());
+
+        // The token changed after the plan was made: neither it nor its
+        // session marker goes.
+        write_token(&placeholder);
+        std::fs::write(&session, b"").unwrap();
+        let mut plan = Plan::default();
+        plan_agy(&discovery, &mut plan).unwrap();
+        write_token("1//0gNATIVE");
+        let mut items = plan.items;
+        for index in 0..items.len() {
+            let after_failed = matches!(&items[index].action, Action::RemoveFileAfter { after, .. }
+                if items[*after].outcome != Outcome::Done);
+            items[index].outcome = if after_failed {
+                Outcome::Skipped
+            } else {
+                execute_item(&items[index].action, &Args::default())
+                    .unwrap_or_else(|error| Outcome::Failed(error.to_string()))
+            };
+        }
+        assert!(matches!(items[0].outcome, Outcome::Failed(_)));
+        assert_eq!(items[1].outcome, Outcome::Skipped);
+        assert!(token.exists() && session.exists());
+        write_token(&placeholder);
 
         // agy's own sign-in and a block changed by hand stay.
         write_token("1//0gREAL");

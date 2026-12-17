@@ -72,6 +72,32 @@ fn depth_variable() -> String {
     format!("{}_AGY_DEPTH", BRAND.binary_name.to_ascii_uppercase())
 }
 
+/// Set by the Windows entry for the program it starts (which removes it
+/// for agy): an entry that sees it was started by an entry.
+fn forwarded_variable() -> String {
+    format!("{}_AGY_ENTRY", BRAND.binary_name.to_ascii_uppercase())
+}
+
+/// Windows: a record the entry `exe` may follow: an absolute program that
+/// is neither an entry (its own name, a record next to it) nor the entry
+/// itself, for the root whose entry directory holds `exe`.
+#[cfg(windows)]
+fn trusted_record(record: &ShimRecord, exe: &Path) -> bool {
+    let program = &record.program;
+    let entry_dir = exe.parent().and_then(|dir| dunce::canonicalize(dir).ok());
+    program.is_absolute()
+        && record.root.is_absolute()
+        && program.is_file()
+        && !program
+            .file_stem()
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
+        && !program.with_file_name(SHIM_RECORD).exists()
+        && identity(program).is_some()
+        && identity(program) != identity(exe)
+        && entry_dir.is_some()
+        && dunce::canonicalize(record.root.join(SHIMS_DIR)).ok() == entry_dir
+}
+
 // ------------------------------------------------------------------ commands
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,13 +206,27 @@ pub(crate) fn prepare_entry() -> Result<()> {
     #[cfg(windows)]
     {
         let exe = std::env::current_exe().context("failed to resolve the agy entry")?;
+        // An entry started by an entry: a loop between copies.
+        if std::env::var_os(forwarded_variable()).is_some() || current_depth() >= MAX_DEPTH {
+            bail!(
+                "the agy entry started itself again; run `{} agy login` to repair it",
+                BRAND.binary_name
+            );
+        }
         let record = read_shim_record(&exe.with_file_name(SHIM_RECORD))
-            .context("the agy entry has no record of its program; run the agy login again")?;
+            .filter(|record| trusted_record(record, &exe))
+            .with_context(|| {
+                format!(
+                    "the agy entry has no valid record of its program; run `{} agy login` again",
+                    BRAND.binary_name
+                )
+            })?;
         let mut command = std::process::Command::new(&record.program);
         command
             .arg("agy")
             .arg("--")
-            .args(std::env::args_os().skip(1));
+            .args(std::env::args_os().skip(1))
+            .env(forwarded_variable(), "1");
         if std::env::var_os(BRAND.env.home).is_none() && !is_default_root(&record.root) {
             command.env(BRAND.env.home, &record.root);
         }
@@ -233,7 +273,10 @@ fn unix_entry_root() -> Option<PathBuf> {
             .map(|directory| directory.join("agy"))
             .find(|candidate| std::fs::canonicalize(candidate).ok().as_ref() == Some(&exe))?
     };
-    let directory = std::path::absolute(entry.parent()?).ok()?;
+    let parent = entry.parent()?;
+    let directory = std::fs::canonicalize(parent)
+        .or_else(|_| std::path::absolute(parent))
+        .ok()?;
     (directory.file_name()? == SHIMS_DIR).then(|| directory.parent().map(Path::to_path_buf))?
 }
 
@@ -247,6 +290,14 @@ struct Paths {
 impl Paths {
     fn resolve() -> Result<Self> {
         let (home, root) = crate::environment_scope::layout()?;
+        if let (parent, Some(_)) = crate::service_ops::service_root_of(&root) {
+            bail!(
+                "{} names an environment of {}; agy uses the program root's default environment (set {} to the root)",
+                root.display(),
+                parent.display(),
+                BRAND.env.home
+            );
+        }
         Ok(Self { root, home })
     }
 
@@ -279,34 +330,65 @@ pub(crate) fn agy_session_path(token: &Path) -> PathBuf {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AgyToken {
     Missing,
-    /// Not a regular file of the expected shape (a symbolic link, unreadable,
-    /// too large, not JSON, no refresh token): left alone.
+    /// Not a regular file (a symbolic link, a directory, …): never written
+    /// over nor removed.
+    NotRegular,
+    /// A regular file that cannot be checked (unreadable, too large, not
+    /// the expected JSON, duplicate keys, no refresh token).
     Unusable(&'static str),
     RefreshToken(String),
 }
 
-pub(crate) fn read_agy_token(path: &Path) -> AgyToken {
+#[derive(Deserialize)]
+struct TokenFile {
+    token: TokenPart,
+}
+
+#[derive(Deserialize)]
+struct TokenPart {
+    refresh_token: String,
+}
+
+/// agy's token file in `bytes` (a field given twice is refused).
+pub(crate) fn parse_agy_token(bytes: &[u8]) -> AgyToken {
+    match serde_json::from_slice::<TokenFile>(bytes) {
+        Ok(file) if !file.token.refresh_token.is_empty() => {
+            AgyToken::RefreshToken(file.token.refresh_token)
+        }
+        Ok(_) => AgyToken::Unusable("no refresh token"),
+        Err(_) => AgyToken::Unusable("not the expected JSON"),
+    }
+}
+
+/// agy's token file and the bytes it was read from (one read).
+pub(crate) fn read_agy_token_bytes(path: &Path) -> (AgyToken, Option<Vec<u8>>) {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return AgyToken::Missing,
-        Err(_) => return AgyToken::Unusable("unreadable"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (AgyToken::Missing, None);
+        }
+        Err(_) => return (AgyToken::Unusable("unreadable"), None),
     };
     if !meta.file_type().is_file() {
-        return AgyToken::Unusable("not a regular file");
+        return (AgyToken::NotRegular, None);
     }
     if meta.len() > AGY_TOKEN_MAX as u64 {
-        return AgyToken::Unusable("too large");
+        return (AgyToken::Unusable("too large"), None);
     }
-    let Ok(bytes) = std::fs::read(path) else {
-        return AgyToken::Unusable("unreadable");
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return AgyToken::Unusable("not JSON");
-    };
-    match value["token"]["refresh_token"].as_str() {
-        Some(token) if !token.is_empty() => AgyToken::RefreshToken(token.to_string()),
-        _ => AgyToken::Unusable("no refresh token"),
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.len() <= AGY_TOKEN_MAX => (parse_agy_token(&bytes), Some(bytes)),
+        Ok(_) => (AgyToken::Unusable("too large"), None),
+        Err(_) => (AgyToken::Unusable("unreadable"), None),
     }
+}
+
+pub(crate) fn read_agy_token(path: &Path) -> AgyToken {
+    read_agy_token_bytes(path).0
+}
+
+/// Whether `path` is a regular file (not followed through a link).
+pub(crate) fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
 /// Every placeholder `file` knows.
@@ -325,33 +407,76 @@ fn known_placeholders(file: Option<&CredentialFile>) -> Vec<String> {
         .collect()
 }
 
-/// Whether `token` (from agy's file) is one of this program's placeholders:
-/// one `file` knows, or one of the generated shape (a real Google refresh
-/// token never has it).
-pub(crate) fn is_own_placeholder(token: &str, file: Option<&CredentialFile>) -> bool {
+/// Whether `token` (from agy's file) is a placeholder this program root
+/// recorded (active or pending) and of the generated shape: the only
+/// proof that the file is this root's to replace or remove. Another root's
+/// placeholder or a forged one never is.
+pub(crate) fn is_recorded_placeholder(token: &str, file: Option<&CredentialFile>) -> bool {
     creds::is_placeholder_shape(token)
-        || known_placeholders(file)
+        && known_placeholders(file)
             .iter()
             .any(|known| creds::constant_time_eq(known, token))
 }
 
-/// Removes agy's token file and its session marker when the file holds one
-/// of this program's placeholders; what was done.
+/// Removes agy's token file and its session marker when the file holds a
+/// placeholder this root recorded; what was done. The file is moved aside
+/// first and removed only when it still holds the bytes that were checked
+/// (a sign-in written meanwhile is put back or kept).
 fn remove_agy_files_if_ours(token_path: &Path, file: Option<&CredentialFile>) -> Result<String> {
-    match read_agy_token(token_path) {
+    let (token, checked) = read_agy_token_bytes(token_path);
+    match token {
         AgyToken::Missing => Ok("agy has no saved sign-in".into()),
+        AgyToken::NotRegular => Ok(format!(
+            "agy's token file {} is not a regular file; left as it is",
+            token_path.display()
+        )),
         AgyToken::Unusable(why) => Ok(format!(
             "agy's token file {} was left as it is ({why})",
             token_path.display()
         )),
-        AgyToken::RefreshToken(token) if is_own_placeholder(&token, file) => {
-            creds::remove_if_present(token_path)?;
-            creds::remove_if_present(&agy_session_path(token_path))?;
+        AgyToken::RefreshToken(token) if is_recorded_placeholder(&token, file) => {
+            let name = token_path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("token");
+            let aside = token_path.with_file_name(format!(
+                ".{name}.{}-logout-{}",
+                BRAND.binary_name,
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::rename(token_path, &aside)
+                .with_context(|| format!("failed to remove {}", token_path.display()))?;
+            let unchanged = is_regular_file(&aside)
+                && std::fs::read(&aside).ok().as_deref() == checked.as_deref();
+            if !unchanged {
+                if std::fs::symlink_metadata(token_path).is_err() {
+                    std::fs::rename(&aside, token_path)
+                        .with_context(|| format!("failed to put {} back", token_path.display()))?;
+                    return Ok(format!(
+                        "agy's token file {} changed meanwhile; left as it is",
+                        token_path.display()
+                    ));
+                }
+                return Ok(format!(
+                    "agy's token file changed meanwhile and agy saved a new one; the changed copy is kept as {}",
+                    aside.display()
+                ));
+            }
+            creds::remove_if_present(&aside)?;
+            let session = agy_session_path(token_path);
+            if is_regular_file(&session) {
+                creds::remove_if_present(&session)?;
+            }
             Ok("removed agy's saved placeholder sign-in".into())
         }
-        AgyToken::RefreshToken(_) => Ok(format!(
-            "agy's token file {} holds its own sign-in, not {product}'s; left as it is",
+        AgyToken::RefreshToken(token) => Ok(format!(
+            "agy's token file {} holds {}, not this {product} home's; left as it is",
             token_path.display(),
+            if creds::is_placeholder_shape(&token) {
+                format!("another {} sign-in", BRAND.product_name)
+            } else {
+                "agy's own sign-in".to_string()
+            },
             product = BRAND.product_name
         )),
     }
@@ -373,8 +498,24 @@ fn identity(path: &Path) -> Option<PathBuf> {
     dunce::canonicalize(path).ok()
 }
 
+/// Whether `directory` is the entry directory of some program root (this
+/// one or another): `shims` next to that root's agy state.
+fn is_entry_dir(directory: &Path) -> bool {
+    directory.file_name().is_some_and(|name| name == SHIMS_DIR)
+        && directory.parent().is_some_and(|root| {
+            [
+                SHELL_STATE_FILE,
+                creds::ENABLED_FILE,
+                creds::CREDENTIALS_FILE,
+            ]
+            .iter()
+            .any(|file| root.join(file).exists())
+        })
+}
+
 /// The official agy: the first `agy` on `search` (then the official
-/// install location) that is neither this program nor an entry of it.
+/// install location) that is neither this program nor an entry of it (of
+/// any program root).
 pub(crate) fn find_real_agy(search: &OsStr, home: &Path, shims: &Path) -> Option<PathBuf> {
     let own = std::env::current_exe().ok().and_then(|exe| identity(&exe));
     let shims_canonical = std::fs::canonicalize(shims).ok();
@@ -388,7 +529,9 @@ pub(crate) fn find_real_agy(search: &OsStr, home: &Path, shims: &Path) -> Option
     let fallback = home.join(".local").join("bin");
     std::env::split_paths(search)
         .chain(std::iter::once(fallback))
-        .filter(|directory| !directory.as_os_str().is_empty() && !in_shims(directory))
+        .filter(|directory| {
+            !directory.as_os_str().is_empty() && !in_shims(directory) && !is_entry_dir(directory)
+        })
         .map(|directory| directory.join(name))
         .find(|candidate| {
             is_program(candidate)
@@ -413,7 +556,8 @@ fn is_program(path: &Path) -> bool {
 fn path_without(search: &OsStr, shims: &Path) -> OsString {
     let shims_canonical = std::fs::canonicalize(shims).ok();
     let kept = std::env::split_paths(search).filter(|directory| {
-        directory != shims
+        !is_entry_dir(directory)
+            && directory != shims
             && !std::fs::canonicalize(directory)
                 .ok()
                 .is_some_and(|canonical| Some(&canonical) == shims_canonical.as_ref())
@@ -507,15 +651,24 @@ pub(crate) fn probe(address: SocketAddr, ca_pem: &str) -> Result<()> {
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth();
+    // One deadline for the whole probe (a slow peer cannot stretch it).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let left = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .context("the agy listener did not answer in time")
+    };
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(Some(left()?))?;
+    stream.set_write_timeout(Some(left()?))?;
     let host = crate::local_proxy::agy::OAUTH_HOST;
     stream
         .write_all(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes())?;
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
+        stream.set_read_timeout(Some(left()?))?;
         if stream.read(&mut byte)? != 1 || head.len() > 1024 {
             bail!("the agy listener closed the connection");
         }
@@ -527,6 +680,8 @@ pub(crate) fn probe(address: SocketAddr, ca_pem: &str) -> Result<()> {
     let name = rustls::pki_types::ServerName::try_from(host)?.to_owned();
     let mut connection = rustls::ClientConnection::new(std::sync::Arc::new(config), name)?;
     while connection.is_handshaking() {
+        stream.set_read_timeout(Some(left()?))?;
+        stream.set_write_timeout(Some(left()?))?;
         connection
             .complete_io(&mut stream)
             .context("the agy listener is not this program's (TLS)")?;
@@ -539,6 +694,10 @@ pub(crate) fn probe(address: SocketAddr, ca_pem: &str) -> Result<()> {
 /// The published agy address, once it answers as this program.
 fn ready_endpoint(root: &Path, ca_pem: &str) -> Option<SocketAddr> {
     let endpoint = creds::read_endpoint(root)?;
+    // Only this machine, a real port.
+    if !endpoint.listen.ip().is_loopback() || endpoint.listen.port() == 0 {
+        return None;
+    }
     probe(endpoint.listen, ca_pem)
         .ok()
         .map(|()| endpoint.listen)
@@ -653,17 +812,19 @@ fn agy_command(
     for name in remove {
         command.env_remove(name);
     }
+    command.env_remove(forwarded_variable());
     for (name, value) in set {
         command.env(name, value);
     }
     Ok(command)
 }
 
-/// Arguments that only print something of agy's own.
+/// Arguments that only print something of agy's own (checked with agy
+/// 1.5.32): no sign-in check, no route through this program.
 fn informational(args: &[String]) -> bool {
     matches!(
         args,
-        [one] if ["--version", "-v", "version", "--help", "-h", "help"].contains(&one.as_str())
+        [one] if ["--version", "--help"].contains(&one.as_str())
     )
 }
 
@@ -687,8 +848,14 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
         };
         match read_agy_token(&paths.agy_token()) {
             AgyToken::RefreshToken(token) if creds::constant_time_eq(&token, &placeholder) => {}
-            AgyToken::RefreshToken(token) if is_own_placeholder(&token, file.as_ref()) => bail!(
-                "agy holds an older {product} sign-in; run `{bin} agy login`",
+            AgyToken::RefreshToken(token) if is_recorded_placeholder(&token, file.as_ref()) => {
+                bail!(
+                    "agy holds an unfinished {product} sign-in; run `{bin} agy login`",
+                    product = BRAND.product_name
+                )
+            }
+            AgyToken::RefreshToken(token) if creds::is_placeholder_shape(&token) => bail!(
+                "agy holds a sign-in of another {product} home; run `{bin} agy login --replace` to sign in through this one",
                 product = BRAND.product_name
             ),
             AgyToken::RefreshToken(_) => bail!(
@@ -696,8 +863,12 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
                 product = BRAND.product_name
             ),
             AgyToken::Missing => bail!("agy has no saved sign-in; run `{bin} agy login`"),
+            AgyToken::NotRegular => bail!(
+                "agy's token file {} is not a regular file; remove it yourself, then run `{bin} agy login`",
+                paths.agy_token().display()
+            ),
             AgyToken::Unusable(why) => bail!(
-                "agy's token file {} cannot be checked ({why}); run `{bin} agy login`",
+                "agy's token file {} cannot be checked ({why}); run `{bin} agy login --replace`",
                 paths.agy_token().display()
             ),
         }
@@ -725,12 +896,18 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
     }
 }
 
-/// Runs `command` to its end; on Windows this process ignores Ctrl+C
-/// meanwhile (the child owns the console's interrupts).
+/// Runs `command` to its end; on Windows this process swallows console
+/// interrupts meanwhile with its own handler (a handler is not inherited,
+/// unlike the "ignore" flag, so the child gets Ctrl+C as usual).
 fn run_waiting(command: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(windows)]
-    unsafe {
-        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 1);
+    {
+        unsafe extern "system" fn swallow(_event: u32) -> windows_sys::core::BOOL {
+            1
+        }
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(swallow), 1);
+        }
     }
     command.status()
 }
@@ -748,16 +925,8 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
     let file = store
         .load()
         .map_err(|error| anyhow::anyhow!("cannot read {}: {error:?}", store.path().display()))?;
-    // A sign-in of agy's own is never replaced unless asked to.
-    if let AgyToken::RefreshToken(token) = read_agy_token(&paths.agy_token())
-        && !is_own_placeholder(&token, file.as_ref())
-        && !replace
-    {
-        bail!(
-            "agy is already signed in with its own Google login ({}); run `{bin} agy login --replace` to sign in through {product} instead (that sign-in is not kept)",
-            paths.agy_token().display()
-        );
-    }
+    // A sign-in that is not this root's is never replaced unless asked to.
+    may_replace_agy_token(paths, file.as_ref(), replace)?;
     let search = std::env::var_os("PATH").unwrap_or_default();
     if find_real_agy(&search, &paths.home, &paths.shims()).is_none() {
         bail!(
@@ -772,28 +941,85 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
         creds::enable_listener(&paths.root)?;
     }
     let endpoint = ensure_ready(paths, &config, true)?;
-    let login_id = creds::arm_login(&store)?;
     let mut command = agy_command(paths, Some(endpoint), &config)?;
     command.arg("login");
     if no_browser {
         command.arg("--no-browser");
     }
-    let status = run_waiting(&mut command).context("failed to run agy login")?;
-    if !status.success() {
-        bail!("agy login did not finish ({status}); the previous sign-in is unchanged");
+    // Again right before agy may write its file (time passed).
+    let file = store.load().ok().flatten();
+    may_replace_agy_token(paths, file.as_ref(), replace)?;
+    let login_id = creds::arm_login(&store)?;
+    let result = run_login(paths, &store, &login_id, &mut command);
+    if result.is_err() {
+        // This login's window and pending credential go; the active
+        // credential stays.
+        let _ = creds::cancel_login(&store, &login_id);
     }
-    let session = agy_session_path(&paths.agy_token()).exists();
-    let token = match read_agy_token(&paths.agy_token()) {
-        AgyToken::RefreshToken(token) => token,
-        other => bail!(
-            "agy finished without a saved sign-in ({other:?}); the previous sign-in is unchanged"
-        ),
-    };
-    creds::promote(&store, &login_id, &token, session).with_context(
-        || "the login did not complete through this program; the previous sign-in is unchanged",
-    )?;
+    result?;
     println!("agy is signed in through {product}. Run `agy` (new terminals) or `{bin} agy`.");
     Ok(())
+}
+
+/// Refuses a login that would let agy write over a sign-in that is not
+/// this root's: agy's own or another home's (unless `replace`), or a file
+/// that cannot be checked (unless `replace`; never a link or other
+/// non-regular file).
+fn may_replace_agy_token(
+    paths: &Paths,
+    file: Option<&CredentialFile>,
+    replace: bool,
+) -> Result<()> {
+    let bin = BRAND.binary_name;
+    let product = BRAND.product_name;
+    let path = paths.agy_token();
+    match read_agy_token(&path) {
+        AgyToken::Missing => Ok(()),
+        AgyToken::RefreshToken(token) if is_recorded_placeholder(&token, file) => Ok(()),
+        AgyToken::NotRegular => bail!(
+            "agy's token file {} is not a regular file; {product} does not write through it. Remove it yourself and run `{bin} agy login` again",
+            path.display()
+        ),
+        _ if replace => Ok(()),
+        AgyToken::RefreshToken(token) if creds::is_placeholder_shape(&token) => bail!(
+            "agy is signed in through another {product} home ({}); run `{bin} agy login --replace` to sign in through this one instead",
+            path.display()
+        ),
+        AgyToken::RefreshToken(_) => bail!(
+            "agy is already signed in with its own Google login ({}); run `{bin} agy login --replace` to sign in through {product} instead (that sign-in is not kept)",
+            path.display()
+        ),
+        AgyToken::Unusable(why) => bail!(
+            "agy's token file {} cannot be checked ({why}); run `{bin} agy login --replace` to replace it",
+            path.display()
+        ),
+    }
+}
+
+/// The official `agy login`, then the promotion of this login.
+fn run_login(
+    paths: &Paths,
+    store: &CredentialStore,
+    login_id: &str,
+    command: &mut std::process::Command,
+) -> Result<()> {
+    let kept = "the previous sign-in of this program is kept";
+    let status = run_waiting(command).context("failed to run agy login")?;
+    if !status.success() {
+        bail!("agy login did not finish ({status}); {kept}");
+    }
+    let token_path = paths.agy_token();
+    let session = is_regular_file(&agy_session_path(&token_path));
+    let token = match read_agy_token(&token_path) {
+        AgyToken::RefreshToken(token) => token,
+        other => bail!("agy finished without a saved sign-in ({other:?}); {kept}"),
+    };
+    creds::promote(store, login_id, &token, session).with_context(|| {
+        format!(
+            "the login did not complete through this program; {kept}, but agy's own file may have changed: run `{} agy login` again",
+            BRAND.binary_name
+        )
+    })
 }
 
 // ------------------------------------------------------------------ logout
@@ -915,6 +1141,7 @@ fn status(paths: &Paths) -> Result<()> {
     let token = paths.agy_token();
     let verdict = match read_agy_token(&token) {
         AgyToken::Missing => "none".to_string(),
+        AgyToken::NotRegular => "not a regular file".to_string(),
         AgyToken::Unusable(why) => format!("cannot be checked ({why})"),
         AgyToken::RefreshToken(value) => {
             let current = file
@@ -923,8 +1150,10 @@ fn status(paths: &Paths) -> Result<()> {
                 .is_some_and(|active| creds::constant_time_eq(&active.placeholder, &value));
             if current {
                 format!("{product}'s placeholder (current)")
-            } else if is_own_placeholder(&value, file.as_ref()) {
-                format!("an older {product} placeholder; run `{bin} agy login`")
+            } else if is_recorded_placeholder(&value, file.as_ref()) {
+                format!("an unfinished {product} login; run `{bin} agy login`")
+            } else if creds::is_placeholder_shape(&value) {
+                format!("another {product} home's placeholder (not this home's)")
             } else {
                 "agy's own sign-in (not routed)".to_string()
             }
@@ -972,11 +1201,16 @@ fn entry_is_current(shims: &Path) -> bool {
                 (Ok(entry), Some(Ok(own))) => entry == own,
                 _ => false,
             };
-        same && read_shim_record(&shims.join(SHIM_RECORD)).is_some_and(|record| {
-            own.as_ref().is_some_and(|own| {
-                dunce::canonicalize(own).ok() == dunce::canonicalize(&record.program).ok()
+        let root = shims
+            .parent()
+            .and_then(|root| dunce::canonicalize(root).ok());
+        same && read_shim_record(&shims.join(SHIM_RECORD))
+            .is_some_and(|record| root.is_some() && dunce::canonicalize(&record.root).ok() == root)
+            && read_shim_record(&shims.join(SHIM_RECORD)).is_some_and(|record| {
+                own.as_ref().is_some_and(|own| {
+                    dunce::canonicalize(own).ok() == dunce::canonicalize(&record.program).ok()
+                })
             })
-        })
     }
 }
 
@@ -1014,7 +1248,19 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
     {
         let shell = std::env::var("SHELL").unwrap_or_default();
         let mut placed = false;
-        for file in shell_files(&shell, &paths.home) {
+        // One PATH segment only (a `:` would add other directories).
+        let representable = !shims.to_string_lossy().contains([':', '\n', '\r']);
+        let files = if representable {
+            shell_files(&shell, &paths.home)
+        } else {
+            lines.push(format!(
+                "warning: {} cannot be one PATH entry (it contains `:` or a line break); no shell file was changed",
+                shims.display()
+            ));
+            placed = true;
+            Vec::new()
+        };
+        for file in files {
             let recorded = state
                 .files
                 .iter()
@@ -1072,14 +1318,19 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
     }
     #[cfg(windows)]
     match crate::uninstall::prepend_user_path(&shims) {
-        Ok(true) => {
+        Ok(crate::uninstall::PathChange::Added) => {
+            // Only an entry this program added is removed again.
             state.windows_path_entry = Some(shims.to_string_lossy().into_owned());
             lines.push(format!(
                 "added {} to the front of your user PATH (new terminals)",
                 shims.display()
             ));
         }
-        Ok(false) => {}
+        Ok(crate::uninstall::PathChange::Moved) => lines.push(format!(
+            "moved {} to the front of your user PATH (new terminals)",
+            shims.display()
+        )),
+        Ok(crate::uninstall::PathChange::Unchanged) => {}
         Err(error) => lines.push(format!(
             "warning: the user PATH was not changed ({error:#}); put {} first on PATH yourself",
             shims.display()
@@ -1092,8 +1343,21 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
 /// Creates or replaces the entry in `shims` unless it already runs this
 /// program; whether it wrote it.
 fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
+    if !std::fs::symlink_metadata(shims).is_ok_and(|meta| meta.is_dir()) {
+        bail!(
+            "{} is not a directory (a link is not followed); remove it and run the login again",
+            shims.display()
+        );
+    }
     if entry_is_current(shims) {
         return Ok(false);
+    }
+    if !entry_is_ours(shims) {
+        bail!(
+            "{} is not an entry {} made; remove it yourself and run the login again",
+            entry_path(shims).display(),
+            BRAND.product_name
+        );
     }
     let exe = std::env::current_exe().context("failed to resolve this program")?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
@@ -1145,9 +1409,31 @@ fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
 /// Windows: entries set aside by [`write_entry`] (and its temporaries).
 pub(crate) const SET_ASIDE_PREFIX: &str = ".agy-old-";
 
-/// Whether `name` (in the entry directory) is a leftover of [`write_entry`].
+/// Whether `name` (in the entry directory) is exactly a leftover name of
+/// [`write_entry`] (`.agy.<32 hex>.tmp`, `.agy-old-<32 hex>.exe`).
 pub(crate) fn is_entry_leftover(name: &str) -> bool {
-    name.starts_with(SET_ASIDE_PREFIX) || (name.starts_with(".agy.") && name.ends_with(".tmp"))
+    let hex = |id: &str| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    name.strip_prefix(".agy.")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(hex)
+        || name
+            .strip_prefix(SET_ASIDE_PREFIX)
+            .and_then(|rest| rest.strip_suffix(".exe"))
+            .is_some_and(hex)
+}
+
+/// Whether the entry in `shims` is one this program made, or there is
+/// none: on Unix a symbolic link (never followed), on Windows a file with a
+/// readable record next to it.
+pub(crate) fn entry_is_ours(shims: &Path) -> bool {
+    let entry = entry_path(shims);
+    match std::fs::symlink_metadata(&entry) {
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        #[cfg(unix)]
+        Ok(meta) => meta.file_type().is_symlink(),
+        #[cfg(windows)]
+        Ok(meta) => meta.is_file() && read_shim_record(&shims.join(SHIM_RECORD)).is_some(),
+    }
 }
 
 #[cfg(windows)]
@@ -1159,7 +1445,7 @@ fn remove_set_aside(shims: &Path) {
         if entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(SET_ASIDE_PREFIX))
+            .is_some_and(|name| name.starts_with(SET_ASIDE_PREFIX) && is_entry_leftover(name))
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -1232,7 +1518,7 @@ pub(crate) fn shell_files(shell: &str, home: &Path) -> Vec<ShellFile> {
         "zsh" => {
             let base = std::env::var_os("ZDOTDIR")
                 .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
+                .and_then(|value| std::path::absolute(value).ok())
                 .unwrap_or_else(|| home.to_path_buf());
             vec![ShellFile {
                 path: base.join(".zshrc"),
@@ -1300,8 +1586,25 @@ pub(crate) enum ShellEdit {
 /// that are not exactly one start followed by one end.
 fn find_block(text: &str) -> std::result::Result<Option<(usize, usize)>, &'static str> {
     let (start, end) = markers();
+    // Any occurrence counts (a damaged copy too); only whole lines are a
+    // block.
     let starts = text.match_indices(&start).collect::<Vec<_>>();
     let ends = text.match_indices(&end).collect::<Vec<_>>();
+    let whole_line = |at: usize, len: usize| {
+        (at == 0 || text[..at].ends_with('\n'))
+            && (at + len == text.len() || text[at + len..].starts_with('\n'))
+    };
+    if !starts.iter().all(|(at, _)| whole_line(*at, start.len()))
+        || !ends.iter().all(|(at, _)| whole_line(*at, end.len()))
+    {
+        return Err("its entry block markers are damaged");
+    }
+    // A marker's distinctive part without the rest: damaged.
+    let bin = BRAND.binary_name;
+    let loose = format!("{bin} agy entry");
+    if text.matches(&loose).count() != starts.len() + ends.len() {
+        return Err("its entry block markers are damaged");
+    }
     match (starts.as_slice(), ends.as_slice()) {
         ([], []) => Ok(None),
         ([(begin, _)], [(finish, _)]) if begin < finish => {
@@ -1336,10 +1639,10 @@ pub(crate) fn edit_shell_text(
             if current == block {
                 return Ok(None);
             }
-            let ours =
-                recorded.is_some_and(|recorded| recorded == current) || is_rendered_block(current);
-            if !ours {
-                return Err("its entry block was changed by hand");
+            // Only the block this root recorded is rewritten (another
+            // home's or one changed by hand stays).
+            if !recorded.is_some_and(|recorded| recorded == current) {
+                return Err("its entry block was changed by hand or belongs to another home");
             }
             Ok(Some(format!("{}{block}{}", &text[..begin], &text[stop..])))
         }
@@ -1347,37 +1650,25 @@ pub(crate) fn edit_shell_text(
 }
 
 /// The text without this program's block; `Err` when the block is not
-/// exactly one this program wrote.
+/// exactly the one recorded for this root (or, without a record, the one
+/// it would write: `rendered`).
 pub(crate) fn remove_shell_block(
     text: &str,
     recorded: Option<&str>,
+    rendered: &str,
 ) -> std::result::Result<Option<String>, &'static str> {
     let Some((begin, stop)) = find_block(text)? else {
         return Ok(None);
     };
     let current = &text[begin..stop];
-    if !(recorded.is_some_and(|recorded| recorded == current) || is_rendered_block(current)) {
-        return Err("its entry block was changed by hand");
+    let ours = match recorded {
+        Some(recorded) => recorded == current,
+        None => rendered == current,
+    };
+    if !ours {
+        return Err("its entry block was changed by hand or belongs to another home");
     }
     Ok(Some(format!("{}{}", &text[..begin], &text[stop..])))
-}
-
-/// Whether `block` is exactly what [`render_shell_block`] writes for some
-/// directory.
-fn is_rendered_block(block: &str) -> bool {
-    let (start, end) = markers();
-    let Some(body) = block
-        .strip_prefix(&format!("{start}\ncase \":${{PATH}}:\" in\n  *:"))
-        .and_then(|rest| {
-            rest.strip_suffix(&format!(":\"${{PATH}}\"; export PATH ;;\nesac\n{end}\n"))
-        })
-    else {
-        return false;
-    };
-    let Some((first, second)) = body.split_once(":*) ;;\n  *) PATH=") else {
-        return false;
-    };
-    first == second && first.starts_with('\'') && first.ends_with('\'') && first.len() >= 2
 }
 
 /// Adds or updates the block in `path` (never through a symbolic link;
@@ -1391,7 +1682,7 @@ pub(crate) fn apply_shell_block(
 ) -> Result<ShellEdit> {
     use std::os::unix::fs::PermissionsExt;
     let block = render_shell_block(shims);
-    let (text, mode) = match std::fs::symlink_metadata(path) {
+    let (text, mode, existed) = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Ok(ShellEdit::Refused("it is a symbolic link"));
         }
@@ -1400,12 +1691,13 @@ pub(crate) fn apply_shell_block(
             std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read {}", path.display()))?,
             meta.permissions().mode() & 0o7777,
+            true,
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if !create {
                 return Ok(ShellEdit::Skipped);
             }
-            (String::new(), 0o644)
+            (String::new(), 0o644, false)
         }
         Err(error) => {
             return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
@@ -1416,12 +1708,24 @@ pub(crate) fn apply_shell_block(
         Ok(None) => return Ok(ShellEdit::Unchanged(block)),
         Err(why) => return Ok(ShellEdit::Refused(why)),
     };
-    write_keeping_mode(path, next.as_bytes(), mode)?;
+    write_keeping_mode(path, next.as_bytes(), mode, !existed, || {
+        // Not replaced when it changed since it was read.
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+            && std::fs::read_to_string(path).ok().as_deref() == Some(text.as_str())
+    })?;
     Ok(ShellEdit::Written(block))
 }
 
 #[cfg(unix)]
-fn write_keeping_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+/// Replaces `path` with `bytes` (a new file: only when none appeared
+/// meanwhile) when `unchanged` still holds right before.
+fn write_keeping_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    create: bool,
+    unchanged: impl Fn() -> bool,
+) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let directory = path.parent().context("no parent directory")?;
@@ -1440,6 +1744,16 @@ fn write_keeping_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         file.write_all(bytes)?;
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
+        if create {
+            // Fails when the file appeared meanwhile.
+            std::fs::hard_link(&temporary, path)?;
+            return std::fs::remove_file(&temporary);
+        }
+        if !unchanged() {
+            return Err(std::io::Error::other(
+                "it changed while it was being edited",
+            ));
+        }
         std::fs::rename(&temporary, path)
     })();
     if result.is_err() {

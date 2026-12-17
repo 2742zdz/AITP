@@ -42,13 +42,19 @@ aitp agy logout              # forget the sign-in
   reported. Open a new terminal afterwards.
 - `agy login` / `agy logout` through the entry are refused: use
   `aitp agy login` / `aitp agy logout`. `agy login --status` still works.
-- If agy already holds its own Google sign-in, `aitp agy login` refuses;
-  `aitp agy login --replace` replaces it (that sign-in is not kept).
+- If agy already holds its own Google sign-in, another AITP home's
+  sign-in, or a token file AITP cannot check, `aitp agy login` refuses;
+  `aitp agy login --replace` replaces it (that sign-in is not kept). A
+  token file that is a link or not a regular file is never written
+  through. A failed or cancelled login closes its login window.
 - `aitp agy logout` forgets AITP's credential first and removes agy's token
-  file only when it holds AITP's placeholder. Nothing is revoked at Google.
-- `aitp uninstall` removes AITP's credential, the entry, the `PATH` blocks
-  (only as written) and agy's token file only while it holds AITP's
-  placeholder; agy itself stays.
+  file only when it holds a placeholder this AITP home recorded. Nothing is
+  revoked at Google.
+- `aitp uninstall` removes AITP's credential, the entry (only one AITP
+  made), the `PATH` blocks (only as written for this home), the user `PATH`
+  entry on Windows (only if AITP added it) and agy's token file only while
+  it holds this home's placeholder; agy itself stays.
+- `agy --version` and `agy --help` run without these checks.
 
 中文要点：
 
@@ -63,12 +69,16 @@ aitp agy logout              # forget the sign-in
   文件都不动，只提示。改完请新开终端。
 - 通过入口运行 `agy login` / `agy logout` 会被拒绝，请用 `aitp agy login` /
   `aitp agy logout`；`agy login --status` 照常可用。
-- agy 已经有它自己的 Google 登录时，`aitp agy login` 会拒绝；
-  `aitp agy login --replace` 才会替换（原登录不保留）。
+- agy 已经有它自己的 Google 登录、另一个 AITP 数据目录的登录，或 token 文件
+  无法核对时，`aitp agy login` 会拒绝；`aitp agy login --replace` 才会替换（原
+  登录不保留）。token 文件是符号链接或不是普通文件时，一律不经它写入。登录失败
+  或取消时会关闭这次的登录窗口。
 - `aitp agy logout` 先作废 AITP 的凭据，再删除 agy 的 token 文件——仅当里面是
-  AITP 的占位值。不会去 Google 撤销。
-- `aitp uninstall` 删除 AITP 的凭据、入口、`PATH` 标记块（仅限原样的块），以及
-  agy 的 token 文件（仅当里面是 AITP 的占位值）；agy 本身保留。
+  本 AITP 数据目录记录过的占位值。不会去 Google 撤销。
+- `aitp uninstall` 删除 AITP 的凭据、入口（仅 AITP 创建的）、`PATH` 标记块（仅
+  本数据目录原样写入的块）、Windows 用户 `PATH` 项（仅 AITP 新增的），以及 agy
+  的 token 文件（仅当里面是本数据目录的占位值）；agy 本身保留。
+- `agy --version`、`agy --help` 不做上述检查。
 
 ## PATH outside a terminal / 终端以外的 PATH
 
