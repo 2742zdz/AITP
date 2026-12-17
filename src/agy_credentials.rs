@@ -756,8 +756,9 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
 /// The outcome of the last token request the proxy answered: when, which
 /// grant (`refresh_token`, `authorization_code`, or `none` for a request
 /// that was refused before its grant was known), the status sent to agy and
-/// the enumerated reason. `generation`: the credential generation it was
-/// written under (an outcome of an earlier sign-in is not this one's).
+/// the enumerated reason. `generation`: the credential generation of the
+/// request (an outcome of an earlier sign-in is not this one's); `None` for
+/// a request refused before the credential was read.
 /// Never a token, a scope or a URL.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -767,11 +768,11 @@ pub(crate) struct LastRefresh {
     pub(crate) grant: String,
     pub(crate) status: u16,
     pub(crate) reason: String,
-    pub(crate) generation: u64,
+    pub(crate) generation: Option<u64>,
 }
 
 impl LastRefresh {
-    pub(crate) fn new(grant: &str, status: u16, reason: &str, generation: u64) -> Self {
+    pub(crate) fn new(grant: &str, status: u16, reason: &str, generation: Option<u64>) -> Self {
         Self {
             version: VERSION,
             at: now_rfc3339(),

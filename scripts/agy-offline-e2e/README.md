@@ -67,5 +67,10 @@ only), `$WORK/logs/mock-google.log` (request lines), the test home in
 每项检查输出 `ok` 或 `FAIL`，有失败时脚本返回 1。agy 最后报 `Eligibility check
 failed … 404` 是正常的（假服务没有实现所有接口）。
 
+The scenarios run only through `run.sh`: `full.sh` stops before writing
+anything unless it finds the marker variable and the throwaway `HOME` that
+`run.sh` sets up in the container. / 场景脚本只能经 `run.sh` 运行：`full.sh`
+找不到 `run.sh` 在容器里设置的标记变量和一次性 `HOME` 时，不做任何写操作直接退出。
+
 Never point this at a real account or put real tokens in the work
 directory. / 不要用真实账号，也不要把真实 token 放进工作目录。

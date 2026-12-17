@@ -4093,13 +4093,15 @@ mod tests {
     /// exactly what is in the file, and a file without a final newline
     /// comes back byte for byte.
     /// A shell file this program created for the block goes with the block
-    /// when nothing else is in it; with something of the user's added it
-    /// stays (without the block).
+    /// when nothing else is in it; one with something of the user's added
+    /// stays (without the block). Created counts only once the file was
+    /// written (interrupted before: the user's), and only while the recorded
+    /// block is still in it (a file the user made again is the user's).
     #[cfg(unix)]
     #[test]
     fn a_shell_file_created_for_the_block_goes_when_empty() {
         use crate::agy_cli;
-        for added in ["", "export EDITOR=vi\n"] {
+        for case in ["empty", "user content", "made again", "interrupted"] {
             let dir = tempfile::tempdir().unwrap();
             let home = dir.path();
             let discovery = agy_discovery(home);
@@ -4107,40 +4109,71 @@ mod tests {
             std::fs::create_dir_all(root).unwrap();
             let shims = root.join(agy_cli::SHIMS_DIR);
             let rc = home.join(".zshrc");
-            let agy_cli::ShellPlan::Write {
-                text,
-                next,
-                mode,
-                create,
-                record,
-            } = agy_cli::plan_shell_block(&rc, &shims, None, true).unwrap()
-            else {
-                panic!("a new file is written");
+            let place = |state: &mut agy_cli::ShellState, interrupt: bool| {
+                let recorded = state.files.first().cloned();
+                let agy_cli::ShellPlan::Write {
+                    text,
+                    next,
+                    mode,
+                    create,
+                    record,
+                } = agy_cli::plan_shell_block(&rc, &shims, recorded.as_ref(), true).unwrap()
+                else {
+                    panic!("{case}: the block is written");
+                };
+                // Not yet created by this program: only intended.
+                assert!(!record.created, "{case}");
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    agy_cli::record_then_write(root, state, record, create, || {
+                        agy_cli::commit_shell_block(&rc, &text, &next, mode, create)?;
+                        if interrupt {
+                            panic!("interrupted");
+                        }
+                        Ok(())
+                    })
+                }))
+                .ok()
+                .map(Result::unwrap);
             };
-            assert!(record.created && create);
             let mut state = agy_cli::ShellState::default();
-            agy_cli::record_then_write(root, &mut state, record, || {
-                agy_cli::commit_shell_block(&rc, &text, &next, mode, create)
-            })
-            .unwrap();
-            // Run again: still recorded as created.
+            place(&mut state, case == "interrupted");
             let recorded = agy_cli::read_shell_state(root).files[0].clone();
-            match agy_cli::plan_shell_block(&rc, &shims, Some(&recorded), true).unwrap() {
-                agy_cli::ShellPlan::Unchanged(record) => assert!(record.created),
-                other => panic!("{other:?}"),
+            assert_eq!(recorded.created, case != "interrupted", "{case}");
+            if case != "interrupted" {
+                // Run again: still the file this program created.
+                match agy_cli::plan_shell_block(&rc, &shims, Some(&recorded), true).unwrap() {
+                    agy_cli::ShellPlan::Unchanged(record) => assert!(record.created, "{case}"),
+                    other => panic!("{case}: {other:?}"),
+                }
             }
-            let mut file = std::fs::OpenOptions::new().append(true).open(&rc).unwrap();
-            std::io::Write::write_all(&mut file, added.as_bytes()).unwrap();
+            match case {
+                "user content" => {
+                    let mut file = std::fs::OpenOptions::new().append(true).open(&rc).unwrap();
+                    std::io::Write::write_all(&mut file, b"export EDITOR=vi\n").unwrap();
+                }
+                "made again" => {
+                    // Removed, made again (empty) by the user, login again.
+                    std::fs::remove_file(&rc).unwrap();
+                    std::fs::write(&rc, "").unwrap();
+                    let mut state = agy_cli::read_shell_state(root);
+                    place(&mut state, false);
+                    assert!(!agy_cli::read_shell_state(root).files[0].created);
+                }
+                _ => {}
+            }
             let mut plan = Plan::default();
             plan_agy(&discovery, &mut plan).unwrap();
             for item in &plan.items {
-                assert_eq!(item.outcome, Outcome::Pending, "{}", item.text);
+                assert_eq!(item.outcome, Outcome::Pending, "{case}: {}", item.text);
                 execute_item(&item.action, &Args::default()).unwrap();
             }
-            if added.is_empty() {
-                assert!(!rc.exists());
-            } else {
-                assert_eq!(std::fs::read_to_string(&rc).unwrap(), added);
+            match case {
+                "empty" => assert!(!rc.exists()),
+                "user content" => {
+                    assert_eq!(std::fs::read_to_string(&rc).unwrap(), "export EDITOR=vi\n")
+                }
+                // The user's file: kept, empty again.
+                _ => assert_eq!(std::fs::read_to_string(&rc).unwrap(), "", "{case}"),
             }
         }
     }
@@ -4187,7 +4220,7 @@ mod tests {
         // and nothing in the file is touched.
         let (_, _, _, _, record) = planned();
         let mut state = agy_cli::ShellState::default();
-        let failed = agy_cli::record_then_write(root, &mut state, record, || {
+        let failed = agy_cli::record_then_write(root, &mut state, record, false, || {
             anyhow::bail!("injected write failure")
         });
         assert!(failed.is_err());
@@ -4201,7 +4234,7 @@ mod tests {
         assert!(record.added_newline);
         let mut state = agy_cli::ShellState::default();
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            agy_cli::record_then_write(root, &mut state, record, || {
+            agy_cli::record_then_write(root, &mut state, record, create, || {
                 agy_cli::commit_shell_block(&rc, &text, &next, mode, create).unwrap();
                 panic!("interrupted");
             })

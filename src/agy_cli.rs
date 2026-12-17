@@ -1341,7 +1341,8 @@ fn status(paths: &Paths) -> Result<()> {
 /// The status line of the last token request the proxy answered, for the
 /// sign-in of `generation`, with what it means.
 pub(crate) fn describe_last_refresh(last: Option<creds::LastRefresh>, generation: u64) -> String {
-    let Some(last) = last.filter(|last| last.generation == generation) else {
+    // A request refused before the credential was read belongs to none.
+    let Some(last) = last.filter(|last| last.generation.is_none_or(|of| of == generation)) else {
         return "none since this sign-in".into();
     };
     let what = match last.grant.as_str() {
@@ -1391,47 +1392,76 @@ fn refresh_hint(reason: &str) -> String {
         "secret_in_response" => {
             format!("Google's answer was withheld because it repeated a secret; see `{bin} logs`")
         }
-        reason
-            if reason.starts_with("upstream_") || ["timeout", "leader_gone"].contains(&reason) =>
-        {
-            "Google could not be reached or was busy; agy tries again later".into()
+        "upstream_denied" => format!(
+            "Google refused {product}'s request (401/403): an account or permission problem; signing in again may help: `{bin} agy login`"
+        ),
+        "upstream_proxy_auth" => format!(
+            "a proxy between {product} and Google asked for authentication (407); check the proxy settings"
+        ),
+        "upstream_rate_limited"
+        | "upstream_503"
+        | "upstream_504"
+        | "upstream_5xx"
+        | "timeout"
+        | "leader_gone" => {
+            "Google was busy or slow (429/5xx); temporary, agy tries again later".into()
+        }
+        "upstream_network" | "upstream_route" => format!(
+            "{product} could not reach Google (network, proxy or TLS); check the connection"
+        ),
+        reason if reason.starts_with("upstream_") => {
+            format!("Google answered in a way {product} does not accept; see `{bin} logs`")
         }
         _ => format!("see `{bin} logs`"),
     }
 }
 
 /// The official agy's own `--version` (its first line), run without this
-/// program's route; `None` when it does not answer within 5 seconds.
+/// program's route and without a console window; `None` unless agy ends
+/// and its output is read within one 5-second deadline (a process it left
+/// behind holding the output does not hold this up).
 fn agy_version(paths: &Paths) -> Option<String> {
     use std::io::Read;
     let mut command = agy_command(paths, None).ok()?;
-    let mut child = command
+    command
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut output = String::new();
-    child
-        .stdout
-        .take()?
-        .take(4096)
-        .read_to_string(&mut output)
-        .ok()?;
-    output
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = String::new();
+        let read = stdout
+            .take(4096)
+            .read_to_string(&mut output)
+            .map(|_| output);
+        let _ = sender.send(read);
+    });
+    let output = receiver.recv_timeout(left()).ok().and_then(Result::ok);
+    let ended = output.is_some()
+        && loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break true,
+                Ok(None) if !left().is_zero() => std::thread::sleep(Duration::from_millis(20)),
+                _ => break false,
+            }
+        };
+    if !ended {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    output?
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -1574,7 +1604,7 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
                     record,
                 }) => {
                     // Recorded first: a change on disk is never unrecorded.
-                    match record_then_write(&paths.root, &mut state, record, || {
+                    match record_then_write(&paths.root, &mut state, record, create, || {
                         commit_shell_block(&file.path, &text, &next, mode, create)
                     }) {
                         Ok(()) => {
@@ -2088,8 +2118,17 @@ pub(crate) fn plan_shell_block(
             return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
         }
     };
-    // Created now, or by an earlier run of this program (recorded).
-    let created = !existed || recorded.is_some_and(|recorded| recorded.created);
+    // Created by an earlier run of this program, and still the file it
+    // created: its recorded block is there as written. A file created now
+    // counts only once the write succeeded (`record_then_write`).
+    let created = existed
+        && recorded.is_some_and(|recorded| {
+            recorded.created
+                && find_block(&text)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(begin, stop)| text[begin..stop] == recorded.block)
+        });
     let record = |added_newline| ShellRecord {
         path: path.to_path_buf(),
         block: block.clone(),
@@ -2132,12 +2171,15 @@ pub(crate) fn commit_shell_block(
 
 /// Records `record` before `write` changes the file (so a change on disk
 /// is never left unrecorded); when `write` fails the earlier record comes
-/// back.
+/// back. `creates`: the write creates the file; it is recorded as created
+/// by this program only after the write succeeded (interrupted before that,
+/// the file counts as the user's).
 #[cfg_attr(windows, allow(dead_code))] // the shell files are Unix only
 pub(crate) fn record_then_write(
     root: &Path,
     state: &mut ShellState,
     record: ShellRecord,
+    creates: bool,
     write: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let earlier = state
@@ -2154,6 +2196,13 @@ pub(crate) fn record_then_write(
         state.files.extend(earlier);
         let _ = write_shell_state(root, state);
         return Err(error);
+    }
+    if creates {
+        for known in state.files.iter_mut().filter(|known| known.path == path) {
+            known.created = true;
+        }
+        // Not confirmed: the file stays the user's (kept by the uninstall).
+        let _ = write_shell_state(root, state);
     }
     Ok(())
 }

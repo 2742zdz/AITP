@@ -1,5 +1,6 @@
 # E2E mock of Google's token endpoint: authorization_code -> a mock refresh
-# token; refresh_token -> a fresh access token. Logs only lengths.
+# token; refresh_token -> a fresh access token. Logs grants, field names,
+# lengths and whether the refresh token is the mock's; never a value.
 import json, time
 from mitmproxy import http
 LOG = "/logs/token-endpoint.log"
@@ -17,7 +18,7 @@ def request(flow: http.HTTPFlow):
     grant = form.get("grant_type", "")
     rt = form.get("refresh_token", "")
     log("TOKEN", r.method, r.path, "grant=%s" % grant, "fields=%s" % sorted(form.keys()),
-        "rt_len=%d" % len(rt), "rt_is_mock=%s" % (rt == MOCK_RT), "rt_prefix=%s" % rt[:8],
+        "rt_len=%d" % len(rt), "rt_is_mock=%s" % (rt == MOCK_RT),
         "client_id_len=%d" % len(form.get("client_id", "")), "ua=%s" % r.headers.get("user-agent", "")[:40])
     scope = form.get("scope", "")
     body = {"access_token": "ya29.mock-access-%d" % int(time.time()), "expires_in": 3599, "token_type": "Bearer"}

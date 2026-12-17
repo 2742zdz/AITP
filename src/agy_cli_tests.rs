@@ -975,7 +975,7 @@ fn the_last_refresh_is_described_for_this_sign_in() {
             "refresh_token",
             status,
             reason,
-            generation,
+            Some(generation),
         ))
     };
     assert_eq!(describe_last_refresh(None, 1), "none since this sign-in");
@@ -991,7 +991,20 @@ fn the_last_refresh_is_described_for_this_sign_in() {
     let refused = describe_last_refresh(outcome(400, "invalid_grant", 2), 2);
     assert!(refused.contains("agy login"), "{refused}");
     let busy = describe_last_refresh(outcome(503, "upstream_rate_limited", 2), 2);
-    assert!(busy.contains("could not be reached or was busy"), "{busy}");
+    assert!(busy.contains("temporary"), "{busy}");
+    for (reason, says) in [
+        ("upstream_denied", "account or permission"),
+        ("upstream_proxy_auth", "proxy"),
+        ("upstream_5xx", "temporary"),
+        ("upstream_network", "could not reach Google"),
+        ("duplicate_field", "update"),
+    ] {
+        let line = describe_last_refresh(outcome(502, reason, 2), 2);
+        assert!(line.contains(says), "{reason}: {line}");
+    }
+    // Refused before the credential was read: shown for any sign-in.
+    let unread = Some(creds::LastRefresh::new("none", 502, "unknown_field", None));
+    assert!(describe_last_refresh(unread, 7).contains("unknown_field"));
 }
 
 /// `agy --version` of the official agy for the status: its first line, or
@@ -1023,5 +1036,10 @@ fn the_official_agys_version_is_asked_with_a_deadline() {
     write("#!/bin/sh\nsleep 30\n");
     let started = Instant::now();
     assert_eq!(agy_version(&paths), None);
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(7));
+    // It ends at once, but leaves a process behind holding its output.
+    write("#!/bin/sh\n(sleep 30) &\necho 1.5.32\nexit 0\n");
+    let started = Instant::now();
+    assert_eq!(agy_version(&paths), None);
+    assert!(started.elapsed() < Duration::from_secs(7));
 }
