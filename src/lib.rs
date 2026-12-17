@@ -190,6 +190,12 @@ const CA_KEY_FILENAME: BrandValue<&'static str> =
 const WINDOWS_PACKAGED_PROXY_LEASE_FILENAME: &str = "windows-packaged-proxy-lease.json";
 const CONFIG_VERSION: BrandValue<u32> = BrandValue(|brand| brand.config.version);
 const CLAUDE_STREAM_IDLE_TIMEOUT_MS: &str = "600000";
+/// Claude Code compresses its request bodies only when this is set while it
+/// talks to the local proxy (CC 2.1.346 measured: off by default there).
+/// Written for Claude Code alone (its settings and the launcher's child),
+/// never for the proxy service; the proxy forwards the body and its
+/// `Content-Encoding` to the Gateway as they are.
+const CLAUDE_GZIP_REQUEST_BODIES_ENV: &str = "CLAUDE_CODE_GZIP_REQUEST_BODIES";
 const DEFAULT_LOCAL_PROXY_LISTEN: &str = "127.0.0.1:19908";
 // Claude's updater goes through the local proxy like everything else; the
 // local proxy follows the user's network (proxy or direct) for passthrough
@@ -319,6 +325,7 @@ const CLAUDE_MANAGED_ROUTING_ENV: &[&str] = &[
     "https_proxy",
     "all_proxy",
     "no_proxy",
+    CLAUDE_GZIP_REQUEST_BODIES_ENV,
 ];
 const CLAUDE_MANAGED_ROUTING_ENV_PREFIXES: &[&str] = &["VERTEX_REGION_CLAUDE_"];
 const CLAUDE_PROXY_ENV_VARS: [&str; 8] = [
@@ -14973,7 +14980,17 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             "CLAUDE_CODE_ATTRIBUTION_HEADER".to_string(),
             Value::String("old-attribution".to_string()),
         );
+        env_obj.insert(
+            "claude_code_gzip_request_bodies".to_string(),
+            Value::String("0".to_string()),
+        );
         apply_common_claude_env(&mut env_obj, "sk-test");
+        // The managed key is cleared (any case) before the proxy entries.
+        assert!(
+            !env_obj
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(CLAUDE_GZIP_REQUEST_BODIES_ENV))
+        );
         apply_claude_local_proxy_env(
             &mut env_obj,
             "127.0.0.1:19908",
@@ -14997,6 +15014,8 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             json_str(&env_obj, "NODE_EXTRA_CA_CERTS"),
             "/tmp/ktest-ca.crt"
         );
+        assert_eq!(json_str(&env_obj, "CLAUDE_CODE_GZIP_REQUEST_BODIES"), "1");
+        assert!(env_obj.get("claude_code_gzip_request_bodies").is_none());
     }
 
     fn top_level_fn_bodies<'a>(source: &'a str, signature: &str) -> Vec<&'a str> {

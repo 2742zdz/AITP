@@ -129,6 +129,12 @@ pub(crate) fn apply_claude_local_proxy_env(
         "NODE_EXTRA_CA_CERTS".to_string(),
         Value::String(ca_path.display().to_string()),
     );
+    // Behind this proxy Claude Code sends plain JSON unless asked; the proxy
+    // forwards what it sends (decoding only where it reads the body).
+    env_obj.insert(
+        CLAUDE_GZIP_REQUEST_BODIES_ENV.to_string(),
+        Value::String("1".to_string()),
+    );
 }
 
 pub(crate) struct ClaudeConfigPaths {

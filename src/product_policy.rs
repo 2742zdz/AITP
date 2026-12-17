@@ -126,6 +126,7 @@ impl ProductPolicy {
 pub(crate) fn policy() -> ProductPolicy {
     ProductPolicy::of(Features {
         provider_profiles: provider_profiles::enabled(),
+        ..Features::none()
     })
 }
 

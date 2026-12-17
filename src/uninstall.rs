@@ -1089,6 +1089,9 @@ struct ClaudeOwned {
     api_keys: Vec<String>,
     proxies: Vec<String>,
     ca_paths: Vec<String>,
+    /// The request compression value init writes (`"1"`), once a
+    /// configuration shows this program wrote these settings.
+    request_compression: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1136,6 +1139,12 @@ fn claude_settings_removal(settings: &Map<String, Value>, owned: &ClaudeOwned) -
         ],
     );
     check("NODE_EXTRA_CA_CERTS", &owned.ca_paths);
+    // Not generic: left behind it would make Claude Code compress for an
+    // endpoint that may not read gzip.
+    check(
+        crate::CLAUDE_GZIP_REQUEST_BODIES_ENV,
+        &owned.request_compression,
+    );
     result.generic = CLAUDE_GENERIC_ENV
         .iter()
         .filter(|key| remaining.contains_key(**key))
@@ -1171,6 +1180,11 @@ fn plan_claude(discovery: &Discovery, product: &ProductDir, plan: &mut Plan) {
             .iter()
             .filter_map(|instance| instance.ca_cert.clone())
             .collect(),
+        request_compression: if candidates.is_empty() {
+            Vec::new()
+        } else {
+            vec!["1".to_string()]
+        },
     };
     collect_backups(&product.dir, true, plan);
     if product.default {
@@ -4551,6 +4565,7 @@ mod tests {
             api_keys: vec!["TEST_ONLY_KTEST_CLAUDE_KEY".into()],
             proxies: vec!["http://127.0.0.1:41000".into()],
             ca_paths: vec!["/home/u/.claude/ktest-ca.crt".into()],
+            request_compression: vec!["1".into()],
         }
     }
 
@@ -4593,6 +4608,42 @@ mod tests {
                 }
             })
         );
+    }
+
+    /// The request compression init writes goes with the program's other
+    /// values; another value, or settings no configuration vouches for,
+    /// stay.
+    #[test]
+    fn claude_env_removes_the_request_compression_init_wrote() {
+        let settings = json!({
+            "env": {
+                "CLAUDE_CODE_OAUTH_TOKEN": "TEST_ONLY_KTEST_CLAUDE_KEY",
+                "CLAUDE_CODE_GZIP_REQUEST_BODIES": "1",
+                "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "600000"
+            }
+        });
+        let removal = claude_settings_removal(settings.as_object().unwrap(), &owned());
+        assert_eq!(
+            removal.removed,
+            ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_GZIP_REQUEST_BODIES"]
+        );
+        assert_eq!(removal.generic, ["CLAUDE_STREAM_IDLE_TIMEOUT_MS"]);
+        assert_eq!(
+            Value::Object(removal.settings),
+            json!({"env": {"CLAUDE_STREAM_IDLE_TIMEOUT_MS": "600000"}})
+        );
+        let user = json!({"env": {"CLAUDE_CODE_GZIP_REQUEST_BODIES": "0"}});
+        let removal = claude_settings_removal(user.as_object().unwrap(), &owned());
+        assert_eq!(removal.modified, ["CLAUDE_CODE_GZIP_REQUEST_BODIES"]);
+        assert_eq!(Value::Object(removal.settings), user);
+        let unverified = ClaudeOwned {
+            request_compression: Vec::new(),
+            ..owned()
+        };
+        let set = json!({"env": {"CLAUDE_CODE_GZIP_REQUEST_BODIES": "1"}});
+        let removal = claude_settings_removal(set.as_object().unwrap(), &unverified);
+        assert_eq!(removal.modified, ["CLAUDE_CODE_GZIP_REQUEST_BODIES"]);
+        assert_eq!(Value::Object(removal.settings), set);
     }
 
     #[test]

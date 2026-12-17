@@ -5,9 +5,9 @@ AITP uninstall plan
 AITP home: <SANDBOX>/home/.aitp
 
 Claude Code:
-  - edit <SANDBOX>/home/.claude/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+  - edit <SANDBOX>/home/.claude/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS, env.CLAUDE_CODE_GZIP_REQUEST_BODIES
   = keep <SANDBOX>/home/.claude/settings.json: env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, env.ENABLE_PROMPT_CACHING_1H, env.ENABLE_TOOL_SEARCH, env.CLAUDE_STREAM_IDLE_TIMEOUT_MS: generic Claude Code settings; may have been set by AITP
-  - edit <SANDBOX>/claude-config/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+  - edit <SANDBOX>/claude-config/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS, env.CLAUDE_CODE_GZIP_REQUEST_BODIES
   = keep <SANDBOX>/claude-config/settings.json: env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, env.ENABLE_PROMPT_CACHING_1H, env.ENABLE_TOOL_SEARCH, env.CLAUDE_STREAM_IDLE_TIMEOUT_MS: generic Claude Code settings; may have been set by AITP
 
 AITP data:
@@ -35,9 +35,9 @@ AITP uninstall plan
 AITP home: <SANDBOX>/home/.aitp
 
 Claude Code:
-  - edit <SANDBOX>/home/.claude/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+  - edit <SANDBOX>/home/.claude/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS, env.CLAUDE_CODE_GZIP_REQUEST_BODIES
   = keep <SANDBOX>/home/.claude/settings.json: env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, env.ENABLE_PROMPT_CACHING_1H, env.ENABLE_TOOL_SEARCH, env.CLAUDE_STREAM_IDLE_TIMEOUT_MS: generic Claude Code settings; may have been set by AITP
-  - edit <SANDBOX>/claude-config/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+  - edit <SANDBOX>/claude-config/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS, env.CLAUDE_CODE_GZIP_REQUEST_BODIES
   = keep <SANDBOX>/claude-config/settings.json: env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, env.ENABLE_PROMPT_CACHING_1H, env.ENABLE_TOOL_SEARCH, env.CLAUDE_STREAM_IDLE_TIMEOUT_MS: generic Claude Code settings; may have been set by AITP
 
 AITP data:
@@ -54,8 +54,8 @@ Program:
 
 AITP data and the program are removed only if every earlier step succeeds.
 
-DONE edit <SANDBOX>/home/.claude/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
-DONE edit <SANDBOX>/claude-config/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS
+DONE edit <SANDBOX>/home/.claude/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS, env.CLAUDE_CODE_GZIP_REQUEST_BODIES
+DONE edit <SANDBOX>/claude-config/settings.json: remove env.CLAUDE_CODE_OAUTH_TOKEN (AITP API key ****_KEY), env.http_proxy, env.https_proxy, env.all_proxy, env.no_proxy, env.NODE_EXTRA_CA_CERTS, env.CLAUDE_CODE_GZIP_REQUEST_BODIES
 DONE remove <SANDBOX>/home/.aitp/config.json
 DONE remove <SANDBOX>/home/.aitp/initialization.lock
 DONE remove directory <SANDBOX>/home/.aitp/environments/claude-<ID>

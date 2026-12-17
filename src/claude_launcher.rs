@@ -52,6 +52,9 @@ pub(crate) const CONFLICTING_ENV: &[&str] = &[
     "CLAUDE_CODE_CLIENT_CERT",
     "CLAUDE_CODE_CLIENT_KEY",
     "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    // Set again for the Claude child only when the running proxy reads gzip
+    // bodies (`apply_request_compression`); the service never gets it.
+    crate::CLAUDE_GZIP_REQUEST_BODIES_ENV,
 ];
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
@@ -131,6 +134,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         (&config, token)
     };
     apply_environment(&mut command, config, token);
+    if running_proxy_reads_gzip_bodies() {
+        apply_request_compression(&mut command);
+    }
     command.args(args);
     eprintln!(
         "Starting Claude with {brand_product} child environment; explicit Claude settings still apply.",
@@ -234,6 +240,45 @@ fn apply_environment(command: &mut Command, config: &AppConfig, token: &str) {
         .env("https_proxy", &proxy)
         .env("all_proxy", &proxy)
         .env("no_proxy", LOCAL_NO_PROXY);
+}
+
+/// Asks the Claude child to gzip its request bodies (see
+/// `CLAUDE_GZIP_REQUEST_BODIES_ENV`). Only the child: the service start
+/// clears it with the other child variables.
+fn apply_request_compression(command: &mut Command) {
+    command.env(crate::CLAUDE_GZIP_REQUEST_BODIES_ENV, "1");
+}
+
+/// Whether the proxy now listening accepts gzip request bodies on every
+/// route this launcher's child uses. An already-listening proxy is not
+/// replaced by the launch, so it may be an older version:
+///
+/// - Without provider profiles every Claude request takes the Gateway route,
+///   which has always forwarded the body bytes and `Content-Encoding` as
+///   they are: any version does.
+/// - With provider profiles an older proxy refuses a gzip body under a
+///   mapping profile (`mapping_content_encoding`) and sends it compressed to
+///   a provider otherwise: only a single service of this version or newer
+///   (its receipt names the running version) qualifies. An old-layout
+///   service, or a receipt that cannot be read or does not match the running
+///   process, does not.
+fn running_proxy_reads_gzip_bodies() -> bool {
+    if crate::policy().claude_routing != crate::ClaudeRouting::Store {
+        return true;
+    }
+    let Ok(Some((root, _))) = crate::service_ops::active_single() else {
+        return false;
+    };
+    crate::service_registry::valid_receipt(&root)
+        .and_then(|receipt| receipt.run)
+        .is_some_and(|run| version_reads_gzip_bodies(&run.version))
+}
+
+/// `version` is this program's version or newer (the first that decodes
+/// gzip bodies on the provider route is the one this code ships in).
+fn version_reads_gzip_bodies(version: &str) -> bool {
+    crate::compare_versions(version, crate::runtime::version())
+        .is_ok_and(|order| order != std::cmp::Ordering::Less)
 }
 
 #[cfg(not(windows))]
@@ -362,6 +407,72 @@ mod tests {
             child_env(&child, "https_proxy"),
             Some("http://127.0.0.1:19908".into())
         );
+    }
+
+    /// The Claude child asks for gzip bodies; the service never gets the
+    /// variable, inherited or not.
+    #[test]
+    fn request_compression_is_set_for_the_claude_child_only() {
+        let name = crate::CLAUDE_GZIP_REQUEST_BODIES_ENV;
+        assert_eq!(name, "CLAUDE_CODE_GZIP_REQUEST_BODIES");
+        let config = config();
+        let mut start = Command::new("ktest");
+        start.env(name, "1");
+        apply_environment(&mut start, &config, "token");
+        restore_user_proxy_environment(&mut start);
+        assert_child_environment(&start, name, None);
+
+        let mut child = Command::new("claude");
+        child.env(name, "0");
+        apply_environment(&mut child, &config, "token");
+        assert_child_environment(&child, name, None);
+        apply_request_compression(&mut child);
+        assert_child_environment(&child, name, Some("1"));
+
+        // Source-order guard: the start callback never applies it, the
+        // child gets it after its environment.
+        let source = include_str!("claude_launcher.rs");
+        let run = source
+            .split("pub(crate) fn run(")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        let start_callback = run
+            .split("ensure_local_proxy_running_with_start(")
+            .nth(1)
+            .unwrap()
+            .split("\n    })?;")
+            .next()
+            .unwrap();
+        assert!(!start_callback.contains("apply_request_compression"));
+        let child_env = run
+            .find("apply_environment(&mut command, config, token);")
+            .unwrap();
+        let compression = run
+            .find("apply_request_compression(&mut command);")
+            .unwrap();
+        assert!(child_env < compression);
+        assert!(compression < run.find("command.args(args);").unwrap());
+    }
+
+    /// Without provider profiles any proxy version forwards gzip bodies;
+    /// with them only a running service of this version or newer does.
+    #[test]
+    fn request_compression_needs_a_proxy_that_reads_it() {
+        assert_eq!(
+            crate::policy().claude_routing,
+            crate::ClaudeRouting::Preserve
+        );
+        assert!(running_proxy_reads_gzip_bodies());
+        let current = crate::runtime::version();
+        assert!(version_reads_gzip_bodies(current));
+        assert!(version_reads_gzip_bodies(&format!("{current}.1")));
+        assert!(version_reads_gzip_bodies("999.0.0"));
+        assert!(!version_reads_gzip_bodies("0.0.1"));
+        assert!(!version_reads_gzip_bodies(""));
+        assert!(!version_reads_gzip_bodies("not a version"));
     }
 
     #[test]

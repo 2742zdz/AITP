@@ -2341,3 +2341,130 @@ async fn main_preserve_unchanged_rows_are_pinned_on_the_wire() {
         assert_eq!(request.body, b"{}");
     }
 }
+
+/// Claude Desktop's message check reads a gzip body as a decoded copy and
+/// the Gateway receives the bytes as they came; a body the check cannot
+/// decode is refused, never forwarded unchecked.
+#[tokio::test]
+async fn desktop_message_check_reads_gzip_bodies() {
+    let (base_url, server) = capture_gateway_requests(1, 0).await;
+    let (mut state, directory) = proof_test_state(&base_url);
+    state.claude_route = Some(
+        validate_route(
+            "Claude",
+            RouteConfig {
+                base_url: base_url.clone(),
+                api_key: "MOCK_ONLY_CLAUDE_KEY".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let identity = crate::claude_desktop::Identity::prepare(directory.path()).unwrap();
+    let state = Arc::new(state);
+    let request = |encodings: &[&str], body: &[u8]| {
+        let mut raw = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nConnection: close\r\n",
+            identity.access_token
+        );
+        for coding in encodings {
+            raw.push_str(&format!("Content-Encoding: {coding}\r\n"));
+        }
+        raw.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        let mut raw = raw.into_bytes();
+        raw.extend_from_slice(body);
+        raw
+    };
+    let plain = br#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}"#;
+    let packed = encoding::gzip(plain);
+    let response = tls_request(
+        Arc::clone(&state),
+        EntryPoint::ClaudeDesktop,
+        ANTHROPIC_HOST,
+        &request(&["gzip"], &packed),
+    )
+    .await;
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    // The check reads the decoded copy: a login email inside a gzip body is
+    // refused as it is in a plain one.
+    let email = serde_json::to_vec(&json!({"messages":[{"role":"user","content":
+        "<system-reminder>\n# userEmail\nThe user's email address is user@example.invalid\n</system-reminder>"}]}))
+    .unwrap();
+    let response = tls_request(
+        Arc::clone(&state),
+        EntryPoint::ClaudeDesktop,
+        ANTHROPIC_HOST,
+        &request(&["gzip"], &encoding::gzip(&email)),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+    assert!(
+        text.contains("login_state_user_email_context_present"),
+        "{text}"
+    );
+    let member = encoding::gzip(&vec![0u8; 1024 * 1024]);
+    let oversize = member.repeat(encoding::MAX_DECODED_BODY_BYTES / (1024 * 1024) + 1);
+    for (encodings, body, code, error_type) in [
+        (&["gzip"][..], plain.to_vec(), 400, "invalid_request_error"),
+        (
+            &["gzip"],
+            packed[..packed.len() - 1].to_vec(),
+            400,
+            "invalid_request_error",
+        ),
+        (&["br"], packed.clone(), 415, "invalid_request_error"),
+        (
+            &["gzip, gzip"],
+            packed.clone(),
+            415,
+            "invalid_request_error",
+        ),
+        (
+            &["gzip", "gzip"],
+            packed.clone(),
+            415,
+            "invalid_request_error",
+        ),
+        (&["gzip"], oversize, 413, "request_too_large"),
+    ] {
+        let response = tls_request(
+            Arc::clone(&state),
+            EntryPoint::ClaudeDesktop,
+            ANTHROPIC_HOST,
+            &request(encodings, &body),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            text.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{encodings:?}: {text}"
+        );
+        assert!(
+            text.to_ascii_lowercase().contains("x-should-retry: false"),
+            "{text}"
+        );
+        let got: Value = serde_json::from_str(&text[text.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(got["type"], "error");
+        assert_eq!(got["error"]["type"], error_type, "{encodings:?}");
+    }
+    // Only the first request reached the Gateway, compressed as it came.
+    let (captured, _) = server.await.unwrap();
+    let [forwarded] = captured.try_into().unwrap();
+    assert_eq!(forwarded.body, packed);
+    assert_eq!(
+        header_value(&forwarded.headers, "content-encoding"),
+        Some("gzip")
+    );
+    assert_eq!(
+        header_value(&forwarded.headers, "content-length"),
+        Some(packed.len().to_string().as_str())
+    );
+    assert_eq!(
+        header_value(&forwarded.headers, "authorization"),
+        Some("Bearer MOCK_ONLY_CLAUDE_KEY")
+    );
+}

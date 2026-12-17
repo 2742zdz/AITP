@@ -13,6 +13,8 @@ fn main() -> anyhow::Result<()> {
             version: env!("CARGO_PKG_VERSION"),
             gateway: &proxy_cli::NoGatewayExtension,
         },
-        proxy_cli::Features::provider_profiles(),
+        // ccyou.dev, the Gateway the AITP one-liner configures, reads gzip
+        // request bodies (CLAUDE_CODE_GZIP_REQUEST_BODIES).
+        proxy_cli::Features::provider_profiles().with_gzip_request_hosts(&["ccyou.dev"]),
     )
 }

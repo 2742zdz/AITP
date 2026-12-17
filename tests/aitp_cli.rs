@@ -568,6 +568,8 @@ fn initialization_writes_only_aitp_names() {
     );
     let listen = config["listen"].as_str().unwrap();
     assert_eq!(env["https_proxy"], format!("http://{listen}"), "{settings}");
+    // Claude Code compresses its request bodies behind the proxy.
+    assert_eq!(env["CLAUDE_CODE_GZIP_REQUEST_BODIES"], "1", "{settings}");
 
     sandbox.run(&[
         "init-codex",
