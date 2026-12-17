@@ -41,6 +41,7 @@ macro_rules! svc_log {
     };
 }
 
+mod agy_credentials;
 mod app_config;
 mod brand;
 // The kernel's test brand (unit-test fallback brand).

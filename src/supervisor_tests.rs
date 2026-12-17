@@ -1087,3 +1087,60 @@ fn a_new_generation_waits_for_the_old_ones_blocking_work() {
             .is_some_and(|slot| slot.generation == 2 && slot.state == SlotState::Running)
     });
 }
+
+/// AITP's agy listener in the single service: bound with the default
+/// environment once enabled (none for the others), on a port outside the
+/// proxy ports, published only after binding, and serving the agy entry
+/// (telemetry refused there, tunnelled on the main listener).
+#[test]
+fn the_agy_listener_is_bound_with_the_default_environment_once_enabled() {
+    let root = Root::new();
+    let a = root.environment(None, "127.0.0.1:0");
+    let b = root.environment(Some("claude"), "127.0.0.1:0");
+    crate::local_proxy::agy::TEST_MULTI_ROOTS
+        .lock()
+        .unwrap()
+        .push(root.root.clone());
+    crate::agy_credentials::enable_listener(&root.root).unwrap();
+    root.registry(1, &[(a, true, 0), (b, true, 0)]);
+    let mut running = Running::start(root.supervisor());
+    let receipt = root.wait("both running", |receipt| {
+        state_of(receipt, a) == Some(SlotState::Running)
+            && state_of(receipt, b) == Some(SlotState::Running)
+    });
+    let (listen_a, listen_b) = (listen_of(&receipt, a), listen_of(&receipt, b));
+    let endpoint = crate::agy_credentials::read_endpoint(&root.root).expect("published");
+    assert!(endpoint.listen.ip().is_loopback());
+    assert_ne!(endpoint.listen.port(), listen_a.port());
+    assert_ne!(endpoint.listen.port(), listen_b.port());
+    assert_eq!(endpoint.main_listen, "127.0.0.1:0");
+    // Only the default environment has one.
+    assert!(crate::agy_credentials::read_endpoint(&b.dir(&root.root)).is_none());
+    let answer = |address: SocketAddr, host: &str| {
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .write_all(
+                format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&head).trim().to_string()
+    };
+    assert!(answer(endpoint.listen, "play.googleapis.com").starts_with("HTTP/1.1 403"));
+    assert_eq!(
+        connect_answer(listen_a).as_deref(),
+        Some("HTTP/1.1 200 Connection Established")
+    );
+    running.stop();
+    assert!(TcpStream::connect(endpoint.listen).is_err());
+}

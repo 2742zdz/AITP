@@ -1,0 +1,1574 @@
+//! AITP only (`Cli::Multi`): the agy (Antigravity CLI) entry point,
+//! `EntryPoint::Agy`. A listener of its own, bound only in the default
+//! environment and only after the agy entry was enabled; agy (and nothing
+//! else) is pointed at it.
+//!
+//! Its own routing table, never the main entry's:
+//! - `oauth2.googleapis.com:443`: decrypted and answered by the closed OAuth
+//!   handler below; agy only ever holds a placeholder refresh token, the real
+//!   one lives in `agy-credentials.json` (`crate::agy_credentials`);
+//! - agy's telemetry hosts: refused with 403 at the CONNECT, never decrypted
+//!   (only here; the shared telemetry list is unchanged);
+//! - the certificate control host, plain HTTP and other ports of the OAuth
+//!   host: refused;
+//! - every other host: a blind tunnel (model traffic is never decrypted).
+//!
+//! The connection never goes through the shared request reader (its errors
+//! answer 400/408/413, which agy could read as a refused credential): before
+//! the TLS handshake a bad request just closes the connection, after it every
+//! failure is an empty 502/503/504. agy keeps its token on those (measured,
+//! `aitp-design/agy-offline-facts.md`); only a genuine `invalid_grant` for
+//! the current credential becomes a 400.
+//!
+//! Logs name an enumerated reason, a status and a duration; never a URL, a
+//! scope, a header, a body or anything Google wrote.
+use super::*;
+use crate::agy_credentials::{
+    self as creds, CredState, CredentialFile, CredentialStore, Persist, Slot, constant_time_eq,
+};
+use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use tokio::sync::watch;
+
+pub(super) const OAUTH_HOST: &str = "oauth2.googleapis.com";
+/// agy's telemetry intake (measured: agy 1.5.32 posts installation and
+/// conversation ids there, mostly with the user's OAuth bearer).
+const TELEMETRY_HOSTS: &[&str] = &["play.googleapis.com"];
+const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const MAX_HEAD_BYTES: usize = 16 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_FORM_BYTES: usize = 16 * 1024;
+const MAX_UPSTREAM_BODY: usize = 64 * 1024;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const AGY_BODY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Everything one token request may take: waiting for the refresh lock,
+/// the route, the connect, the body and the credential write.
+const REFRESH_TOTAL: Duration = Duration::from_secs(20);
+/// A cached access token is handed out again only while it has more than
+/// this left (agy itself refreshes at about 300 s left, measured).
+const MIN_REUSE: Duration = Duration::from_secs(300);
+/// Google's `expires_in` outside this range is not trusted (agy reads a
+/// missing or zero lifetime as "never expires").
+const EXPIRES_IN_RANGE: std::ops::RangeInclusive<u64> = 60..=86_400;
+const RETRY_AFTER_DEFAULT: u64 = 30;
+const RETRY_AFTER_MAX: u64 = 300;
+const WARN_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Tests: every agy log line, for the secret scans.
+#[cfg(test)]
+pub(super) static LOG_CAPTURE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// One agy log line; callers pass enumerated reasons and numbers only.
+fn log_event(line: String) {
+    #[cfg(test)]
+    LOG_CAPTURE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(line.clone());
+    eprintln!("agy: {line}");
+}
+
+/// The default environment directory holding the agy files, when the agy
+/// entry is enabled there (never in a distribution without `Cli::Multi`).
+pub(crate) fn enabled_dir(env: &EnvContext) -> Option<std::path::PathBuf> {
+    let multi = crate::policy().cli == crate::product_policy::Cli::Multi;
+    // Nothing is read in a distribution without the agy entry.
+    #[cfg(not(test))]
+    if !multi {
+        return None;
+    }
+    let dir = env.agy_root()?;
+    #[cfg(test)]
+    if !multi && !lock(&TEST_MULTI_ROOTS).contains(&dir) {
+        return None;
+    }
+    creds::listener_enabled(&dir).then_some(dir)
+}
+
+/// Tests: default environment directories treated as AITP's (`Cli::Multi`
+/// is process-wide and unit tests run without it).
+#[cfg(test)]
+pub(crate) static TEST_MULTI_ROOTS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Binds the agy listener on loopback: the port published last time when it
+/// is free and not reserved, else a free one outside `reserved` (every
+/// environment's main port and the Desktop port).
+pub(super) async fn bind_listener(dir: &std::path::Path, reserved: &[u16]) -> Result<TcpListener> {
+    let preferred = creds::read_endpoint(dir)
+        .map(|endpoint| endpoint.listen)
+        .filter(|address| {
+            address.ip().is_loopback() && address.port() != 0 && !reserved.contains(&address.port())
+        });
+    if let Some(address) = preferred
+        && let Ok(listener) = TcpListener::bind(address).await
+    {
+        return Ok(listener);
+    }
+    for _ in 0..16 {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("failed to bind the agy listener")?;
+        if !reserved.contains(&listener.local_addr()?.port()) {
+            return Ok(listener);
+        }
+    }
+    bail!("no free port for the agy listener outside the reserved proxy ports")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AgyRoute {
+    OAuth,
+    Telemetry,
+    Tunnel,
+    Deny,
+}
+
+/// The agy entry's table for a CONNECT to canonical `host`:`port`.
+pub(super) fn agy_route(host: &str, port: u16) -> AgyRoute {
+    if host.is_empty() || host == CERTIFICATE_CONTROL_HOST.get() {
+        return AgyRoute::Deny;
+    }
+    if TELEMETRY_HOSTS.contains(&host) {
+        return AgyRoute::Telemetry;
+    }
+    if host == OAUTH_HOST {
+        return if port == 443 {
+            AgyRoute::OAuth
+        } else {
+            AgyRoute::Deny
+        };
+    }
+    AgyRoute::Tunnel
+}
+
+// ------------------------------------------------------------------ wire
+
+struct Head {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HeadError {
+    /// Closed or timed out before a byte arrived.
+    Idle,
+    Malformed(&'static str),
+    Timeout,
+}
+
+fn is_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+/// One CRLF-terminated line within `budget` bytes.
+async fn read_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    budget: &mut usize,
+) -> std::result::Result<Vec<u8>, HeadError> {
+    let mut line = Vec::new();
+    let read = (&mut *reader)
+        .take(*budget as u64)
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|_| HeadError::Malformed("read"))?;
+    *budget -= read;
+    if !line.ends_with(b"\r\n") {
+        return Err(HeadError::Malformed(if *budget == 0 {
+            "head_too_large"
+        } else {
+            "line_ending"
+        }));
+    }
+    line.truncate(line.len() - 2);
+    Ok(line)
+}
+
+/// A strict HTTP/1.1 request head (no obsolete folding, no bare LF, token
+/// header names, bounded size and count).
+async fn read_head<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    wait: Duration,
+) -> std::result::Result<Head, HeadError> {
+    let deadline = tokio::time::Instant::now() + wait;
+    match timeout_at(deadline, reader.fill_buf()).await {
+        Ok(Ok(bytes)) if !bytes.is_empty() => {}
+        _ => return Err(HeadError::Idle),
+    }
+    let parse = async {
+        let mut budget = MAX_HEAD_BYTES;
+        let line = read_line(reader, &mut budget).await?;
+        let line = std::str::from_utf8(&line).map_err(|_| HeadError::Malformed("request_line"))?;
+        let mut parts = line.split(' ');
+        let (Some(method), Some(target), Some(version), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(HeadError::Malformed("request_line"));
+        };
+        if method.is_empty()
+            || !method.bytes().all(|byte| byte.is_ascii_uppercase())
+            || target.is_empty()
+            || !target.bytes().all(|byte| byte.is_ascii_graphic())
+            || version != "HTTP/1.1"
+        {
+            return Err(HeadError::Malformed("request_line"));
+        }
+        let mut headers = Vec::new();
+        loop {
+            let line = read_line(reader, &mut budget).await?;
+            if line.is_empty() {
+                break;
+            }
+            if headers.len() == MAX_HEADERS {
+                return Err(HeadError::Malformed("too_many_headers"));
+            }
+            let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+                return Err(HeadError::Malformed("header_line"));
+            };
+            let (name, value) = (&line[..colon], &line[colon + 1..]);
+            if name.is_empty() || !name.iter().copied().all(is_token_char) {
+                return Err(HeadError::Malformed("header_name"));
+            }
+            if value
+                .iter()
+                .any(|byte| (byte.is_ascii_control() && *byte != b'\t') || !byte.is_ascii())
+            {
+                return Err(HeadError::Malformed("header_value"));
+            }
+            let value =
+                std::str::from_utf8(value).map_err(|_| HeadError::Malformed("header_value"))?;
+            headers.push((
+                String::from_utf8_lossy(name).into_owned(),
+                value.trim_matches([' ', '\t']).to_string(),
+            ));
+        }
+        Ok(Head {
+            method: method.to_string(),
+            target: target.to_string(),
+            headers,
+        })
+    };
+    timeout_at(deadline, parse)
+        .await
+        .unwrap_or(Err(HeadError::Timeout))
+}
+
+fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
+/// The body: `Content-Length` only (no `Transfer-Encoding` at all, one
+/// length of digits, at most `MAX_FORM_BYTES`).
+async fn read_body<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    headers: &[(String, String)],
+) -> std::result::Result<Vec<u8>, HeadError> {
+    if !header_values(headers, "transfer-encoding").is_empty() {
+        return Err(HeadError::Malformed("transfer_encoding"));
+    }
+    let lengths = header_values(headers, "content-length");
+    let length = match lengths.as_slice() {
+        [] => return Ok(Vec::new()),
+        [value]
+            if !value.is_empty()
+                && value.len() <= 6
+                && value.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            value
+                .parse::<usize>()
+                .map_err(|_| HeadError::Malformed("content_length"))?
+        }
+        [_] => return Err(HeadError::Malformed("content_length")),
+        _ => return Err(HeadError::Malformed("duplicate_content_length")),
+    };
+    if length > MAX_FORM_BYTES {
+        return Err(HeadError::Malformed("body_too_large"));
+    }
+    let mut body = vec![0; length];
+    match timeout(AGY_BODY_TIMEOUT, reader.read_exact(&mut body)).await {
+        Ok(Ok(_)) => Ok(body),
+        Ok(Err(_)) => Err(HeadError::Malformed("body_truncated")),
+        Err(_) => Err(HeadError::Timeout),
+    }
+}
+
+/// What the agy entry answers: an empty body or JSON it built itself.
+pub(crate) struct Reply {
+    status: u16,
+    body: Zeroizing<Vec<u8>>,
+    retry_after: Option<u64>,
+    reason: &'static str,
+}
+
+impl Reply {
+    fn empty(status: u16, reason: &'static str) -> Self {
+        Self {
+            status,
+            body: Zeroizing::new(Vec::new()),
+            retry_after: None,
+            reason,
+        }
+    }
+}
+
+async fn write_reply<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    reply: &Reply,
+    close: bool,
+) -> std::io::Result<()> {
+    let phrase = StatusCode::from_u16(reply.status)
+        .ok()
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or("");
+    let mut head = format!(
+        "HTTP/1.1 {} {phrase}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nContent-Length: {}\r\n",
+        reply.status,
+        reply.body.len()
+    );
+    if !reply.body.is_empty() {
+        head.push_str("Content-Type: application/json; charset=utf-8\r\n");
+    }
+    if let Some(seconds) = reply.retry_after {
+        head.push_str(&format!("Retry-After: {seconds}\r\n"));
+    }
+    head.push_str(if close {
+        "Connection: close\r\n\r\n"
+    } else {
+        "Connection: keep-alive\r\n\r\n"
+    });
+    writer.write_all(head.as_bytes()).await?;
+    writer.write_all(&reply.body).await?;
+    writer.flush().await?;
+    if close {
+        let _ = writer.shutdown().await;
+    }
+    Ok(())
+}
+
+async fn refuse(stream: &mut TcpStream, reason: &'static str) -> Result<()> {
+    log_event(format!("refused reason={reason}"));
+    let _ = stream
+        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+/// One connection on the agy listener.
+pub(super) async fn serve_connection(state: Arc<State>, stream: TcpStream) -> Result<()> {
+    let mut reader = BufReader::new(stream);
+    // Before the protocol is established a bad request only closes.
+    let head = match until_retired(&state, read_head(&mut reader, HEADER_READ_TIMEOUT)).await {
+        Some(Ok(head)) => head,
+        _ => return Ok(()),
+    };
+    if state.is_retired() {
+        return Ok(());
+    }
+    if head.method != "CONNECT" {
+        // Plain HTTP never reaches the OAuth host or anything else here.
+        let mut stream = reader.into_inner();
+        return refuse(&mut stream, "plain_http").await;
+    }
+    if !header_values(&head.headers, "content-length").is_empty()
+        || !header_values(&head.headers, "transfer-encoding").is_empty()
+        || !reader.buffer().is_empty()
+    {
+        return Ok(());
+    }
+    let Ok((host, port)) = split_host_port(&head.target) else {
+        return Ok(());
+    };
+    let host = canonical_host(&host);
+    let mut stream = reader.into_inner();
+    match agy_route(&host, port) {
+        AgyRoute::Telemetry => refuse(&mut stream, "telemetry").await,
+        AgyRoute::Deny => refuse(&mut stream, "denied_host").await,
+        AgyRoute::Tunnel => tunnel(&state, stream, &host, port).await,
+        AgyRoute::OAuth => serve_oauth(state, stream).await,
+    }
+}
+
+/// A blind tunnel, routed like the program's other egress (never refused
+/// for the main entry's managed hosts: nothing is added to it here).
+async fn tunnel(state: &State, mut client: TcpStream, host: &str, port: u16) -> Result<()> {
+    let upstream = state.http.upstream().snapshot();
+    let Some(connected) = until_retired(state, upstream.connect(true, host, port)).await else {
+        return Ok(());
+    };
+    let Ok(mut upstream) = connected else {
+        log_event("tunnel status=502 reason=connect_failed".to_string());
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    };
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
+}
+
+/// The decrypted OAuth host: SNI and `Host` must both name it.
+async fn serve_oauth(state: Arc<State>, mut stream: TcpStream) -> Result<()> {
+    if stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+    let acceptor = TlsAcceptor::from(state.tls_config_for_host(OAUTH_HOST)?);
+    let Some(accepted) = until_retired(
+        &state,
+        timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)),
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let Ok(Ok(tls)) = accepted else {
+        log_event("oauth reason=tls_handshake_failed".to_string());
+        return Ok(());
+    };
+    let sni = tls
+        .get_ref()
+        .1
+        .server_name()
+        .is_some_and(|name| canonical_host(name) == OAUTH_HOST);
+    if !sni {
+        log_event("oauth reason=sni_mismatch".to_string());
+        return Ok(());
+    }
+    let mut reader = BufReader::new(tls);
+    loop {
+        let head = match until_retired(&state, read_head(&mut reader, HEADER_READ_TIMEOUT)).await {
+            None | Some(Err(HeadError::Idle)) => return Ok(()),
+            Some(Err(HeadError::Malformed(reason))) => {
+                let reply = Reply::empty(502, reason);
+                log_event(format!("token status=502 reason={reason}"));
+                let _ = write_reply(reader.get_mut(), &reply, true).await;
+                return Ok(());
+            }
+            Some(Err(HeadError::Timeout)) => {
+                let _ = write_reply(reader.get_mut(), &Reply::empty(502, "timeout"), true).await;
+                return Ok(());
+            }
+            Some(Ok(head)) => head,
+        };
+        if state.is_retired() {
+            return Ok(());
+        }
+        let hosts = header_values(&head.headers, "host");
+        let host_ok = matches!(hosts.as_slice(), [host] if {
+            let host = host.to_ascii_lowercase();
+            host == OAUTH_HOST || host == format!("{OAUTH_HOST}:443")
+        });
+        if !host_ok {
+            log_event("token status=502 reason=host_mismatch".to_string());
+            let _ = write_reply(reader.get_mut(), &Reply::empty(502, "host_mismatch"), true).await;
+            return Ok(());
+        }
+        let body = match read_body(&mut reader, &head.headers).await {
+            Ok(body) => Zeroizing::new(body),
+            Err(error) => {
+                let reason = match error {
+                    HeadError::Malformed(reason) => reason,
+                    _ => "body_timeout",
+                };
+                log_event(format!("token status=502 reason={reason}"));
+                let _ = write_reply(reader.get_mut(), &Reply::empty(502, reason), true).await;
+                return Ok(());
+            }
+        };
+        let request = TokenRequest {
+            method: head.method,
+            target: head.target,
+            headers: head.headers,
+            body,
+        };
+        let reply = match &state.agy {
+            Some(broker) => broker.handle(&request).await,
+            None => Reply::empty(502, "not_enabled"),
+        };
+        let close = reply.status != 200
+            || header_values(&request.headers, "connection")
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case("close"));
+        if write_reply(reader.get_mut(), &reply, close).await.is_err() || close {
+            return Ok(());
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the request
+
+pub(crate) struct TokenRequest {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Zeroizing<Vec<u8>>,
+}
+
+#[derive(Clone)]
+struct RefreshForm {
+    refresh_token: Zeroizing<String>,
+    client_id: String,
+    client_secret: Zeroizing<String>,
+    scope: Option<String>,
+}
+
+struct CodeForm {
+    code: Zeroizing<String>,
+    code_verifier: Option<Zeroizing<String>>,
+    redirect_uri: String,
+    client_id: String,
+    client_secret: Zeroizing<String>,
+    scope: Option<String>,
+}
+
+enum Grant {
+    Refresh(RefreshForm),
+    Code(CodeForm),
+}
+
+/// One form component: `+` is a space, `%XX` a byte; every other byte must
+/// be visible ASCII and not one of `% & = +`; the result must be UTF-8.
+fn decode_component(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => decoded.push(b' '),
+            b'%' => {
+                let hex = bytes.get(index + 1..index + 3)?;
+                let hex = std::str::from_utf8(hex).ok()?;
+                if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return None;
+                }
+                decoded.push(u8::from_str_radix(hex, 16).ok()?);
+                index += 2;
+            }
+            b'&' | b'=' => return None,
+            byte if byte.is_ascii_graphic() => decoded.push(byte),
+            _ => return None,
+        }
+        index += 1;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The strictly parsed form: every pair `name=value`, no empty pair,
+/// names compared after decoding, no duplicate.
+fn parse_form(body: &[u8]) -> std::result::Result<Vec<(String, Zeroizing<String>)>, &'static str> {
+    let body = std::str::from_utf8(body).map_err(|_| "form_encoding")?;
+    if body.is_empty() {
+        return Err("form_empty");
+    }
+    let mut fields: Vec<(String, Zeroizing<String>)> = Vec::new();
+    for pair in body.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err("form_pair");
+        };
+        let name = decode_component(name).ok_or("form_encoding")?;
+        let value = Zeroizing::new(decode_component(value).ok_or("form_encoding")?);
+        if name.is_empty() {
+            return Err("form_pair");
+        }
+        if fields.iter().any(|(existing, _)| *existing == name) {
+            return Err("duplicate_field");
+        }
+        fields.push((name, value));
+    }
+    Ok(fields)
+}
+
+/// `application/x-www-form-urlencoded`, optionally with a UTF-8 charset
+/// and nothing else.
+fn form_content_type(value: &str) -> bool {
+    let mut parts = value.split(';');
+    let media = parts.next().unwrap_or_default().trim();
+    if !media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        return false;
+    }
+    let params = parts.collect::<Vec<_>>();
+    match params.as_slice() {
+        [] => true,
+        [param] => {
+            let Some((name, charset)) = param.trim().split_once('=') else {
+                return false;
+            };
+            let charset = charset.trim().trim_matches('"');
+            name.trim().eq_ignore_ascii_case("charset")
+                && (charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("utf8"))
+        }
+        _ => false,
+    }
+}
+
+/// The closed handler's admission: `POST /token` with a strict form of one
+/// of the two grants agy uses, and nothing else.
+fn validate(request: &TokenRequest) -> std::result::Result<Grant, &'static str> {
+    if request.method != "POST" {
+        return Err("method");
+    }
+    if request.target != "/token" {
+        return Err("path");
+    }
+    for refused in ["content-encoding", "expect", "transfer-encoding"] {
+        if !header_values(&request.headers, refused).is_empty() {
+            return Err("header_refused");
+        }
+    }
+    match header_values(&request.headers, "content-type").as_slice() {
+        [value] if form_content_type(value) => {}
+        _ => return Err("content_type"),
+    }
+    let fields = parse_form(&request.body)?;
+    let get = |name: &str| {
+        fields
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.clone())
+    };
+    let allowed: &[&str] = match get("grant_type").as_deref().map(String::as_str) {
+        Some("refresh_token") => &[
+            "grant_type",
+            "refresh_token",
+            "client_id",
+            "client_secret",
+            "scope",
+        ],
+        Some("authorization_code") => &[
+            "grant_type",
+            "code",
+            "code_verifier",
+            "redirect_uri",
+            "client_id",
+            "client_secret",
+            "scope",
+        ],
+        _ => return Err("grant_type"),
+    };
+    if fields
+        .iter()
+        .any(|(name, _)| !allowed.contains(&name.as_str()))
+    {
+        return Err("unknown_field");
+    }
+    let required = |name: &str| {
+        get(name)
+            .filter(|value| !value.is_empty())
+            .ok_or("missing_field")
+    };
+    let client_id = required("client_id")?.to_string();
+    let client_secret = required("client_secret")?;
+    let scope = get("scope").map(|value| value.to_string());
+    if allowed.contains(&"code") {
+        let code_verifier = get("code_verifier");
+        if code_verifier.as_ref().is_some_and(|value| value.is_empty()) {
+            return Err("missing_field");
+        }
+        Ok(Grant::Code(CodeForm {
+            code: required("code")?,
+            code_verifier,
+            redirect_uri: required("redirect_uri")?.to_string(),
+            client_id,
+            client_secret,
+            scope,
+        }))
+    } else {
+        Ok(Grant::Refresh(RefreshForm {
+            refresh_token: required("refresh_token")?,
+            client_id,
+            client_secret,
+            scope,
+        }))
+    }
+}
+
+/// Space-separated, deduplicated, sorted; a missing scope stays `None` and
+/// an empty one `Some("")`.
+fn normalize_scope(scope: Option<&str>) -> Option<String> {
+    scope.map(|scope| {
+        let mut parts = scope
+            .split(' ')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        parts.sort_unstable();
+        parts.dedup();
+        parts.join(" ")
+    })
+}
+
+// ------------------------------------------------------------------ Google's answer
+
+/// A JSON object whose keys are unique (after unescaping).
+struct StrictObject(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for StrictObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ObjectVisitor;
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = StrictObject;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<StrictObject, A::Error> {
+                let mut fields: Vec<(String, Value)> = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if fields.iter().any(|(existing, _)| *existing == key) {
+                        return Err(de::Error::custom("duplicate key"));
+                    }
+                    let value = map.next_value::<Value>()?;
+                    fields.push((key, value));
+                }
+                Ok(StrictObject(fields))
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
+/// The fields of a token response this program uses (everything else is
+/// dropped).
+struct TokenJson {
+    access_token: Zeroizing<String>,
+    expires_in: Option<u64>,
+    token_type: Option<String>,
+    scope: Option<String>,
+    id_token: Option<Zeroizing<String>>,
+    refresh_token: Option<Zeroizing<String>>,
+}
+
+fn parse_token(body: &[u8]) -> std::result::Result<TokenJson, &'static str> {
+    let object = serde_json::from_slice::<StrictObject>(body).map_err(|_| "malformed_json")?;
+    let mut token = TokenJson {
+        access_token: Zeroizing::new(String::new()),
+        expires_in: None,
+        token_type: None,
+        scope: None,
+        id_token: None,
+        refresh_token: None,
+    };
+    let text = |value: &Value| value.as_str().map(str::to_string).ok_or("malformed_field");
+    for (key, value) in &object.0 {
+        match key.as_str() {
+            "access_token" => token.access_token = Zeroizing::new(text(value)?),
+            "expires_in" => token.expires_in = Some(value.as_u64().ok_or("malformed_field")?),
+            "token_type" => token.token_type = Some(text(value)?),
+            "scope" => token.scope = Some(text(value)?),
+            "id_token" => token.id_token = Some(Zeroizing::new(text(value)?)),
+            "refresh_token" => token.refresh_token = Some(Zeroizing::new(text(value)?)),
+            _ => {}
+        }
+    }
+    if token.access_token.is_empty() {
+        return Err("no_access_token");
+    }
+    Ok(token)
+}
+
+/// Whether Google's error body says exactly `invalid_grant`.
+fn is_invalid_grant(body: &[u8]) -> bool {
+    serde_json::from_slice::<StrictObject>(body).is_ok_and(|object| {
+        object
+            .0
+            .iter()
+            .any(|(key, value)| key == "error" && value.as_str() == Some("invalid_grant"))
+    })
+}
+
+/// The spellings of `secret` a response could carry it in.
+fn secret_forms(secret: &str) -> Vec<String> {
+    let mut forms = vec![secret.to_string()];
+    forms.push(url::form_urlencoded::byte_serialize(secret.as_bytes()).collect());
+    let mut upper = String::new();
+    let mut lower = String::new();
+    for byte in secret.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            upper.push(byte as char);
+            lower.push(byte as char);
+        } else {
+            upper.push_str(&format!("%{byte:02X}"));
+            lower.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    forms.push(upper);
+    forms.push(lower);
+    if let Ok(json) = serde_json::to_string(secret) {
+        let json = json[1..json.len() - 1].to_string();
+        forms.push(json.replace('/', "\\/"));
+        forms.push(json);
+    }
+    forms.sort();
+    forms.dedup();
+    forms
+}
+
+/// Whether `bytes` holds any of `secrets` in any spelling.
+fn leaks(bytes: &[u8], secrets: &[&str]) -> bool {
+    secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .flat_map(|secret| secret_forms(secret))
+        .any(|form| {
+            bytes
+                .windows(form.len())
+                .any(|window| window == form.as_bytes())
+        })
+}
+
+// ------------------------------------------------------------------ the broker
+
+/// Where token requests go: Google through the program's egress policy (its
+/// upstream proxy and self-loop guard); a fixed target only in tests.
+pub(crate) enum Upstream {
+    Clients(Arc<HttpClients>),
+    #[cfg(test)]
+    Fixed {
+        url: String,
+        client: reqwest::Client,
+    },
+}
+
+struct UpstreamReply {
+    status: u16,
+    retry_after: Option<u64>,
+    body: Zeroizing<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FlightKey {
+    generation: u64,
+    slot: Slot,
+    client_id: String,
+    scope: Option<String>,
+}
+
+/// The last successful refresh.
+struct Cached {
+    key: FlightKey,
+    access_token: Zeroizing<String>,
+    token_type: Option<String>,
+    scope: Option<String>,
+    id_token: Option<Zeroizing<String>>,
+    /// Monotonic: the refresh's start plus Google's lifetime.
+    expires_at: Instant,
+}
+
+enum Outcome {
+    Token(Arc<Cached>),
+    InvalidGrant,
+    Status {
+        status: u16,
+        retry_after: Option<u64>,
+        reason: &'static str,
+    },
+}
+
+impl Outcome {
+    fn status(status: u16, reason: &'static str) -> Self {
+        Self::Status {
+            status,
+            retry_after: None,
+            reason,
+        }
+    }
+}
+
+/// A refresh token Google rotated whose write did not succeed: used and
+/// written again until it is on disk.
+struct Rotated {
+    generation: u64,
+    slot: Slot,
+    placeholder: String,
+    refresh_token: Zeroizing<String>,
+}
+
+type Flights = HashMap<FlightKey, watch::Receiver<Option<Arc<Outcome>>>>;
+
+pub(crate) struct Broker {
+    store: Arc<CredentialStore>,
+    upstream: Upstream,
+    total: Duration,
+    cache: Mutex<Option<Arc<Cached>>>,
+    flights: Mutex<Flights>,
+    /// One refresh at a time for the credential file.
+    serial: tokio::sync::Mutex<()>,
+    rotated: Mutex<Option<Rotated>>,
+    warned: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    upstream_calls: std::sync::atomic::AtomicUsize,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Which credential a placeholder names.
+enum Named {
+    Active,
+    Refused,
+    Pending(String),
+}
+
+fn named_by(file: &CredentialFile, placeholder: &str) -> Option<Named> {
+    let active = file
+        .active
+        .as_ref()
+        .is_some_and(|active| constant_time_eq(&active.placeholder, placeholder));
+    let pending = file
+        .open_pending(creds::now_unix())
+        .filter(|pending| constant_time_eq(&pending.placeholder, placeholder));
+    if active {
+        return Some(if file.state == CredState::Active {
+            Named::Active
+        } else {
+            Named::Refused
+        });
+    }
+    pending.map(|pending| Named::Pending(pending.login_id.clone()))
+}
+
+/// The real refresh token of `slot` in `file`, when that slot still has
+/// the placeholder `placeholder` at the same generation.
+fn current_token<'a>(
+    file: &'a CredentialFile,
+    key: &FlightKey,
+    placeholder: &str,
+) -> Option<&'a str> {
+    if file.generation != key.generation {
+        return None;
+    }
+    match &key.slot {
+        Slot::Active => file
+            .active
+            .as_ref()
+            .filter(|active| {
+                file.state == CredState::Active
+                    && constant_time_eq(&active.placeholder, placeholder)
+            })
+            .map(|active| active.refresh_token.as_str()),
+        Slot::Pending(login_id) => file
+            .open_pending(creds::now_unix())
+            .filter(|pending| {
+                &pending.login_id == login_id && constant_time_eq(&pending.placeholder, placeholder)
+            })
+            .map(|pending| pending.refresh_token.as_str()),
+    }
+}
+
+/// Every real refresh token `file` holds.
+fn file_secrets(file: &CredentialFile) -> Vec<&str> {
+    file.active
+        .iter()
+        .map(|active| active.refresh_token.as_str())
+        .chain(
+            file.pending
+                .iter()
+                .map(|pending| pending.refresh_token.as_str()),
+        )
+        .collect()
+}
+
+fn retry_after(seconds: Option<u64>) -> u64 {
+    seconds.unwrap_or(RETRY_AFTER_DEFAULT).min(RETRY_AFTER_MAX)
+}
+
+/// An upstream answer that is neither a token nor `invalid_grant`. Never a
+/// 4xx for agy: it keeps its token on a 5xx.
+fn upstream_failure(reply: &UpstreamReply) -> Outcome {
+    match reply.status {
+        300..=399 => Outcome::status(502, "upstream_redirect"),
+        429 => Outcome::Status {
+            status: 503,
+            retry_after: Some(retry_after(reply.retry_after)),
+            reason: "upstream_rate_limited",
+        },
+        503 => Outcome::status(503, "upstream_503"),
+        504 => Outcome::status(504, "upstream_504"),
+        500..=599 => Outcome::status(502, "upstream_5xx"),
+        401 | 403 | 407 => Outcome::status(502, "upstream_denied"),
+        400 => Outcome::status(502, "upstream_400"),
+        _ => Outcome::status(502, "upstream_status"),
+    }
+}
+
+impl Broker {
+    pub(crate) fn new(store: CredentialStore, upstream: Upstream) -> Self {
+        Self::with_total(store, upstream, REFRESH_TOTAL)
+    }
+
+    fn with_total(store: CredentialStore, upstream: Upstream, total: Duration) -> Self {
+        Self {
+            store: Arc::new(store),
+            upstream,
+            total,
+            cache: Mutex::new(None),
+            flights: Mutex::new(HashMap::new()),
+            serial: tokio::sync::Mutex::new(()),
+            rotated: Mutex::new(None),
+            warned: Mutex::new(None),
+            #[cfg(test)]
+            upstream_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) async fn handle(self: &Arc<Self>, request: &TokenRequest) -> Reply {
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + self.total;
+        let (grant, reply) = match validate(request) {
+            Err(reason) => ("none", Reply::empty(502, reason)),
+            Ok(Grant::Refresh(form)) => ("refresh_token", self.refresh(form, deadline).await),
+            Ok(Grant::Code(form)) => ("authorization_code", self.exchange(form, deadline).await),
+        };
+        log_event(format!(
+            "token grant={grant} status={} reason={} ms={}",
+            reply.status,
+            reply.reason,
+            started.elapsed().as_millis()
+        ));
+        reply
+    }
+
+    async fn load(&self) -> std::result::Result<Option<CredentialFile>, creds::LoadError> {
+        let store = Arc::clone(&self.store);
+        generation::spawn_blocking_env(move || store.load())
+            .await
+            .unwrap_or(Err(creds::LoadError::Unreadable))
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&CredentialStore) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let store = Arc::clone(&self.store);
+        generation::spawn_blocking_env(move || work(&store))
+            .await
+            .map_err(|_| anyhow::anyhow!("the agy credential task failed"))?
+    }
+
+    fn not_ours(&self) -> Reply {
+        let mut warned = lock(&self.warned);
+        if warned.is_none_or(|last| last.elapsed() >= WARN_INTERVAL) {
+            *warned = Some(Instant::now());
+            log_event(
+                "warning: a refresh token that is not this program's placeholder was refused; run the agy login again"
+                    .to_string(),
+            );
+        }
+        Reply::empty(502, "not_placeholder")
+    }
+
+    fn cached(&self, key: &FlightKey) -> Option<Arc<Cached>> {
+        lock(&self.cache)
+            .as_ref()
+            .filter(|cached| {
+                cached.key == *key
+                    && cached.expires_at.saturating_duration_since(Instant::now()) > MIN_REUSE
+            })
+            .cloned()
+    }
+
+    /// The access token answer for `cached`, with the lifetime it really
+    /// has left, checked to carry none of `secrets`.
+    fn token_reply(cached: &Cached, secrets: &[&str]) -> Reply {
+        let remaining = cached
+            .expires_at
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .max(1);
+        let mut body = Map::new();
+        body.insert(
+            "access_token".into(),
+            Value::String(cached.access_token.to_string()),
+        );
+        body.insert("expires_in".into(), Value::from(remaining));
+        body.insert(
+            "token_type".into(),
+            Value::String(cached.token_type.clone().unwrap_or_else(|| "Bearer".into())),
+        );
+        if let Some(scope) = &cached.scope {
+            body.insert("scope".into(), Value::String(scope.clone()));
+        }
+        if let Some(id_token) = &cached.id_token {
+            body.insert("id_token".into(), Value::String(id_token.to_string()));
+        }
+        Self::checked(200, Value::Object(body), secrets, "ok")
+    }
+
+    /// `body` as JSON, or an empty 502 when it carries a secret.
+    fn checked(status: u16, body: Value, secrets: &[&str], reason: &'static str) -> Reply {
+        let bytes = Zeroizing::new(serde_json::to_vec(&body).unwrap_or_default());
+        if bytes.is_empty() || leaks(&bytes, secrets) {
+            return Reply::empty(502, "secret_in_response");
+        }
+        Reply {
+            status,
+            body: bytes,
+            retry_after: None,
+            reason,
+        }
+    }
+
+    async fn refresh(self: &Arc<Self>, form: RefreshForm, deadline: tokio::time::Instant) -> Reply {
+        let file = match self.load().await {
+            Ok(Some(file)) => file,
+            Ok(None) => return self.not_ours(),
+            Err(_) => return Reply::empty(503, "storage_unreadable"),
+        };
+        let slot = match named_by(&file, &form.refresh_token) {
+            Some(Named::Active) => Slot::Active,
+            Some(Named::Pending(login_id)) => Slot::Pending(login_id),
+            Some(Named::Refused) => return Reply::empty(502, "reauth_required"),
+            None => return self.not_ours(),
+        };
+        let key = FlightKey {
+            generation: file.generation,
+            slot,
+            client_id: form.client_id.clone(),
+            scope: normalize_scope(form.scope.as_deref()),
+        };
+        let mut secrets = file_secrets(&file);
+        secrets.push(form.client_secret.as_str());
+        let rotated = lock(&self.rotated)
+            .as_ref()
+            .map(|rotated| Zeroizing::new(rotated.refresh_token.to_string()));
+        if let Some(rotated) = &rotated {
+            secrets.push(rotated.as_str());
+        }
+        let outcome = match self.cached(&key) {
+            Some(cached) => Arc::new(Outcome::Token(cached)),
+            None => self.join_flight(key, form.clone(), deadline).await,
+        };
+        match outcome.as_ref() {
+            Outcome::Token(cached) => Self::token_reply(cached, &secrets),
+            Outcome::InvalidGrant => Self::checked(
+                400,
+                json!({"error": "invalid_grant"}),
+                &secrets,
+                "invalid_grant",
+            ),
+            Outcome::Status {
+                status,
+                retry_after,
+                reason,
+            } => Reply {
+                retry_after: *retry_after,
+                ..Reply::empty(*status, reason)
+            },
+        }
+    }
+
+    /// Waits for the refresh of `key`, starting it when none is under way.
+    /// Every request of one flight gets the same outcome, a failure too.
+    async fn join_flight(
+        self: &Arc<Self>,
+        key: FlightKey,
+        form: RefreshForm,
+        deadline: tokio::time::Instant,
+    ) -> Arc<Outcome> {
+        let mut receiver = {
+            let mut flights = lock(&self.flights);
+            match flights.get(&key) {
+                Some(receiver) => receiver.clone(),
+                None => {
+                    let (sender, receiver) = watch::channel(None);
+                    flights.insert(key.clone(), receiver.clone());
+                    let broker = Arc::clone(self);
+                    generation::spawn_env(async move {
+                        broker.lead(key, form, deadline, sender).await;
+                    });
+                    receiver
+                }
+            }
+        };
+        match timeout_at(deadline, receiver.wait_for(Option::is_some)).await {
+            Ok(Ok(outcome)) => outcome
+                .clone()
+                .unwrap_or_else(|| Arc::new(Outcome::status(502, "leader_gone"))),
+            Ok(Err(_)) => Arc::new(Outcome::status(502, "leader_gone")),
+            Err(_) => Arc::new(Outcome::status(504, "timeout")),
+        }
+    }
+
+    /// The flight's leader: its own task, so a requester that goes away
+    /// does not cancel it; its entry leaves the table however it ends.
+    async fn lead(
+        self: Arc<Self>,
+        key: FlightKey,
+        form: RefreshForm,
+        deadline: tokio::time::Instant,
+        sender: watch::Sender<Option<Arc<Outcome>>>,
+    ) {
+        struct Leave<'a> {
+            broker: &'a Broker,
+            key: &'a FlightKey,
+            mine: watch::Receiver<Option<Arc<Outcome>>>,
+        }
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                let mut flights = lock(&self.broker.flights);
+                if flights
+                    .get(self.key)
+                    .is_some_and(|receiver| receiver.same_channel(&self.mine))
+                {
+                    flights.remove(self.key);
+                }
+            }
+        }
+        let _leave = Leave {
+            broker: &self,
+            key: &key,
+            mine: sender.subscribe(),
+        };
+        let outcome = timeout_at(deadline, self.refresh_upstream(&key, &form))
+            .await
+            .unwrap_or_else(|_| Outcome::status(504, "timeout"));
+        let _ = sender.send(Some(Arc::new(outcome)));
+    }
+
+    async fn refresh_upstream(&self, key: &FlightKey, form: &RefreshForm) -> Outcome {
+        let _serial = self.serial.lock().await;
+        let placeholder: &str = &form.refresh_token;
+        // A rotated token whose write failed is written again first, so the
+        // file read below holds it when that succeeds.
+        self.retry_rotated().await;
+        let file = match self.load().await {
+            Ok(Some(file)) => file,
+            Ok(None) => return Outcome::status(502, "stale_generation"),
+            Err(_) => return Outcome::status(503, "storage_unreadable"),
+        };
+        let Some(stored) = current_token(&file, key, placeholder) else {
+            return Outcome::status(502, "stale_generation");
+        };
+        // A refresh of the same key that finished while this one queued.
+        if let Some(cached) = self.cached(key) {
+            return Outcome::Token(cached);
+        }
+        let refresh_token = lock(&self.rotated)
+            .as_ref()
+            .filter(|rotated| {
+                rotated.generation == key.generation
+                    && rotated.slot == key.slot
+                    && constant_time_eq(&rotated.placeholder, placeholder)
+            })
+            .map(|rotated| Zeroizing::new(rotated.refresh_token.to_string()))
+            .unwrap_or_else(|| Zeroizing::new(stored.to_string()));
+        let mut fields: Vec<(&str, &str)> = vec![
+            ("client_id", form.client_id.as_str()),
+            ("client_secret", form.client_secret.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.as_str()),
+        ];
+        if let Some(scope) = &form.scope {
+            fields.push(("scope", scope.as_str()));
+        }
+        let started = Instant::now();
+        let reply = self.post(&fields).await;
+        // The credential may have changed while Google answered: a result
+        // for an older generation is never written nor cached.
+        let after = match self.load().await {
+            Ok(Some(file)) => file,
+            Ok(None) => return Outcome::status(502, "stale_generation"),
+            Err(_) => return Outcome::status(503, "storage_unreadable"),
+        };
+        if current_token(&after, key, placeholder).is_none() {
+            return Outcome::status(502, "stale_generation");
+        }
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(reason) => return Outcome::status(502, reason),
+        };
+        if reply.status == 400 && is_invalid_grant(&reply.body) {
+            return self.refused(key, placeholder).await;
+        }
+        if reply.status != 200 {
+            return upstream_failure(&reply);
+        }
+        let token = match parse_token(&reply.body) {
+            Ok(token) => token,
+            Err(reason) => return Outcome::status(502, reason),
+        };
+        let Some(lifetime) = token
+            .expires_in
+            .filter(|value| EXPIRES_IN_RANGE.contains(value))
+        else {
+            return Outcome::status(502, "bad_expires_in");
+        };
+        if let Some(rotated) = token
+            .refresh_token
+            .as_ref()
+            .filter(|rotated| !constant_time_eq(rotated, &refresh_token))
+            && !self.store_rotation(key, placeholder, rotated).await
+        {
+            return Outcome::status(502, "stale_generation");
+        }
+        let cached = Arc::new(Cached {
+            key: key.clone(),
+            access_token: token.access_token,
+            token_type: token.token_type,
+            scope: token.scope,
+            id_token: token.id_token,
+            expires_at: started + Duration::from_secs(lifetime),
+        });
+        *lock(&self.cache) = Some(Arc::clone(&cached));
+        Outcome::Token(cached)
+    }
+
+    /// Google refused the credential: the active one is marked (agy then
+    /// gets `invalid_grant` and the user logs in again); a pending one is a
+    /// failed login only.
+    async fn refused(&self, key: &FlightKey, placeholder: &str) -> Outcome {
+        if key.slot != Slot::Active {
+            return Outcome::InvalidGrant;
+        }
+        let generation = key.generation;
+        let placeholder = placeholder.to_string();
+        match self
+            .blocking(move |store| creds::mark_reauth_required(store, generation, &placeholder))
+            .await
+        {
+            Ok((true, Persist::Written)) => {
+                *lock(&self.cache) = None;
+                Outcome::InvalidGrant
+            }
+            Ok((false, _)) => Outcome::status(502, "stale_generation"),
+            _ => Outcome::status(503, "storage_write_failed"),
+        }
+    }
+
+    /// Writes a rotated refresh token; on a failed write it stays in memory
+    /// and is used and written again. `false`: the credential moved on.
+    async fn store_rotation(&self, key: &FlightKey, placeholder: &str, rotated: &str) -> bool {
+        let (generation, slot) = (key.generation, key.slot.clone());
+        let (owned_placeholder, owned_token) =
+            (placeholder.to_string(), Zeroizing::new(rotated.to_string()));
+        let written = self
+            .blocking(move |store| {
+                creds::store_rotated(store, generation, &slot, &owned_placeholder, &owned_token)
+            })
+            .await;
+        match written {
+            Ok((false, _)) => false,
+            Ok((true, Persist::Written)) => {
+                *lock(&self.rotated) = None;
+                true
+            }
+            _ => {
+                log_event("warning: storage reason=rotation_write_failed".to_string());
+                *lock(&self.rotated) = Some(Rotated {
+                    generation: key.generation,
+                    slot: key.slot.clone(),
+                    placeholder: placeholder.to_string(),
+                    refresh_token: Zeroizing::new(rotated.to_string()),
+                });
+                true
+            }
+        }
+    }
+
+    /// Writes a rotated refresh token kept in memory again.
+    async fn retry_rotated(&self) {
+        let pending = lock(&self.rotated).as_ref().map(|rotated| {
+            (
+                rotated.generation,
+                rotated.slot.clone(),
+                rotated.placeholder.clone(),
+                Zeroizing::new(rotated.refresh_token.to_string()),
+            )
+        });
+        let Some((generation, slot, placeholder, token)) = pending else {
+            return;
+        };
+        let written = self
+            .blocking(move |store| {
+                creds::store_rotated(store, generation, &slot, &placeholder, &token)
+            })
+            .await;
+        match written {
+            Ok((true, Persist::Written)) | Ok((false, _)) => *lock(&self.rotated) = None,
+            _ => {}
+        }
+    }
+
+    /// An authorization code, inside the armed login window only. The new
+    /// refresh token is written as pending before agy gets the placeholder;
+    /// a refused code fails this login and nothing else.
+    async fn exchange(&self, form: CodeForm, deadline: tokio::time::Instant) -> Reply {
+        let file = match self.load().await {
+            Ok(Some(file)) => file,
+            Ok(None) => return Reply::empty(502, "no_login_window"),
+            Err(_) => return Reply::empty(503, "storage_unreadable"),
+        };
+        let Some(window) = file
+            .pending_login
+            .clone()
+            .filter(|window| window.is_open(creds::now_unix()))
+        else {
+            return Reply::empty(502, "no_login_window");
+        };
+        let mut fields: Vec<(&str, &str)> = vec![
+            ("client_id", form.client_id.as_str()),
+            ("client_secret", form.client_secret.as_str()),
+            ("code", form.code.as_str()),
+        ];
+        if let Some(verifier) = &form.code_verifier {
+            fields.push(("code_verifier", verifier.as_str()));
+        }
+        fields.push(("grant_type", "authorization_code"));
+        fields.push(("redirect_uri", form.redirect_uri.as_str()));
+        if let Some(scope) = &form.scope {
+            fields.push(("scope", scope.as_str()));
+        }
+        let reply = match timeout_at(deadline, self.post(&fields)).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(reason)) => return Reply::empty(502, reason),
+            Err(_) => return Reply::empty(504, "timeout"),
+        };
+        if reply.status != 200 {
+            return match upstream_failure(&reply) {
+                Outcome::Status {
+                    status: 503,
+                    retry_after,
+                    reason,
+                } => Reply {
+                    retry_after,
+                    ..Reply::empty(503, reason)
+                },
+                Outcome::Status { status: 504, .. } => Reply::empty(504, "upstream_504"),
+                _ => Reply::empty(502, "code_rejected"),
+            };
+        }
+        let token = match parse_token(&reply.body) {
+            Ok(token) => token,
+            Err(reason) => return Reply::empty(502, reason),
+        };
+        let Some(lifetime) = token
+            .expires_in
+            .filter(|value| EXPIRES_IN_RANGE.contains(value))
+        else {
+            return Reply::empty(502, "bad_expires_in");
+        };
+        let Some(refresh_token) = token
+            .refresh_token
+            .clone()
+            .filter(|value| !value.is_empty())
+        else {
+            return Reply::empty(502, "no_refresh_token");
+        };
+        let login_id = window.login_id.clone();
+        let real = Zeroizing::new(refresh_token.to_string());
+        let recorded = timeout_at(
+            deadline,
+            self.blocking(move |store| creds::record_pending(store, &login_id, &real)),
+        )
+        .await;
+        let placeholder = match recorded {
+            Ok(Ok((Some(placeholder), Persist::Written))) => placeholder,
+            Ok(Ok((None, _))) => return Reply::empty(502, "no_login_window"),
+            Ok(_) => return Reply::empty(503, "storage_write_failed"),
+            Err(_) => return Reply::empty(504, "timeout"),
+        };
+        let mut body = Map::new();
+        body.insert(
+            "access_token".into(),
+            Value::String(token.access_token.to_string()),
+        );
+        body.insert("expires_in".into(), Value::from(lifetime));
+        body.insert(
+            "token_type".into(),
+            Value::String(token.token_type.clone().unwrap_or_else(|| "Bearer".into())),
+        );
+        body.insert("refresh_token".into(), Value::String(placeholder));
+        if let Some(scope) = &token.scope {
+            body.insert("scope".into(), Value::String(scope.clone()));
+        }
+        if let Some(id_token) = &token.id_token {
+            body.insert("id_token".into(), Value::String(id_token.to_string()));
+        }
+        let mut secrets: Vec<&str> = file_secrets(&file);
+        secrets.extend([
+            refresh_token.as_str(),
+            form.client_secret.as_str(),
+            form.code.as_str(),
+        ]);
+        if let Some(verifier) = &form.code_verifier {
+            secrets.push(verifier.as_str());
+        }
+        Self::checked(200, Value::Object(body), &secrets, "ok")
+    }
+
+    /// One form POST to Google: only the given fields, re-encoded, no header
+    /// of agy's; the whole answer read within a size limit; no redirect.
+    async fn post(
+        &self,
+        fields: &[(&str, &str)],
+    ) -> std::result::Result<UpstreamReply, &'static str> {
+        #[cfg(test)]
+        self.upstream_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (client, url) = match &self.upstream {
+            Upstream::Clients(http) => (
+                http.for_url(GOOGLE_TOKEN_URL)
+                    .await
+                    .map_err(|_| "upstream_route")?,
+                GOOGLE_TOKEN_URL.to_string(),
+            ),
+            #[cfg(test)]
+            Upstream::Fixed { url, client } => (client.clone(), url.clone()),
+        };
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(fields.iter().copied())
+            .finish();
+        let body = Zeroizing::new(body);
+        let mut response = client
+            .post(url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("accept", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|_| "upstream_network")?;
+        let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|value| value.parse::<u64>().ok());
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(chunk) = response.chunk().await.map_err(|_| "upstream_network")? {
+            if bytes.len() + chunk.len() > MAX_UPSTREAM_BODY {
+                return Err("upstream_too_large");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(UpstreamReply {
+            status,
+            retry_after,
+            body: bytes,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "local_proxy_agy_tests.rs"]
+mod tests;

@@ -179,6 +179,11 @@ macro_rules! eprintln {
 #[path = "local_proxy_generation.rs"]
 pub(crate) mod generation;
 
+/// AITP only: the agy (Antigravity CLI) entry point (declared after the log
+/// macro, which it uses).
+#[path = "local_proxy_agy.rs"]
+pub(crate) mod agy;
+
 #[derive(Clone)]
 pub struct Config {
     pub listen: String,
@@ -273,6 +278,9 @@ struct State {
     retire: Option<Arc<generation::Retire>>,
     /// The single service: Desktop state writes of this generation.
     desktop_guard: Option<generation::DesktopGuard>,
+    /// AITP only: the agy OAuth broker, when the agy entry is enabled in
+    /// this (default) environment.
+    agy: Option<Arc<agy::Broker>>,
 }
 
 struct UpstreamRoute {
@@ -499,8 +507,40 @@ pub(crate) async fn run_with_profiles<F>(
 where
     F: std::future::Future<Output = std::io::Result<()>>,
 {
-    let mut state = State::new(cfg, env)?;
+    // AITP's agy listener comes first: the egress policy must know it (a
+    // user proxy set to it would be a loop).
+    let agy_dir = agy::enabled_dir(&env);
+    let mut agy_listener = match &agy_dir {
+        Some(dir) => {
+            let mut reserved = vec![];
+            if let Ok(main) = cfg.listen.parse::<SocketAddr>() {
+                reserved.push(main.port());
+            }
+            reserved.extend(crate::claude_desktop::preferred_port(
+                cfg.desktop_config_root.as_deref(),
+                &cfg.listen,
+            ));
+            match agy::bind_listener(dir, &reserved).await {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    eprintln!("agy listener unavailable: {error:#}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let agy_address = agy_listener
+        .as_ref()
+        .and_then(|listener| listener.local_addr().ok());
+    let mut state = State::build(cfg, env, None, &agy_address.into_iter().collect::<Vec<_>>())?;
     state.profiles = profiles.map(Arc::new);
+    if let (Some(dir), Some(_)) = (&agy_dir, &agy_listener) {
+        state.agy = Some(Arc::new(agy::Broker::new(
+            crate::agy_credentials::CredentialStore::new(dir.clone()),
+            agy::Upstream::Clients(Arc::clone(&state.http)),
+        )));
+    }
     let state = Arc::new(state);
     eprintln!(
         "upstream proxy: {}",
@@ -539,6 +579,18 @@ where
             None
         }
     };
+    // Published only after both binds.
+    if let (Some(dir), Some(address)) = (&agy_dir, agy_address) {
+        match crate::agy_credentials::endpoint_bytes(address, &state.listen).and_then(|bytes| {
+            state.private_state_write(&dir.join(crate::agy_credentials::ENDPOINT_FILE), &bytes)
+        }) {
+            Ok(()) => eprintln!("agy listener on http://{address}"),
+            Err(error) => {
+                eprintln!("agy listener unavailable: {error:#}");
+                agy_listener = None;
+            }
+        }
+    }
     eprintln!(
         "{brand_binary} local proxy listening on http://{}",
         state.listen,
@@ -585,6 +637,25 @@ where
                     }
                 });
             }
+            accepted = async {
+                match &agy_listener {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let (stream, remote_addr) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        eprintln!("agy listener stopped after accept error: {error}");
+                        agy_listener = None;
+                        continue;
+                    }
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = handle_client_on(state, stream, remote_addr, EntryPoint::Agy).await;
+                });
+            }
             signal = shutdown() => {
                 signal.context("failed to listen for Ctrl-C")?;
                 eprintln!("{brand_binary} local proxy stopped", brand_binary = BRAND.binary_name);
@@ -601,17 +672,22 @@ impl State {
         Self::new(cfg, EnvContext::process())
     }
 
+    #[cfg(test)]
     fn new(cfg: Config, env: Arc<EnvContext>) -> Result<Self> {
-        Self::build(cfg, env, None)
+        Self::build(cfg, env, None, &[])
     }
 
     /// `managed`: the single service's snapshot of every managed listener
     /// and CA (never an upstream proxy, never trusted upstream); `None`
     /// for this listener and CA only.
+    /// `extra_listens` (a per-environment proxy): this program's other
+    /// listeners of this process (the agy listener), never an upstream
+    /// proxy either.
     fn build(
         cfg: Config,
         env: Arc<EnvContext>,
         managed: Option<&generation::ManagedSet>,
+        extra_listens: &[SocketAddr],
     ) -> Result<Self> {
         ensure_rustls_crypto_provider();
 
@@ -678,7 +754,19 @@ impl State {
         })
         .collect();
         let upstream = match managed {
-            None => UpstreamProxy::new(cfg.upstream_proxy.as_deref(), Some(listen_addr), gateways),
+            None if extra_listens.is_empty() => {
+                UpstreamProxy::new(cfg.upstream_proxy.as_deref(), Some(listen_addr), gateways)
+            }
+            None => UpstreamProxy::new_with(
+                cfg.upstream_proxy.as_deref(),
+                crate::upstream_proxy::Listen::managed(
+                    Some(listen_addr),
+                    extra_listens.to_vec(),
+                    true,
+                ),
+                gateways,
+                None,
+            ),
             Some(managed) => UpstreamProxy::new_with(
                 cfg.upstream_proxy.as_deref(),
                 crate::upstream_proxy::Listen::managed(
@@ -755,6 +843,7 @@ impl State {
             claude_desktop: claude_desktop::DesktopCaches::default(),
             retire: None,
             desktop_guard: None,
+            agy: None,
         })
     }
 
@@ -782,6 +871,16 @@ impl State {
         match &self.desktop_guard {
             None => crate::claude_desktop::private_write(path, bytes),
             Some(guard) => guard.write(path, bytes),
+        }
+    }
+
+    /// Writes a private state file of this proxy (`private_file::write`);
+    /// in the single service only while this generation is current and not
+    /// retired, like a Desktop state write.
+    fn private_state_write(&self, path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+        match &self.desktop_guard {
+            None => crate::private_file::write(path, bytes),
+            Some(guard) => guard.guarded(|| crate::private_file::write(path, bytes)),
         }
     }
 
@@ -1041,6 +1140,9 @@ fn is_benign_direct_tunnel_close(err: &anyhow::Error) -> bool {
 enum EntryPoint {
     Main,
     ClaudeDesktop,
+    /// AITP only: agy's own listener with its own routing table (see
+    /// `local_proxy_agy.rs`); never reaches the main entry's handling.
+    Agy,
 }
 
 impl EntryPoint {
@@ -1052,6 +1154,7 @@ impl EntryPoint {
         match self {
             Self::Main => is_managed_host(host),
             Self::ClaudeDesktop => host == "claude.ai" || host == ANTHROPIC_HOST,
+            Self::Agy => host == agy::OAUTH_HOST,
         }
     }
 }
@@ -1083,6 +1186,9 @@ async fn handle_client_on(
     remote_addr: SocketAddr,
     entry: EntryPoint,
 ) -> Result<()> {
+    if entry == EntryPoint::Agy {
+        return agy::serve_connection(state, stream).await;
+    }
     let peer = stream
         .peer_addr()
         .map(|addr| addr.to_string())

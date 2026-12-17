@@ -247,6 +247,20 @@ impl EnvContext {
         }
     }
 
+    /// AITP's agy files: the default environment's directory; `None` in
+    /// an isolated environment (agy always uses the default one) or when
+    /// the program directory cannot be resolved.
+    pub(crate) fn agy_root(&self) -> Option<PathBuf> {
+        match &self.source {
+            Source::Process => (!crate::environment_scope::isolated())
+                .then(crate::app_config_dir)
+                .and_then(Result::ok),
+            Source::Registered(registered) => (registered.identity.id
+                == crate::env_identity::EnvId::Default)
+                .then(|| registered.identity.dir.clone()),
+        }
+    }
+
     /// The Claude Desktop identity root (Linux only); an error when the
     /// program directory cannot be resolved there.
     pub(crate) fn desktop_config_root(&self) -> Result<Option<PathBuf>> {

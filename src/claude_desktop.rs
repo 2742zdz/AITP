@@ -62,6 +62,23 @@ pub(crate) async fn bind_if_initialized_avoiding(
     Ok(None)
 }
 
+/// The port the Desktop listener prefers (what it published last time), so
+/// that another listener of this program does not take it.
+pub(crate) fn preferred_port(root: Option<&Path>, main_listen: &str) -> Option<u16> {
+    #[cfg(target_os = "linux")]
+    {
+        let root = root?;
+        if root.join("desktop/claude/state/identity.json").is_file() {
+            return read_endpoint(root, main_listen)
+                .ok()
+                .map(|address| address.port());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (root, main_listen);
+    None
+}
+
 #[cfg(target_os = "linux")]
 async fn bind_listener_avoiding(
     root: &Path,
