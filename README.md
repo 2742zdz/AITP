@@ -493,6 +493,17 @@ again.
   `aitp update` replaces the program can leave the service in the other
   state. Run `aitp --environment all restart` afterwards.
 
+## agy (Google Antigravity CLI)
+
+`aitp agy login` signs agy in through AITP: agy keeps only a placeholder,
+AITP keeps the real Google refresh token and refreshes agy's access tokens.
+It also puts an `agy` entry first on `PATH` (new terminals), so plain `agy`
+runs through AITP; `aitp agy -- <arguments>` does the same without `PATH`.
+`aitp agy status` and `aitp agy logout` complete the set. IDEs, cron and
+systemd need `PATH` set explicitly. See [docs/agy.md](docs/agy.md) for the
+details, a custom `AITP_HOME` and the known limitations (telemetry can also
+be turned off in agy's `/config`).
+
 ## Upgrading from 0.2.x
 
 0.2.x ran one background service per environment. `aitp migrate` replaces

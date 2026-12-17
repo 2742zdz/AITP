@@ -349,6 +349,15 @@ aitp --environment claude-<24 位十六进制> logs    # 某个环境的日志
 - Linux 和 macOS：`aitp update` 替换程序期间，在另一个终端运行的 `start` 或 `stop`
   可能让服务停在相反的状态。之后运行 `aitp --environment all restart`。
 
+## agy（Google Antigravity CLI）
+
+`aitp agy login` 让 agy 经 AITP 登录：agy 只保存占位值，真实的 Google refresh
+token 由 AITP 保管并代为刷新 access token。它还会把 `agy` 入口放到 `PATH` 最前面
+（新开终端生效），直接运行 `agy` 就经过 AITP；不依赖 `PATH` 时用
+`aitp agy -- <参数>`。另有 `aitp agy status`、`aitp agy logout`。IDE、cron、systemd
+需要显式设置 `PATH`。详情、自定义 `AITP_HOME` 和已知限制（遥测也可以在 agy 的
+`/config` 里关闭）见 [docs/agy.md](docs/agy.md)。
+
 ## 从 0.2.x 升级
 
 0.2.x 为每个环境运行一个后台服务。`aitp migrate` 把它们换成 0.3.0 的一个服务：找到

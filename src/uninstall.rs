@@ -85,16 +85,18 @@ enum Area {
     Services,
     Claude,
     Codex,
+    Agy,
     VSCode,
     Certificates,
     Data,
     Program,
 }
 
-const AREAS: [Area; 7] = [
+const AREAS: [Area; 8] = [
     Area::Services,
     Area::Claude,
     Area::Codex,
+    Area::Agy,
     Area::VSCode,
     Area::Certificates,
     Area::Data,
@@ -107,6 +109,7 @@ impl Area {
             Self::Services => "Services".into(),
             Self::Claude => "Claude Code".into(),
             Self::Codex => "Codex".into(),
+            Self::Agy => "agy (Google Antigravity CLI)".into(),
             Self::VSCode => "VSCode".into(),
             Self::Certificates => "Certificates".into(),
             Self::Data => {
@@ -975,6 +978,10 @@ fn build_plan(discovery: &Discovery, args: &Args, single_service: bool) -> Resul
             );
         }
     }
+    // Before the program's user PATH entry (Windows): both edit one value.
+    if crate::policy().cli == crate::Cli::Multi {
+        plan_agy(discovery, &mut plan)?;
+    }
     plan_vscode(discovery, &mut plan);
     plan_certificates(discovery, &mut plan)?;
     plan_data(discovery, &mut plan, single_service)?;
@@ -1521,6 +1528,124 @@ fn plan_codex(_discovery: &Discovery, product: &ProductDir, plan: &mut Plan) {
 }
 
 // ---------------------------------------------------------------- VSCode
+
+// --------------------------------------------------------------- agy
+
+/// What `aitp agy login` wrote outside the program root: agy's token file
+/// (only while it holds one of this program's placeholders), the `agy`
+/// entry and the blocks that put it on `PATH` (only as written).
+fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
+    use crate::agy_cli::{self, AgyToken};
+    let root = &discovery.root;
+    let file = crate::agy_credentials::CredentialStore::new(root.clone())
+        .load()
+        .ok()
+        .flatten();
+    let token = agy_cli::agy_token_path(&discovery.home);
+    match agy_cli::read_agy_token(&token) {
+        AgyToken::Missing => {}
+        AgyToken::Unusable(why) => plan.note(
+            Area::Agy,
+            token.display().to_string(),
+            Outcome::Kept(format!("not checked ({why}); agy's own file")),
+        ),
+        AgyToken::RefreshToken(value) if agy_cli::is_own_placeholder(&value, file.as_ref()) => {
+            if let Some(original) = read_existing(&token)? {
+                plan.act(
+                    Area::Agy,
+                    format!(
+                        "remove {} (agy's sign-in through {brand_product})",
+                        token.display(),
+                        brand_product = BRAND.product_name
+                    ),
+                    Action::Edit {
+                        path: token.clone(),
+                        original,
+                        replacement: None,
+                        private: false,
+                    },
+                );
+            }
+            let session = agy_cli::agy_session_path(&token);
+            if fs::symlink_metadata(&session).is_ok_and(|meta| meta.is_file()) {
+                plan.remove_file(Area::Agy, session);
+            }
+        }
+        AgyToken::RefreshToken(_) => plan.note(
+            Area::Agy,
+            token.display().to_string(),
+            Outcome::Kept("agy's own sign-in".into()),
+        ),
+    }
+    let state = agy_cli::read_shell_state(root);
+    for record in &state.files {
+        let label = format!("agy entry block in {}", record.path.display());
+        match fs::symlink_metadata(&record.path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Ok(meta) if !meta.is_file() => plan.note(
+                Area::Agy,
+                label,
+                Outcome::Manual("no longer a regular file; remove the block yourself".into()),
+            ),
+            Ok(_) | Err(_) => {
+                let Some(original) = read_existing(&record.path)? else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&original);
+                match agy_cli::remove_shell_block(&text, Some(&record.block)) {
+                    Ok(None) => {}
+                    Ok(Some(next)) if String::from_utf8(original.clone()).is_ok() => plan.act(
+                        Area::Agy,
+                        format!("remove the agy entry block from {}", record.path.display()),
+                        Action::Edit {
+                            path: record.path.clone(),
+                            original,
+                            replacement: Some(next.into_bytes()),
+                            private: false,
+                        },
+                    ),
+                    Ok(Some(_)) => plan.note(
+                        Area::Agy,
+                        label,
+                        Outcome::Manual("the file is not UTF-8; remove the block yourself".into()),
+                    ),
+                    Err(why) => plan.note(
+                        Area::Agy,
+                        label,
+                        Outcome::Manual(format!("{why}; remove it yourself")),
+                    ),
+                }
+            }
+        }
+    }
+    let shims = root.join(agy_cli::SHIMS_DIR);
+    match fs::symlink_metadata(&shims) {
+        Ok(meta) if meta.is_dir() => {
+            for name in ["agy", "agy.exe", agy_cli::SHIM_RECORD] {
+                let path = shims.join(name);
+                if fs::symlink_metadata(&path).is_ok() {
+                    plan.remove_file(Area::Agy, path);
+                }
+            }
+            for path in matching_files(&shims, agy_cli::is_entry_leftover)? {
+                plan.remove_file(Area::Agy, path);
+            }
+            plan.remove_empty_dir(Area::Agy, shims.clone());
+        }
+        Ok(_) => plan.note(
+            Area::Agy,
+            shims.display().to_string(),
+            Outcome::Kept("not a directory; nothing is removed through it".into()),
+        ),
+        Err(_) => {}
+    }
+    // Also when the directory is already gone, so a rerun converges.
+    #[cfg(windows)]
+    if state.windows_path_entry.is_some() || shims.exists() {
+        plan_windows_user_path_in(&shims, Area::Agy, plan)?;
+    }
+    Ok(())
+}
 
 fn plan_vscode(discovery: &Discovery, plan: &mut Plan) {
     let Some(home) = crate::home_dir() else {
@@ -2692,8 +2817,9 @@ fn remove_path_entries(value: &str, directory: &str) -> Option<String> {
     (kept.len() != parts.len()).then(|| kept.join(";"))
 }
 
+/// The user PATH value and its registry kind (`None`: no value).
 #[cfg(windows)]
-fn plan_windows_user_path(directory: &Path, plan: &mut Plan) -> Result<()> {
+fn read_user_path() -> Result<Option<(String, String)>> {
     const SCRIPT: &str = r#"
 $ErrorActionPreference='Stop'
 $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$false)
@@ -2704,24 +2830,52 @@ try{
   [pscustomobject]@{value=[string]$v;kind=[string]$k.GetValueKind('Path')}|ConvertTo-Json -Compress
 }finally{$k.Close()}
 "#;
-    let output = match powershell(SCRIPT, &[], Duration::from_secs(30)) {
-        Ok(output) => output,
+    let output = powershell(SCRIPT, &[], Duration::from_secs(30))?;
+    let parsed = serde_json::from_str::<Value>(&output).unwrap_or(Value::Null);
+    Ok(match (parsed["value"].as_str(), parsed["kind"].as_str()) {
+        (Some(value), Some(kind)) => Some((value.to_string(), kind.to_string())),
+        _ => None,
+    })
+}
+
+#[cfg(windows)]
+fn plan_windows_user_path(directory: &Path, plan: &mut Plan) -> Result<()> {
+    plan_windows_user_path_in(directory, Area::Program, plan)
+}
+
+/// Plans removing `directory` from the user PATH. A later entry of the
+/// same plan starts from the value an earlier one leaves (they run in
+/// plan order).
+#[cfg(windows)]
+fn plan_windows_user_path_in(directory: &Path, area: Area, plan: &mut Plan) -> Result<()> {
+    let read = match read_user_path() {
+        Ok(read) => read,
         Err(error) => {
             plan.note(
-                Area::Program,
+                area,
                 "user PATH",
                 Outcome::Failed(format!("could not inspect: {error:#}")),
             );
             return Ok(());
         }
     };
-    let parsed = serde_json::from_str::<Value>(&output).unwrap_or(Value::Null);
-    let (Some(value), Some(kind)) = (parsed["value"].as_str(), parsed["kind"].as_str()) else {
+    let Some((value, kind)) = read else {
         return Ok(());
     };
+    let value = plan
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match &item.action {
+            Action::UserPath { replacement, .. } => Some(replacement.clone()),
+            _ => None,
+        })
+        .unwrap_or(value);
+    let value = value.as_str();
+    let kind = kind.as_str();
     if let Some(replacement) = remove_path_entries(value, &directory.to_string_lossy()) {
         plan.act(
-            Area::Program,
+            area,
             format!(
                 "remove {} from the user PATH once the directory is removed",
                 directory.display()
@@ -2735,6 +2889,43 @@ try{
         );
     }
     Ok(())
+}
+
+/// Puts `directory` first on the user PATH (the agy entry); `false`: it
+/// already is. A user without a PATH value is refused (the caller tells
+/// them to add it).
+#[cfg(windows)]
+pub(crate) fn prepend_user_path(directory: &Path) -> Result<bool> {
+    let (value, kind) = read_user_path()?.context("the user has no PATH value")?;
+    let entry = directory.to_string_lossy();
+    let rest = remove_path_entries(&value, &entry).unwrap_or_else(|| value.clone());
+    let next = if rest.is_empty() {
+        entry.to_string()
+    } else {
+        format!("{entry};{rest}")
+    };
+    if next == value {
+        return Ok(false);
+    }
+    powershell(
+        &crate::script_brand::render(USER_PATH_SCRIPT),
+        &[
+            (
+                crate::script_brand::env("PATH_OLD").as_str(),
+                std::ffi::OsStr::new(&value),
+            ),
+            (
+                crate::script_brand::env("PATH_NEW").as_str(),
+                std::ffi::OsStr::new(&next),
+            ),
+            (
+                crate::script_brand::env("PATH_KIND").as_str(),
+                std::ffi::OsStr::new(&kind),
+            ),
+        ],
+        Duration::from_secs(30),
+    )?;
+    Ok(true)
 }
 
 /// Replaces the user PATH value and broadcasts the change (brand template).
@@ -3578,6 +3769,101 @@ fn open_terminal() -> std::io::Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn agy_discovery(home: &Path) -> Discovery {
+        Discovery {
+            home: home.to_path_buf(),
+            root: home.join(".aitp"),
+            home_is_link: false,
+            linked_environments: Vec::new(),
+            instances: Vec::new(),
+            products: Vec::new(),
+            install_dirs: Vec::new(),
+            default_install_dir: None,
+            kept: Vec::new(),
+        }
+    }
+
+    /// Uninstall removes agy's sign-in only while it is this program's
+    /// placeholder, the entry, and the PATH blocks only as written.
+    #[cfg(unix)]
+    #[test]
+    fn agy_leftovers_go_only_as_written() {
+        use crate::agy_cli;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let discovery = agy_discovery(home);
+        let root = &discovery.root;
+        let shims = root.join(agy_cli::SHIMS_DIR);
+        std::fs::create_dir_all(&shims).unwrap();
+        std::os::unix::fs::symlink("/bin/true", shims.join("agy")).unwrap();
+        let block = agy_cli::render_shell_block(&shims);
+        let bashrc = home.join(".bashrc");
+        std::fs::write(&bashrc, format!("alias a=b\n{block}export X=1\n")).unwrap();
+        let state = agy_cli::ShellState {
+            files: vec![agy_cli::ShellRecord {
+                path: bashrc.clone(),
+                block: block.clone(),
+            }],
+            windows_path_entry: None,
+        };
+        crate::private_file::write(
+            &root.join(agy_cli::SHELL_STATE_FILE),
+            &serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+        let token = agy_cli::agy_token_path(home);
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        let write_token = |value: &str| {
+            std::fs::write(
+                &token,
+                serde_json::to_vec(&json!({"token": {"refresh_token": value}})).unwrap(),
+            )
+            .unwrap()
+        };
+        write_token(&crate::agy_credentials::new_placeholder());
+        let session = agy_cli::agy_session_path(&token);
+        std::fs::write(&session, b"").unwrap();
+
+        let mut plan = Plan::default();
+        plan_agy(&discovery, &mut plan).unwrap();
+        assert!(plan.items.iter().all(|item| item.area == Area::Agy));
+        for item in &plan.items {
+            assert_eq!(item.outcome, Outcome::Pending, "{}", item.text);
+            let outcome = execute_item(&item.action, &Args::default()).unwrap();
+            assert!(outcome.succeeded(), "{}", item.text);
+        }
+        assert!(!token.exists() && !session.exists());
+        assert_eq!(
+            std::fs::read_to_string(&bashrc).unwrap(),
+            "alias a=b\nexport X=1\n"
+        );
+        assert!(!shims.exists());
+
+        // agy's own sign-in and a block changed by hand stay.
+        write_token("1//0gREAL");
+        std::fs::write(&session, b"").unwrap();
+        let edited = block.replace("export PATH ;;", "export PATH; echo mine ;;");
+        std::fs::write(&bashrc, &edited).unwrap();
+        let mut plan = Plan::default();
+        plan_agy(&discovery, &mut plan).unwrap();
+        assert_eq!(
+            plan.items.len(),
+            2,
+            "{:?}",
+            plan.items.iter().map(|i| &i.text).collect::<Vec<_>>()
+        );
+        assert!(matches!(plan.items[0].outcome, Outcome::Kept(_)));
+        assert!(matches!(plan.items[1].outcome, Outcome::Manual(_)));
+        assert!(
+            plan.items
+                .iter()
+                .all(|item| matches!(item.action, Action::None))
+        );
+        assert!(token.exists() && session.exists());
+        assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), edited);
+    }
 
     /// The explicit installation directory: absolute and without `..`,
     /// per platform (drive-relative and rooted-without-drive Windows paths

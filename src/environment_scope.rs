@@ -302,6 +302,21 @@ pub(crate) fn initialize(
         return Ok(Resolution::Single);
     }
     let (home, root) = layout()?;
+    // agy works on the program root's default environment, whatever
+    // CLAUDE_CONFIG_DIR / CODEX_HOME select (set AITP_HOME for another root).
+    if matches!(command, Command::Agy(_)) {
+        if selector.is_some() {
+            bail!(
+                "`{} agy` uses the default environment of the program root; remove the environment selector (set {} to choose another root)",
+                BRAND.binary_name,
+                BRAND.env.home
+            );
+        }
+        ACTIVE
+            .set(Scope::new(root.clone(), root))
+            .map_err(|_| anyhow::anyhow!("environment was already resolved"))?;
+        return Ok(Resolution::Single);
+    }
     let product = command_product(command);
     let (selected, product_dir) = match selector.as_ref() {
         Some((flag, value)) if flag == "--instance-dir" => {

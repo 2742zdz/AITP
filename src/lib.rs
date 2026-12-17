@@ -41,6 +41,7 @@ macro_rules! svc_log {
     };
 }
 
+mod agy_cli;
 mod agy_credentials;
 mod app_config;
 mod brand;
@@ -452,8 +453,18 @@ fn run_with_args(
     {
         return service_ops::run_refresh(&args[1..]);
     }
-    let mut selector = environment_scope::parse_selector(&mut args)?;
-    let command = parse_command(&args)?;
+    // `agy` (the entry `aitp agy login` puts first on PATH): agy's own
+    // arguments, never this program's selectors.
+    let entry = policy().cli == Cli::Multi && agy_cli::invoked_as_entry();
+    let (mut selector, command) = if entry {
+        let command = Command::Agy(agy_cli::parse_entry(&args)?);
+        // Windows: runs the program the entry records (never returns).
+        agy_cli::prepare_entry()?;
+        (None, command)
+    } else {
+        let selector = environment_scope::parse_selector(&mut args)?;
+        (selector, parse_command(&args)?)
+    };
     // Before the environment is resolved or anything is written (locks,
     // CA, a stopped proxy): provider keys need private files.
     private_state_gate(
@@ -530,6 +541,7 @@ fn run_with_args(
             println!("{USAGE}");
             if policy().cli == Cli::Multi {
                 println!("{}", provider_cli::usage_tail());
+                println!("{}", provider_cli::agy_usage());
             }
             Ok(())
         }
@@ -558,6 +570,7 @@ fn run_with_args(
         Command::InitCodex(init) => init_codex(init),
         Command::Claude(args) => claude_launcher::run(&args),
         Command::Codex(args) => run_codex(&args),
+        Command::Agy(command) => agy_cli::run(command),
         Command::VSCode => configure_vscode(),
         Command::Desktop { product, args } => run_desktop(product, &args),
         Command::Uninstall(args) => uninstall::run(args),
@@ -672,6 +685,8 @@ enum Command {
     UpstreamProxy(Option<String>),
     /// `provider …` / `profile …` (provider profiles only).
     Profiles(provider_cli::ProfileCommand),
+    /// `agy …` (AITP only).
+    Agy(agy_cli::AgyCommand),
     #[cfg(target_os = "linux")]
     RunLinuxBackgroundProxy,
     #[cfg(target_os = "windows")]
@@ -806,6 +821,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
         "ui" if policy().cli == Cli::Multi => {
             return provider_cli::parse_ui(&args[1..]).map(Command::Profiles);
         }
+        "agy" if policy().cli == Cli::Multi => {
+            return agy_cli::parse(&args[1..]).map(Command::Agy);
+        }
         "rotate-secret" if policy().cli == Cli::Multi => {
             return parse_no_arg_command(
                 "rotate-secret",
@@ -912,7 +930,7 @@ fn private_state_gate(
             | Command::UpstreamProxy(Some(_))
             | Command::Restart
             | Command::Migrate(_)
-    );
+    ) || matches!(command, Command::Agy(agy) if agy.writes_private_state());
     match windows_build {
         Some(build) if strict_private_files && writes_private_state => {
             private_file::require_windows_build(build)
@@ -2447,7 +2465,7 @@ fn find_unix_executable(directories: &[PathBuf], name: &str) -> Option<PathBuf> 
 }
 
 #[cfg(not(windows))]
-fn is_unix_executable(path: &Path) -> bool {
+pub(crate) fn is_unix_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
     fs::metadata(path)

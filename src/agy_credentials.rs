@@ -39,21 +39,26 @@ const MAX_FILE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_REFRESH_TOKEN_BYTES: usize = 2048;
 const MAX_PLACEHOLDER_BYTES: usize = 256;
 /// How long an armed login window accepts an authorization code.
-#[cfg_attr(not(test), allow(dead_code))] // the login command (next change)
 pub(crate) const LOGIN_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// Files of this feature in the default environment directory (uninstall
 /// owns them).
 pub(crate) fn is_agy_file(name: &str) -> bool {
-    [CREDENTIALS_FILE, LOCK_FILE, ENABLED_FILE, ENDPOINT_FILE]
-        .iter()
-        .any(|file| {
-            name == *file
-                || name.starts_with(&format!(
-                    ".{file}.{}-",
-                    crate::brand::BRAND.config.temp_file_infix
-                ))
-        })
+    [
+        CREDENTIALS_FILE,
+        LOCK_FILE,
+        ENABLED_FILE,
+        ENDPOINT_FILE,
+        crate::agy_cli::SHELL_STATE_FILE,
+    ]
+    .iter()
+    .any(|file| {
+        name == *file
+            || name.starts_with(&format!(
+                ".{file}.{}-",
+                crate::brand::BRAND.config.temp_file_infix
+            ))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +372,21 @@ pub(crate) fn new_placeholder() -> String {
     )
 }
 
+/// Whether `token` has the shape of [`new_placeholder`] (this program's
+/// name, `-agy-`, 43 base64url characters): a real Google refresh token
+/// never does.
+pub(crate) fn is_placeholder_shape(token: &str) -> bool {
+    token
+        .strip_prefix(crate::brand::BRAND.binary_name)
+        .and_then(|rest| rest.strip_prefix("-agy-"))
+        .is_some_and(|random| {
+            random.len() == 43
+                && random
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        })
+}
+
 pub(crate) fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -385,7 +405,6 @@ fn require_written(persisted: Persist) -> Result<()> {
 
 /// Arms a login window (the login command, before it runs `agy login`);
 /// returns its id. A pending credential of an earlier window is dropped.
-#[cfg_attr(not(test), allow(dead_code))] // the login command (next change)
 pub(crate) fn arm_login(store: &CredentialStore) -> Result<String> {
     let login_id = uuid::Uuid::new_v4().simple().to_string();
     let (_, persisted) = store.update(|current| {
@@ -444,7 +463,6 @@ pub(crate) fn record_pending(
 /// token read from agy's token file, `session_marker` whether agy's
 /// `-session` file exists. Bumps the generation. Anything else is a failed
 /// login and leaves the active credential as it was.
-#[cfg_attr(not(test), allow(dead_code))] // the login command (next change)
 pub(crate) fn promote(
     store: &CredentialStore,
     login_id: &str,
@@ -485,7 +503,6 @@ pub(crate) fn promote(
 
 /// Forgets every credential and bumps the generation, so a refresh in
 /// flight in a running proxy is discarded (the logout command, next change).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn forget(store: &CredentialStore) -> Result<()> {
     let (_, persisted) = store.update(|current| {
         let mut next = CredentialFile::empty();
@@ -602,7 +619,6 @@ struct Enabled {
 
 /// Turns the agy entry on for the default environment (the login command);
 /// a running service binds it from its next generation on.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn enable_listener(dir: &Path) -> Result<()> {
     let bytes = serde_json::to_vec(&Enabled {
         version: VERSION,
