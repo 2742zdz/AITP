@@ -1640,6 +1640,28 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
                     &rendered,
                 ) {
                     Ok(None) => {}
+                    // A file this program created for the block, with
+                    // nothing else in it: removed (only while unchanged).
+                    Ok(Some(next))
+                        if record.created
+                            && next.is_empty()
+                            && String::from_utf8(original.clone()).is_ok() =>
+                    {
+                        plan.act(
+                            Area::Agy,
+                            format!(
+                                "remove {} ({brand_product} created it for the agy entry block; nothing else is in it)",
+                                record.path.display(),
+                                brand_product = BRAND.product_name
+                            ),
+                            Action::Edit {
+                                path: record.path.clone(),
+                                original,
+                                replacement: None,
+                                private: false,
+                            },
+                        )
+                    }
                     Ok(Some(next)) if String::from_utf8(original.clone()).is_ok() => plan.act(
                         Area::Agy,
                         format!("remove the agy entry block from {}", record.path.display()),
@@ -3917,6 +3939,7 @@ mod tests {
                 path: bashrc.clone(),
                 block: block.clone(),
                 added_newline: false,
+                created: false,
             }],
             windows_path_entry: None,
         };
@@ -4069,6 +4092,59 @@ mod tests {
     /// file was written is still recorded; either way the uninstall removes
     /// exactly what is in the file, and a file without a final newline
     /// comes back byte for byte.
+    /// A shell file this program created for the block goes with the block
+    /// when nothing else is in it; with something of the user's added it
+    /// stays (without the block).
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_file_created_for_the_block_goes_when_empty() {
+        use crate::agy_cli;
+        for added in ["", "export EDITOR=vi\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let discovery = agy_discovery(home);
+            let root = &discovery.root;
+            std::fs::create_dir_all(root).unwrap();
+            let shims = root.join(agy_cli::SHIMS_DIR);
+            let rc = home.join(".zshrc");
+            let agy_cli::ShellPlan::Write {
+                text,
+                next,
+                mode,
+                create,
+                record,
+            } = agy_cli::plan_shell_block(&rc, &shims, None, true).unwrap()
+            else {
+                panic!("a new file is written");
+            };
+            assert!(record.created && create);
+            let mut state = agy_cli::ShellState::default();
+            agy_cli::record_then_write(root, &mut state, record, || {
+                agy_cli::commit_shell_block(&rc, &text, &next, mode, create)
+            })
+            .unwrap();
+            // Run again: still recorded as created.
+            let recorded = agy_cli::read_shell_state(root).files[0].clone();
+            match agy_cli::plan_shell_block(&rc, &shims, Some(&recorded), true).unwrap() {
+                agy_cli::ShellPlan::Unchanged(record) => assert!(record.created),
+                other => panic!("{other:?}"),
+            }
+            let mut file = std::fs::OpenOptions::new().append(true).open(&rc).unwrap();
+            std::io::Write::write_all(&mut file, added.as_bytes()).unwrap();
+            let mut plan = Plan::default();
+            plan_agy(&discovery, &mut plan).unwrap();
+            for item in &plan.items {
+                assert_eq!(item.outcome, Outcome::Pending, "{}", item.text);
+                execute_item(&item.action, &Args::default()).unwrap();
+            }
+            if added.is_empty() {
+                assert!(!rc.exists());
+            } else {
+                assert_eq!(std::fs::read_to_string(&rc).unwrap(), added);
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn agy_shell_records_come_before_the_shell_files() {

@@ -53,6 +53,9 @@ const EXPIRES_IN_RANGE: std::ops::RangeInclusive<u64> = 60..=86_400;
 const RETRY_AFTER_DEFAULT: u64 = 30;
 const RETRY_AFTER_MAX: u64 = 300;
 const WARN_INTERVAL: Duration = Duration::from_secs(3600);
+/// The last outcome is written again after this long when it did not
+/// change (`aitp agy status` shows when it was).
+const OUTCOME_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Tests: every agy log line, for the secret scans.
 #[cfg(test)]
@@ -1107,12 +1110,17 @@ pub(crate) struct Broker {
     /// scanned for like the stored ones; the last few only.
     retired: Mutex<std::collections::VecDeque<Zeroizing<String>>>,
     warned: Mutex<Option<Instant>>,
+    /// The outcome last written for `aitp agy status`, and when.
+    outcome: Mutex<Option<(Instant, Outcome3)>>,
     #[cfg(test)]
     upstream_calls: std::sync::atomic::AtomicUsize,
     /// Tests: runs once just before the last check of a refresh.
     #[cfg(test)]
     before_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
+
+/// A token request's outcome: grant, status, reason (all enumerated).
+type Outcome3 = (&'static str, u16, &'static str);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
@@ -1223,6 +1231,7 @@ impl Broker {
             rotated: Mutex::new(HashMap::new()),
             retired: Mutex::new(std::collections::VecDeque::new()),
             warned: Mutex::new(None),
+            outcome: Mutex::new(None),
             #[cfg(test)]
             upstream_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -1244,7 +1253,43 @@ impl Broker {
             reply.reason,
             started.elapsed().as_millis()
         ));
+        self.note_outcome((grant, reply.status, reply.reason)).await;
         reply
+    }
+
+    /// Writes the outcome for `aitp agy status` (only enumerated values,
+    /// with the credential generation it happened under) when it differs
+    /// from the last one written, or [`OUTCOME_INTERVAL`] after it. A
+    /// failed write only costs the status line.
+    async fn note_outcome(&self, outcome: Outcome3) {
+        {
+            let mut last = lock(&self.outcome);
+            if last
+                .as_ref()
+                .is_some_and(|(at, written)| *written == outcome && at.elapsed() < OUTCOME_INTERVAL)
+            {
+                return;
+            }
+            *last = Some((Instant::now(), outcome));
+        }
+        let (grant, status, reason) = outcome;
+        let written = self
+            .blocking(move |store| {
+                let generation = store
+                    .load()
+                    .ok()
+                    .flatten()
+                    .map_or(0, |file| file.generation);
+                creds::write_last_refresh(
+                    store.dir(),
+                    &creds::LastRefresh::new(grant, status, reason, generation),
+                )
+            })
+            .await;
+        if written.is_err() {
+            // Tried again with the next request.
+            *lock(&self.outcome) = None;
+        }
     }
 
     async fn load(&self) -> std::result::Result<Option<CredentialFile>, creds::LoadError> {

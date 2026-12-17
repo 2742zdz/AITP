@@ -614,6 +614,52 @@ async fn a_refresh_sends_only_validated_fields_and_rebuilds_the_answer() {
     assert_logs_clean();
 }
 
+/// Each answered token request leaves its outcome for `aitp agy status`:
+/// enumerated values and the generation only (no secret), written again
+/// only when it changes (or a minute later).
+#[tokio::test]
+async fn the_last_outcome_is_kept_without_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    write_active(dir.path());
+    let mock = mock(ok_token(), false).await;
+    let broker = broker(dir.path(), &mock);
+    assert_eq!(creds::read_last_refresh(dir.path()), None);
+    let answer = broker.handle(&refresh_request(Some(SCOPES))).await;
+    assert_eq!(answer.status, 200, "{}", answer.reason);
+    let first = creds::read_last_refresh(dir.path()).unwrap();
+    assert_eq!(
+        (
+            first.grant.as_str(),
+            first.status,
+            first.reason.as_str(),
+            first.generation
+        ),
+        ("refresh_token", 200, "ok", 1)
+    );
+    // The same outcome again: not rewritten.
+    std::fs::remove_file(dir.path().join(creds::LAST_REFRESH_FILE)).unwrap();
+    broker.handle(&refresh_request(Some(SCOPES))).await;
+    assert_eq!(creds::read_last_refresh(dir.path()), None);
+    // A field agy never sent before: refused (strictly), and said so.
+    let mut fields = refresh_fields(PLACEHOLDER, Some(SCOPES));
+    fields.push(("new_field", "1"));
+    let answer = broker.handle(&form_request(&fields)).await;
+    assert_eq!((answer.status, answer.reason), (502, "unknown_field"));
+    let refused = creds::read_last_refresh(dir.path()).unwrap();
+    assert_eq!(
+        (
+            refused.grant.as_str(),
+            refused.status,
+            refused.reason.as_str()
+        ),
+        ("none", 502, "unknown_field")
+    );
+    let bytes = std::fs::read(dir.path().join(creds::LAST_REFRESH_FILE)).unwrap();
+    assert_no_secret(&bytes, &SECRETS, "the outcome file");
+    assert!(!String::from_utf8_lossy(&bytes).contains(SCOPES));
+    assert_logs_clean();
+}
+
 #[tokio::test]
 async fn answers_are_rebuilt_and_scanned_so_no_secret_reaches_agy() {
     let leaky_access =

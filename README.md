@@ -501,6 +501,7 @@ It also puts an `agy` entry first on `PATH` (new terminals), so plain `agy`
 runs through AITP; `aitp agy -- <arguments>` does the same without `PATH`.
 `aitp agy status` and `aitp agy logout` complete the set. The first login
 restarts the background service once (requests in flight may be cut off).
+Finish signing in within 5 minutes: agy stops waiting for the code after that.
 IDEs, cron and
 systemd need `PATH` set explicitly. See [docs/agy.md](docs/agy.md) for the
 details, a custom `AITP_HOME` and the known limitations (telemetry can also

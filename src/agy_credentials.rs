@@ -32,6 +32,8 @@ pub(crate) const LOCK_FILE: &str = "agy-credentials.lock";
 pub(crate) const ENABLED_FILE: &str = "agy-listener.json";
 /// The agy listener's address, published by the proxy after the bind.
 pub(crate) const ENDPOINT_FILE: &str = "agy-endpoint.json";
+/// The outcome of the last token request the proxy answered (no secret).
+pub(crate) const LAST_REFRESH_FILE: &str = "agy-last-refresh.json";
 const VERSION: u64 = 1;
 const MAX_FILE_BYTES: usize = 64 * 1024;
 /// The longest refresh token accepted from Google (theirs are about 100
@@ -51,6 +53,7 @@ pub(crate) fn is_agy_file(name: &str) -> bool {
         LOCK_FILE,
         ENABLED_FILE,
         ENDPOINT_FILE,
+        LAST_REFRESH_FILE,
         crate::agy_cli::SHELL_STATE_FILE,
         crate::agy_cli::COMMAND_LOCK,
     ]
@@ -295,6 +298,10 @@ impl CredentialStore {
             #[cfg(test)]
             fault: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub(crate) fn path(&self) -> PathBuf {
@@ -746,6 +753,51 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
+/// The outcome of the last token request the proxy answered: when, which
+/// grant (`refresh_token`, `authorization_code`, or `none` for a request
+/// that was refused before its grant was known), the status sent to agy and
+/// the enumerated reason. `generation`: the credential generation it was
+/// written under (an outcome of an earlier sign-in is not this one's).
+/// Never a token, a scope or a URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LastRefresh {
+    pub(crate) version: u64,
+    pub(crate) at: String,
+    pub(crate) grant: String,
+    pub(crate) status: u16,
+    pub(crate) reason: String,
+    pub(crate) generation: u64,
+}
+
+impl LastRefresh {
+    pub(crate) fn new(grant: &str, status: u16, reason: &str, generation: u64) -> Self {
+        Self {
+            version: VERSION,
+            at: now_rfc3339(),
+            grant: grant.to_string(),
+            status,
+            reason: reason.to_string(),
+            generation,
+        }
+    }
+}
+
+pub(crate) fn write_last_refresh(dir: &Path, outcome: &LastRefresh) -> Result<()> {
+    crate::private_file::write(&dir.join(LAST_REFRESH_FILE), &serde_json::to_vec(outcome)?)
+}
+
+pub(crate) fn read_last_refresh(dir: &Path) -> Option<LastRefresh> {
+    match crate::private_file::read(&dir.join(LAST_REFRESH_FILE), 4096) {
+        crate::private_file::PrivateRead::Bytes { bytes, .. } => {
+            serde_json::from_slice::<LastRefresh>(&bytes)
+                .ok()
+                .filter(|outcome| outcome.version == VERSION)
+        }
+        _ => None,
+    }
+}
+
 /// The address published by the last bind (a preferred port for the next).
 pub(crate) fn read_endpoint(dir: &Path) -> Option<Endpoint> {
     match crate::private_file::read(&dir.join(ENDPOINT_FILE), 4096) {
@@ -915,7 +967,13 @@ mod tests {
 
     #[test]
     fn owned_names_are_exact() {
-        for name in [CREDENTIALS_FILE, LOCK_FILE, ENABLED_FILE, ENDPOINT_FILE] {
+        for name in [
+            CREDENTIALS_FILE,
+            LOCK_FILE,
+            ENABLED_FILE,
+            ENDPOINT_FILE,
+            LAST_REFRESH_FILE,
+        ] {
             assert!(is_agy_file(name));
         }
         let infix = crate::brand::BRAND.config.temp_file_infix;

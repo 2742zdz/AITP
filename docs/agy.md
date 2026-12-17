@@ -21,7 +21,7 @@ service). Then:
 
 ```sh
 aitp agy login               # opens the browser; add --no-browser to paste the code
-aitp agy status              # entry, PATH, sign-in and listener state
+aitp agy status              # entry, PATH, agy version, sign-in, listener, last refresh
 agy                          # in a NEW terminal: runs through AITP
 aitp agy -- -p "hello"       # the same without relying on PATH
 aitp agy logout              # forget the sign-in
@@ -31,6 +31,10 @@ aitp agy logout              # forget the sign-in
   `agy login` with AITP's settings, and adopts the new sign-in only when
   agy saved exactly this login's placeholder (and its empty `-session`
   marker).
+- agy waits at most 5 minutes for the authorization code (then
+  `login timed out after 5m0s waiting for authorization code`): finish
+  signing in in the browser, or paste the code with `--no-browser`, within
+  5 minutes, or run the login again.
 - The first `aitp agy login` (while AITP has no agy port yet) restarts the
   default environment's background service so that it binds the port:
   Claude Code or Codex requests running through AITP at that moment may be
@@ -75,12 +79,23 @@ aitp agy logout              # forget the sign-in
   while it holds this home's placeholder; agy itself stays.
 - `agy --version` and `agy --help` run without these checks (also before
   AITP is set up).
+- `aitp agy status` also shows the official agy's version and the last
+  token request AITP answered for this sign-in (when, success or the
+  reason it failed, with what to do). `unknown_field` and similar reasons
+  mean agy sent a refresh request AITP does not know, usually after an agy
+  update: update AITP; the sign-in is kept.
+- A shell startup file that did not exist and that AITP created for the
+  block (for example `~/.zshrc`) is removed by the uninstall when nothing
+  else is in it.
 
 中文要点：
 
 - `aitp agy login` 打开 AITP 的 agy 端口，用 AITP 的设置运行官方
   `agy login`；只有 agy 保存的正好是这次登录的占位值（以及空的 `-session`
   标记），才采用新登录。
+- agy 最多等 5 分钟授权码（超时会显示
+  `login timed out after 5m0s waiting for authorization code`）：请在 5 分钟内在
+  浏览器里完成登录，或用 `--no-browser` 粘贴授权码；超时就重新运行登录。
 - 第一次 `aitp agy login`（AITP 还没有 agy 端口时）会重启默认环境的后台服务以
   绑定该端口：此刻经 AITP 进行中的 Claude Code / Codex 长请求可能被中断。之后
   再登录时端口已在，不会重启。
@@ -113,6 +128,12 @@ aitp agy logout              # forget the sign-in
   用户 `PATH` 项（仅 AITP 新增的），以及 agy 的 token 文件（仅当里面是本数据目录
   的占位值）；agy 本身保留。
 - `agy --version`、`agy --help` 不做上述检查（AITP 还没设置时也能用）。
+- `aitp agy status` 还会显示官方 agy 的版本，以及本次登录以来 AITP 最近一次处理的
+  token 请求（时间、成功或失败原因及处理建议）。出现 `unknown_field` 之类的原因，
+  说明 agy 发来了 AITP 不认识的刷新请求，通常是 agy 升级了：请更新 AITP，登录不会
+  丢失。
+- 原本不存在、由 AITP 为写入标记块而新建的 shell 配置文件（例如 `~/.zshrc`），卸载
+  时如果里面没有别的内容，会被一并删除。
 
 ## PATH outside a terminal / 终端以外的 PATH
 

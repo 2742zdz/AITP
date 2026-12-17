@@ -1084,6 +1084,10 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
     // Again right before agy may write its file (time passed).
     let file = store.load().ok().flatten();
     may_replace_agy_token(paths, file.as_ref(), replace)?;
+    // agy gives up after 5 minutes without an authorization code.
+    println!(
+        "Finish signing in within 5 minutes: agy stops waiting for the authorization code after that (run `{bin} agy login` again then)."
+    );
     finish_login(paths, &store, &mut command)?;
     println!("agy is signed in through {product}. Run `agy` (new terminals) or `{bin} agy`.");
     Ok(())
@@ -1217,7 +1221,11 @@ fn status(paths: &Paths) -> Result<()> {
         }
     );
     match find_real_agy(&search, &paths.home, &paths.shims()) {
-        Some(real) => println!("official agy: {}", real.display()),
+        Some(real) => println!(
+            "official agy: {} (version {})",
+            real.display(),
+            agy_version(paths).unwrap_or_else(|| "unknown".into())
+        ),
         None => println!("official agy: not found"),
     }
     match first_on_path(&search) {
@@ -1322,7 +1330,112 @@ fn status(paths: &Paths) -> Result<()> {
         }
     };
     println!("agy token file {}: {verdict}", token.display());
+    let generation = file.as_ref().map_or(0, |file| file.generation);
+    println!(
+        "last refresh: {}",
+        describe_last_refresh(creds::read_last_refresh(&paths.root), generation)
+    );
     Ok(())
+}
+
+/// The status line of the last token request the proxy answered, for the
+/// sign-in of `generation`, with what it means.
+pub(crate) fn describe_last_refresh(last: Option<creds::LastRefresh>, generation: u64) -> String {
+    let Some(last) = last.filter(|last| last.generation == generation) else {
+        return "none since this sign-in".into();
+    };
+    let what = match last.grant.as_str() {
+        "refresh_token" => "refresh",
+        "authorization_code" => "sign-in code exchange",
+        _ => "token request",
+    };
+    if last.status == 200 {
+        return format!("{} {what} succeeded", last.at);
+    }
+    format!(
+        "{} {what} failed ({} {}): {}",
+        last.at,
+        last.status,
+        last.reason,
+        refresh_hint(&last.reason)
+    )
+}
+
+/// What a refused or failed token request means, in plain words.
+fn refresh_hint(reason: &str) -> String {
+    let bin = BRAND.binary_name;
+    let product = BRAND.product_name;
+    match reason {
+        "unknown_field" => format!(
+            "agy sent a refresh field {product} does not know (agy was probably updated); update {product}. The sign-in is kept"
+        ),
+        "duplicate_field" | "form_encoding" | "form_empty" | "form_pair" | "missing_field"
+        | "grant_type" | "content_type" | "method" | "path" | "header_refused" => format!(
+            "agy's request was not in the form {product} knows (agy was probably updated); update {product}. The sign-in is kept"
+        ),
+        "invalid_grant" | "reauth_required" => {
+            format!("Google refused the saved sign-in; run `{bin} agy login`")
+        }
+        "not_placeholder" => {
+            format!("agy sent a sign-in that is not this {product} home's; run `{bin} agy login`")
+        }
+        "no_login_window" | "code_rejected" | "pending_refused" => {
+            format!("a sign-in outside a running `{bin} agy login`; run it again")
+        }
+        "stale_generation" => {
+            "the sign-in changed meanwhile (a login or logout); agy retries".into()
+        }
+        "storage_unreadable" | "storage_write_failed" => {
+            format!("{product} could not read or write its agy credential file; see `{bin} logs`")
+        }
+        "secret_in_response" => {
+            format!("Google's answer was withheld because it repeated a secret; see `{bin} logs`")
+        }
+        reason
+            if reason.starts_with("upstream_") || ["timeout", "leader_gone"].contains(&reason) =>
+        {
+            "Google could not be reached or was busy; agy tries again later".into()
+        }
+        _ => format!("see `{bin} logs`"),
+    }
+}
+
+/// The official agy's own `--version` (its first line), run without this
+/// program's route; `None` when it does not answer within 5 seconds.
+fn agy_version(paths: &Paths) -> Option<String> {
+    use std::io::Read;
+    let mut command = agy_command(paths, None).ok()?;
+    let mut child = command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut output = String::new();
+    child
+        .stdout
+        .take()?
+        .take(4096)
+        .read_to_string(&mut output)
+        .ok()?;
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(80).collect())
 }
 
 fn first_on_path(search: &OsStr) -> Option<PathBuf> {
@@ -1720,6 +1833,10 @@ pub(crate) struct ShellRecord {
     /// one); the removal takes it away again.
     #[serde(default)]
     pub(crate) added_newline: bool,
+    /// The file did not exist and this program created it for the block:
+    /// the uninstall removes it when nothing else is in it.
+    #[serde(default)]
+    pub(crate) created: bool,
 }
 
 pub(crate) fn read_shell_state(root: &Path) -> ShellState {
@@ -1971,10 +2088,13 @@ pub(crate) fn plan_shell_block(
             return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
         }
     };
+    // Created now, or by an earlier run of this program (recorded).
+    let created = !existed || recorded.is_some_and(|recorded| recorded.created);
     let record = |added_newline| ShellRecord {
         path: path.to_path_buf(),
         block: block.clone(),
         added_newline,
+        created,
     };
     match edit_shell_text(
         &text,

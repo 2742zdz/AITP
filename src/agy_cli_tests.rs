@@ -965,3 +965,63 @@ fn other_roots_entries_are_skipped() {
         Some(plain.join("agy"))
     );
 }
+
+/// The status line of the last token request: only for this sign-in, with
+/// a plain hint for a failure.
+#[test]
+fn the_last_refresh_is_described_for_this_sign_in() {
+    let outcome = |status, reason: &str, generation| {
+        Some(creds::LastRefresh::new(
+            "refresh_token",
+            status,
+            reason,
+            generation,
+        ))
+    };
+    assert_eq!(describe_last_refresh(None, 1), "none since this sign-in");
+    assert_eq!(
+        describe_last_refresh(outcome(200, "ok", 1), 2),
+        "none since this sign-in"
+    );
+    assert!(describe_last_refresh(outcome(200, "ok", 2), 2).ends_with("refresh succeeded"));
+    let unknown = describe_last_refresh(outcome(502, "unknown_field", 2), 2);
+    assert!(unknown.contains("failed (502 unknown_field)"), "{unknown}");
+    assert!(unknown.contains("does not know"), "{unknown}");
+    assert!(unknown.contains("The sign-in is kept"), "{unknown}");
+    let refused = describe_last_refresh(outcome(400, "invalid_grant", 2), 2);
+    assert!(refused.contains("agy login"), "{refused}");
+    let busy = describe_last_refresh(outcome(503, "upstream_rate_limited", 2), 2);
+    assert!(busy.contains("could not be reached or was busy"), "{busy}");
+}
+
+/// `agy --version` of the official agy for the status: its first line, or
+/// nothing when it does not answer in time.
+#[cfg(unix)]
+#[test]
+fn the_official_agys_version_is_asked_with_a_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let agy = paths.home.join(".local/bin/agy");
+    std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
+    let write = |script: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&agy, script).unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    if find_real_agy(
+        &std::env::var_os("PATH").unwrap_or_default(),
+        &paths.home,
+        &paths.shims(),
+    )
+    .is_some()
+    {
+        // An agy on this machine's PATH would be asked instead.
+        return;
+    }
+    write("#!/bin/sh\n[ \"$1\" = --version ] && printf '\\n1.5.32\\nmore\\n'\n");
+    assert_eq!(agy_version(&paths).as_deref(), Some("1.5.32"));
+    write("#!/bin/sh\nsleep 30\n");
+    let started = Instant::now();
+    assert_eq!(agy_version(&paths), None);
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
