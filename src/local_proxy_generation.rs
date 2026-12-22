@@ -896,6 +896,8 @@ async fn run(
             agy_listener = Some(listener);
             agy_lease = Some(lease);
         }
+    } else if state.agy_required {
+        bail!("agy listener is required because no other usable route is configured");
     }
     if defer_running {
         update(status, |status| {

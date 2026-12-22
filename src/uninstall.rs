@@ -2054,8 +2054,16 @@ impl PerEnvAgyLocks {
         let Some(mut lock) = self.mode.take() else {
             return Ok(Outcome::Absent);
         };
+        #[cfg(unix)]
+        let result = execute_remove_lock_file(&lock.path);
+        #[cfg(unix)]
         drop(lock.file.take());
-        execute_remove_lock_file(&lock.path)
+        #[cfg(not(unix))]
+        let result = {
+            drop(lock.file.take());
+            execute_remove_lock_file(&lock.path)
+        };
+        result
     }
 
     fn release_and_remove_command(&mut self) -> Result<Outcome> {
@@ -2066,8 +2074,16 @@ impl PerEnvAgyLocks {
         let Some(mut lock) = self.command.take() else {
             return Ok(Outcome::Absent);
         };
+        #[cfg(unix)]
+        let result = execute_remove_lock_file(&lock.path);
+        #[cfg(unix)]
         drop(lock.file.take());
-        execute_remove_lock_file(&lock.path)
+        #[cfg(not(unix))]
+        let result = {
+            drop(lock.file.take());
+            execute_remove_lock_file(&lock.path)
+        };
+        result
     }
 
     fn release_and_remove_by_path(&mut self, path: &Path) -> Result<Outcome> {
@@ -2090,12 +2106,24 @@ impl Drop for PerEnvAgyLocks {
     fn drop(&mut self) {
         // On early error / abort before execution, drop handles without
         // unlinking independently pre-existing lock files; remove only locks
-        // created solely by this uninstall run.
+        // created solely by this uninstall run. On Unix, unlink while still
+        // holding the exclusive flock so a racing process cannot recreate and
+        // lock the path first.
         for slot in [&mut self.mode, &mut self.command] {
             if let Some(mut lock) = slot.take() {
-                drop(lock.file.take());
                 if !lock.pre_existing {
-                    let _ = fs::remove_file(&lock.path);
+                    #[cfg(unix)]
+                    {
+                        let _ = fs::remove_file(&lock.path);
+                        drop(lock.file.take());
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        drop(lock.file.take());
+                        let _ = fs::remove_file(&lock.path);
+                    }
+                } else {
+                    drop(lock.file.take());
                 }
             }
         }
@@ -2133,10 +2161,9 @@ fn open_and_try_lock_exclusive(path: &Path, busy_msg: &str) -> Result<HeldAgyLoc
             pre_existing,
         }),
         Err(fs::TryLockError::WouldBlock) => {
+            // Never unlink on WouldBlock: another process may have just
+            // acquired a lock on this path (even if we created it).
             drop(file);
-            if !pre_existing {
-                let _ = fs::remove_file(path);
-            }
             bail!("{busy_msg}")
         }
         Err(fs::TryLockError::Error(error)) => {

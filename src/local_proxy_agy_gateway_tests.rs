@@ -1873,5 +1873,47 @@ async fn b5_generation_stays_starting_until_required_publish_and_real_lifecycle(
         "run_with_profiles shutdown must unpublish endpoint"
     );
 
+    // 6. B5: LocalSecret default route (no usable Claude/Codex) + Agy bind failure
+    // MUST fail BOTH run_with_profiles and generation::serve (never Phase::Running).
+    TEST_BIND_FAILS.lock().unwrap().push(root.to_path_buf());
+    let local_secret_cfg = Config {
+        base_url: "https://gateway.example".into(),
+        api_key: crate::local_secret::issue(),
+        ..mk_cfg()
+    };
+    let res_run = run_with_profiles(local_secret_cfg.clone(), None, mk_env(), || {
+        std::future::pending::<std::io::Result<()>>()
+    })
+    .await;
+    assert!(
+        res_run.is_err(),
+        "run_with_profiles must fail when agy_required and Agy bind failed"
+    );
+    let status5 = Arc::new(Mutex::new(generation::GenStatus::starting()));
+    let spec5 = generation::GenerationSpec {
+        cfg: local_secret_cfg,
+        profiles: None,
+        env: mk_env(),
+        managed: generation::ManagedSet {
+            env_tag: "default".into(),
+            listens: Vec::new(),
+            ca_pems: Vec::new(),
+            blocking: None,
+            complete: true,
+        },
+        reserved_ports: Some(Vec::new()),
+        shared: Arc::clone(&shared),
+        generation: 5,
+        retire: generation::Retire::new(),
+        status: Arc::clone(&status5),
+    };
+    let res_gen = generation::serve(spec5).await;
+    assert!(
+        res_gen.is_err(),
+        "generation::serve must fail when agy_required and Agy bind failed"
+    );
+    assert_ne!(status5.lock().unwrap().phase, generation::Phase::Running);
+    TEST_BIND_FAILS.lock().unwrap().retain(|p| p != root);
+
     TEST_MULTI_ROOTS.lock().unwrap().retain(|p| p != root);
 }

@@ -641,16 +641,22 @@ where
             agy_listener = Some(listener);
             agy_lease = Some(lease);
         }
+    } else if state.agy_required {
+        bail!("agy listener is required because no other usable route is configured");
     }
     eprintln!(
         "{brand_binary} local proxy listening on http://{}",
         state.listen,
         brand_binary = BRAND.binary_name
     );
-    eprintln!(
-        "forwarding managed Claude/OpenAI traffic to {}",
-        state.default_route.base_url
-    );
+    if state.default_route.base_url.is_empty() {
+        eprintln!("running in Antigravity-only mode (no default Claude/OpenAI route)");
+    } else {
+        eprintln!(
+            "forwarding managed Claude/OpenAI traffic to {}",
+            state.default_route.base_url
+        );
+    }
     eprintln!("press Ctrl-C to stop");
 
     loop {
