@@ -867,28 +867,25 @@ async fn run(
     };
     // The agy address is published only once both main and agy listeners are
     // bound, serialized against marker commits under `agy-endpoint.lock` (B3).
-    // `EndpointLease` unpublishes only our own `owner_id` on accept error or
-    // generation exit/retirement.
+    // In standalone Antigravity-only mode (`state.agy_required`), publication
+    // failure or supersession fails startup instead of running with zero
+    // usable listeners (B5).
     let mut agy_listener = None;
     let mut agy_lease: Option<agy::EndpointLease> = None;
-    if let Some((dir, listener, desired)) = agy
-        && let Ok(address) = listener.local_addr()
-    {
-        match crate::agy_gateway::publish_endpoint_owned(
+    if let Some((dir, listener, desired)) = agy {
+        let address = listener
+            .local_addr()
+            .context("failed to read bound agy listener address")?;
+        if let Some(lease) = agy::publish_or_degrade(
             &dir,
             address,
             &state.listen,
             &desired,
             state.desktop_guard.as_ref(),
-        ) {
-            crate::agy_gateway::PublishOutcome::Published { owner_id } => {
-                agy_listener = Some(listener);
-                agy_lease = Some(agy::EndpointLease::new(dir, owner_id));
-            }
-            crate::agy_gateway::PublishOutcome::Superseded => {
-                eprintln!("agy listener superseded during startup");
-            }
-            crate::agy_gateway::PublishOutcome::Failed => {}
+            state.agy_required,
+        )? {
+            agy_listener = Some(listener);
+            agy_lease = Some(lease);
         }
     }
     eprintln!(

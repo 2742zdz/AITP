@@ -268,6 +268,38 @@ impl Drop for EndpointLease {
     }
 }
 
+/// Publishes the Agy endpoint via [`crate::agy_gateway::publish_endpoint_owned`].
+/// When `agy_required` is true (standalone Antigravity-only mode with no
+/// independent Claude/Codex route), `Superseded` and `Failed` fail startup
+/// instead of running with zero usable listeners (B5).
+pub(super) fn publish_or_degrade(
+    dir: &std::path::Path,
+    address: SocketAddr,
+    main_listen: &str,
+    desired: &crate::agy_gateway::DesiredEndpoint,
+    guard: Option<&generation::DesktopGuard>,
+    agy_required: bool,
+) -> Result<Option<EndpointLease>> {
+    match crate::agy_gateway::publish_endpoint_owned(dir, address, main_listen, desired, guard) {
+        crate::agy_gateway::PublishOutcome::Published { owner_id } => {
+            Ok(Some(EndpointLease::new(dir.to_path_buf(), owner_id)))
+        }
+        crate::agy_gateway::PublishOutcome::Superseded => {
+            if agy_required {
+                bail!("standalone Antigravity listener superseded during startup");
+            }
+            eprintln!("agy listener superseded during startup");
+            Ok(None)
+        }
+        crate::agy_gateway::PublishOutcome::Failed => {
+            if agy_required {
+                bail!("standalone Antigravity listener endpoint publication failed");
+            }
+            Ok(None)
+        }
+    }
+}
+
 /// Tests: directories whose agy bind fails.
 #[cfg(test)]
 pub(crate) static TEST_BIND_FAILS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());

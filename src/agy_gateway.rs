@@ -275,6 +275,10 @@ pub(crate) struct GatewayActivation {
     pub(crate) placeholder_refresh: Secret,
     pub(crate) placeholder_access: Secret,
     pub(crate) base_url: String,
+    /// `true` once Step 3 promoted `pending -> active` in `agy-gateway.json`;
+    /// `false` if Step 2 (`agy-listener.json`) committed cleanly while Step 3
+    /// failed (runtime recovers seamlessly from `pending` without rotating).
+    pub(crate) promotion_complete: bool,
 }
 
 impl fmt::Debug for GatewayActivation {
@@ -286,6 +290,7 @@ impl fmt::Debug for GatewayActivation {
             .field("placeholder_refresh", &self.placeholder_refresh)
             .field("placeholder_access", &self.placeholder_access)
             .field("base_url", &"<redacted>")
+            .field("promotion_complete", &self.promotion_complete)
             .finish()
     }
 }
@@ -518,12 +523,21 @@ pub(crate) fn set_write_fault(path: &Path, fault: Option<WriteFault>) {
 type InterleaveHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
-static BEFORE_MARKER_COMMIT: std::sync::LazyLock<std::sync::Mutex<Option<InterleaveHook>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+static BEFORE_MARKER_COMMIT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, InterleaveHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(test)]
-pub(crate) fn set_before_marker_commit(hook: Option<InterleaveHook>) {
-    *BEFORE_MARKER_COMMIT.lock().unwrap() = hook;
+pub(crate) fn set_before_marker_commit(dir: &Path, hook: Option<InterleaveHook>) {
+    let mut map = BEFORE_MARKER_COMMIT.lock().unwrap();
+    match hook {
+        Some(hook) => {
+            map.insert(dir.to_path_buf(), hook);
+        }
+        None => {
+            map.remove(dir);
+        }
+    }
 }
 
 // ------------------------------------------------------------------ Validation & helpers
@@ -924,7 +938,7 @@ fn commit_listener_locked(
 ) -> Result<Persist> {
     let bytes = encode_listener(listener)?;
     #[cfg(test)]
-    if let Some(hook) = BEFORE_MARKER_COMMIT.lock().unwrap().take() {
+    if let Some(hook) = BEFORE_MARKER_COMMIT.lock().unwrap().remove(dir) {
         hook();
     }
     let _endpoint_lock = lock_endpoint(dir)?;
@@ -1066,25 +1080,42 @@ pub(crate) fn commit_gateway_mode(
         }
     }
 
-    // Step 3: promote pending -> active. Even if this fails, runtime
-    // `resolve_activation` recovers seamlessly from `pending` matching the
-    // committed `agy-listener.json`.
-    let _gw_lock = lock_gateway(dir)?;
-    let mut promoted = staged;
-    if let Some(pending) = promoted.pending.take()
-        && let Some(old_active) = promoted.active.replace(pending)
-    {
-        promoted.retire_refresh(old_active.placeholder_refresh.expose());
-    }
-    promoted.updated_at = now_rfc3339();
-    let promoted_bytes = encode_gateway(&promoted)?;
-    let promote_persisted = persist_private(
-        &dir.join(GATEWAY_FILE),
-        Some(&staged_bytes),
-        &promoted_bytes,
-        MAX_FILE_BYTES,
-    );
-    require_written(promote_persisted, "agy gateway credential file")?;
+    // Step 3: promote pending -> active. Step 2 already committed
+    // `agy-listener.json`, so if Step 3 fails we return `Ok` with
+    // `promotion_complete: false` so callers do not unnecessarily re-rotate;
+    // runtime `resolve_activation` recovers seamlessly from `pending`.
+    let promotion_complete = match (|| -> Result<bool> {
+        let _gw_lock = lock_gateway(dir)?;
+        let mut promoted = staged;
+        if let Some(pending) = promoted.pending.take()
+            && let Some(old_active) = promoted.active.replace(pending)
+        {
+            promoted.retire_refresh(old_active.placeholder_refresh.expose());
+        }
+        promoted.updated_at = now_rfc3339();
+        let promoted_bytes = encode_gateway(&promoted)?;
+        let promote_persisted = persist_private(
+            &dir.join(GATEWAY_FILE),
+            Some(&staged_bytes),
+            &promoted_bytes,
+            MAX_FILE_BYTES,
+        );
+        Ok(promote_persisted == Persist::Written)
+    })() {
+        Ok(true) => true,
+        Ok(false) => {
+            eprintln!(
+                "agy: warning: gateway generation {next_generation} is committed but active promotion did not finish; runtime will recover from pending"
+            );
+            false
+        }
+        Err(_) => {
+            eprintln!(
+                "agy: warning: gateway generation {next_generation} is committed but active promotion failed; runtime will recover from pending"
+            );
+            false
+        }
+    };
 
     Ok(GatewayActivation {
         generation: next_generation,
@@ -1092,6 +1123,7 @@ pub(crate) fn commit_gateway_mode(
         placeholder_refresh,
         placeholder_access,
         base_url,
+        promotion_complete,
     })
 }
 
@@ -1577,6 +1609,10 @@ pub(crate) fn wait_for_desired_state(
 
 /// Topology-aware activation helper: restarts/starts the service and waits
 /// until it converges on `desired`.
+///
+/// For `ServiceTopology::PerEnvironment`, verifies that `root` matches the
+/// process's default environment root so restarting the service and polling
+/// readiness always refer to the same environment (N2).
 #[allow(dead_code)] // Called by PR-B CLI commands and PR-A unit tests.
 pub(crate) fn activate_desired_state(
     root: &Path,
@@ -1594,6 +1630,15 @@ pub(crate) fn activate_desired_state(
             }
         }
         crate::ServiceTopology::PerEnvironment => {
+            let (_, current_root) = crate::environment_scope::layout()?;
+            let requested = crate::environment_scope::normalize(root)?;
+            if requested != current_root {
+                bail!(
+                    "cannot activate agy for {} when the active environment root is {}",
+                    requested.display(),
+                    current_root.display()
+                );
+            }
             crate::run_service_restart()?;
         }
     }
@@ -1862,16 +1907,19 @@ mod tests {
         let root_clone = root.to_path_buf();
         let d1_clone = desired1.clone();
         // Before marker commit switches to Broker (gen 2), gen 1 publishes cleanly.
-        set_before_marker_commit(Some(Box::new(move || {
-            let outcome = publish_endpoint_owned(
-                &root_clone,
-                "127.0.0.1:41234".parse().unwrap(),
-                "127.0.0.1:1",
-                &d1_clone,
-                None,
-            );
-            assert!(matches!(outcome, PublishOutcome::Published { .. }));
-        })));
+        set_before_marker_commit(
+            root,
+            Some(Box::new(move || {
+                let outcome = publish_endpoint_owned(
+                    &root_clone,
+                    "127.0.0.1:41234".parse().unwrap(),
+                    "127.0.0.1:1",
+                    &d1_clone,
+                    None,
+                );
+                assert!(matches!(outcome, PublishOutcome::Published { .. }));
+            })),
+        );
         let _broker = commit_broker_mode(root).unwrap();
         // After commit, a late publish for gen 1 is Superseded.
         assert_eq!(
@@ -1884,6 +1932,99 @@ mod tests {
             ),
             PublishOutcome::Superseded
         );
+    }
+
+    #[test]
+    fn marker_commit_hook_is_dir_scoped_and_step3_failure_reports_incomplete_promotion() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let root_a = dir_a.path();
+        let root_b = dir_b.path();
+
+        // N1: a hook registered on dir_a is NOT consumed by dir_b.
+        let fired_a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&fired_a);
+        set_before_marker_commit(
+            root_a,
+            Some(Box::new(move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            })),
+        );
+        let _ = commit_broker_mode(root_b).unwrap();
+        assert!(
+            !fired_a.load(std::sync::atomic::Ordering::SeqCst),
+            "dir_b stole dir_a's hook!"
+        );
+        let _ = commit_broker_mode(root_a).unwrap();
+        assert!(fired_a.load(std::sync::atomic::Ordering::SeqCst));
+
+        // N3: Step 2 succeeds while Step 3 fails -> returns Ok with
+        // promotion_complete: false, and resolve_activation recovers pending.
+        let gw_path = root_b.join(GATEWAY_FILE);
+        let rb = root_b.to_path_buf();
+        set_before_marker_commit(
+            root_b,
+            Some(Box::new(move || {
+                // Inject Step 3 failure on agy-gateway.json right before Step 2 commits.
+                set_write_fault(&rb.join(GATEWAY_FILE), Some(WriteFault::BeforeRename));
+            })),
+        );
+        let act = commit_gateway_mode(root_b, "https://gw-n3.example.com", "sk-n3").unwrap();
+        set_write_fault(&gw_path, None);
+        assert!(
+            !act.promotion_complete,
+            "expected promotion_complete=false when Step 3 failed"
+        );
+        assert!(matches!(
+            resolve_activation(root_b),
+            ResolvedActivation::Gateway {
+                is_recovered_pending: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn concurrent_marker_commit_and_publish_endpoint_never_publish_stale_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let act1 = commit_gateway_mode(root, "https://gw-c.example.com", "sk-c").unwrap();
+        let desired1 = DesiredEndpoint {
+            mode: AgyMode::Gateway,
+            generation: act1.generation,
+            config_digest: Some(act1.config_digest.clone()),
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let root1 = root.to_path_buf();
+        let b1 = std::sync::Arc::clone(&barrier);
+        let t_commit = std::thread::spawn(move || {
+            b1.wait();
+            commit_broker_mode(&root1).unwrap()
+        });
+        let root2 = root.to_path_buf();
+        let b2 = std::sync::Arc::clone(&barrier);
+        let t_publish = std::thread::spawn(move || {
+            b2.wait();
+            publish_endpoint_owned(
+                &root2,
+                "127.0.0.1:42000".parse().unwrap(),
+                "127.0.0.1:1",
+                &desired1,
+                None,
+            )
+        });
+        let broker_cfg = t_commit.join().unwrap();
+        let pub_outcome = t_publish.join().unwrap();
+        // Either publish won BEFORE commit (so cleanup removes it because
+        // listener is now Broker gen 2), OR publish saw Broker gen 2 and
+        // returned Superseded. In NO interleaving may gen 1 remain after cleanup!
+        match pub_outcome {
+            PublishOutcome::Published { .. } | PublishOutcome::Superseded => {}
+            PublishOutcome::Failed => panic!("unexpected publish failure"),
+        }
+        assert_eq!(broker_cfg.mode, AgyMode::Broker);
+        cleanup_stale_endpoint(root, None);
+        assert!(read_endpoint_v2(root).is_none());
     }
 
     #[test]

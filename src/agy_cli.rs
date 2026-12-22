@@ -725,10 +725,38 @@ fn ensure_not_gateway_mode(root: &Path) -> Result<crate::agy_gateway::ListenerRe
     Ok(listener)
 }
 
+/// Ensures Broker mode is enabled through the v2 transactional state machine
+/// (B1/B2). Callers MUST hold `agy-command.lock`.
+/// - `Missing | V1Broker { .. } | V2(Disabled)` -> `commit_broker_mode`
+///   (upgrades legacy v1 markers and re-enables v2 Disabled cleanly).
+/// - `V2(Broker)` -> preserves existing generation untouched.
+/// - `V2(Gateway)` / `Err` -> fails closed.
+pub(crate) fn ensure_broker_listener_enabled(
+    root: &Path,
+) -> Result<crate::agy_gateway::ListenerRead> {
+    let listener = ensure_not_gateway_mode(root)?;
+    match listener {
+        crate::agy_gateway::ListenerRead::V2(ref cfg)
+            if cfg.mode == crate::agy_gateway::AgyMode::Broker =>
+        {
+            Ok(listener)
+        }
+        crate::agy_gateway::ListenerRead::Missing
+        | crate::agy_gateway::ListenerRead::V1Broker { .. }
+        | crate::agy_gateway::ListenerRead::V2(_) => {
+            let cfg = crate::agy_gateway::commit_broker_mode(root)?;
+            Ok(crate::agy_gateway::ListenerRead::V2(cfg))
+        }
+    }
+}
+
 /// The published agy address, once it answers as this program.
 /// - For v2 Broker listener configs: requires exact mode+generation readiness
 ///   authenticated with `ca_key_pem` (no bare TLS fallback).
-/// - For legacy v1 Broker configs with a v1 endpoint: keeps bare TLS probe.
+/// - For legacy v1 Broker configs: accepts BOTH a genuinely legacy v1
+///   endpoint (bare TLS probe) AND a new proxy v2 `(Broker, gen=0)` endpoint
+///   authenticated via `probe_readiness` (fail closed if `ca_key_pem` is
+///   unreadable for v2).
 fn ready_endpoint_for(
     root: &Path,
     config: &crate::AppConfig,
@@ -747,14 +775,28 @@ fn ready_endpoint_for(
             let Some(endpoint) = crate::agy_gateway::read_endpoint_v2(root) else {
                 return Ok(None);
             };
-            if endpoint.version != crate::agy_gateway::ENDPOINT_VERSION_V1
-                || !probed_address(endpoint.listen)
-            {
+            if !probed_address(endpoint.listen) {
                 return Ok(None);
             }
-            Ok(probe(endpoint.listen, ca_pem)
-                .ok()
-                .map(|()| endpoint.listen))
+            match endpoint.version {
+                crate::agy_gateway::ENDPOINT_VERSION_V1 => Ok(probe(endpoint.listen, ca_pem)
+                    .ok()
+                    .map(|()| endpoint.listen)),
+                crate::agy_gateway::ENDPOINT_VERSION_V2
+                    if endpoint.mode == crate::agy_gateway::AgyMode::Broker
+                        && endpoint.generation == 0
+                        && endpoint.config_digest.is_none() =>
+                {
+                    let ca_key_pem = std::fs::read_to_string(&config.ca_key_path)
+                        .with_context(|| format!("failed to read {}", config.ca_key_path))?;
+                    let expected = crate::agy_gateway::ListenerConfig::broker(0);
+                    Ok(
+                        crate::agy_gateway::verify_readiness(root, ca_pem, &ca_key_pem, &expected)
+                            .ok(),
+                    )
+                }
+                _ => Ok(None),
+            }
         }
         crate::agy_gateway::ListenerRead::V2(cfg)
             if cfg.mode == crate::agy_gateway::AgyMode::Gateway =>
@@ -765,6 +807,16 @@ fn ready_endpoint_for(
         }
         _ => Ok(None),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn ready_endpoint_for_test(
+    root: &Path,
+    config: &crate::AppConfig,
+    ca_pem: &str,
+    listener: &crate::agy_gateway::ListenerRead,
+) -> Result<Option<SocketAddr>> {
+    ready_endpoint_for(root, config, ca_pem, listener)
 }
 
 /// The agy listener of the default environment, ready. When it does not
@@ -1106,7 +1158,7 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
         bail!("agy needs the single background service; run `{bin} migrate` first");
     }
     let _lock = lock_command(&paths.root)?;
-    let listener = ensure_not_gateway_mode(&paths.root)?;
+    let _listener = ensure_not_gateway_mode(&paths.root)?;
     let store = paths.store();
     let file = store
         .load()
@@ -1123,13 +1175,7 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
     for line in install_entry(paths)? {
         println!("{line}");
     }
-    if matches!(
-        listener,
-        crate::agy_gateway::ListenerRead::Missing
-            | crate::agy_gateway::ListenerRead::V1Broker { enabled: false }
-    ) {
-        creds::enable_listener(&paths.root)?;
-    }
+    ensure_broker_listener_enabled(&paths.root)?;
     let endpoint = ensure_ready(paths, &config, true)?;
     let mut command = agy_command(paths, Some((endpoint, &config.ca_cert_path)))?;
     command.arg("login");

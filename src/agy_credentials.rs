@@ -703,6 +703,7 @@ pub(crate) fn constant_time_eq(left: &str, right: &str) -> bool {
     left.len() == right.len() && bool::from(left.as_bytes().ct_eq(right.as_bytes()))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Enabled {
@@ -710,9 +711,17 @@ struct Enabled {
     enabled: bool,
 }
 
-/// Turns the agy entry on for the default environment (the login command);
-/// a running service binds it from its next generation on.
+/// Turns the agy Broker entry on for the default environment via a v2
+/// transactional Broker commit (`agy_gateway::commit_broker_mode`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn enable_listener(dir: &Path) -> Result<()> {
+    crate::agy_gateway::commit_broker_mode(dir).map(|_| ())
+}
+
+/// Tests only: writes a legacy v1 `agy-listener.json` marker directly to
+/// exercise v1 -> v2 compatibility and upgrade paths.
+#[cfg(test)]
+pub(crate) fn enable_listener_v1_for_test(dir: &Path) -> Result<()> {
     let bytes = serde_json::to_vec(&Enabled {
         version: VERSION,
         enabled: true,

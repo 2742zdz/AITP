@@ -281,6 +281,9 @@ struct State {
     /// AITP only: the agy runtime (Broker or Gateway mode), when active in
     /// this (default) environment.
     agy: Option<Arc<agy::AgyRuntime>>,
+    /// True when startup depends on the Agy listener because no default,
+    /// Claude, or Codex route is configured (B5).
+    agy_required: bool,
 }
 
 /// Why an upstream route cannot be used for forwarding or enrollment.
@@ -618,26 +621,25 @@ where
         }
     };
     // Published only after both binds, serialized against marker commits (B3).
+    // In standalone Antigravity-only mode (`state.agy_required`), publication
+    // failure or supersession fails startup instead of leaving zero usable
+    // listeners (B5).
     let mut agy_listener = None;
     let mut agy_lease: Option<agy::EndpointLease> = None;
-    if let Some((dir, listener, desired)) = agy_publish
-        && let Ok(address) = listener.local_addr()
-    {
-        match crate::agy_gateway::publish_endpoint_owned(
+    if let Some((dir, listener, desired)) = agy_publish {
+        let address = listener
+            .local_addr()
+            .context("failed to read bound agy listener address")?;
+        if let Some(lease) = agy::publish_or_degrade(
             &dir,
             address,
             &state.listen,
             &desired,
             None,
-        ) {
-            crate::agy_gateway::PublishOutcome::Published { owner_id } => {
-                agy_listener = Some(listener);
-                agy_lease = Some(agy::EndpointLease::new(dir, owner_id));
-            }
-            crate::agy_gateway::PublishOutcome::Superseded => {
-                eprintln!("agy listener superseded during startup");
-            }
-            crate::agy_gateway::PublishOutcome::Failed => {}
+            state.agy_required,
+        )? {
+            agy_listener = Some(listener);
+            agy_lease = Some(lease);
         }
     }
     eprintln!(
@@ -937,6 +939,12 @@ impl State {
             _ => None,
         });
 
+        let agy_required = matches!(
+            default_route.unusable,
+            Some(RouteUnusable::NotConfigured(_))
+        ) && claude_route.is_none()
+            && codex_route.is_none();
+
         Ok(Self {
             listen: cfg.listen,
             default_route,
@@ -962,6 +970,7 @@ impl State {
             retire: None,
             desktop_guard: None,
             agy,
+            agy_required,
         })
     }
 
