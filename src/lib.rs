@@ -43,6 +43,7 @@ macro_rules! svc_log {
 
 mod agy_cli;
 mod agy_credentials;
+mod agy_gateway;
 mod app_config;
 mod brand;
 // The kernel's test brand (unit-test fallback brand).
@@ -6192,7 +6193,7 @@ fn run_service_logs() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_service_restart() -> Result<()> {
+pub(crate) fn run_service_restart() -> Result<()> {
     run_service_start()
 }
 
@@ -6211,19 +6212,19 @@ fn run_service_refresh_after_update(_program: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn run_service_restart() -> Result<()> {
+pub(crate) fn run_service_restart() -> Result<()> {
     let _ = run_service_stop();
     run_service_start()
 }
 
 #[cfg(target_os = "windows")]
-fn run_service_restart() -> Result<()> {
+pub(crate) fn run_service_restart() -> Result<()> {
     let _ = run_service_stop();
     run_service_start()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn run_service_restart() -> Result<()> {
+pub(crate) fn run_service_restart() -> Result<()> {
     bail!(
         "{brand_binary} restart currently supports Linux, macOS, and Windows only",
         brand_binary = BRAND.binary_name

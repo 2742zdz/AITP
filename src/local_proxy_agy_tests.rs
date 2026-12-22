@@ -1865,7 +1865,12 @@ fn agy_state(broker: Option<Arc<Broker>>, upstream: Option<String>) -> Arc<State
         upstream_proxy: upstream,
     })
     .unwrap();
-    state.agy = broker;
+    state.agy = broker.map(|broker| {
+        Arc::new(AgyRuntime::Broker {
+            broker,
+            generation: 0,
+        })
+    });
     Arc::new(state)
 }
 

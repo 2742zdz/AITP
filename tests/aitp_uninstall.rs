@@ -403,6 +403,44 @@ fn uninstall_stops_at_once_while_an_agy_command_runs() {
     assert!(!sandbox.aitp().exists(), "{text}");
 }
 
+#[test]
+fn uninstall_stops_at_once_while_an_agy_mode_transition_runs() {
+    let sandbox = Sandbox::new();
+    sandbox.init_two();
+    let lock_path = sandbox.aitp().join("agy-mode.lock");
+    let (success, plan) = sandbox.run(&["uninstall", "--dry-run"], &[]);
+    assert!(success, "{plan}");
+    assert!(
+        plan.contains("agy-mode.lock (after releasing its lock)"),
+        "{plan}"
+    );
+    assert!(!lock_path.exists(), "{plan}");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock.lock().unwrap();
+    let config = std::fs::read(sandbox.aitp().join("config.json")).unwrap();
+    let started = Instant::now();
+    let (success, text) = sandbox.run(&["uninstall", "--yes"], &[]);
+    assert!(!success, "{text}");
+    assert!(started.elapsed() < Duration::from_secs(9), "{text}");
+    assert!(text.contains("mode transition"), "{text}");
+    assert!(text.contains("Nothing was removed"), "{text}");
+    assert_eq!(
+        std::fs::read(sandbox.aitp().join("config.json")).unwrap(),
+        config
+    );
+    assert!(sandbox.program.exists());
+    drop(lock);
+    let (success, text) = sandbox.run(&["uninstall", "--yes"], &[]);
+    assert!(success, "{text}");
+    assert!(!sandbox.aitp().exists(), "{text}");
+}
+
 /// A registry of a future schema, or damaged: removed without being read,
 /// with the whole root.
 #[test]
