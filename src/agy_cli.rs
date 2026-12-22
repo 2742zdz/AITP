@@ -708,24 +708,73 @@ fn probed_address(listen: SocketAddr) -> bool {
     listen.ip().is_loopback() && listen.port() != 0
 }
 
-/// The published agy address, once it answers as this program.
-fn ready_endpoint(root: &Path, ca_pem: &str) -> Option<SocketAddr> {
-    let endpoint = creds::read_endpoint(root)?;
-    if !probed_address(endpoint.listen) {
-        return None;
+/// Ensures `agy-listener.json` is not in Gateway mode and is strictly readable
+/// before Broker CLI commands read or mutate Broker state.
+fn ensure_not_gateway_mode(root: &Path) -> Result<crate::agy_gateway::ListenerRead> {
+    let listener = crate::agy_gateway::read_listener_strict(root)
+        .map_err(|error| anyhow::anyhow!("cannot read agy listener state ({error})"))?;
+    if matches!(
+        listener,
+        crate::agy_gateway::ListenerRead::V2(ref cfg)
+            if cfg.mode == crate::agy_gateway::AgyMode::Gateway
+    ) {
+        bail!(
+            "Antigravity is configured in Gateway mode; Broker commands are unavailable while Gateway mode is active"
+        );
     }
-    probe(endpoint.listen, ca_pem)
-        .ok()
-        .map(|()| endpoint.listen)
+    Ok(listener)
+}
+
+/// The published agy address, once it answers as this program.
+/// - For v2 Broker listener configs: requires exact mode+generation readiness
+///   authenticated with `ca_key_pem` (no bare TLS fallback).
+/// - For legacy v1 Broker configs with a v1 endpoint: keeps bare TLS probe.
+fn ready_endpoint_for(
+    root: &Path,
+    config: &crate::AppConfig,
+    ca_pem: &str,
+    listener: &crate::agy_gateway::ListenerRead,
+) -> Result<Option<SocketAddr>> {
+    match listener {
+        crate::agy_gateway::ListenerRead::V2(cfg)
+            if cfg.mode == crate::agy_gateway::AgyMode::Broker =>
+        {
+            let ca_key_pem = std::fs::read_to_string(&config.ca_key_path)
+                .with_context(|| format!("failed to read {}", config.ca_key_path))?;
+            Ok(crate::agy_gateway::verify_readiness(root, ca_pem, &ca_key_pem, cfg).ok())
+        }
+        crate::agy_gateway::ListenerRead::V1Broker { enabled: true } => {
+            let Some(endpoint) = crate::agy_gateway::read_endpoint_v2(root) else {
+                return Ok(None);
+            };
+            if endpoint.version != crate::agy_gateway::ENDPOINT_VERSION_V1
+                || !probed_address(endpoint.listen)
+            {
+                return Ok(None);
+            }
+            Ok(probe(endpoint.listen, ca_pem)
+                .ok()
+                .map(|()| endpoint.listen))
+        }
+        crate::agy_gateway::ListenerRead::V2(cfg)
+            if cfg.mode == crate::agy_gateway::AgyMode::Gateway =>
+        {
+            bail!(
+                "Antigravity is configured in Gateway mode; Broker commands are unavailable while Gateway mode is active"
+            );
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The agy listener of the default environment, ready. When it does not
 /// answer, the service is started (`reload`: the login, which just turned
 /// the listener on: restarted, so that a running generation binds it).
 fn ensure_ready(paths: &Paths, config: &crate::AppConfig, reload: bool) -> Result<SocketAddr> {
+    let listener = ensure_not_gateway_mode(&paths.root)?;
     let ca_pem = std::fs::read_to_string(&config.ca_cert_path)
         .with_context(|| format!("failed to read {}", config.ca_cert_path))?;
-    if let Some(address) = ready_endpoint(&paths.root, &ca_pem) {
+    if let Some(address) = ready_endpoint_for(&paths.root, config, &ca_pem, &listener)? {
         return Ok(address);
     }
     if crate::service_ops::active_single()?.is_none() {
@@ -741,7 +790,7 @@ fn ensure_ready(paths: &Paths, config: &crate::AppConfig, reload: bool) -> Resul
     }
     let deadline = Instant::now() + READY_WAIT;
     loop {
-        if let Some(address) = ready_endpoint(&paths.root, &ca_pem) {
+        if let Some(address) = ready_endpoint_for(&paths.root, config, &ca_pem, &listener)? {
             return Ok(address);
         }
         if Instant::now() >= deadline {
@@ -844,6 +893,7 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
         return run_agy(command);
     }
     let bin = BRAND.binary_name;
+    ensure_not_gateway_mode(&paths.root)?;
     let config = configured()?;
     let file = paths.store().load().ok().flatten();
     let token = read_agy_token(&paths.agy_token());
@@ -1056,6 +1106,7 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
         bail!("agy needs the single background service; run `{bin} migrate` first");
     }
     let _lock = lock_command(&paths.root)?;
+    let listener = ensure_not_gateway_mode(&paths.root)?;
     let store = paths.store();
     let file = store
         .load()
@@ -1072,7 +1123,11 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
     for line in install_entry(paths)? {
         println!("{line}");
     }
-    if !creds::listener_enabled(&paths.root) {
+    if matches!(
+        listener,
+        crate::agy_gateway::ListenerRead::Missing
+            | crate::agy_gateway::ListenerRead::V1Broker { enabled: false }
+    ) {
         creds::enable_listener(&paths.root)?;
     }
     let endpoint = ensure_ready(paths, &config, true)?;
@@ -1187,6 +1242,7 @@ fn run_login(
 
 fn logout(paths: &Paths) -> Result<()> {
     let _lock = lock_command(&paths.root)?;
+    ensure_not_gateway_mode(&paths.root)?;
     let store = paths.store();
     // The generation moves first (a refresh in flight is void); the
     // placeholders are retired, so a removal that fails can be retried.
@@ -1255,6 +1311,28 @@ fn status(paths: &Paths) -> Result<()> {
     }
     if let Some(entry) = &state.windows_path_entry {
         println!("user PATH entry: {entry}");
+    }
+    match crate::agy_gateway::read_listener_strict(&paths.root) {
+        Ok(crate::agy_gateway::ListenerRead::V2(cfg))
+            if cfg.mode == crate::agy_gateway::AgyMode::Gateway =>
+        {
+            println!("agy mode: gateway (generation {})", cfg.generation);
+            match crate::agy_gateway::read_endpoint_v2(&paths.root) {
+                Some(endpoint) => {
+                    println!(
+                        "agy listener address: {} (mode {:?}, generation {})",
+                        endpoint.listen, endpoint.mode, endpoint.generation
+                    );
+                }
+                None => println!("agy listener address: none published"),
+            }
+            return Ok(());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            println!("agy listener state: invalid ({error})");
+            return Ok(());
+        }
     }
     println!(
         "agy listener: {}",

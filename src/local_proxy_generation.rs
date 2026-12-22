@@ -328,7 +328,7 @@ impl DesktopGuard {
 
     /// Runs the state write `write` under the same lock and checks (the
     /// agy listener's published address uses it too).
-    pub(crate) fn guarded(&self, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    pub(crate) fn guarded<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
         let _lock = self
             .shared
             .desktop
@@ -532,35 +532,60 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         blocking: Some(Arc::clone(&shared.blocking)),
         ..managed
     };
-    // AITP's agy listener (default environment, once enabled) is bound
-    // first, so the egress policy counts it among this program's listeners.
-    let agy_dir = agy::enabled_dir(&env);
-    let agy_listener = match (&agy_dir, reserved_ports.as_deref()) {
-        (None, _) => None,
-        (Some(_), None) => {
-            eprintln!(
-                "agy listener unavailable: the configured ports of every environment could not be read"
-            );
-            None
+    let desktop_guard = DesktopGuard {
+        shared: Arc::clone(&shared),
+        generation,
+        retire: Arc::clone(&retire),
+    };
+    // AITP's agy listener (default environment, once enabled) is resolved
+    // and bound before `State::build_with_agy`, so the egress policy counts
+    // it among this program's listeners and stale endpoints are cleaned up
+    // even if `State::build_with_agy` fails (B4).
+    let (agy_init, agy_publish) = match agy::prepare_activation(&env) {
+        agy::PreparedAgy::None => (None, None),
+        agy::PreparedAgy::CleanupStale { dir } => {
+            crate::agy_gateway::cleanup_stale_endpoint(&dir, Some(&desktop_guard));
+            (None, None)
         }
-        (Some(dir), Some(reserved)) => {
-            let mut reserved = reserved.to_vec();
-            reserved.extend(crate::claude_desktop::preferred_port(
-                cfg.desktop_config_root.as_deref(),
-                &cfg.listen,
-            ));
-            match agy::bind_listener(dir, &reserved).await {
-                Ok(listener) => Some(listener),
-                Err(error) => {
-                    eprintln!("agy listener unavailable: {error:#}");
-                    None
+        agy::PreparedAgy::Active { dir, activation } => match reserved_ports.as_deref() {
+            None => {
+                crate::agy_gateway::cleanup_stale_endpoint(&dir, Some(&desktop_guard));
+                eprintln!(
+                    "agy listener unavailable: the configured ports of every environment could not be read"
+                );
+                (None, None)
+            }
+            Some(reserved) => {
+                let mut reserved = reserved.to_vec();
+                reserved.extend(crate::claude_desktop::preferred_port(
+                    cfg.desktop_config_root.as_deref(),
+                    &cfg.listen,
+                ));
+                match agy::bind_listener(&dir, &reserved).await {
+                    Ok(listener) => {
+                        let desired = agy::desired_endpoint(&activation);
+                        if let Some(desired) = desired {
+                            (
+                                Some((dir.clone(), activation)),
+                                Some((dir, listener, desired)),
+                            )
+                        } else {
+                            crate::agy_gateway::cleanup_stale_endpoint(&dir, Some(&desktop_guard));
+                            (None, None)
+                        }
+                    }
+                    Err(error) => {
+                        crate::agy_gateway::cleanup_stale_endpoint(&dir, Some(&desktop_guard));
+                        eprintln!("agy listener unavailable: {error:#}");
+                        (None, None)
+                    }
                 }
             }
-        }
+        },
     };
-    let agy_address = agy_listener
+    let agy_address = agy_publish
         .as_ref()
-        .and_then(|listener| listener.local_addr().ok());
+        .and_then(|(_, listener, _)| listener.local_addr().ok());
     managed.listens.extend(agy_address);
     if !managed.complete {
         eprintln!(
@@ -568,28 +593,17 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         );
     }
     let ca_pem = cfg.ca_cert_pem.clone();
-    let mut state = State::build(cfg, env, Some(&managed), &[]).map_err(|error| {
-        start_failure(crate::service_registry::reason::CONFIG_UNREADABLE, error)
-    })?;
+    let mut state =
+        State::build_with_agy(cfg, env, Some(&managed), &[], agy_init).map_err(|error| {
+            start_failure(crate::service_registry::reason::CONFIG_UNREADABLE, error)
+        })?;
     state.profiles = profiles.map(Arc::new);
-    if let (Some(dir), Some(_)) = (&agy_dir, &agy_listener) {
-        state.agy = Some(Arc::new(agy::Broker::new(
-            crate::agy_credentials::CredentialStore::new(dir.clone()),
-            agy::Upstream::Clients(Arc::clone(&state.http)),
-        )));
-    }
-    // Kept without a listener too: `run` then removes the stale address.
-    let agy = agy_dir.map(|dir| (dir, agy_listener));
     if let Some(profiles) = &state.profiles {
         let retire = Arc::clone(&retire);
         profiles.watch_retirement(move || retire.is_retired());
     }
     state.retire = Some(Arc::clone(&retire));
-    state.desktop_guard = Some(DesktopGuard {
-        shared: Arc::clone(&shared),
-        generation,
-        retire: Arc::clone(&retire),
-    });
+    state.desktop_guard = Some(desktop_guard);
     let state = Arc::new(state);
     let mut tasks = Tasks {
         refresh: None,
@@ -605,7 +619,7 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         &retire,
         &status,
         ca_pem,
-        agy,
+        agy_publish,
     )
     .await;
     // Retirement (§2.4). 1: retired; the listeners closed with `run`, and
@@ -730,7 +744,11 @@ async fn run(
     retire: &Arc<Retire>,
     status: &StatusCell,
     ca_pem: String,
-    agy: Option<(std::path::PathBuf, Option<TcpListener>)>,
+    agy: Option<(
+        std::path::PathBuf,
+        TcpListener,
+        crate::agy_gateway::DesiredEndpoint,
+    )>,
 ) -> Result<()> {
     eprintln!(
         "upstream proxy: {}",
@@ -816,8 +834,7 @@ async fn run(
             let mut reserved = reserved.unwrap_or_default().to_vec();
             reserved.extend(
                 agy.as_ref()
-                    .and_then(|(_, listener)| listener.as_ref())
-                    .and_then(|listener| listener.local_addr().ok())
+                    .and_then(|(_, listener, _)| listener.local_addr().ok())
                     .map(|address| address.port()),
             );
             match crate::claude_desktop::bind_if_initialized_avoiding(
@@ -848,23 +865,30 @@ async fn run(
             }
         }
     };
-    // The agy address is published only once it is bound and the main
-    // listener runs (the launcher reads it).
-    // A failed bind or write removes the address published before, under
-    // this generation's guard.
+    // The agy address is published only once both main and agy listeners are
+    // bound, serialized against marker commits under `agy-endpoint.lock` (B3).
+    // `EndpointLease` unpublishes only our own `owner_id` on accept error or
+    // generation exit/retirement.
     let mut agy_listener = None;
-    if let Some((dir, listener)) = agy {
-        let address = listener
-            .as_ref()
-            .and_then(|listener| listener.local_addr().ok());
-        if agy::publish_endpoint(
+    let mut agy_lease: Option<agy::EndpointLease> = None;
+    if let Some((dir, listener, desired)) = agy
+        && let Ok(address) = listener.local_addr()
+    {
+        match crate::agy_gateway::publish_endpoint_owned(
             &dir,
             address,
             &state.listen,
-            |path, bytes| state.private_state_write(path, bytes),
-            |path| state.private_state_remove(path),
+            &desired,
+            state.desktop_guard.as_ref(),
         ) {
-            agy_listener = listener;
+            crate::agy_gateway::PublishOutcome::Published { owner_id } => {
+                agy_listener = Some(listener);
+                agy_lease = Some(agy::EndpointLease::new(dir, owner_id));
+            }
+            crate::agy_gateway::PublishOutcome::Superseded => {
+                eprintln!("agy listener superseded during startup");
+            }
+            crate::agy_gateway::PublishOutcome::Failed => {}
         }
     }
     eprintln!(
@@ -905,7 +929,12 @@ async fn run(
     loop {
         tokio::select! {
             biased;
-            _ = retire.wait() => return Ok(()),
+            _ = retire.wait() => {
+                if let Some(mut lease) = agy_lease.take() {
+                    lease.release();
+                }
+                return Ok(());
+            }
             accepted = listener.accept() => match accepted {
                 Ok((stream, remote)) => {
                     spawn_connection(&mut tasks.connections, stream, remote, EntryPoint::Main);
@@ -942,6 +971,9 @@ async fn run(
                 Err(error) => {
                     eprintln!("agy listener stopped after accept error: {error}");
                     agy_listener = None;
+                    if let Some(mut lease) = agy_lease.take() {
+                        lease.release();
+                    }
                 }
             },
             ended = async {

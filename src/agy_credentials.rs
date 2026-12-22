@@ -54,6 +54,10 @@ pub(crate) fn is_agy_file(name: &str) -> bool {
         ENABLED_FILE,
         ENDPOINT_FILE,
         LAST_REFRESH_FILE,
+        crate::agy_gateway::GATEWAY_FILE,
+        crate::agy_gateway::GATEWAY_LOCK_FILE,
+        crate::agy_gateway::MODE_LOCK_FILE,
+        crate::agy_gateway::ENDPOINT_LOCK_FILE,
         crate::agy_cli::SHELL_STATE_FILE,
         crate::agy_cli::COMMAND_LOCK,
     ]
@@ -716,12 +720,13 @@ pub(crate) fn enable_listener(dir: &Path) -> Result<()> {
     crate::private_file::write(&dir.join(ENABLED_FILE), &bytes)
 }
 
-/// Whether the agy entry is on (a missing or unreadable switch: off).
+/// Whether the agy Broker entry is on (a missing, corrupt, disabled, or
+/// Gateway-mode switch: false).
 pub(crate) fn listener_enabled(dir: &Path) -> bool {
-    match crate::private_file::read(&dir.join(ENABLED_FILE), 4096) {
-        crate::private_file::PrivateRead::Bytes { bytes, .. } => {
-            serde_json::from_slice::<Enabled>(&bytes)
-                .is_ok_and(|enabled| enabled.version == VERSION && enabled.enabled)
+    match crate::agy_gateway::read_listener_strict(dir) {
+        Ok(crate::agy_gateway::ListenerRead::V1Broker { enabled: true }) => true,
+        Ok(crate::agy_gateway::ListenerRead::V2(cfg)) => {
+            cfg.mode == crate::agy_gateway::AgyMode::Broker
         }
         _ => false,
     }
@@ -735,12 +740,21 @@ pub(crate) struct Endpoint {
     pub(crate) main_listen: String,
 }
 
-pub(crate) fn endpoint_bytes(listen: std::net::SocketAddr, main_listen: &str) -> Result<Vec<u8>> {
+#[allow(dead_code)] // Dedicated v1 endpoint serialization helper kept for compatibility (B6).
+pub(crate) fn endpoint_v1_bytes(
+    listen: std::net::SocketAddr,
+    main_listen: &str,
+) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&Endpoint {
         version: VERSION,
         listen,
         main_listen: main_listen.to_string(),
     })?)
+}
+
+#[cfg(test)]
+pub(crate) fn endpoint_bytes(listen: std::net::SocketAddr, main_listen: &str) -> Result<Vec<u8>> {
+    endpoint_v1_bytes(listen, main_listen)
 }
 
 /// Removes `path`; a file that is not there is no error.
@@ -799,16 +813,15 @@ pub(crate) fn read_last_refresh(dir: &Path) -> Option<LastRefresh> {
     }
 }
 
-/// The address published by the last bind (a preferred port for the next).
+/// The address published by the last bind (reads both v1 and v2 endpoint
+/// files; used for preferred port and proxy-env sanitization).
 pub(crate) fn read_endpoint(dir: &Path) -> Option<Endpoint> {
-    match crate::private_file::read(&dir.join(ENDPOINT_FILE), 4096) {
-        crate::private_file::PrivateRead::Bytes { bytes, .. } => {
-            serde_json::from_slice::<Endpoint>(&bytes)
-                .ok()
-                .filter(|endpoint| endpoint.version == VERSION)
-        }
-        _ => None,
-    }
+    let endpoint = crate::agy_gateway::read_endpoint_v2(dir)?;
+    Some(Endpoint {
+        version: endpoint.version,
+        listen: endpoint.listen,
+        main_listen: endpoint.main_listen,
+    })
 }
 
 #[cfg(test)]
@@ -974,6 +987,10 @@ mod tests {
             ENABLED_FILE,
             ENDPOINT_FILE,
             LAST_REFRESH_FILE,
+            crate::agy_gateway::GATEWAY_FILE,
+            crate::agy_gateway::GATEWAY_LOCK_FILE,
+            crate::agy_gateway::MODE_LOCK_FILE,
+            crate::agy_gateway::ENDPOINT_LOCK_FILE,
         ] {
             assert!(is_agy_file(name));
         }

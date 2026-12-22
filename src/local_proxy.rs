@@ -278,18 +278,41 @@ struct State {
     retire: Option<Arc<generation::Retire>>,
     /// The single service: Desktop state writes of this generation.
     desktop_guard: Option<generation::DesktopGuard>,
-    /// AITP only: the agy OAuth broker, when the agy entry is enabled in
+    /// AITP only: the agy runtime (Broker or Gateway mode), when active in
     /// this (default) environment.
-    agy: Option<Arc<agy::Broker>>,
+    agy: Option<Arc<agy::AgyRuntime>>,
+}
+
+/// Why an upstream route cannot be used for forwarding or enrollment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RouteUnusable {
+    LocalSecret(String),
+    NotConfigured(String),
+}
+
+impl RouteUnusable {
+    fn error_type(&self) -> &'static str {
+        match self {
+            Self::LocalSecret(_) => "route_key_is_local_secret",
+            Self::NotConfigured(_) => "route_not_configured",
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::LocalSecret(message) | Self::NotConfigured(message) => message,
+        }
+    }
 }
 
 struct UpstreamRoute {
     base_url: String,
     api_key: Zeroizing<String>,
-    /// Why this route is not used (its key is a local secret): its Gateway
-    /// enrollment and every request on it are refused with this message;
-    /// the other routes work.
-    unusable: Option<String>,
+    /// Why this route is not used (its key is a local secret, or standalone
+    /// Antigravity-only mode left it unconfigured): its Gateway enrollment
+    /// and every request on it are refused with this reason; other routes
+    /// work.
+    unusable: Option<RouteUnusable>,
 }
 
 impl UpstreamRoute {
@@ -300,7 +323,7 @@ impl UpstreamRoute {
         let reason = self.unusable.as_ref()?;
         serde_json::to_vec(&json!({
             "type": "error",
-            "error": {"type": "route_key_is_local_secret", "message": reason},
+            "error": {"type": reason.error_type(), "message": reason.message()},
         }))
         .ok()
     }
@@ -357,11 +380,11 @@ fn validate_route_with(
     // of the route would send it upstream. Only this route is refused (a
     // value an earlier version saved must not stop the other routes).
     let unusable = crate::local_secret::issuer(route.api_key.trim()).map(|issuer| {
-        format!(
+        RouteUnusable::LocalSecret(format!(
             "{name} {brand_product} API key is a local secret of {issuer}, not a provider key; requests on this route are refused. {}",
             crate::route_key_fix(name),
             brand_product = BRAND.product_name,
-        )
+        ))
     });
     Ok(UpstreamRoute {
         base_url: base,
@@ -508,10 +531,15 @@ where
     F: std::future::Future<Output = std::io::Result<()>>,
 {
     // AITP's agy listener comes first: the egress policy must know it (a
-    // user proxy set to it would be a loop).
-    let agy_dir = agy::enabled_dir(&env);
-    let mut agy_listener = match &agy_dir {
-        Some(dir) => {
+    // user proxy set to it would be a loop), and stale endpoints are cleaned
+    // up even if `State::build_with_agy` fails (B4).
+    let (agy_init, agy_publish) = match agy::prepare_activation(&env) {
+        agy::PreparedAgy::None => (None, None),
+        agy::PreparedAgy::CleanupStale { dir } => {
+            crate::agy_gateway::cleanup_stale_endpoint(&dir, None);
+            (None, None)
+        }
+        agy::PreparedAgy::Active { dir, activation } => {
             let mut reserved = vec![];
             if let Ok(main) = cfg.listen.parse::<SocketAddr>() {
                 reserved.push(main.port());
@@ -520,27 +548,37 @@ where
                 cfg.desktop_config_root.as_deref(),
                 &cfg.listen,
             ));
-            match agy::bind_listener(dir, &reserved).await {
-                Ok(listener) => Some(listener),
+            match agy::bind_listener(&dir, &reserved).await {
+                Ok(listener) => {
+                    if let Some(desired) = agy::desired_endpoint(&activation) {
+                        (
+                            Some((dir.clone(), activation)),
+                            Some((dir, listener, desired)),
+                        )
+                    } else {
+                        crate::agy_gateway::cleanup_stale_endpoint(&dir, None);
+                        (None, None)
+                    }
+                }
                 Err(error) => {
+                    crate::agy_gateway::cleanup_stale_endpoint(&dir, None);
                     eprintln!("agy listener unavailable: {error:#}");
-                    None
+                    (None, None)
                 }
             }
         }
-        None => None,
     };
-    let agy_address = agy_listener
+    let agy_address = agy_publish
         .as_ref()
-        .and_then(|listener| listener.local_addr().ok());
-    let mut state = State::build(cfg, env, None, &agy_address.into_iter().collect::<Vec<_>>())?;
+        .and_then(|(_, listener, _)| listener.local_addr().ok());
+    let mut state = State::build_with_agy(
+        cfg,
+        env,
+        None,
+        &agy_address.into_iter().collect::<Vec<_>>(),
+        agy_init,
+    )?;
     state.profiles = profiles.map(Arc::new);
-    if let (Some(dir), Some(_)) = (&agy_dir, &agy_listener) {
-        state.agy = Some(Arc::new(agy::Broker::new(
-            crate::agy_credentials::CredentialStore::new(dir.clone()),
-            agy::Upstream::Clients(Arc::clone(&state.http)),
-        )));
-    }
     let state = Arc::new(state);
     eprintln!(
         "upstream proxy: {}",
@@ -579,18 +617,28 @@ where
             None
         }
     };
-    // Published only after both binds; a failed bind or write removes the
-    // address published before.
-    if let Some(dir) = &agy_dir
-        && !agy::publish_endpoint(
-            dir,
-            agy_address,
-            &state.listen,
-            |path, bytes| state.private_state_write(path, bytes),
-            |path| state.private_state_remove(path),
-        )
+    // Published only after both binds, serialized against marker commits (B3).
+    let mut agy_listener = None;
+    let mut agy_lease: Option<agy::EndpointLease> = None;
+    if let Some((dir, listener, desired)) = agy_publish
+        && let Ok(address) = listener.local_addr()
     {
-        agy_listener = None;
+        match crate::agy_gateway::publish_endpoint_owned(
+            &dir,
+            address,
+            &state.listen,
+            &desired,
+            None,
+        ) {
+            crate::agy_gateway::PublishOutcome::Published { owner_id } => {
+                agy_listener = Some(listener);
+                agy_lease = Some(agy::EndpointLease::new(dir, owner_id));
+            }
+            crate::agy_gateway::PublishOutcome::Superseded => {
+                eprintln!("agy listener superseded during startup");
+            }
+            crate::agy_gateway::PublishOutcome::Failed => {}
+        }
     }
     eprintln!(
         "{brand_binary} local proxy listening on http://{}",
@@ -649,6 +697,7 @@ where
                     Err(error) => {
                         eprintln!("agy listener stopped after accept error: {error}");
                         agy_listener = None;
+                        agy_lease = None;
                         continue;
                     }
                 };
@@ -659,6 +708,9 @@ where
             }
             signal = shutdown() => {
                 signal.context("failed to listen for Ctrl-C")?;
+                if let Some(mut lease) = agy_lease.take() {
+                    lease.release();
+                }
                 eprintln!("{brand_binary} local proxy stopped", brand_binary = BRAND.binary_name);
                 return Ok(());
             }
@@ -684,11 +736,22 @@ impl State {
     /// `extra_listens` (a per-environment proxy): this program's other
     /// listeners of this process (the agy listener), never an upstream
     /// proxy either.
+    #[cfg_attr(not(test), allow(dead_code))] // Kept as compatibility wrapper for State::build_with_agy (B6).
     fn build(
         cfg: Config,
         env: Arc<EnvContext>,
         managed: Option<&generation::ManagedSet>,
         extra_listens: &[SocketAddr],
+    ) -> Result<Self> {
+        Self::build_with_agy(cfg, env, managed, extra_listens, None)
+    }
+
+    fn build_with_agy(
+        cfg: Config,
+        env: Arc<EnvContext>,
+        managed: Option<&generation::ManagedSet>,
+        extra_listens: &[SocketAddr],
+        agy_init: Option<(std::path::PathBuf, crate::agy_gateway::ResolvedActivation)>,
     ) -> Result<Self> {
         ensure_rustls_crypto_provider();
 
@@ -705,13 +768,29 @@ impl State {
                 cfg.listen
             );
         }
-        let default_route = validate_route(
-            "default",
-            RouteConfig {
-                base_url: cfg.base_url,
-                api_key: cfg.api_key,
-            },
-        )?;
+        let has_active_agy = agy_init.is_some();
+        let default_route = if has_active_agy
+            && cfg.base_url.trim().is_empty()
+            && cfg.api_key.trim().is_empty()
+        {
+            UpstreamRoute {
+                base_url: String::new(),
+                api_key: Zeroizing::new(String::new()),
+                unusable: Some(RouteUnusable::NotConfigured(format!(
+                    "default {brand_product} route is not configured in standalone Antigravity-only mode; requests on this route are refused. Run `{bin} init` or `{bin} init-codex` to configure it.",
+                    brand_product = BRAND.product_name,
+                    bin = BRAND.binary_name,
+                ))),
+            }
+        } else {
+            validate_route(
+                "default",
+                RouteConfig {
+                    base_url: cfg.base_url,
+                    api_key: cfg.api_key,
+                },
+            )?
+        };
         let claude_route = cfg
             .claude
             .map(|route| validate_route("Claude", route))
@@ -729,7 +808,7 @@ impl State {
         .flatten()
         {
             if let Some(reason) = &route.unusable {
-                eprintln!("warning: {reason}");
+                eprintln!("warning: {}", reason.message());
             }
         }
 
@@ -742,7 +821,7 @@ impl State {
             },
         )?;
 
-        let gateways = [
+        let mut gateways: Vec<(String, u16)> = [
             Some(&default_route),
             claude_route.as_ref(),
             codex_route.as_ref(),
@@ -754,6 +833,24 @@ impl State {
             Some((url.host_str()?.to_string(), url.port_or_known_default()?))
         })
         .collect();
+        // Prewarm active Antigravity Gateway ONLY for https non-loopback
+        // destinations (N1).
+        if let Some((_, crate::agy_gateway::ResolvedActivation::Gateway { creds, .. })) = &agy_init
+            && let Ok(url) = Url::parse(&creds.base_url)
+            && url.scheme() == "https"
+            && let Some(host) = url.host()
+        {
+            let is_loopback = match host {
+                url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            };
+            if !is_loopback
+                && let (Some(host_str), Some(port)) = (url.host_str(), url.port_or_known_default())
+            {
+                gateways.push((host_str.to_string(), port));
+            }
+        }
         let upstream = match managed {
             None if extra_listens.is_empty() => {
                 UpstreamProxy::new(cfg.upstream_proxy.as_deref(), Some(listen_addr), gateways)
@@ -820,6 +917,26 @@ impl State {
             cfg.desktop_browser_use,
         );
 
+        let agy = agy_init.and_then(|(dir, activation)| match activation {
+            crate::agy_gateway::ResolvedActivation::Broker { generation, .. } => {
+                Some(Arc::new(agy::AgyRuntime::Broker {
+                    broker: Arc::new(agy::Broker::new(
+                        crate::agy_credentials::CredentialStore::new(dir),
+                        agy::Upstream::Clients(Arc::clone(&http)),
+                    )),
+                    generation,
+                }))
+            }
+            crate::agy_gateway::ResolvedActivation::Gateway {
+                creds,
+                config_digest,
+                ..
+            } => Some(Arc::new(agy::AgyRuntime::Gateway(Arc::new(
+                agy::GatewayProxy::new(creds, config_digest),
+            )))),
+            _ => None,
+        });
+
         Ok(Self {
             listen: cfg.listen,
             default_route,
@@ -844,7 +961,7 @@ impl State {
             claude_desktop: claude_desktop::DesktopCaches::default(),
             retire: None,
             desktop_guard: None,
-            agy: None,
+            agy,
         })
     }
 
@@ -875,40 +992,29 @@ impl State {
         }
     }
 
-    /// Writes a private state file of this proxy (`private_file::write`);
-    /// in the single service only while this generation is current and not
-    /// retired, like a Desktop state write.
-    fn private_state_write(&self, path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-        match &self.desktop_guard {
-            None => crate::private_file::write(path, bytes),
-            Some(guard) => guard.guarded(|| crate::private_file::write(path, bytes)),
-        }
-    }
-
-    /// Removes a state file under the same guard (a retired generation never
-    /// removes what the current one wrote); absent is no error.
-    fn private_state_remove(&self, path: &std::path::Path) -> Result<()> {
-        match &self.desktop_guard {
-            None => crate::agy_credentials::remove_if_present(path),
-            Some(guard) => guard.guarded(|| crate::agy_credentials::remove_if_present(path)),
-        }
-    }
-
     /// Starts this run's Gateway extension session for the effective Claude
-    /// and Codex routes. It returns at once; slow work is the extension's.
+    /// and Codex routes (preserving `[Anthropic, OpenAI]` ordering), appending
+    /// an active Antigravity Gateway route third (N2). It returns at once;
+    /// slow work is the extension's.
     fn start_gateway_session(self: &Arc<Self>) {
-        let routes = [
+        let mut routes: Vec<ConfiguredRoute> = [
             self.route_for_host(ANTHROPIC_HOST),
             self.route_for_host(OPENAI_HOST),
         ]
         .into_iter()
-        // An unusable route is never enrolled (its key is a local secret).
+        // An unusable route is never enrolled (local secret or unconfigured).
         .filter(|route| route.unusable.is_none())
         .map(|route| ConfiguredRoute {
             base_url: route.base_url.clone(),
             api_key: Zeroizing::new(route.api_key.to_string()),
         })
         .collect();
+        if let Some(agy::AgyRuntime::Gateway(gw)) = self.agy.as_deref() {
+            routes.push(ConfiguredRoute {
+                base_url: gw.upstream_route.base_url.clone(),
+                api_key: Zeroizing::new(gw.upstream_route.api_key.to_string()),
+            });
+        }
         let session = self.gateway.start(GatewayStart {
             state_dir: self.gateway_state_dir.clone(),
             routes,
@@ -1164,7 +1270,9 @@ impl EntryPoint {
         match self {
             Self::Main => is_managed_host(host),
             Self::ClaudeDesktop => host == "claude.ai" || host == ANTHROPIC_HOST,
-            Self::Agy => host == agy::OAUTH_HOST,
+            Self::Agy => {
+                host == agy::OAUTH_HOST || host == agy::USERINFO_HOST || host == agy::CLOUDCODE_HOST
+            }
         }
     }
 }
@@ -2565,8 +2673,12 @@ where
     });
     if let Some(body) = route.refusal_body() {
         if state.verbose {
+            let reason = route
+                .unusable
+                .as_ref()
+                .map_or("route_unusable", RouteUnusable::error_type);
             eprintln!(
-                "request refused path={} reason=route_key_is_local_secret status=503",
+                "request refused path={} reason={reason} status=503",
                 request_path(&request.target).unwrap_or_else(|_| "<invalid>".to_string())
             );
         }
@@ -9288,7 +9400,10 @@ mod tests {
                         api_key: format!(" {key} "),
                     };
                     let route = validate_route_with(name, route, profiles).unwrap();
-                    let text = route.unusable.clone().unwrap();
+                    let text = match route.unusable.as_ref().unwrap() {
+                        RouteUnusable::LocalSecret(text) => text.clone(),
+                        other => panic!("expected LocalSecret, got {other:?}"),
+                    };
                     assert!(text.starts_with(name), "{text}");
                     assert!(
                         text.contains(&format!("a local secret of {issuer}")),

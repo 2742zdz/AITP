@@ -417,6 +417,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     // confirmed plan did not show stops the uninstall before any change.
     let mut root_locks = single::RootLocks::default();
     let mut discovery = discovery;
+    let mut per_env_agy_locks = Vec::new();
     if let Some(confirmed) = &confirmed {
         let locked = single::lock_root(&discovery.root).and_then(|held| {
             let found = discover_layout(&args)?;
@@ -440,9 +441,47 @@ pub(crate) fn run(args: Args) -> Result<()> {
                 return Err(error);
             }
         }
+    } else if discovery.root.is_dir() && !discovery.home_is_link {
+        // Per-environment uninstall: acquire non-blocking agy command and
+        // mode locks unconditionally (not gated on pre-existing Agy files)
+        // so concurrent first-time init cannot race with removal.
+        let locked = lock_per_env_agy(&discovery.root).and_then(|held| {
+            let found = discover_layout(&args)?;
+            let mut again = build_plan(&found, &args, single_service)?;
+            convert_held_agy_locks_in_plan(&mut again, &held);
+            Ok((held, found, again))
+        });
+        match locked {
+            Ok((held, found, again)) => {
+                for (path, file, _existed) in held {
+                    per_env_agy_locks.push(path.clone());
+                    root_locks.push(path, file);
+                }
+                discovery = found;
+                plan = again;
+            }
+            Err(error) => {
+                drop(locks);
+                #[cfg(windows)]
+                if args.relaunched_from.is_some() {
+                    schedule_temporary_copy_removal();
+                }
+                return Err(error);
+            }
+        }
     }
-    execute(&mut plan, &args, &mut locks, &mut root_locks);
+    execute_with_agy_locks(
+        &mut plan,
+        &args,
+        &mut locks,
+        &mut root_locks,
+        &discovery.root,
+        &per_env_agy_locks,
+    );
     drop(root_locks);
+    for path in per_env_agy_locks.into_iter().rev() {
+        let _ = execute_remove_lock_file(&path);
+    }
     drop(locks);
     if single_service {
         single::check_program_gone(&discovery, &mut plan);
@@ -1992,6 +2031,59 @@ fn plan_nss(files: &[PathBuf], plan: &mut Plan) {
 
 // ------------------------------------------------------------------ Data
 
+/// Acquires non-blocking `agy-command.lock` and `agy-mode.lock` for a
+/// per-environment uninstall (fails closed if either lock is busy). Returns
+/// `(path, lock_file, existed_before)`.
+fn lock_per_env_agy(root: &Path) -> Result<Vec<(PathBuf, fs::File, bool)>> {
+    let mut held = Vec::new();
+    let command_path = root.join(crate::agy_cli::COMMAND_LOCK);
+    let command_existed = fs::symlink_metadata(&command_path).is_ok();
+    let command_lock = crate::agy_cli::try_lock_command(&command_path)
+        .context("uninstall stopped before changing anything")?
+        .with_context(|| {
+            format!(
+                "an `{bin} agy login` or `{bin} agy logout` is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
+                bin = BRAND.binary_name
+            )
+        })?;
+    held.push((command_path, command_lock, command_existed));
+    let mode_path = root.join(crate::agy_gateway::MODE_LOCK_FILE);
+    let mode_existed = fs::symlink_metadata(&mode_path).is_ok();
+    let mode_lock = crate::agy_gateway::try_lock_mode(&mode_path)
+        .context("uninstall stopped before changing anything")?
+        .with_context(|| {
+            format!(
+                "an `{bin} agy` mode transition is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
+                bin = BRAND.binary_name
+            )
+        })?;
+    held.push((mode_path, mode_lock, mode_existed));
+    Ok(held)
+}
+
+/// Converts pre-existing Agy lock removals in the re-built plan to
+/// `Action::RemoveRootLock` so the held lock is released before removal.
+/// Lock files that did not exist before we locked are released & removed
+/// quietly right before `RemoveEmptyDir(root)` (preserving plain-kernel
+/// output transcripts while leaving zero empty lock files behind).
+fn convert_held_agy_locks_in_plan(plan: &mut Plan, held: &[(PathBuf, fs::File, bool)]) {
+    plan.items.retain(|item| match &item.action {
+        Action::RemoveFile(path) => !held
+            .iter()
+            .any(|(locked, _, existed)| locked == path && !*existed),
+        _ => true,
+    });
+    for item in &mut plan.items {
+        if let Action::RemoveFile(path) = &item.action
+            && held
+                .iter()
+                .any(|(locked, _, existed)| locked == path && *existed)
+        {
+            item.action = Action::RemoveRootLock(path.clone());
+        }
+    }
+}
+
 /// The program's own files in an environment directory: its own, and the
 /// state files the installed Gateway extension declares.
 pub(crate) fn is_app_home_file(name: &str) -> bool {
@@ -2004,6 +2096,7 @@ pub(crate) fn is_app_home_file(name: &str) -> bool {
         .owned_state_files()
         .iter()
         .any(|file| file.owns(name, infix))
+        || crate::agy_credentials::is_agy_file(name)
         || (crate::policy().claude_routing == crate::ClaudeRouting::Store
             && crate::provider_store::is_store_file(name))
 }
@@ -3645,11 +3738,23 @@ fn execute_remove_lock_file(path: &Path) -> Result<Outcome> {
     }
 }
 
+#[cfg(test)]
 fn execute(
     plan: &mut Plan,
     args: &Args,
     locks: &mut InstallLocks,
     root_locks: &mut single::RootLocks,
+) {
+    execute_with_agy_locks(plan, args, locks, root_locks, Path::new(""), &[]);
+}
+
+fn execute_with_agy_locks(
+    plan: &mut Plan,
+    args: &Args,
+    locks: &mut InstallLocks,
+    root_locks: &mut single::RootLocks,
+    root: &Path,
+    per_env_agy_locks: &[PathBuf],
 ) {
     println!();
     // The single service: once a service step failed (a stop, its exit, the
@@ -3686,7 +3791,22 @@ fn execute(
                     // directory meanwhile (no lock covers it any more, or
                     // never did).
                     Action::RemoveEmptyDir(path) if serializes_installation_changes() => {
+                        if path == root {
+                            for lock_path in per_env_agy_locks.iter().rev() {
+                                root_locks.release(lock_path);
+                                let _ = execute_remove_lock_file(lock_path);
+                            }
+                        }
                         execute_remove_empty_dir_concurrently(path)
+                    }
+                    Action::RemoveEmptyDir(path) => {
+                        if path == root {
+                            for lock_path in per_env_agy_locks.iter().rev() {
+                                root_locks.release(lock_path);
+                                let _ = execute_remove_lock_file(lock_path);
+                            }
+                        }
+                        execute_item(&Action::RemoveEmptyDir(path.clone()), args)
                     }
                     // The single service's root locks: released (L7, L5,
                     // L4, L2 in plan order) right before their files go.
@@ -4855,6 +4975,13 @@ mod tests {
             ".test-gateway-state.json.ktest-tmp-1-abc",
             ".config.json.ktest-tmp-1-abc",
             "ktest.log",
+            "agy-gateway.json",
+            "agy-gateway.lock",
+            "agy-mode.lock",
+            "agy-endpoint.lock",
+            "agy-credentials.json",
+            "agy-listener.json",
+            "agy-endpoint.json",
         ] {
             assert!(is_app_home_file(name), "{name}");
         }

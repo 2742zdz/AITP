@@ -3178,6 +3178,7 @@ pub(crate) fn migrated_store(
         Some(route) => (route.clone(), true),
         None if config.providers.is_empty()
             && !paths.env.isolated()
+            && !(config.base_url.trim().is_empty() && config.api_key.trim().is_empty())
             && legacy_settings_present(paths) =>
         {
             (

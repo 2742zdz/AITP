@@ -31,16 +31,38 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use tokio::sync::watch;
 
 pub(crate) const OAUTH_HOST: &str = "oauth2.googleapis.com";
+pub(crate) const USERINFO_HOST: &str = "www.googleapis.com";
+pub(crate) const CLOUDCODE_HOST: &str = "daily-cloudcode-pa.googleapis.com";
 /// agy's telemetry intake (measured: agy 1.5.32 posts installation and
 /// conversation ids there, mostly with the user's OAuth bearer).
 const TELEMETRY_HOSTS: &[&str] = &["play.googleapis.com"];
+/// Hosts always refused at CONNECT in Gateway Mode.
+const GATEWAY_DENY_EXACT_HOSTS: &[&str] = &[
+    "play.googleapis.com",
+    "lh3.googleusercontent.com",
+    "antigravity-unleash.goog",
+];
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+const MAX_GATEWAY_HEAD_BYTES: usize = 32 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_FORM_BYTES: usize = 16 * 1024;
 const MAX_UPSTREAM_BODY: usize = 64 * 1024;
+const GATEWAY_MAX_GENERATE_BYTES: usize = 64 * 1024 * 1024;
+const GATEWAY_MAX_CONTROL_BYTES: usize = 4 * 1024 * 1024;
+const GATEWAY_READ_CHUNK_BYTES: usize = 64 * 1024;
+const GATEWAY_ACCESS_TTL_SECS: u64 = 3599;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const AGY_BODY_TIMEOUT: Duration = Duration::from_secs(15);
+const GATEWAY_BODY_TIMEOUT: Duration = Duration::from_secs(600);
+const GATEWAY_ALLOWED_OUTBOUND_HEADERS: &[&str] = &[
+    "content-type",
+    "accept",
+    "accept-encoding",
+    "user-agent",
+    "x-aicode-account-track",
+    "x-goog-api-client",
+];
 /// Everything one token request may take: waiting for the refresh lock,
 /// the route, the connect, the body and the credential write.
 const REFRESH_TOTAL: Duration = Duration::from_secs(20);
@@ -72,8 +94,14 @@ fn log_event(line: String) {
 }
 
 /// The default environment directory holding the agy files, when the agy
-/// entry is enabled there (never in a distribution without `Cli::Multi`).
+/// Broker entry is enabled there (never in a distribution without `Cli::Multi`).
+#[allow(dead_code)]
 pub(crate) fn enabled_dir(env: &EnvContext) -> Option<std::path::PathBuf> {
+    let dir = multi_agy_root(env)?;
+    creds::listener_enabled(&dir).then_some(dir)
+}
+
+fn multi_agy_root(env: &EnvContext) -> Option<std::path::PathBuf> {
     let multi = crate::policy().cli == crate::product_policy::Cli::Multi;
     // Nothing is read in a distribution without the agy entry.
     #[cfg(not(test))]
@@ -85,7 +113,159 @@ pub(crate) fn enabled_dir(env: &EnvContext) -> Option<std::path::PathBuf> {
     if !multi && !lock(&TEST_MULTI_ROOTS).contains(&dir) {
         return None;
     }
-    creds::listener_enabled(&dir).then_some(dir)
+    Some(dir)
+}
+
+/// Prepared Agy activation resolved before `State::build_with_agy`.
+pub(super) enum PreparedAgy {
+    None,
+    CleanupStale {
+        dir: std::path::PathBuf,
+    },
+    Active {
+        dir: std::path::PathBuf,
+        activation: crate::agy_gateway::ResolvedActivation,
+    },
+}
+
+pub(super) fn prepare_activation(env: &EnvContext) -> PreparedAgy {
+    let Some(dir) = multi_agy_root(env) else {
+        return PreparedAgy::None;
+    };
+    let activation = crate::agy_gateway::resolve_activation(&dir);
+    match activation {
+        crate::agy_gateway::ResolvedActivation::AbsentOrDisabled
+        | crate::agy_gateway::ResolvedActivation::Invalid(_) => {
+            if let crate::agy_gateway::ResolvedActivation::Invalid(reason) = activation {
+                log_event(format!("activation invalid reason={reason}"));
+            }
+            PreparedAgy::CleanupStale { dir }
+        }
+        crate::agy_gateway::ResolvedActivation::Broker { .. }
+        | crate::agy_gateway::ResolvedActivation::Gateway { .. } => {
+            PreparedAgy::Active { dir, activation }
+        }
+    }
+}
+
+pub(super) fn desired_endpoint(
+    activation: &crate::agy_gateway::ResolvedActivation,
+) -> Option<crate::agy_gateway::DesiredEndpoint> {
+    match activation {
+        crate::agy_gateway::ResolvedActivation::Broker { generation, .. } => {
+            Some(crate::agy_gateway::DesiredEndpoint {
+                mode: crate::agy_gateway::AgyMode::Broker,
+                generation: *generation,
+                config_digest: None,
+            })
+        }
+        crate::agy_gateway::ResolvedActivation::Gateway {
+            creds,
+            config_digest,
+            ..
+        } => Some(crate::agy_gateway::DesiredEndpoint {
+            mode: crate::agy_gateway::AgyMode::Gateway,
+            generation: creds.generation,
+            config_digest: Some(config_digest.clone()),
+        }),
+        _ => None,
+    }
+}
+
+/// Runtime Agy mode attached to `State`.
+pub(super) enum AgyRuntime {
+    Broker {
+        broker: Arc<Broker>,
+        generation: u64,
+    },
+    Gateway(Arc<GatewayProxy>),
+}
+
+impl AgyRuntime {
+    fn readiness(&self) -> crate::agy_gateway::Readiness {
+        match self {
+            Self::Broker { generation, .. } => crate::agy_gateway::Readiness {
+                version: crate::agy_gateway::LISTENER_VERSION_V2,
+                mode: crate::agy_gateway::AgyMode::Broker,
+                generation: *generation,
+                config_digest: None,
+            },
+            Self::Gateway(gw) => gw.readiness(),
+        }
+    }
+}
+
+/// Runtime state for Antigravity Gateway Mode.
+pub(super) struct GatewayProxy {
+    pub(super) generation: u64,
+    pub(super) config_digest: String,
+    pub(super) base_url: String,
+    pub(super) api_key: crate::agy_gateway::Secret,
+    pub(super) placeholder_refresh: crate::agy_gateway::Secret,
+    pub(super) placeholder_access: crate::agy_gateway::Secret,
+    pub(super) upstream_route: UpstreamRoute,
+}
+
+impl GatewayProxy {
+    pub(super) fn new(
+        creds: crate::agy_gateway::GatewayCredentials,
+        config_digest: String,
+    ) -> Self {
+        let upstream_route = UpstreamRoute {
+            base_url: creds.base_url.clone(),
+            api_key: Zeroizing::new(creds.api_key.expose().to_string()),
+            unusable: None,
+        };
+        Self {
+            generation: creds.generation,
+            config_digest,
+            base_url: creds.base_url,
+            api_key: creds.api_key,
+            placeholder_refresh: creds.placeholder_refresh,
+            placeholder_access: creds.placeholder_access,
+            upstream_route,
+        }
+    }
+
+    pub(super) fn readiness(&self) -> crate::agy_gateway::Readiness {
+        crate::agy_gateway::Readiness {
+            version: crate::agy_gateway::LISTENER_VERSION_V2,
+            mode: crate::agy_gateway::AgyMode::Gateway,
+            generation: self.generation,
+            config_digest: Some(self.config_digest.clone()),
+        }
+    }
+}
+
+/// RAII lease ensuring an owning runtime unpublishes its own `owner_id` on
+/// accept error, clean shutdown, or generation exit.
+pub(super) struct EndpointLease {
+    dir: std::path::PathBuf,
+    owner_id: String,
+    released: bool,
+}
+
+impl EndpointLease {
+    pub(super) fn new(dir: std::path::PathBuf, owner_id: String) -> Self {
+        Self {
+            dir,
+            owner_id,
+            released: false,
+        }
+    }
+
+    pub(super) fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            crate::agy_gateway::unpublish_endpoint_if_owned(&self.dir, &self.owner_id);
+        }
+    }
+}
+
+impl Drop for EndpointLease {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Tests: directories whose agy bind fails.
@@ -97,6 +277,7 @@ pub(crate) static TEST_BIND_FAILS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(V
 /// before: the launcher must never read a dead one. `write` and `remove`
 /// are the caller's state writes (the single service guards them by its
 /// generation). Whether it was published.
+#[cfg(test)]
 pub(super) fn publish_endpoint(
     dir: &std::path::Path,
     address: Option<SocketAddr>,
@@ -160,6 +341,72 @@ pub(super) enum AgyRoute {
     Telemetry,
     Tunnel,
     Deny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GatewayIntercept {
+    OAuth,
+    UserInfo,
+    CloudCode,
+}
+
+impl GatewayIntercept {
+    fn host(self) -> &'static str {
+        match self {
+            Self::OAuth => OAUTH_HOST,
+            Self::UserInfo => USERINFO_HOST,
+            Self::CloudCode => CLOUDCODE_HOST,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GatewayRoute {
+    Intercept(GatewayIntercept),
+    Tunnel,
+    Deny,
+}
+
+fn is_google_service_host(host: &str) -> bool {
+    host == "googleapis.com"
+        || host.ends_with(".googleapis.com")
+        || host == "googleusercontent.com"
+        || host.ends_with(".googleusercontent.com")
+}
+
+/// Gateway Mode CONNECT routing table for canonical `host`:`port`.
+pub(super) fn agy_route_gateway(host: &str, port: u16) -> GatewayRoute {
+    if host.is_empty() || host == CERTIFICATE_CONTROL_HOST.get() || is_local_target(host) {
+        return GatewayRoute::Deny;
+    }
+    if GATEWAY_DENY_EXACT_HOSTS.contains(&host) {
+        return GatewayRoute::Deny;
+    }
+    match host {
+        CLOUDCODE_HOST => {
+            if port == 443 {
+                GatewayRoute::Intercept(GatewayIntercept::CloudCode)
+            } else {
+                GatewayRoute::Deny
+            }
+        }
+        OAUTH_HOST => {
+            if port == 443 {
+                GatewayRoute::Intercept(GatewayIntercept::OAuth)
+            } else {
+                GatewayRoute::Deny
+            }
+        }
+        USERINFO_HOST => {
+            if port == 443 {
+                GatewayRoute::Intercept(GatewayIntercept::UserInfo)
+            } else {
+                GatewayRoute::Deny
+            }
+        }
+        _ if is_google_service_host(host) => GatewayRoute::Deny,
+        _ => GatewayRoute::Tunnel,
+    }
 }
 
 /// The agy entry's table for a CONNECT to canonical `host`:`port`.
@@ -267,13 +514,21 @@ async fn read_head<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     wait: Duration,
 ) -> std::result::Result<Head, HeadError> {
+    read_head_with_limit(reader, wait, MAX_HEAD_BYTES).await
+}
+
+async fn read_head_with_limit<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    wait: Duration,
+    max_head_bytes: usize,
+) -> std::result::Result<Head, HeadError> {
     let deadline = tokio::time::Instant::now() + wait;
     match timeout_at(deadline, reader.fill_buf()).await {
         Ok(Ok(bytes)) if !bytes.is_empty() => {}
         _ => return Err(HeadError::Idle),
     }
     let parse = async {
-        let mut budget = MAX_HEAD_BYTES;
+        let mut budget = max_head_bytes;
         let line = read_line(reader, &mut budget).await?;
         let line = std::str::from_utf8(&line).map_err(|_| HeadError::Malformed("request_line"))?;
         let mut parts = line.split(' ');
@@ -463,6 +718,27 @@ pub(super) async fn serve_connection(state: Arc<State>, stream: TcpStream) -> Re
     };
     let host = canonical_host(&host);
     let mut stream = reader.into_inner();
+    if let Some(AgyRuntime::Gateway(gw)) = state.agy.as_deref() {
+        let gw = Arc::clone(gw);
+        return match agy_route_gateway(&host, port) {
+            GatewayRoute::Deny => refuse(&mut stream, "denied_host").await,
+            GatewayRoute::Tunnel => tunnel(&state, stream, &host, port).await,
+            GatewayRoute::Intercept(intercept) => {
+                let hosts = header_values(&head.headers, "host");
+                let same = matches!(hosts.as_slice(), [value] if split_host_port(value)
+                    .is_ok_and(|(named, named_port)| canonical_host(&named) == host && named_port == port));
+                if !same
+                    || !head
+                        .target
+                        .eq_ignore_ascii_case(&format!("{}:443", intercept.host()))
+                {
+                    log_event("gateway reason=connect_host_mismatch".to_string());
+                    return Ok(());
+                }
+                serve_gateway_host(state, gw, intercept, stream).await
+            }
+        };
+    }
     match agy_route(&host, port) {
         AgyRoute::Telemetry => refuse(&mut stream, "telemetry").await,
         AgyRoute::Deny => refuse(&mut stream, "denied_host").await,
@@ -592,9 +868,19 @@ async fn serve_oauth(state: Arc<State>, mut stream: TcpStream) -> Result<()> {
             headers: head.headers,
             body,
         };
-        let reply = match &state.agy {
-            Some(broker) => broker.handle(&request).await,
-            None => Reply::empty(502, "not_enabled"),
+        let reply = match state.agy.as_deref() {
+            Some(AgyRuntime::Broker { broker, .. }) => {
+                if request.method == "GET"
+                    && request.target == crate::agy_gateway::agy_readiness_path()
+                    && has_state_token(&request.headers, &state.ca_key_pem)
+                    && request.body.is_empty()
+                {
+                    readiness_reply(state.agy.as_deref().expect("checked").readiness())
+                } else {
+                    broker.handle(&request).await
+                }
+            }
+            _ => Reply::empty(502, "not_enabled"),
         };
         let close = reply.status != 200
             || header_values(&request.headers, "connection")
@@ -1964,6 +2250,783 @@ impl Broker {
     }
 }
 
+// ------------------------------------------------------------------ gateway mode
+
+fn has_state_token(headers: &[(String, String)], ca_key_pem: &str) -> bool {
+    let path = crate::agy_gateway::agy_readiness_path();
+    let expected = crate::local_proxy::local_path_token(&path, ca_key_pem);
+    match header_values(headers, crate::local_proxy::STATE_TOKEN_HEADER).as_slice() {
+        [value] => constant_time_eq(value.trim(), &expected),
+        _ => false,
+    }
+}
+
+fn readiness_reply(readiness: crate::agy_gateway::Readiness) -> Reply {
+    let body = Zeroizing::new(serde_json::to_vec(&readiness).unwrap_or_default());
+    if body.is_empty() {
+        return Reply::empty(500, "readiness_encode_failed");
+    }
+    Reply {
+        status: 200,
+        body,
+        retry_after: None,
+        reason: "readiness_ok",
+    }
+}
+
+fn gateway_error_reply(status: u16, reason: &'static str) -> Reply {
+    let body = Zeroizing::new(
+        serde_json::to_vec(&json!({
+            "error": {
+                "code": status,
+                "status": match status {
+                    400 => "INVALID_ARGUMENT",
+                    401 => "UNAUTHENTICATED",
+                    413 => "FAILED_PRECONDITION",
+                    415 => "INVALID_ARGUMENT",
+                    417 => "FAILED_PRECONDITION",
+                    501 => "UNIMPLEMENTED",
+                    _ => "UNAVAILABLE",
+                },
+                "message": reason,
+            }
+        }))
+        .unwrap_or_default(),
+    );
+    Reply {
+        status,
+        body,
+        retry_after: None,
+        reason,
+    }
+}
+
+fn verify_gateway_bearer(headers: &[(String, String)], gw: &GatewayProxy) -> bool {
+    let values = header_values(headers, "authorization");
+    let [raw] = values.as_slice() else {
+        return false;
+    };
+    let Some((scheme, token)) = raw.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && constant_time_eq(token, gw.placeholder_access.expose())
+}
+
+fn connection_nominated_headers(headers: &[(String, String)]) -> Vec<String> {
+    header_values(headers, "connection")
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn is_empty_declared_body(headers: &[(String, String)]) -> bool {
+    if !header_values(headers, "transfer-encoding").is_empty() {
+        return false;
+    }
+    match header_values(headers, "content-length").as_slice() {
+        [] => true,
+        [value] => value.trim() == "0",
+        _ => false,
+    }
+}
+
+enum GatewayRpc {
+    Generate,
+    Control(&'static str),
+}
+
+fn classify_gateway_rpc(method: &str, target: &str) -> Option<GatewayRpc> {
+    if method != "POST" {
+        return None;
+    }
+    match target {
+        "/v1internal:streamGenerateContent?alt=sse" => Some(GatewayRpc::Generate),
+        "/v1internal:loadCodeAssist" => Some(GatewayRpc::Control("loadCodeAssist")),
+        "/v1internal:fetchAvailableModels" => Some(GatewayRpc::Control("fetchAvailableModels")),
+        "/v1internal:fetchAdminControls" => Some(GatewayRpc::Control("fetchAdminControls")),
+        "/v1internal:listExperiments" => Some(GatewayRpc::Control("listExperiments")),
+        "/v1internal:retrieveUserQuotaSummary" => {
+            Some(GatewayRpc::Control("retrieveUserQuotaSummary"))
+        }
+        _ => None,
+    }
+}
+
+enum BodyReadError {
+    BadRequest(&'static str),
+    UnsupportedEncoding(&'static str),
+    ExpectationFailed(&'static str),
+    NotImplemented(&'static str),
+    TooLarge(&'static str),
+    Timeout,
+}
+
+impl BodyReadError {
+    fn status_and_reason(&self) -> (u16, &'static str) {
+        match self {
+            Self::BadRequest(r) => (400, r),
+            Self::UnsupportedEncoding(r) => (415, r),
+            Self::ExpectationFailed(r) => (417, r),
+            Self::NotImplemented(r) => (501, r),
+            Self::TooLarge(r) => (413, r),
+            Self::Timeout => (408, "body_timeout"),
+        }
+    }
+}
+
+struct GatewayFraming {
+    gzip: bool,
+    chunked: bool,
+    content_length: Option<usize>,
+    connection_tokens: Vec<String>,
+}
+
+fn parse_gateway_framing(
+    headers: &[(String, String)],
+    limit: usize,
+) -> std::result::Result<GatewayFraming, BodyReadError> {
+    let connection_tokens = connection_nominated_headers(headers);
+    if connection_tokens
+        .iter()
+        .any(|token| token == "content-encoding")
+    {
+        return Err(BodyReadError::BadRequest("connection_content_encoding"));
+    }
+    if !header_values(headers, "expect").is_empty() {
+        return Err(BodyReadError::ExpectationFailed("unsupported_expect"));
+    }
+    let gzip = match header_values(headers, "content-encoding").as_slice() {
+        [] => false,
+        [value] if value.trim().eq_ignore_ascii_case("gzip") => true,
+        _ => {
+            return Err(BodyReadError::UnsupportedEncoding(
+                "unsupported_content_encoding",
+            ));
+        }
+    };
+    let tes = header_values(headers, "transfer-encoding");
+    let cls = header_values(headers, "content-length");
+    if !tes.is_empty() && !cls.is_empty() {
+        return Err(BodyReadError::BadRequest("dual_framing"));
+    }
+    if !tes.is_empty() {
+        match tes.as_slice() {
+            [value] if value.trim().eq_ignore_ascii_case("chunked") => {
+                return Ok(GatewayFraming {
+                    gzip,
+                    chunked: true,
+                    content_length: None,
+                    connection_tokens,
+                });
+            }
+            [_] => {
+                return Err(BodyReadError::NotImplemented(
+                    "unsupported_transfer_encoding",
+                ));
+            }
+            _ => return Err(BodyReadError::BadRequest("duplicate_transfer_encoding")),
+        }
+    }
+    let content_length = match cls.as_slice() {
+        [] => Some(0),
+        [value] => {
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(BodyReadError::BadRequest("invalid_content_length"));
+            }
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| BodyReadError::TooLarge("body_too_large"))?;
+            if parsed > limit {
+                return Err(BodyReadError::TooLarge("body_too_large"));
+            }
+            Some(parsed)
+        }
+        _ => return Err(BodyReadError::BadRequest("duplicate_content_length")),
+    };
+    Ok(GatewayFraming {
+        gzip,
+        chunked: false,
+        content_length,
+        connection_tokens,
+    })
+}
+
+async fn read_gateway_body<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    framing: &GatewayFraming,
+    limit: usize,
+    wait: Duration,
+) -> std::result::Result<Vec<u8>, BodyReadError> {
+    let deadline = tokio::time::Instant::now() + wait;
+    if framing.chunked {
+        return read_chunked_body_bounded(reader, limit, deadline).await;
+    }
+    let expected = framing.content_length.unwrap_or(0);
+    if expected == 0 {
+        return Ok(Vec::new());
+    }
+    if expected > limit {
+        return Err(BodyReadError::TooLarge("body_too_large"));
+    }
+    // Never pre-allocate untrusted Content-Length; grow incrementally.
+    let mut body = Vec::with_capacity(expected.min(GATEWAY_READ_CHUNK_BYTES));
+    let mut remaining = expected;
+    let mut scratch = vec![0u8; GATEWAY_READ_CHUNK_BYTES];
+    while remaining > 0 {
+        let want = remaining.min(scratch.len());
+        let read = timeout_at(deadline, reader.read(&mut scratch[..want]))
+            .await
+            .map_err(|_| BodyReadError::Timeout)?
+            .map_err(|_| BodyReadError::BadRequest("body_read"))?;
+        if read == 0 {
+            return Err(BodyReadError::BadRequest("body_truncated"));
+        }
+        body.extend_from_slice(&scratch[..read]);
+        if body.len() > limit {
+            return Err(BodyReadError::TooLarge("body_too_large"));
+        }
+        remaining -= read;
+    }
+    Ok(body)
+}
+
+async fn read_chunked_body_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Vec<u8>, BodyReadError> {
+    let mut body = Vec::new();
+    let mut scratch = vec![0u8; GATEWAY_READ_CHUNK_BYTES];
+    loop {
+        let mut line = Vec::new();
+        let read = timeout_at(
+            deadline,
+            (&mut *reader).take(4096).read_until(b'\n', &mut line),
+        )
+        .await
+        .map_err(|_| BodyReadError::Timeout)?
+        .map_err(|_| BodyReadError::BadRequest("chunk_read"))?;
+        if read == 0 || !line.ends_with(b"\r\n") {
+            return Err(BodyReadError::BadRequest("invalid_chunk_line"));
+        }
+        line.truncate(line.len() - 2);
+        let size_part = line.split(|byte| *byte == b';').next().unwrap_or_default();
+        let size_str = std::str::from_utf8(size_part)
+            .map_err(|_| BodyReadError::BadRequest("invalid_chunk_size"))?
+            .trim();
+        if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BodyReadError::BadRequest("invalid_chunk_size"));
+        }
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| BodyReadError::TooLarge("body_too_large"))?;
+        if size == 0 {
+            // Drain bounded trailers until empty CRLF line.
+            let mut trailer_budget = 16 * 1024usize;
+            loop {
+                let mut trailer = Vec::new();
+                let n = timeout_at(
+                    deadline,
+                    (&mut *reader)
+                        .take(trailer_budget.min(4096) as u64)
+                        .read_until(b'\n', &mut trailer),
+                )
+                .await
+                .map_err(|_| BodyReadError::Timeout)?
+                .map_err(|_| BodyReadError::BadRequest("trailer_read"))?;
+                if n == 0 || !trailer.ends_with(b"\r\n") {
+                    return Err(BodyReadError::BadRequest("invalid_trailer"));
+                }
+                trailer_budget = trailer_budget.saturating_sub(n);
+                if trailer.len() == 2 {
+                    break;
+                }
+                if trailer_budget == 0 {
+                    return Err(BodyReadError::BadRequest("trailer_too_large"));
+                }
+            }
+            return Ok(body);
+        }
+        if body
+            .len()
+            .checked_add(size)
+            .is_none_or(|total| total > limit)
+        {
+            return Err(BodyReadError::TooLarge("body_too_large"));
+        }
+        let mut remaining = size;
+        while remaining > 0 {
+            let want = remaining.min(scratch.len());
+            let n = timeout_at(deadline, reader.read(&mut scratch[..want]))
+                .await
+                .map_err(|_| BodyReadError::Timeout)?
+                .map_err(|_| BodyReadError::BadRequest("chunk_data"))?;
+            if n == 0 {
+                return Err(BodyReadError::BadRequest("chunk_truncated"));
+            }
+            body.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
+        let mut crlf = [0u8; 2];
+        timeout_at(deadline, reader.read_exact(&mut crlf))
+            .await
+            .map_err(|_| BodyReadError::Timeout)?
+            .map_err(|_| BodyReadError::BadRequest("chunk_crlf"))?;
+        if crlf != *b"\r\n" {
+            return Err(BodyReadError::BadRequest("chunk_crlf"));
+        }
+    }
+}
+
+fn handle_gateway_token(headers: &[(String, String)], body: &[u8], gw: &GatewayProxy) -> Reply {
+    for refused in ["content-encoding", "expect", "transfer-encoding"] {
+        if !header_values(headers, refused).is_empty() {
+            return gateway_error_reply(400, "header_refused");
+        }
+    }
+    match header_values(headers, "content-type").as_slice() {
+        [value] if form_content_type(value) => {}
+        _ => return gateway_error_reply(400, "content_type"),
+    }
+    let fields = match parse_form(body) {
+        Ok(fields) => fields,
+        Err(reason) => return gateway_error_reply(400, reason),
+    };
+    let get = |name: &str| {
+        fields
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.clone())
+    };
+    match get("grant_type").as_deref().map(String::as_str) {
+        Some("refresh_token") => {}
+        Some("authorization_code") => return gateway_error_reply(400, "unsupported_grant_type"),
+        _ => return gateway_error_reply(400, "grant_type"),
+    }
+    let Some(refresh_token) = get("refresh_token").filter(|value| !value.is_empty()) else {
+        return gateway_error_reply(400, "missing_refresh_token");
+    };
+    if !constant_time_eq(&refresh_token, gw.placeholder_refresh.expose()) {
+        return gateway_error_reply(401, "invalid_placeholder");
+    }
+    // Stable placeholder_access within generation (prevents agy 401
+    // double-retry); never includes id_token or refresh_token.
+    let payload = json!({
+        "access_token": gw.placeholder_access.expose(),
+        "expires_in": GATEWAY_ACCESS_TTL_SECS,
+        "token_type": "Bearer",
+    });
+    let secrets = [gw.api_key.expose()];
+    Broker::checked(200, payload, &secrets, "gateway_token_ok")
+}
+
+fn handle_gateway_userinfo(gw: &GatewayProxy) -> Reply {
+    let email = format!("{}-agy@local", BRAND.binary_name);
+    let payload = json!({
+        "id": "0",
+        "email": email,
+        "verified_email": true,
+        "name": BRAND.binary_name,
+    });
+    let secrets = [gw.api_key.expose()];
+    Broker::checked(200, payload, &secrets, "gateway_userinfo_ok")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_gateway_rpc<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    state: &State,
+    gw: &GatewayProxy,
+    head: &Head,
+    framing: &GatewayFraming,
+    body: Vec<u8>,
+    close: bool,
+    rpc_label: &'static str,
+) -> bool {
+    let started = Instant::now();
+    let Ok(url) = Url::parse(&format!("{}/antigravity{}", gw.base_url, head.target)) else {
+        let reply = gateway_error_reply(502, "invalid_upstream_url");
+        log_event(format!(
+            "gateway rpc={rpc_label} status=502 reason=invalid_upstream_url"
+        ));
+        let _ = write_reply(writer, &reply, true).await;
+        return true;
+    };
+    let client = match state.http.for_url(url.as_str()).await {
+        Ok(client) => client,
+        Err(_) => {
+            let reply = Reply::empty(502, "upstream_route");
+            log_event(format!(
+                "gateway rpc={rpc_label} status=502 reason=upstream_route ms={}",
+                started.elapsed().as_millis()
+            ));
+            let _ = write_reply(writer, &reply, true).await;
+            return true;
+        }
+    };
+    let mut builder = client.post(url.as_str());
+    for (name, value) in &head.headers {
+        let lower = name.to_ascii_lowercase();
+        if !GATEWAY_ALLOWED_OUTBOUND_HEADERS.contains(&lower.as_str()) {
+            continue;
+        }
+        if framing.connection_tokens.contains(&lower) {
+            continue;
+        }
+        if gateway::is_reserved_inbound_header(state.gateway, name) {
+            continue;
+        }
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    if framing.gzip {
+        builder = builder.header("content-encoding", "gzip");
+    }
+    let bearer = format!("Bearer {}", gw.api_key.expose());
+    builder = builder.header("authorization", bearer);
+
+    let mut request = match builder.body(body).build() {
+        Ok(request) => request,
+        Err(_) => {
+            let reply = Reply::empty(502, "upstream_build");
+            log_event(format!(
+                "gateway rpc={rpc_label} status=502 reason=upstream_build"
+            ));
+            let _ = write_reply(writer, &reply, true).await;
+            return true;
+        }
+    };
+    let signed_target = gateway::wire_target(request.url());
+    for (name, value) in state.gateway_signature(
+        Transport::Http,
+        &gw.upstream_route,
+        "POST",
+        &signed_target,
+        Some(gw.api_key.expose()),
+    ) {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&value) {
+            request
+                .headers_mut()
+                .insert(reqwest::header::HeaderName::from_static(name), value);
+        }
+    }
+    let response = match client.execute(request).await {
+        Ok(response) => response,
+        Err(_) => {
+            let reply = Reply::empty(502, "upstream_network");
+            log_event(format!(
+                "gateway rpc={rpc_label} status=502 reason=upstream_network ms={}",
+                started.elapsed().as_millis()
+            ));
+            let _ = write_reply(writer, &reply, true).await;
+            return true;
+        }
+    };
+    let status = response.status().as_u16();
+    match super::write_upstream_response(writer, response, close).await {
+        Ok(outcome) => {
+            log_event(format!(
+                "gateway rpc={rpc_label} status={status} bytes={} chunks={} ms={}",
+                outcome.response_bytes,
+                outcome.chunks,
+                started.elapsed().as_millis()
+            ));
+            close
+        }
+        Err(_) => {
+            // Headers were already sent: close immediately with no trailing
+            // JSON error body.
+            log_event(format!(
+                "gateway rpc={rpc_label} status={status} reason=stream_interrupted ms={}",
+                started.elapsed().as_millis()
+            ));
+            true
+        }
+    }
+}
+
+async fn serve_gateway_host(
+    state: Arc<State>,
+    gw: Arc<GatewayProxy>,
+    intercept: GatewayIntercept,
+    mut stream: TcpStream,
+) -> Result<()> {
+    let expected_host = intercept.host();
+    if stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+    let acceptor = TlsAcceptor::from(state.tls_config_for_host(expected_host)?);
+    let Some(accepted) = until_retired(
+        &state,
+        timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)),
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let Ok(Ok(tls)) = accepted else {
+        log_event("gateway reason=tls_handshake_failed".to_string());
+        return Ok(());
+    };
+    let sni = tls
+        .get_ref()
+        .1
+        .server_name()
+        .is_some_and(|name| canonical_host(name) == expected_host);
+    if !sni {
+        log_event("gateway reason=sni_mismatch".to_string());
+        return Ok(());
+    }
+    let mut reader = BufReader::new(tls);
+    loop {
+        let head = match until_retired(
+            &state,
+            read_head_with_limit(&mut reader, HEADER_READ_TIMEOUT, MAX_GATEWAY_HEAD_BYTES),
+        )
+        .await
+        {
+            None | Some(Err(HeadError::Idle)) => return Ok(()),
+            Some(Err(HeadError::Malformed(reason))) => {
+                let reply = gateway_error_reply(400, reason);
+                log_event(format!("gateway status=400 reason={reason}"));
+                let _ = write_reply(reader.get_mut(), &reply, true).await;
+                return Ok(());
+            }
+            Some(Err(HeadError::Timeout)) => {
+                let _ =
+                    write_reply(reader.get_mut(), &gateway_error_reply(408, "timeout"), true).await;
+                return Ok(());
+            }
+            Some(Ok(head)) => head,
+        };
+        if state.is_retired() {
+            return Ok(());
+        }
+        let hosts = header_values(&head.headers, "host");
+        let host_ok = matches!(hosts.as_slice(), [host] if {
+            let host = host.to_ascii_lowercase();
+            host == expected_host || host == format!("{expected_host}:443")
+        });
+        if !host_ok {
+            let reply = gateway_error_reply(400, "host_mismatch");
+            log_event("gateway status=400 reason=host_mismatch".to_string());
+            let _ = write_reply(reader.get_mut(), &reply, true).await;
+            return Ok(());
+        }
+        let client_close = header_values(&head.headers, "connection")
+            .iter()
+            .any(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
+            });
+
+        match intercept {
+            GatewayIntercept::OAuth => {
+                // Deterministic dispatch order (B11):
+                // 1. Authenticated readiness endpoint (exact path, state token, empty body).
+                if head.method == "GET"
+                    && head.target == crate::agy_gateway::agy_readiness_path()
+                    && has_state_token(&head.headers, &state.ca_key_pem)
+                    && is_empty_declared_body(&head.headers)
+                {
+                    let reply = readiness_reply(gw.readiness());
+                    let close = client_close;
+                    if write_reply(reader.get_mut(), &reply, close).await.is_err() || close {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                // 2. Local POST /token handler.
+                if head.method == "POST" && head.target == "/token" {
+                    let body = match read_body(&mut reader, &head.headers).await {
+                        Ok(body) => Zeroizing::new(body),
+                        Err(error) => {
+                            let reason = match error {
+                                HeadError::Malformed(reason) => reason,
+                                _ => "body_timeout",
+                            };
+                            let reply = gateway_error_reply(400, reason);
+                            log_event(format!("gateway token status=400 reason={reason}"));
+                            let _ = write_reply(reader.get_mut(), &reply, true).await;
+                            return Ok(());
+                        }
+                    };
+                    let reply = handle_gateway_token(&head.headers, &body, &gw);
+                    log_event(format!(
+                        "gateway token status={} reason={}",
+                        reply.status, reply.reason
+                    ));
+                    let close = client_close || reply.status != 200;
+                    if write_reply(reader.get_mut(), &reply, close).await.is_err() || close {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                // 3. Everything else (including unauthenticated readiness GET)
+                //    runs ordinary Bearer check -> 401 or 501.
+                let reply = if !verify_gateway_bearer(&head.headers, &gw) {
+                    gateway_error_reply(401, "invalid_bearer")
+                } else {
+                    gateway_error_reply(501, "antigravity_control_unsupported")
+                };
+                log_event(format!(
+                    "gateway oauth status={} reason={}",
+                    reply.status, reply.reason
+                ));
+                let _ = write_reply(reader.get_mut(), &reply, true).await;
+                return Ok(());
+            }
+            GatewayIntercept::UserInfo => {
+                if !verify_gateway_bearer(&head.headers, &gw) {
+                    let reply = gateway_error_reply(401, "invalid_bearer");
+                    log_event("gateway userinfo status=401 reason=invalid_bearer".to_string());
+                    let _ = write_reply(reader.get_mut(), &reply, true).await;
+                    return Ok(());
+                }
+                let reply = if head.method == "GET" && head.target == "/oauth2/v2/userinfo" {
+                    handle_gateway_userinfo(&gw)
+                } else {
+                    gateway_error_reply(501, "antigravity_control_unsupported")
+                };
+                let close = client_close || reply.status != 200;
+                log_event(format!(
+                    "gateway userinfo status={} reason={}",
+                    reply.status, reply.reason
+                ));
+                if write_reply(reader.get_mut(), &reply, close).await.is_err() || close {
+                    return Ok(());
+                }
+            }
+            GatewayIntercept::CloudCode => {
+                if !verify_gateway_bearer(&head.headers, &gw) {
+                    let reply = gateway_error_reply(401, "invalid_bearer");
+                    log_event("gateway cloudcode status=401 reason=invalid_bearer".to_string());
+                    let _ = write_reply(reader.get_mut(), &reply, true).await;
+                    return Ok(());
+                }
+                if head.method == "POST" && head.target == "/v1internal:fetchUserInfo" {
+                    let framing =
+                        match parse_gateway_framing(&head.headers, GATEWAY_MAX_CONTROL_BYTES) {
+                            Ok(framing) => framing,
+                            Err(err) => {
+                                let (status, reason) = err.status_and_reason();
+                                let reply = gateway_error_reply(status, reason);
+                                log_event(format!(
+                                    "gateway rpc=fetchUserInfo status={status} reason={reason}"
+                                ));
+                                let _ = write_reply(reader.get_mut(), &reply, true).await;
+                                return Ok(());
+                            }
+                        };
+                    if let Err(err) = read_gateway_body(
+                        &mut reader,
+                        &framing,
+                        GATEWAY_MAX_CONTROL_BYTES,
+                        AGY_BODY_TIMEOUT,
+                    )
+                    .await
+                    {
+                        let (status, reason) = err.status_and_reason();
+                        let reply = gateway_error_reply(status, reason);
+                        log_event(format!(
+                            "gateway rpc=fetchUserInfo status={status} reason={reason}"
+                        ));
+                        let _ = write_reply(reader.get_mut(), &reply, true).await;
+                        return Ok(());
+                    }
+                    let reply = Reply {
+                        status: 200,
+                        body: Zeroizing::new(b"{}".to_vec()),
+                        retry_after: None,
+                        reason: "fetch_user_info_ok",
+                    };
+                    log_event(
+                        "gateway rpc=fetchUserInfo status=200 reason=fetch_user_info_ok"
+                            .to_string(),
+                    );
+                    if write_reply(reader.get_mut(), &reply, client_close)
+                        .await
+                        .is_err()
+                        || client_close
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                let Some(rpc) = classify_gateway_rpc(&head.method, &head.target) else {
+                    let reply = gateway_error_reply(501, "antigravity_control_unsupported");
+                    log_event(
+                        "gateway cloudcode status=501 reason=antigravity_control_unsupported"
+                            .to_string(),
+                    );
+                    let _ = write_reply(reader.get_mut(), &reply, true).await;
+                    return Ok(());
+                };
+                let (limit, timeout_dur, rpc_label) = match rpc {
+                    GatewayRpc::Generate => (
+                        GATEWAY_MAX_GENERATE_BYTES,
+                        GATEWAY_BODY_TIMEOUT,
+                        "streamGenerateContent",
+                    ),
+                    GatewayRpc::Control(label) => {
+                        (GATEWAY_MAX_CONTROL_BYTES, AGY_BODY_TIMEOUT, label)
+                    }
+                };
+                let framing = match parse_gateway_framing(&head.headers, limit) {
+                    Ok(framing) => framing,
+                    Err(err) => {
+                        let (status, reason) = err.status_and_reason();
+                        let reply = gateway_error_reply(status, reason);
+                        log_event(format!(
+                            "gateway rpc={rpc_label} status={status} reason={reason}"
+                        ));
+                        let _ = write_reply(reader.get_mut(), &reply, true).await;
+                        return Ok(());
+                    }
+                };
+                let body = match read_gateway_body(&mut reader, &framing, limit, timeout_dur).await
+                {
+                    Ok(body) => body,
+                    Err(err) => {
+                        let (status, reason) = err.status_and_reason();
+                        let reply = gateway_error_reply(status, reason);
+                        log_event(format!(
+                            "gateway rpc={rpc_label} status={status} reason={reason}"
+                        ));
+                        let _ = write_reply(reader.get_mut(), &reply, true).await;
+                        return Ok(());
+                    }
+                };
+                let should_close = forward_gateway_rpc(
+                    reader.get_mut(),
+                    &state,
+                    &gw,
+                    &head,
+                    &framing,
+                    body,
+                    client_close,
+                    rpc_label,
+                )
+                .await;
+                if should_close {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "local_proxy_agy_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "local_proxy_agy_gateway_tests.rs"]
+mod gateway_tests;
