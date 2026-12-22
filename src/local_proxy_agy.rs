@@ -268,10 +268,30 @@ impl Drop for EndpointLease {
     }
 }
 
+#[cfg(test)]
+type PublishHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static BEFORE_PUBLISH: std::sync::LazyLock<Mutex<HashMap<std::path::PathBuf, PublishHook>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(super) fn set_before_publish(dir: &std::path::Path, hook: Option<PublishHook>) {
+    let mut map = lock(&BEFORE_PUBLISH);
+    match hook {
+        Some(hook) => {
+            map.insert(dir.to_path_buf(), hook);
+        }
+        None => {
+            map.remove(dir);
+        }
+    }
+}
+
 /// Publishes the Agy endpoint via [`crate::agy_gateway::publish_endpoint_owned`].
 /// When `agy_required` is true (standalone Antigravity-only mode with no
-/// independent Claude/Codex route), `Superseded` and `Failed` fail startup
-/// instead of running with zero usable listeners (B5).
+/// usable independent Claude/Codex route), `Superseded` and `Failed` fail
+/// startup instead of running with zero usable listeners (B5).
 pub(super) fn publish_or_degrade(
     dir: &std::path::Path,
     address: SocketAddr,
@@ -280,6 +300,10 @@ pub(super) fn publish_or_degrade(
     guard: Option<&generation::DesktopGuard>,
     agy_required: bool,
 ) -> Result<Option<EndpointLease>> {
+    #[cfg(test)]
+    if let Some(hook) = lock(&BEFORE_PUBLISH).remove(dir) {
+        hook();
+    }
     match crate::agy_gateway::publish_endpoint_owned(dir, address, main_listen, desired, guard) {
         crate::agy_gateway::PublishOutcome::Published { owner_id } => {
             Ok(Some(EndpointLease::new(dir.to_path_buf(), owner_id)))

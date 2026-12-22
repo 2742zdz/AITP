@@ -923,6 +923,48 @@ async fn b1_b2_broker_v1_v2_readiness_and_reenable_from_disabled() {
     assert_eq!(ready_v1_with_v1_ep, Some(addr0));
     srv0.abort();
 
+    // B1 negative exact-generation check: live Broker gen 1 fails when listener demands gen 2.
+    let wrong_gen_listener = gw_store::ListenerRead::V2(ListenerConfig::broker(2));
+    let (addr_bad, srv_bad) =
+        spawn_broker(1, ca_pem.clone(), ca_key_pem.clone(), root.to_path_buf()).await;
+    let d1_bad = DesiredEndpoint {
+        mode: AgyMode::Broker,
+        generation: 1,
+        config_digest: None,
+    };
+    let _ = gw_store::publish_endpoint_owned(root, addr_bad, "127.0.0.1:1", &d1_bad, None);
+    let r = root.to_path_buf();
+    let cfg_chk = app_cfg.clone();
+    let ca_chk = ca_pem.clone();
+    let wrong_ready = tokio::task::spawn_blocking(move || {
+        crate::agy_cli::ready_endpoint_for_test(&r, &cfg_chk, &ca_chk, &wrong_gen_listener)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        wrong_ready, None,
+        "mismatched Broker generation must fail readiness"
+    );
+    srv_bad.abort();
+
+    // B6: Broker command-lock contention refuses concurrent lock acquisition.
+    let cmd_lock_path = root.join(crate::agy_cli::COMMAND_LOCK);
+    let held_cmd = crate::agy_cli::try_lock_command(&cmd_lock_path)
+        .unwrap()
+        .expect("should acquire agy-command.lock");
+    assert!(
+        crate::agy_cli::try_lock_command(&cmd_lock_path)
+            .unwrap()
+            .is_none()
+    );
+    drop(held_cmd);
+    assert!(
+        crate::agy_cli::try_lock_command(&cmd_lock_path)
+            .unwrap()
+            .is_some()
+    );
+
     // B2: Disabled -> Broker AND Gateway -> Disabled -> Broker (monotonic generation!).
     let d2 = gw_store::disable_listener_mode(root).unwrap();
     assert_eq!((d2.mode, d2.generation), (AgyMode::Disabled, 2));
@@ -999,6 +1041,18 @@ async fn b6_all_six_gateway_rpcs_wrong_query_and_size_boundaries() {
         assert_eq!(st, 501, "expected 501 for {bad_target}");
     }
 
+    // Exact 4 MiB control body MUST be accepted (200 OK).
+    let exact_4m = vec![b'x'; GATEWAY_MAX_CONTROL_BYTES];
+    let mut tls = tls_connect(addr, &ca_pem, CLOUDCODE_HOST).await;
+    let mut req_exact = format!(
+        "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        exact_4m.len()
+    )
+    .into_bytes();
+    req_exact.extend_from_slice(&exact_4m);
+    let (st_exact, _, _) = send_raw(&mut tls, &req_exact).await;
+    assert_eq!(st_exact, 200, "exact 4 MiB control body should be accepted");
+
     // 4 MiB control boundary: declared overflow -> 413.
     let mut tls = tls_connect(addr, &ca_pem, CLOUDCODE_HOST).await;
     let req = format!(
@@ -1008,6 +1062,26 @@ async fn b6_all_six_gateway_rpcs_wrong_query_and_size_boundaries() {
     let (st, head, _) = send_raw(&mut tls, req.as_bytes()).await;
     assert_eq!(st, 413);
     assert!(head.to_ascii_lowercase().contains("connection: close"));
+
+    // Incremental chunked overflow on generate reader (verifies chunked cap enforcement
+    // without buffering 64 MiB in memory).
+    let chunked_overflow = b"258\r\n"
+        .iter()
+        .chain(std::iter::repeat_n(&b'a', 600))
+        .chain(b"\r\n258\r\n")
+        .chain(std::iter::repeat_n(&b'b', 600))
+        .chain(b"\r\n0\r\n\r\n")
+        .copied()
+        .collect::<Vec<u8>>();
+    let mut cursor = BufReader::new(std::io::Cursor::new(chunked_overflow));
+    let framing = GatewayFraming {
+        gzip: false,
+        chunked: true,
+        content_length: None,
+        connection_tokens: Vec::new(),
+    };
+    let ov_err = read_gateway_body(&mut cursor, &framing, 1024, Duration::from_secs(2)).await;
+    assert!(matches!(ov_err, Err(BodyReadError::TooLarge(_))));
 
     // 4 MiB control boundary: incremental chunked overflow -> 413 without buffering more than cap.
     let mut tls = tls_connect(addr, &ca_pem, CLOUDCODE_HOST).await;
@@ -1057,24 +1131,31 @@ async fn b6_interrupted_sse_terminates_cleanly_with_single_upstream_attempt() {
     let gw_addr = listener.local_addr().unwrap();
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hits_srv = Arc::clone(&hits);
+    // Keep accepting in a loop through the entire observation window so any
+    // accidental retry would actually connect and increment `hits > 1`!
     let mock = tokio::spawn(async move {
-        let Ok((stream, _)) = listener.accept().await else {
-            return;
-        };
-        hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut reader = BufReader::new(stream);
-        let _ = read_head(&mut reader, Duration::from_secs(5)).await;
-        let writer = reader.get_mut();
-        // Send 200 SSE headers + first partial chunk, then abruptly drop TCP!
-        let _ = writer
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n\
-                  1a\r\ndata: {\"partial\":\"hello\"}\n\r\n",
-            )
-            .await;
-        let _ = writer.flush().await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(reader);
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits_srv = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = BufReader::new(stream);
+                let _ = read_head(&mut reader, Duration::from_secs(5)).await;
+                let writer = reader.get_mut();
+                // Send 200 SSE headers + first partial chunk, then abruptly drop TCP!
+                let _ = writer
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n\
+                          1a\r\ndata: {\"partial\":\"hello\"}\n\r\n",
+                    )
+                    .await;
+                let _ = writer.flush().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(reader);
+            });
+        }
     });
 
     let gw = test_gateway_proxy(format!("http://{gw_addr}"));
@@ -1090,18 +1171,29 @@ async fn b6_interrupted_sse_terminates_cleanly_with_single_upstream_attempt() {
     tls.flush().await.unwrap();
     let mut raw = Vec::new();
     let mut buf = [0u8; 1024];
-    loop {
+    let eof_reached = loop {
         match timeout(Duration::from_secs(3), tls.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
+            Ok(Ok(0)) => break true,
             Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
-            Ok(Err(_)) | Err(_) => break,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => break true,
+            Ok(Err(error)) => panic!("unexpected stream error: {error}"),
+            Err(_) => panic!("timed out waiting for interrupted SSE EOF"),
         }
-    }
+    };
+    assert!(
+        eof_reached,
+        "expected clean EOF after interrupted upstream SSE"
+    );
     let text = String::from_utf8_lossy(&raw);
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
     assert!(text.contains("partial"), "{text}");
-    // No trailing terminating chunk (0\r\n\r\n) and NO appended JSON error object!
+    // Explicit framing check: NO terminating chunk (0\r\n\r\n) and NO trailing JSON error!
+    assert!(
+        !text.contains("0\r\n\r\n"),
+        "interrupted SSE must NOT emit terminating 0 chunk: {text}"
+    );
     assert!(!text.contains("error"), "unexpected trailing error: {text}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     server.abort();
     mock.abort();
@@ -1305,39 +1397,133 @@ fn b5_publish_or_degrade_and_activation_state_matrix() {
     .unwrap();
     assert!(!s_pop.agy_required);
 
-    // B6: Activation-state matrix cleans stale endpoints on missing, disabled, malformed, mismatched.
-    for state_name in ["missing", "disabled", "malformed", "mismatched"] {
-        let d = tempfile::tempdir().unwrap();
-        let r = d.path();
-        crate::private_file::write(
-            &r.join(creds::ENDPOINT_FILE),
-            &gw_store::endpoint_v2_bytes(addr, "127.0.0.1:1", AgyMode::Broker, 1, None, "old")
-                .unwrap(),
-        )
-        .unwrap();
-        match state_name {
-            "missing" => {}
-            "disabled" => {
-                let _ = gw_store::disable_listener_mode(r).unwrap();
+    // B5 part 2: default NotConfigured + explicit Claude/Codex LocalSecret MUST still set agy_required = true!
+    let mut cfg_local_claude = mk_cfg("", "");
+    cfg_local_claude.claude = Some(RouteConfig {
+        base_url: "https://claude.example".into(),
+        api_key: crate::local_secret::issue(),
+    });
+    let s_unusable_claude = State::build_with_agy(
+        cfg_local_claude,
+        EnvContext::process(),
+        None,
+        &[],
+        gw_init(),
+    )
+    .unwrap();
+    assert!(s_unusable_claude.agy_required);
+
+    let mut cfg_local_codex = mk_cfg("", "");
+    cfg_local_codex.codex = Some(RouteConfig {
+        base_url: "https://codex.example".into(),
+        api_key: crate::local_secret::issue(),
+    });
+    let s_unusable_codex =
+        State::build_with_agy(cfg_local_codex, EnvContext::process(), None, &[], gw_init())
+            .unwrap();
+    assert!(s_unusable_codex.agy_required);
+
+    let mut cfg_usable_claude = mk_cfg("", "");
+    cfg_usable_claude.claude = Some(RouteConfig {
+        base_url: "https://claude.example".into(),
+        api_key: "sk-usable-claude".into(),
+    });
+    let s_usable_claude = State::build_with_agy(
+        cfg_usable_claude,
+        EnvContext::process(),
+        None,
+        &[],
+        gw_init(),
+    )
+    .unwrap();
+    assert!(!s_usable_claude.agy_required);
+
+    // B6: Complete 6x2 activation-state x default-route matrix.
+    for state_name in [
+        "missing",
+        "disabled",
+        "malformed",
+        "mismatched",
+        "valid_unbindable",
+        "active",
+    ] {
+        for empty_default in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let r = d.path();
+            TEST_MULTI_ROOTS.lock().unwrap().push(r.to_path_buf());
+            crate::private_file::write(
+                &r.join(creds::ENDPOINT_FILE),
+                &gw_store::endpoint_v2_bytes(addr, "127.0.0.1:1", AgyMode::Broker, 1, None, "old")
+                    .unwrap(),
+            )
+            .unwrap();
+            match state_name {
+                "missing" => {}
+                "disabled" => {
+                    let _ = gw_store::disable_listener_mode(r).unwrap();
+                }
+                "malformed" => {
+                    crate::private_file::write(&r.join(creds::ENABLED_FILE), b"{bad").unwrap();
+                }
+                "mismatched" => {
+                    let cfg = ListenerConfig::gateway(9, "a".repeat(64));
+                    crate::private_file::write(
+                        &r.join(creds::ENABLED_FILE),
+                        &serde_json::to_vec(&cfg).unwrap(),
+                    )
+                    .unwrap();
+                }
+                "valid_unbindable" => {
+                    let _ = gw_store::commit_broker_mode(r).unwrap();
+                    TEST_BIND_FAILS.lock().unwrap().push(r.to_path_buf());
+                }
+                "active" => {
+                    let _ = gw_store::commit_broker_mode(r).unwrap();
+                }
+                _ => unreachable!(),
             }
-            "malformed" => {
-                crate::private_file::write(&r.join(creds::ENABLED_FILE), b"{bad").unwrap();
+            let identity = crate::env_identity::EnvIdentity::verify(
+                r,
+                home.path(),
+                crate::env_identity::EnvId::Default,
+            );
+            let env = EnvContext::registered(r.to_path_buf(), identity);
+            let agy_init = match prepare_activation(&env) {
+                PreparedAgy::None => None,
+                PreparedAgy::CleanupStale { dir } => {
+                    gw_store::cleanup_stale_endpoint(&dir, None);
+                    None
+                }
+                PreparedAgy::Active { dir, activation } => {
+                    if state_name == "valid_unbindable" {
+                        gw_store::cleanup_stale_endpoint(&dir, None);
+                        None
+                    } else {
+                        Some((dir, activation))
+                    }
+                }
+            };
+            let (b, k) = if empty_default {
+                ("", "")
+            } else {
+                ("http://127.0.0.1:9", "sk-1")
+            };
+            let built = State::build_with_agy(mk_cfg(b, k), env, None, &[], agy_init);
+            if state_name == "active" || !empty_default {
+                assert!(built.is_ok(), "state={state_name} empty={empty_default}");
+            } else {
+                assert!(built.is_err(), "state={state_name} empty={empty_default}");
             }
-            "mismatched" => {
-                let cfg = ListenerConfig::gateway(9, "a".repeat(64));
-                crate::private_file::write(
-                    &r.join(creds::ENABLED_FILE),
-                    &serde_json::to_vec(&cfg).unwrap(),
-                )
-                .unwrap();
+            if state_name != "active" {
+                assert!(
+                    gw_store::read_endpoint_v2(r).is_none(),
+                    "stale endpoint leaked for state={state_name} empty={empty_default}"
+                );
             }
-            _ => unreachable!(),
+            TEST_BIND_FAILS.lock().unwrap().retain(|p| p != r);
+            TEST_MULTI_ROOTS.lock().unwrap().retain(|p| p != r);
         }
-        gw_store::cleanup_stale_endpoint(r, None);
-        assert!(
-            gw_store::read_endpoint_v2(r).is_none(),
-            "stale endpoint leaked for {state_name}"
-        );
     }
 
     // B6: EndpointLease retirement with and without replacement.
@@ -1451,4 +1637,241 @@ fn b6_standalone_profile_runtime_picks_up_subsequent_profile_activation() {
         runtime.snapshot().status,
         crate::provider_profiles::StoreStatus::Active
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b5_generation_stays_starting_until_required_publish_and_real_lifecycle() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    TEST_MULTI_ROOTS.lock().unwrap().push(root.to_path_buf());
+    let _act = gw_store::commit_gateway_mode(root, "https://gw.example.com", GW_API_KEY).unwrap();
+    let (ca, key) = test_ca();
+
+    let mk_env = || {
+        let identity = crate::env_identity::EnvIdentity::verify(
+            root,
+            home.path(),
+            crate::env_identity::EnvId::Default,
+        );
+        EnvContext::registered(root.to_path_buf(), identity)
+    };
+    let mk_cfg = || Config {
+        listen: "127.0.0.1:0".into(),
+        base_url: String::new(),
+        api_key: String::new(),
+        claude: None,
+        codex: None,
+        ca_cert_pem: ca.clone(),
+        ca_key_pem: key.clone(),
+        verbose: false,
+        chatgpt_chat_passthrough: false,
+        desktop_browser_use: false,
+        gateway_state_dir: None,
+        desktop_config_root: None,
+        upstream_proxy: Some("direct".into()),
+    };
+
+    // 1. Paused required publication stays Phase::Starting, then becomes Phase::Running once published.
+    let shared = generation::EnvShared::new();
+    shared.current_generation.store(1, Ordering::SeqCst);
+    let retire1 = generation::Retire::new();
+    let status1 = Arc::new(Mutex::new(generation::GenStatus::starting()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    set_before_publish(
+        root,
+        Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            go_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test unpause timed out");
+        })),
+    );
+    let spec1 = generation::GenerationSpec {
+        cfg: mk_cfg(),
+        profiles: None,
+        env: mk_env(),
+        managed: generation::ManagedSet {
+            env_tag: "default".into(),
+            listens: Vec::new(),
+            ca_pems: Vec::new(),
+            blocking: None,
+            complete: true,
+        },
+        reserved_ports: Some(Vec::new()),
+        shared: Arc::clone(&shared),
+        generation: 1,
+        retire: Arc::clone(&retire1),
+        status: Arc::clone(&status1),
+    };
+    let handle1 = tokio::spawn(generation::serve(spec1));
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        status1.lock().unwrap().phase,
+        generation::Phase::Starting,
+        "must stay Starting while required Agy publication is paused"
+    );
+    go_tx.send(()).unwrap();
+    let mut running = false;
+    for _ in 0..100 {
+        if status1.lock().unwrap().phase == generation::Phase::Running {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(running, "expected Running after required Agy publication");
+    let owner1 = gw_store::read_endpoint_v2(root).unwrap().owner_id.unwrap();
+
+    // 2. Retirement WITHOUT replacement removes owner1's endpoint.
+    retire1.retire();
+    handle1.await.unwrap().unwrap();
+    assert!(gw_store::read_endpoint_v2(root).is_none());
+
+    // 3. Retirement WITH replacement leaves replacement owner's endpoint intact.
+    shared.current_generation.store(2, Ordering::SeqCst);
+    let retire2 = generation::Retire::new();
+    let status2 = Arc::new(Mutex::new(generation::GenStatus::starting()));
+    let spec2 = generation::GenerationSpec {
+        cfg: mk_cfg(),
+        profiles: None,
+        env: mk_env(),
+        managed: generation::ManagedSet {
+            env_tag: "default".into(),
+            listens: Vec::new(),
+            ca_pems: Vec::new(),
+            blocking: None,
+            complete: true,
+        },
+        reserved_ports: Some(Vec::new()),
+        shared: Arc::clone(&shared),
+        generation: 2,
+        retire: Arc::clone(&retire2),
+        status: Arc::clone(&status2),
+    };
+    let handle2 = tokio::spawn(generation::serve(spec2));
+    for _ in 0..100 {
+        if status2.lock().unwrap().phase == generation::Phase::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let owner2 = gw_store::read_endpoint_v2(root).unwrap().owner_id.unwrap();
+    assert_ne!(owner1, owner2);
+
+    shared.current_generation.store(3, Ordering::SeqCst);
+    let retire3 = generation::Retire::new();
+    let status3 = Arc::new(Mutex::new(generation::GenStatus::starting()));
+    let spec3 = generation::GenerationSpec {
+        cfg: mk_cfg(),
+        profiles: None,
+        env: mk_env(),
+        managed: generation::ManagedSet {
+            env_tag: "default".into(),
+            listens: Vec::new(),
+            ca_pems: Vec::new(),
+            blocking: None,
+            complete: true,
+        },
+        reserved_ports: Some(Vec::new()),
+        shared: Arc::clone(&shared),
+        generation: 3,
+        retire: Arc::clone(&retire3),
+        status: Arc::clone(&status3),
+    };
+    let handle3 = tokio::spawn(generation::serve(spec3));
+    for _ in 0..100 {
+        if status3.lock().unwrap().phase == generation::Phase::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let owner3 = gw_store::read_endpoint_v2(root).unwrap().owner_id.unwrap();
+    assert_ne!(owner2, owner3);
+    retire2.retire();
+    handle2.await.unwrap().unwrap();
+    assert_eq!(
+        gw_store::read_endpoint_v2(root)
+            .unwrap()
+            .owner_id
+            .as_deref(),
+        Some(owner3.as_str()),
+        "retiring gen 2 must NOT remove replacement gen 3's endpoint"
+    );
+    retire3.retire();
+    handle3.await.unwrap().unwrap();
+    assert!(gw_store::read_endpoint_v2(root).is_none());
+
+    // 4. Failed required publication stays Phase::Starting and returns Err.
+    shared.current_generation.store(4, Ordering::SeqCst);
+    let retire4 = generation::Retire::new();
+    let status4 = Arc::new(Mutex::new(generation::GenStatus::starting()));
+    gw_store::set_write_fault(
+        &root.join(creds::ENDPOINT_FILE),
+        Some(gw_store::WriteFault::BeforeRename),
+    );
+    let spec4 = generation::GenerationSpec {
+        cfg: mk_cfg(),
+        profiles: None,
+        env: mk_env(),
+        managed: generation::ManagedSet {
+            env_tag: "default".into(),
+            listens: Vec::new(),
+            ca_pems: Vec::new(),
+            blocking: None,
+            complete: true,
+        },
+        reserved_ports: Some(Vec::new()),
+        shared: Arc::clone(&shared),
+        generation: 4,
+        retire: Arc::clone(&retire4),
+        status: Arc::clone(&status4),
+    };
+    let res4 = generation::serve(spec4).await;
+    gw_store::set_write_fault(&root.join(creds::ENDPOINT_FILE), None);
+    assert!(
+        res4.is_err(),
+        "failed required publish must fail generation"
+    );
+    // `serve()` sets `Draining` on exit; it must never transition through `Running`.
+    assert_eq!(status4.lock().unwrap().phase, generation::Phase::Draining);
+
+    // 5. Real run_with_profiles clean shutdown unpublishes endpoint.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_cell = Arc::new(tokio::sync::Mutex::new(Some(shutdown_rx)));
+    let run_handle = tokio::spawn(run_with_profiles(mk_cfg(), None, mk_env(), {
+        let cell = Arc::clone(&shutdown_cell);
+        move || {
+            let cell = Arc::clone(&cell);
+            async move {
+                if let Some(rx) = cell.lock().await.take() {
+                    let _ = rx.await;
+                    Ok(())
+                } else {
+                    std::future::pending().await
+                }
+            }
+        }
+    }));
+    let mut published = false;
+    for _ in 0..100 {
+        if gw_store::read_endpoint_v2(root).is_some() {
+            published = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(published, "run_with_profiles must publish endpoint");
+    shutdown_tx.send(()).unwrap();
+    run_handle.await.unwrap().unwrap();
+    assert!(
+        gw_store::read_endpoint_v2(root).is_none(),
+        "run_with_profiles shutdown must unpublish endpoint"
+    );
+
+    TEST_MULTI_ROOTS.lock().unwrap().retain(|p| p != root);
 }

@@ -939,11 +939,14 @@ impl State {
             _ => None,
         });
 
-        let agy_required = matches!(
-            default_route.unusable,
-            Some(RouteUnusable::NotConfigured(_))
-        ) && claude_route.is_none()
-            && codex_route.is_none();
+        let has_usable_independent_route = default_route.unusable.is_none()
+            || claude_route
+                .as_ref()
+                .is_some_and(|route| route.unusable.is_none())
+            || codex_route
+                .as_ref()
+                .is_some_and(|route| route.unusable.is_none());
+        let agy_required = !has_usable_independent_route;
 
         Ok(Self {
             listen: cfg.listen,

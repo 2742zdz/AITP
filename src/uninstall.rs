@@ -236,6 +236,10 @@ struct Item {
 struct Plan {
     items: Vec<Item>,
     planned_paths: BTreeSet<PathBuf>,
+    /// Per-environment Agy lock files that existed during initial discovery
+    /// (used to fail closed if a lock file appears between confirmation and
+    /// lock acquisition, B4).
+    confirmed_agy_locks: BTreeSet<PathBuf>,
     edit_targets: std::collections::BTreeMap<PathBuf, usize>,
     backups: Vec<PathBuf>,
 }
@@ -417,7 +421,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     // confirmed plan did not show stops the uninstall before any change.
     let mut root_locks = single::RootLocks::default();
     let mut discovery = discovery;
-    let mut per_env_agy_locks = Vec::new();
+    let mut per_env_agy_locks = PerEnvAgyLocks::default();
     if let Some(confirmed) = &confirmed {
         let locked = single::lock_root(&discovery.root).and_then(|held| {
             let found = discover_layout(&args)?;
@@ -454,10 +458,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
         });
         match locked {
             Ok(held) => {
-                for (path, file, _existed) in held {
-                    per_env_agy_locks.push(path.clone());
-                    root_locks.push(path, file);
-                }
+                per_env_agy_locks = held;
             }
             Err(error) => {
                 drop(locks);
@@ -475,12 +476,10 @@ pub(crate) fn run(args: Args) -> Result<()> {
         &mut locks,
         &mut root_locks,
         &discovery.root,
-        &per_env_agy_locks,
+        &mut per_env_agy_locks,
     );
+    per_env_agy_locks.release_all_once();
     drop(root_locks);
-    for path in per_env_agy_locks.into_iter().rev() {
-        let _ = execute_remove_lock_file(&path);
-    }
     drop(locks);
     if single_service {
         single::check_program_gone(&discovery, &mut plan);
@@ -2030,42 +2029,152 @@ fn plan_nss(files: &[PathBuf], plan: &mut Plan) {
 
 // ------------------------------------------------------------------ Data
 
+struct HeldAgyLock {
+    path: PathBuf,
+    file: Option<fs::File>,
+    pre_existing: bool,
+}
+
+/// Held per-environment Agy locks with single release-and-unlink ownership.
+/// Always releases `mode` FIRST, then `command` (strict reverse acquisition
+/// order, B3). Once taken (`None`), a lock path is NEVER unlinked again.
+#[derive(Default)]
+struct PerEnvAgyLocks {
+    mode: Option<HeldAgyLock>,
+    command: Option<HeldAgyLock>,
+}
+
+impl PerEnvAgyLocks {
+    fn contains(&self, path: &Path) -> bool {
+        self.mode.as_ref().is_some_and(|lock| lock.path == path)
+            || self.command.as_ref().is_some_and(|lock| lock.path == path)
+    }
+
+    fn release_and_remove_mode(&mut self) -> Result<Outcome> {
+        let Some(mut lock) = self.mode.take() else {
+            return Ok(Outcome::Absent);
+        };
+        drop(lock.file.take());
+        execute_remove_lock_file(&lock.path)
+    }
+
+    fn release_and_remove_command(&mut self) -> Result<Outcome> {
+        // Strict reverse order: ALWAYS release and unlink `mode` before `command` (B3).
+        if self.mode.is_some() {
+            let _ = self.release_and_remove_mode();
+        }
+        let Some(mut lock) = self.command.take() else {
+            return Ok(Outcome::Absent);
+        };
+        drop(lock.file.take());
+        execute_remove_lock_file(&lock.path)
+    }
+
+    fn release_and_remove_by_path(&mut self, path: &Path) -> Result<Outcome> {
+        if self.mode.as_ref().is_some_and(|lock| lock.path == path) {
+            self.release_and_remove_mode()
+        } else if self.command.as_ref().is_some_and(|lock| lock.path == path) {
+            self.release_and_remove_command()
+        } else {
+            Ok(Outcome::Absent)
+        }
+    }
+
+    fn release_all_once(&mut self) {
+        let _ = self.release_and_remove_mode();
+        let _ = self.release_and_remove_command();
+    }
+}
+
+impl Drop for PerEnvAgyLocks {
+    fn drop(&mut self) {
+        // On early error / abort before execution, drop handles without
+        // unlinking independently pre-existing lock files; remove only locks
+        // created solely by this uninstall run.
+        for slot in [&mut self.mode, &mut self.command] {
+            if let Some(mut lock) = slot.take() {
+                drop(lock.file.take());
+                if !lock.pre_existing {
+                    let _ = fs::remove_file(&lock.path);
+                }
+            }
+        }
+    }
+}
+
+/// Atomically determines whether `path` existed independently before locking
+/// (`create_new(true)` avoids a metadata-then-open TOCTOU window, B4).
+fn open_and_try_lock_exclusive(path: &Path, busy_msg: &str) -> Result<HeldAgyLock> {
+    let (file, pre_existing) = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+            (file, false)
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            (crate::private_file::open_lock(path)?, true)
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to open {}", path.display()));
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(HeldAgyLock {
+            path: path.to_path_buf(),
+            file: Some(file),
+            pre_existing,
+        }),
+        Err(fs::TryLockError::WouldBlock) => {
+            drop(file);
+            if !pre_existing {
+                let _ = fs::remove_file(path);
+            }
+            bail!("{busy_msg}")
+        }
+        Err(fs::TryLockError::Error(error)) => {
+            drop(file);
+            if !pre_existing {
+                let _ = fs::remove_file(path);
+            }
+            Err(error).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
 /// Acquires non-blocking `agy-command.lock` and `agy-mode.lock` for a
-/// per-environment uninstall (fails closed if either lock is busy). Returns
-/// `(path, lock_file, existed_before)`.
-fn lock_per_env_agy(root: &Path) -> Result<Vec<(PathBuf, fs::File, bool)>> {
-    let mut held = Vec::new();
+/// per-environment uninstall (fails closed if either lock is busy).
+fn lock_per_env_agy(root: &Path) -> Result<PerEnvAgyLocks> {
+    let mut held = PerEnvAgyLocks::default();
     let command_path = root.join(crate::agy_cli::COMMAND_LOCK);
-    let command_existed = fs::symlink_metadata(&command_path).is_ok();
-    let command_lock = crate::agy_cli::try_lock_command(&command_path)
-        .context("uninstall stopped before changing anything")?
-        .with_context(|| {
-            format!(
-                "an `{bin} agy login` or `{bin} agy logout` is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
-                bin = BRAND.binary_name
-            )
-        })?;
-    held.push((command_path, command_lock, command_existed));
+    let command_msg = format!(
+        "an `{bin} agy login` or `{bin} agy logout` is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
+        bin = BRAND.binary_name
+    );
+    held.command = Some(open_and_try_lock_exclusive(&command_path, &command_msg)?);
     let mode_path = root.join(crate::agy_gateway::MODE_LOCK_FILE);
-    let mode_existed = fs::symlink_metadata(&mode_path).is_ok();
-    let mode_lock = crate::agy_gateway::try_lock_mode(&mode_path)
-        .context("uninstall stopped before changing anything")?
-        .with_context(|| {
-            format!(
-                "an `{bin} agy` mode transition is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
-                bin = BRAND.binary_name
-            )
-        })?;
-    held.push((mode_path, mode_lock, mode_existed));
+    let mode_msg = format!(
+        "an `{bin} agy` mode transition is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
+        bin = BRAND.binary_name
+    );
+    held.mode = Some(open_and_try_lock_exclusive(&mode_path, &mode_msg)?);
     Ok(held)
 }
 
-/// Verifies under the held Agy locks that no new Agy file appeared (and the
-/// root did not turn into a symlink) between confirmation and execution (B4).
+/// Verifies under the held Agy locks that no new Agy file (including an
+/// independently created lock file!) appeared and the root did not turn into
+/// a symlink between confirmation and execution (B4).
 fn verify_per_env_agy_unchanged(
     root: &Path,
     confirmed: &Plan,
-    held: &[(PathBuf, fs::File, bool)],
+    held: &PerEnvAgyLocks,
 ) -> Result<()> {
     if fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink()) {
         bail!(
@@ -2074,8 +2183,20 @@ fn verify_per_env_agy_unchanged(
             bin = BRAND.binary_name
         );
     }
+    for lock in [held.mode.as_ref(), held.command.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if lock.pre_existing && !confirmed.confirmed_agy_locks.contains(&lock.path) {
+            bail!(
+                "{} appeared after confirmation; rerun `{bin} uninstall`. Nothing was removed",
+                lock.path.display(),
+                bin = BRAND.binary_name
+            );
+        }
+    }
     for path in matching_files(root, crate::agy_credentials::is_agy_file)? {
-        if held.iter().any(|(locked, _, _)| locked == &path) {
+        if held.contains(&path) {
             continue;
         }
         if !confirmed.planned_paths.contains(&path) {
@@ -2089,35 +2210,34 @@ fn verify_per_env_agy_unchanged(
     Ok(())
 }
 
-/// Ensures pre-existing held Agy locks are removed LAST (reverse acquisition
-/// order: `agy-mode.lock`, then `agy-command.lock`), right before
-/// `RemoveEmptyDir(root)` and never inside the lexicographically sorted data
-/// file removal list (B3). Newly created lock files are released and removed
-/// quietly at the same point.
-fn place_per_env_agy_locks_last(plan: &mut Plan, held: &[(PathBuf, fs::File, bool)]) {
+/// Ensures pre-existing held Agy locks are removed LAST in strict reverse
+/// acquisition order (`agy-mode.lock`, then `agy-command.lock`), right before
+/// `RemoveEmptyDir(root)` and never inside the sorted data file list (B3).
+fn place_per_env_agy_locks_last(plan: &mut Plan, held: &PerEnvAgyLocks) {
     plan.items.retain(|item| match &item.action {
-        Action::RemoveFile(path) | Action::RemoveRootLock(path) => {
-            !held.iter().any(|(locked, _, _)| locked == path)
-        }
+        Action::RemoveFile(path) | Action::RemoveRootLock(path) => !held.contains(path),
         _ => true,
     });
+    let root_parent = held.command.as_ref().and_then(|l| l.path.parent());
     let insert_at = plan
         .items
         .iter()
         .position(|item| {
-            matches!(&item.action, Action::RemoveEmptyDir(dir)
-                if held.first().is_some_and(|(p, _, _)| p.parent() == Some(dir.as_path())))
+            matches!(&item.action, Action::RemoveEmptyDir(dir) if Some(dir.as_path()) == root_parent)
         })
         .unwrap_or(plan.items.len());
     let mut offset = 0usize;
-    for (path, _, existed) in held.iter().rev() {
-        if *existed {
+    for lock in [held.mode.as_ref(), held.command.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if lock.pre_existing {
             plan.items.insert(
                 insert_at + offset,
                 Item {
                     area: Area::Data,
-                    text: format!("remove {} (after releasing its lock)", path.display()),
-                    action: Action::RemoveRootLock(path.clone()),
+                    text: format!("remove {} (after releasing its lock)", lock.path.display()),
+                    action: Action::RemoveRootLock(lock.path.clone()),
                     outcome: Outcome::Pending,
                 },
             );
@@ -2268,6 +2388,7 @@ fn plan_data(discovery: &Discovery, plan: &mut Plan, single_service: bool) -> Re
             ] {
                 let path = root.join(name);
                 if fs::symlink_metadata(&path).is_ok() && plan.planned_paths.insert(path.clone()) {
+                    plan.confirmed_agy_locks.insert(path.clone());
                     plan.act(
                         Area::Data,
                         format!("remove {} (after releasing its lock)", path.display()),
@@ -3812,7 +3933,15 @@ fn execute(
     locks: &mut InstallLocks,
     root_locks: &mut single::RootLocks,
 ) {
-    execute_with_agy_locks(plan, args, locks, root_locks, Path::new(""), &[]);
+    let mut per_env_agy = PerEnvAgyLocks::default();
+    execute_with_agy_locks(
+        plan,
+        args,
+        locks,
+        root_locks,
+        Path::new(""),
+        &mut per_env_agy,
+    );
 }
 
 fn execute_with_agy_locks(
@@ -3821,7 +3950,7 @@ fn execute_with_agy_locks(
     locks: &mut InstallLocks,
     root_locks: &mut single::RootLocks,
     root: &Path,
-    per_env_agy_locks: &[PathBuf],
+    per_env_agy: &mut PerEnvAgyLocks,
 ) {
     println!();
     // The single service: once a service step failed (a stop, its exit, the
@@ -3859,27 +3988,27 @@ fn execute_with_agy_locks(
                     // never did).
                     Action::RemoveEmptyDir(path) if serializes_installation_changes() => {
                         if path == root {
-                            for lock_path in per_env_agy_locks.iter().rev() {
-                                root_locks.release(lock_path);
-                                let _ = execute_remove_lock_file(lock_path);
-                            }
+                            per_env_agy.release_all_once();
                         }
                         execute_remove_empty_dir_concurrently(path)
                     }
                     Action::RemoveEmptyDir(path) => {
                         if path == root {
-                            for lock_path in per_env_agy_locks.iter().rev() {
-                                root_locks.release(lock_path);
-                                let _ = execute_remove_lock_file(lock_path);
-                            }
+                            per_env_agy.release_all_once();
                         }
                         execute_item(&Action::RemoveEmptyDir(path.clone()), args)
                     }
                     // The single service's root locks: released (L7, L5,
                     // L4, L2 in plan order) right before their files go.
+                    // Per-env Agy locks go through `PerEnvAgyLocks` (single
+                    // release-and-remove, strict mode-then-command order, B3).
                     Action::RemoveRootLock(path) => {
-                        root_locks.release(path);
-                        execute_remove_lock_file(path)
+                        if per_env_agy.contains(path) {
+                            per_env_agy.release_and_remove_by_path(path)
+                        } else {
+                            root_locks.release(path);
+                            execute_remove_lock_file(path)
+                        }
                     }
                     Action::StopSupervisor(supervisor) => {
                         single::stop_supervisor(supervisor, root_locks)
@@ -5172,21 +5301,25 @@ mod tests {
         assert!(parse_args(&["extra".into()]).is_err());
     }
 
-    /// B3 & B4: Per-environment uninstall keeps Agy locks held through all
-    /// data file removals, releases them in reverse order right before
-    /// `RemoveEmptyDir(root)`, and fails closed if a new Agy file appears
-    /// between confirmation and lock acquisition.
+    /// B3 & B4: Per-environment uninstall covers all 4 combinations of
+    /// pre-existing `(command_lock, mode_lock)`, verifies strict
+    /// `mode`-before-`command` single release-and-remove order after all data
+    /// removals, verifies post-confirmation newly-appeared Agy files AND
+    /// lock files fail closed, and verifies early abort preserves
+    /// pre-existing locks while cleaning newly-created ones.
     #[test]
     fn per_env_uninstall_lock_order_and_post_confirm_change_guard() {
-        for pre_existing in [false, true] {
+        for (cmd_pre, mode_pre) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let gw_file = root.join(crate::agy_gateway::GATEWAY_FILE);
             let cmd_lock = root.join(crate::agy_cli::COMMAND_LOCK);
             let mode_lock = root.join(crate::agy_gateway::MODE_LOCK_FILE);
             std::fs::write(&gw_file, b"{}").unwrap();
-            if pre_existing {
+            if cmd_pre {
                 std::fs::write(&cmd_lock, b"").unwrap();
+            }
+            if mode_pre {
                 std::fs::write(&mode_lock, b"").unwrap();
             }
 
@@ -5205,47 +5338,58 @@ mod tests {
             };
             let mut plan = Plan::default();
             plan_data(&discovery, &mut plan, false).unwrap();
+            // Simulate non-single per-env lock recording matching `plan_data`.
+            for (pre, path) in [(mode_pre, &mode_lock), (cmd_pre, &cmd_lock)] {
+                if pre {
+                    plan.confirmed_agy_locks.insert(path.clone());
+                }
+            }
 
-            // Neither lock may appear before `agy-gateway.json` (B3).
             let gw_idx = plan
                 .items
                 .iter()
                 .position(|i| matches!(&i.action, Action::RemoveFile(p) if p == &gw_file))
                 .expect("agy-gateway.json must be planned");
-            for name in [
-                crate::agy_cli::COMMAND_LOCK,
-                crate::agy_gateway::MODE_LOCK_FILE,
-            ] {
-                let lock_path = root.join(name);
+            for (pre, lock_path) in [(mode_pre, &mode_lock), (cmd_pre, &cmd_lock)] {
                 if let Some(pos) = plan.items.iter().position(|i| {
-                    matches!(&i.action, Action::RemoveFile(p) | Action::RemoveRootLock(p) if p == &lock_path)
+                    matches!(&i.action, Action::RemoveFile(p) | Action::RemoveRootLock(p) if p == lock_path)
                 }) {
-                    assert!(
-                        pre_existing,
-                        "non-pre-existing lock should not appear in plan"
-                    );
-                    assert!(pos > gw_idx, "{name} scheduled before agy-gateway.json!");
+                    assert!(pre, "non-pre-existing lock should not appear in plan");
+                    assert!(pos > gw_idx, "lock scheduled before agy-gateway.json");
                 }
             }
 
-            let held = lock_per_env_agy(root).unwrap();
-            // B4: new Agy file appearing after confirmation fails closed.
+            let mut held = lock_per_env_agy(root).unwrap();
+            // Both locks must be busy right now while held.
+            assert!(lock_per_env_agy(root).is_err());
+
+            // B4: new Agy data file appearing after confirmation fails closed.
             let late_file = root.join(crate::agy_credentials::LAST_REFRESH_FILE);
             std::fs::write(&late_file, b"{}").unwrap();
             assert!(verify_per_env_agy_unchanged(root, &plan, &held).is_err());
             std::fs::remove_file(&late_file).unwrap();
             verify_per_env_agy_unchanged(root, &plan, &held).unwrap();
 
+            // Place locks in strict mode-then-command order, each AT MOST ONCE.
             place_per_env_agy_locks_last(&mut plan, &held);
-            let mut per_env_paths = Vec::new();
-            let mut root_locks = single::RootLocks::default();
-            for (path, file, _) in held {
-                per_env_paths.push(path.clone());
-                root_locks.push(path, file);
+            let lock_actions: Vec<PathBuf> = plan
+                .items
+                .iter()
+                .filter_map(|i| match &i.action {
+                    Action::RemoveRootLock(p) => Some(p.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut expected = Vec::new();
+            if mode_pre {
+                expected.push(mode_lock.clone());
             }
-            // Busy lock refused while held.
-            assert!(lock_per_env_agy(root).is_err());
+            if cmd_pre {
+                expected.push(cmd_lock.clone());
+            }
+            assert_eq!(lock_actions, expected);
 
+            let mut root_locks = single::RootLocks::default();
             let mut install_locks = InstallLocks::default();
             execute_with_agy_locks(
                 &mut plan,
@@ -5253,12 +5397,29 @@ mod tests {
                 &mut install_locks,
                 &mut root_locks,
                 root,
-                &per_env_paths,
+                &mut held,
             );
-            drop(root_locks);
+            // Calling release_all_once again is a strict no-op (never re-unlinks).
+            held.release_all_once();
+            assert!(held.mode.is_none() && held.command.is_none());
             assert!(!gw_file.exists());
             assert!(!cmd_lock.exists(), "command lock leaked");
             assert!(!mode_lock.exists(), "mode lock leaked");
         }
+
+        // B4: lock file appearing between confirmation and acquisition fails closed,
+        // and dropping PerEnvAgyLocks preserves the pre-existing lock while removing
+        // the newly-created one.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cmd_lock = root.join(crate::agy_cli::COMMAND_LOCK);
+        let mode_lock = root.join(crate::agy_gateway::MODE_LOCK_FILE);
+        let empty_confirmed = Plan::default();
+        std::fs::write(&mode_lock, b"").unwrap();
+        let held = lock_per_env_agy(root).unwrap();
+        assert!(verify_per_env_agy_unchanged(root, &empty_confirmed, &held).is_err());
+        drop(held);
+        assert!(mode_lock.exists(), "abort must preserve pre-existing lock");
+        assert!(!cmd_lock.exists(), "abort must remove newly-created lock");
     }
 }

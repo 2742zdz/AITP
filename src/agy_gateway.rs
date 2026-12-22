@@ -1630,14 +1630,25 @@ pub(crate) fn activate_desired_state(
             }
         }
         crate::ServiceTopology::PerEnvironment => {
-            let (_, current_root) = crate::environment_scope::layout()?;
             let requested = crate::environment_scope::normalize(root)?;
-            if requested != current_root {
-                bail!(
-                    "cannot activate agy for {} when the active environment root is {}",
-                    requested.display(),
-                    current_root.display()
-                );
+            if let Some(scope) = crate::environment_scope::active() {
+                let active_dir = crate::environment_scope::normalize(&scope.directory)?;
+                if scope.isolated || active_dir != requested {
+                    bail!(
+                        "cannot activate agy for {} when the active environment scope is {}",
+                        requested.display(),
+                        active_dir.display()
+                    );
+                }
+            } else {
+                let (_, current_root) = crate::environment_scope::layout()?;
+                if requested != current_root {
+                    bail!(
+                        "cannot activate agy for {} when the active environment root is {}",
+                        requested.display(),
+                        current_root.display()
+                    );
+                }
             }
             crate::run_service_restart()?;
         }
@@ -1994,37 +2005,64 @@ mod tests {
             generation: act1.generation,
             config_digest: Some(act1.config_digest.clone()),
         };
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let root1 = root.to_path_buf();
-        let b1 = std::sync::Arc::clone(&barrier);
+
+        // Deterministically hold `agy-endpoint.lock` during marker commit and
+        // spawn a competing `publish_endpoint_owned` for gen 1 while it is
+        // held: the publisher MUST block until commit finishes and then return
+        // `Superseded` with ZERO stale endpoint on disk (no post-hoc cleanup!).
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let ep_lock_path = root.join(ENDPOINT_LOCK_FILE);
+        let held_ep = crate::private_file::open_lock(&ep_lock_path).unwrap();
+        held_ep.lock().unwrap();
+
+        let root_commit = root.to_path_buf();
         let t_commit = std::thread::spawn(move || {
-            b1.wait();
-            commit_broker_mode(&root1).unwrap()
+            set_before_marker_commit(
+                &root_commit,
+                Some(Box::new(move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })),
+            );
+            commit_broker_mode(&root_commit).unwrap()
         });
-        let root2 = root.to_path_buf();
-        let b2 = std::sync::Arc::clone(&barrier);
+        started_rx.recv().unwrap();
+
+        let root_pub = root.to_path_buf();
         let t_publish = std::thread::spawn(move || {
-            b2.wait();
             publish_endpoint_owned(
-                &root2,
+                &root_pub,
                 "127.0.0.1:42000".parse().unwrap(),
                 "127.0.0.1:1",
                 &desired1,
                 None,
             )
         });
+        // Give commit thread a moment to block on agy-endpoint.lock behind our lock.
+        std::thread::sleep(Duration::from_millis(30));
+        release_tx.send(()).unwrap();
+        // Release held_ep so whichever acquires next proceeds deterministically.
+        drop(held_ep);
+
         let broker_cfg = t_commit.join().unwrap();
         let pub_outcome = t_publish.join().unwrap();
-        // Either publish won BEFORE commit (so cleanup removes it because
-        // listener is now Broker gen 2), OR publish saw Broker gen 2 and
-        // returned Superseded. In NO interleaving may gen 1 remain after cleanup!
+        assert_eq!(broker_cfg.mode, AgyMode::Broker);
+        // Directly inspect disk state WITHOUT any post-hoc cleanup:
         match pub_outcome {
-            PublishOutcome::Published { .. } | PublishOutcome::Superseded => {}
+            PublishOutcome::Superseded => {
+                assert!(
+                    read_endpoint_v2(root).is_none(),
+                    "Superseded publisher wrote an endpoint!"
+                );
+            }
+            PublishOutcome::Published { .. } => {
+                let ep = read_endpoint_v2(root).expect("published endpoint missing");
+                assert_eq!(ep.mode, AgyMode::Gateway);
+                assert_eq!(ep.generation, act1.generation);
+            }
             PublishOutcome::Failed => panic!("unexpected publish failure"),
         }
-        assert_eq!(broker_cfg.mode, AgyMode::Broker);
-        cleanup_stale_endpoint(root, None);
-        assert!(read_endpoint_v2(root).is_none());
     }
 
     #[test]

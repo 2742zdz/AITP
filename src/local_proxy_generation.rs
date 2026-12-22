@@ -802,11 +802,20 @@ async fn run(
         return Ok(());
     }
     let mut waiting_for_writer = false;
+    let mut defer_running = false;
     match first {
-        Bound::Active | Bound::Inactive => update(status, |status| {
-            status.phase = Phase::Running;
-            status.reason = None;
-        }),
+        Bound::Active | Bound::Inactive => {
+            if state.agy_required {
+                // Keep Phase::Starting until required Agy endpoint publication
+                // succeeds (B5).
+                defer_running = true;
+            } else {
+                update(status, |status| {
+                    status.phase = Phase::Running;
+                    status.reason = None;
+                });
+            }
+        }
         Bound::WriterWait => {
             waiting_for_writer = true;
             update(status, |status| {
@@ -887,6 +896,12 @@ async fn run(
             agy_listener = Some(listener);
             agy_lease = Some(lease);
         }
+    }
+    if defer_running {
+        update(status, |status| {
+            status.phase = Phase::Running;
+            status.reason = None;
+        });
     }
     eprintln!(
         "{brand_binary} local proxy listening on http://{bound} (generation {generation})",
