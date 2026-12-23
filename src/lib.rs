@@ -6292,6 +6292,72 @@ pub(crate) fn run_service_restart() -> Result<()> {
     );
 }
 
+/// Atomic reload-if-running for PerEnvironment/legacy mixed-mode `agy logout`
+/// (`B2`, `B4`). Never starts a stopped service and propagates inspection or
+/// manager-unavailability errors when an installed service cannot be checked.
+#[cfg(target_os = "linux")]
+pub(crate) fn reload_managed_service_if_running() -> Result<bool> {
+    let _service_lock = acquire_linux_service_lock()?;
+    if let Some(state) = linux_background_state()?
+        && linux_background_state_matches(&state)?
+    {
+        let cfg = read_app_config()?;
+        let _ = start_linux_background_proxy(&cfg, None)?;
+        return Ok(true);
+    }
+    let unit_path = user_systemd_dir()?.join(environment_scope::service_name());
+    if fs::symlink_metadata(&unit_path).is_ok() {
+        ensure_systemd_user_available()?;
+        if service_is_active()? {
+            run_systemctl(&["try-restart", &environment_scope::service_name()])?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reload_managed_service_if_running() -> Result<bool> {
+    let domain = launchctl_gui_domain()?;
+    let target = launchctl_service_target(&domain);
+    let output = ProcessCommand::new(macos_launchctl_command())
+        .args(["print", &target])
+        .output()
+        .context("failed to run launchctl print")?;
+    if output.status.success() {
+        run_launchctl(&["kickstart", "-k", &target])?;
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(113) || stderr.contains("Could not find service") {
+        return Ok(false);
+    }
+    bail!(
+        "launchctl print {} exited with {}: {}",
+        target,
+        output.status,
+        stderr.trim()
+    );
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn reload_managed_service_if_running() -> Result<bool> {
+    let Some(pid) = windows_background_pid()? else {
+        return Ok(false);
+    };
+    if !windows_pid_is_running(pid)? {
+        return Ok(false);
+    }
+    run_service_restart()?;
+    Ok(true)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub(crate) fn reload_managed_service_if_running() -> Result<bool> {
+    Ok(false)
+}
+
 #[cfg(target_os = "linux")]
 fn managed_service_is_active_checked() -> Result<bool> {
     if let Some(state) = linux_background_state()?

@@ -1375,6 +1375,18 @@ fn require_absent_or_our_ca_refuses_unknown_and_foreign_files() {
     std::fs::remove_file(&cert).unwrap();
     std::fs::write(&key, b"orphan-key").unwrap();
     assert!(ensure_private_installation_ca(&cert, &key, "20261223-000000").is_err());
+    assert_eq!(std::fs::read(&key).unwrap(), b"orphan-key");
+
+    // Owned CA cert paired with an existing mismatched/unrelated key -> refused,
+    // leaving the existing key bytes untouched (`B9`).
+    let (our_cert, _our_key) = crate::generate_installation_ca().unwrap();
+    std::fs::write(&cert, our_cert.as_bytes()).unwrap();
+    std::fs::write(&key, b"mismatched-existing-key").unwrap();
+    let err = ensure_private_installation_ca(&cert, &key, "20261223-000000")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not match"), "{err}");
+    assert_eq!(std::fs::read(&key).unwrap(), b"mismatched-existing-key");
 }
 
 #[test]

@@ -1975,13 +1975,6 @@ fn ensure_private_installation_ca(
     timestamp: &str,
 ) -> Result<bool> {
     let cert_exists = require_absent_or_our_ca(cert_path)?;
-    if !cert_exists && std::fs::symlink_metadata(key_path).is_ok() {
-        bail!(
-            "{} exists without a verified {} CA certificate; refusing to overwrite it",
-            key_path.display(),
-            BRAND.product_name
-        );
-    }
     if cert_exists
         && let (Ok(cert_pem), Ok(key_pem)) = (
             std::fs::read_to_string(cert_path),
@@ -1991,6 +1984,19 @@ fn ensure_private_installation_ca(
     {
         crate::protect_existing_ca_key(key_path, &key_pem, true)?;
         return Ok(false);
+    }
+    match std::fs::symlink_metadata(key_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            bail!(
+                "{} exists and does not match the {} CA certificate; refusing to overwrite it",
+                key_path.display(),
+                BRAND.product_name
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", key_path.display()));
+        }
     }
     crate::backup_if_exists(cert_path, timestamp)?;
     crate::private_file::backup(key_path, timestamp)?;
@@ -2631,11 +2637,8 @@ fn logout(paths: &Paths) -> Result<()> {
                         }
                     }
                     _ => {
-                        if crate::managed_service_is_active_checked().context(
-                            "cannot determine whether the local proxy service is running",
-                        )? {
-                            crate::run_service_restart()?;
-                        }
+                        let _ = crate::reload_managed_service_if_running()
+                            .context("cannot reload the local proxy service during agy logout")?;
                     }
                 }
             }
