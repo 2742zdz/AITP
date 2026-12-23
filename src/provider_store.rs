@@ -2067,6 +2067,7 @@ pub(crate) enum Op {
     ProviderRm,
     Import,
     CodexInit,
+    AntigravityInit,
     UpstreamProxy,
     /// `profile use --adopt-restored`.
     Adopt,
@@ -2084,6 +2085,7 @@ impl Op {
             Self::ProviderRm => "provider_rm",
             Self::Import => "import",
             Self::CodexInit => "codex_init",
+            Self::AntigravityInit => "antigravity_init",
             Self::UpstreamProxy => "upstream_proxy",
             Self::Adopt => "adopt",
             Self::RotateSecret => "rotate_secret",
@@ -2091,7 +2093,10 @@ impl Op {
     }
 
     fn config_only(self) -> bool {
-        matches!(self, Self::CodexInit | Self::UpstreamProxy)
+        matches!(
+            self,
+            Self::CodexInit | Self::AntigravityInit | Self::UpstreamProxy
+        )
     }
 }
 

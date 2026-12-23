@@ -101,19 +101,37 @@ pub(crate) fn enabled_dir(env: &EnvContext) -> Option<std::path::PathBuf> {
     creds::listener_enabled(&dir).then_some(dir)
 }
 
-fn multi_agy_root(env: &EnvContext) -> Option<std::path::PathBuf> {
+fn is_multi_policy(dir: &std::path::Path) -> bool {
     let multi = crate::policy().cli == crate::product_policy::Cli::Multi;
-    // Nothing is read in a distribution without the agy entry.
     #[cfg(not(test))]
-    if !multi {
-        return None;
+    {
+        let _ = dir;
+        multi
     }
-    let dir = env.agy_root()?;
     #[cfg(test)]
-    if !multi && !lock(&TEST_MULTI_ROOTS).contains(&dir) {
-        return None;
+    {
+        multi || lock(&TEST_MULTI_ROOTS).contains(&dir.to_path_buf())
     }
-    Some(dir)
+}
+
+fn multi_agy_root(env: &EnvContext) -> Option<std::path::PathBuf> {
+    let dir = env.agy_root()?;
+    is_multi_policy(&dir).then_some(dir)
+}
+
+fn any_agy_activation_file_present(dir: &std::path::Path) -> bool {
+    [
+        creds::ENABLED_FILE,
+        crate::agy_gateway::GATEWAY_FILE,
+        creds::ENDPOINT_FILE,
+    ]
+    .iter()
+    .any(|name| {
+        !matches!(
+            std::fs::symlink_metadata(dir.join(name)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    })
 }
 
 /// Prepared Agy activation resolved before `State::build_with_agy`.
@@ -129,9 +147,18 @@ pub(super) enum PreparedAgy {
 }
 
 pub(super) fn prepare_activation(env: &EnvContext) -> PreparedAgy {
-    let Some(dir) = multi_agy_root(env) else {
+    let Some(dir) = env.agy_root() else {
         return PreparedAgy::None;
     };
+    // Zero side effects when Agy is unused (creates no `agy-endpoint.lock` on
+    // ordinary `Cli::Single` startup).
+    if !any_agy_activation_file_present(&dir) {
+        return PreparedAgy::None;
+    }
+    let has_endpoint = !matches!(
+        std::fs::symlink_metadata(dir.join(creds::ENDPOINT_FILE)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
     let activation = crate::agy_gateway::resolve_activation(&dir);
     match activation {
         crate::agy_gateway::ResolvedActivation::AbsentOrDisabled
@@ -139,11 +166,26 @@ pub(super) fn prepare_activation(env: &EnvContext) -> PreparedAgy {
             if let crate::agy_gateway::ResolvedActivation::Invalid(reason) = activation {
                 log_event(format!("activation invalid reason={reason}"));
             }
-            PreparedAgy::CleanupStale { dir }
+            if has_endpoint {
+                PreparedAgy::CleanupStale { dir }
+            } else {
+                PreparedAgy::None
+            }
         }
-        crate::agy_gateway::ResolvedActivation::Broker { .. }
-        | crate::agy_gateway::ResolvedActivation::Gateway { .. } => {
+        crate::agy_gateway::ResolvedActivation::Gateway { .. } => {
             PreparedAgy::Active { dir, activation }
+        }
+        crate::agy_gateway::ResolvedActivation::Broker { .. } => {
+            if is_multi_policy(&dir) {
+                PreparedAgy::Active { dir, activation }
+            } else {
+                log_event("activation refused reason=broker_requires_multi".to_string());
+                if has_endpoint {
+                    PreparedAgy::CleanupStale { dir }
+                } else {
+                    PreparedAgy::None
+                }
+            }
         }
     }
 }

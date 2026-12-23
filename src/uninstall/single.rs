@@ -91,15 +91,14 @@ fn lock_files() -> [&'static str; 4] {
 }
 
 /// The lock files this run holds, in the order they are released and
-/// removed: the agy mode and command locks (AITP; held while the agy files
+/// removed: the agy mode and command locks (held while the agy files
 /// go, so no mode transition or `agy login`/`agy logout` runs meanwhile),
 /// then L7, L5, L4, L2.
 fn held_lock_files() -> Vec<&'static str> {
-    let mut files = Vec::new();
-    if crate::policy().cli == crate::Cli::Multi {
-        files.push(crate::agy_gateway::MODE_LOCK_FILE);
-        files.push(crate::agy_cli::COMMAND_LOCK);
-    }
+    let mut files = vec![
+        crate::agy_gateway::MODE_LOCK_FILE,
+        crate::agy_cli::COMMAND_LOCK,
+    ];
     files.extend(lock_files());
     files
 }
@@ -528,31 +527,29 @@ pub(super) fn lock_root(root: &Path) -> Result<RootLocks> {
     locks.push(root.join(INITIALIZATION_LOCK), initialization);
     let control = lock_service_control(root)?;
     locks.push(root.join(registry::SERVICE_CONTROL_LOCK), control);
-    // An `agy login`/`agy logout` or mode transition in progress: refused at
-    // once; none can start until the agy files are gone (both locks are
-    // planned whether or not their files existed, so taking them does not
-    // change the plan).
-    if crate::policy().cli == crate::Cli::Multi {
-        let agy = root.join(crate::agy_cli::COMMAND_LOCK);
-        match crate::agy_cli::try_lock_command(&agy)
-            .context("uninstall stopped before changing anything")?
-        {
-            Some(file) => locks.push(agy, file),
-            None => bail!(
-                "an `{bin} agy login` or `{bin} agy logout` is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
-                bin = BRAND.binary_name
-            ),
-        }
-        let mode = root.join(crate::agy_gateway::MODE_LOCK_FILE);
-        match crate::agy_gateway::try_lock_mode(&mode)
-            .context("uninstall stopped before changing anything")?
-        {
-            Some(file) => locks.push(mode, file),
-            None => bail!(
-                "an `{bin} agy` mode transition is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
-                bin = BRAND.binary_name
-            ),
-        }
+    // An `init-antigravity`/`agy login`/`agy logout` or mode transition in
+    // progress: refused at once; none can start until the agy files are gone
+    // (both locks are planned whether or not their files existed, so taking
+    // them does not change the plan).
+    let agy = root.join(crate::agy_cli::COMMAND_LOCK);
+    match crate::agy_cli::try_lock_command(&agy)
+        .context("uninstall stopped before changing anything")?
+    {
+        Some(file) => locks.push(agy, file),
+        None => bail!(
+            "an `{bin} agy login` or `{bin} agy logout` (or `{bin} init-antigravity`) is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
+            bin = BRAND.binary_name
+        ),
+    }
+    let mode = root.join(crate::agy_gateway::MODE_LOCK_FILE);
+    match crate::agy_gateway::try_lock_mode(&mode)
+        .context("uninstall stopped before changing anything")?
+    {
+        Some(file) => locks.push(mode, file),
+        None => bail!(
+            "an `{bin} agy` mode transition is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
+            bin = BRAND.binary_name
+        ),
     }
     Ok(locks)
 }

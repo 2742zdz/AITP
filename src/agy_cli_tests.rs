@@ -7,21 +7,37 @@ fn args(list: &[&str]) -> Vec<String> {
 
 #[test]
 fn commands_parse() {
+    // Cli::Single refuses Broker `login` and points to `init-antigravity`.
+    let err = parse_with_cli(&args(&["login"]), crate::product_policy::Cli::Single)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("init-antigravity"), "{err}");
+    // Cli::Multi parses Broker `login`.
     assert_eq!(
-        parse(&args(&["login"])).unwrap(),
+        parse_with_cli(&args(&["login"]), crate::product_policy::Cli::Multi).unwrap(),
         AgyCommand::Login {
             no_browser: false,
             replace: false
         }
     );
     assert_eq!(
-        parse(&args(&["login", "--replace", "--no-browser"])).unwrap(),
+        parse_with_cli(
+            &args(&["login", "--replace", "--no-browser"]),
+            crate::product_policy::Cli::Multi
+        )
+        .unwrap(),
         AgyCommand::Login {
             no_browser: true,
             replace: true
         }
     );
-    assert!(parse(&args(&["login", "--force"])).is_err());
+    assert!(
+        parse_with_cli(
+            &args(&["login", "--force"]),
+            crate::product_policy::Cli::Multi
+        )
+        .is_err()
+    );
     assert_eq!(parse(&args(&["logout"])).unwrap(), AgyCommand::Logout);
     assert_eq!(parse(&args(&["status"])).unwrap(), AgyCommand::Status);
     assert!(parse(&args(&["status", "x"])).is_err());
@@ -43,9 +59,31 @@ fn commands_parse() {
 
 #[test]
 fn the_entry_keeps_sign_in_for_this_program() {
-    assert!(parse_entry(&args(&["login"])).is_err());
-    assert!(parse_entry(&args(&["login", "--no-browser"])).is_err());
-    assert!(parse_entry(&args(&["logout"])).is_err());
+    // On both Unix and Windows, managed subcommand refusal enforces login/logout
+    // ownership while preserving login --status, status, and `-- x` (`B9`).
+    assert!(refuse_managed_agy_subcommand(&args(&["login"]), true).is_err());
+    assert!(refuse_managed_agy_subcommand(&args(&["login"]), false).is_err());
+    assert!(refuse_managed_agy_subcommand(&args(&["login", "--no-browser"]), true).is_err());
+    assert!(refuse_managed_agy_subcommand(&args(&["logout"]), true).is_err());
+    refuse_managed_agy_subcommand(&args(&["login", "--status"]), true).unwrap();
+    refuse_managed_agy_subcommand(&args(&["status"]), true).unwrap();
+    refuse_managed_agy_subcommand(&args(&["--", "x"]), true).unwrap();
+
+    #[cfg(not(windows))]
+    {
+        assert!(parse_entry(&args(&["login"])).is_err());
+        assert!(parse_entry(&args(&["login", "--no-browser"])).is_err());
+        assert!(parse_entry(&args(&["logout"])).is_err());
+    }
+    #[cfg(windows)]
+    {
+        // Windows forwards through `prepare_entry` to `<program> agy -- <args>`
+        // where `launch` enforces `refuse_managed_agy_subcommand` with resolved mode.
+        assert_eq!(
+            parse_entry(&args(&["login"])).unwrap(),
+            AgyCommand::Run(args(&["login"]))
+        );
+    }
     assert_eq!(
         parse_entry(&args(&["login", "--status"])).unwrap(),
         AgyCommand::Run(args(&["login", "--status"]))
@@ -172,6 +210,7 @@ fn agy_token_files_are_read_strictly() {
 #[test]
 fn logout_removes_only_a_placeholder_sign_in() {
     let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
     let path = agy_token_path(dir.path());
     let session = agy_session_path(&path);
     let ours = creds::new_placeholder();
@@ -179,22 +218,22 @@ fn logout_removes_only_a_placeholder_sign_in() {
     // agy's own sign-in: kept, marker too.
     write_token(&path, "1//0gREAL");
     std::fs::write(&session, b"").unwrap();
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(path.exists() && session.exists());
     // Unreadable: kept.
     std::fs::write(&path, b"{").unwrap();
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(path.exists() && session.exists());
     // Another home's placeholder (or a forged one): kept.
     write_token(&path, &creds::new_placeholder());
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(path.exists() && session.exists());
     // No record at all: kept.
     write_token(&path, &ours);
-    remove_agy_files_if_ours(&path, None).unwrap();
+    remove_agy_files_if_ours(&path, &root, None, None).unwrap();
     assert!(path.exists() && session.exists());
     // This root's placeholder: both go, nothing set aside is left.
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(!path.exists() && !session.exists());
     assert_eq!(
         std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
@@ -203,18 +242,22 @@ fn logout_removes_only_a_placeholder_sign_in() {
     // A session marker that is not a regular file stays.
     write_token(&path, &ours);
     std::fs::create_dir_all(&session).unwrap();
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(!path.exists() && session.is_dir());
     // Nothing there: no error.
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
-    // An empty marker left without its token file (a removal that stopped
-    // between the two): removed on the retry; one with content stays.
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
+    // An unowned empty marker (no durable logout-pending marker): KEPT (`B8`).
     std::fs::remove_dir(&session).unwrap();
     std::fs::write(&session, b"").unwrap();
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
+    assert!(session.exists());
+    // With a durable logout-pending marker for THIS root: removed on retry.
+    write_logout_pending_marker(&path, &root).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(!session.exists());
+    assert!(!logout_pending_marker_path(&path).exists());
     std::fs::write(&session, b"x").unwrap();
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(session.exists());
 }
 
@@ -652,7 +695,6 @@ fn retired_placeholders_stay_this_roots() {
     assert!(store.load().is_err());
 }
 
-#[cfg(unix)]
 fn sandbox_paths(dir: &Path) -> Paths {
     let root = dir.join("root");
     crate::private_file::create_state_dir(&root).unwrap();
@@ -761,7 +803,7 @@ fn a_placeholder_left_by_a_failed_login_stays_this_roots() {
             file.as_ref().is_none_or(|file| file.active.is_none()),
             "{case}"
         );
-        may_replace_agy_token(&paths, file.as_ref(), false).unwrap();
+        may_replace_agy_token(&paths, file.as_ref(), None, false).unwrap();
         logout(&paths).unwrap();
         assert_eq!(
             read_agy_token(&paths.agy_token()),
@@ -848,7 +890,7 @@ fn only_an_empty_session_marker_is_agys() {
     assert_eq!(read_session(&session), Session::Missing);
     std::fs::write(&session, b"").unwrap();
     assert_eq!(read_session(&session), Session::Empty);
-    may_replace_agy_token(&paths, None, false).unwrap();
+    may_replace_agy_token(&paths, None, None, false).unwrap();
     for other in ["content", "dir", "link"] {
         let _ = std::fs::remove_file(&session);
         let _ = std::fs::remove_dir(&session);
@@ -859,13 +901,13 @@ fn only_an_empty_session_marker_is_agys() {
         }
         assert_eq!(read_session(&session), Session::Other, "{other}");
         assert!(
-            may_replace_agy_token(&paths, None, true).is_err(),
+            may_replace_agy_token(&paths, None, None, true).is_err(),
             "{other}"
         );
         // The logout removes this root's placeholder but not the marker.
         let file = recorded(&creds::new_placeholder(), None);
         write_token(&token, &file.active.as_ref().unwrap().placeholder);
-        remove_agy_files_if_ours(&token, Some(&file)).unwrap();
+        remove_agy_files_if_ours(&token, &paths.root, Some(&file), None).unwrap();
         assert_eq!(read_agy_token(&token), AgyToken::Missing, "{other}");
         assert_eq!(read_session(&session), Session::Other, "{other}");
     }
@@ -1042,4 +1084,440 @@ fn the_official_agys_version_is_asked_with_a_deadline() {
     let started = Instant::now();
     assert_eq!(agy_version(&paths), None);
     assert!(started.elapsed() < Duration::from_secs(7));
+}
+
+#[test]
+fn parse_init_antigravity_rejects_unknown_flags_without_echoing_secrets() {
+    let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let ok = parse_init_antigravity(&args(&[
+        "--base-url",
+        "https://gw.example.com/",
+        "--api-key",
+        "sk-good-key",
+        "--replace",
+        "--brief",
+    ]))
+    .unwrap();
+    assert_eq!(ok.base_url, "https://gw.example.com");
+    assert_eq!(ok.api_key, "sk-good-key");
+    assert!(ok.replace && ok.brief);
+
+    let pos = parse_init_antigravity(&args(&["http://127.0.0.1:8080", "sk-pos-key"])).unwrap();
+    assert_eq!(pos.base_url, "http://127.0.0.1:8080");
+    assert_eq!(pos.api_key, "sk-pos-key");
+
+    // Unknown option with `=SECRET` never echoes the secret value.
+    let err = parse_init_antigravity(&args(&[
+        "--configure-vscode-editor=SECRET_LEAK_CANARY",
+        "--base-url",
+        "https://gw.example.com",
+        "--api-key",
+        "sk-good",
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(!err.contains("SECRET_LEAK_CANARY"), "leaked secret: {err}");
+
+    // Extra positional never echoes its value.
+    let err2 = parse_init_antigravity(&args(&[
+        "https://gw.example.com",
+        "sk-good",
+        "EXTRA_SECRET_CANARY",
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        !err2.contains("EXTRA_SECRET_CANARY"),
+        "leaked extra positional: {err2}"
+    );
+}
+
+#[test]
+fn gateway_token_publish_checks_snapshot_and_matches_both_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let token_path = paths.agy_token();
+    let session_path = agy_session_path(&token_path);
+    let act =
+        crate::agy_gateway::commit_gateway_mode(&paths.root, "https://gw.example.com", "sk-1")
+            .unwrap();
+    let gw = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+
+    // Snapshot mismatch aborts without overwriting a newly written native token.
+    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &token_path,
+        b"{\"token\":{\"refresh_token\":\"1//0gLATE\"}}",
+    )
+    .unwrap();
+    let err = publish_gateway_token_atomic(
+        &token_path,
+        &AgyToken::Missing,
+        None,
+        &Session::Missing,
+        act.placeholder_refresh.expose(),
+        act.placeholder_access.expose(),
+    );
+    assert!(err.is_err());
+    assert!(
+        std::fs::read_to_string(&token_path)
+            .unwrap()
+            .contains("1//0gLATE")
+    );
+
+    // B5: Missing -> NotRegular (symlink/dir) fails closed even though both have bytes == None.
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&token_path);
+        std::os::unix::fs::symlink("/dev/null", &token_path).unwrap();
+        let err_nr = publish_gateway_token_atomic(
+            &token_path,
+            &AgyToken::Missing,
+            None,
+            &Session::Missing,
+            act.placeholder_refresh.expose(),
+            act.placeholder_access.expose(),
+        );
+        assert!(err_nr.is_err(), "Missing -> NotRegular must fail closed");
+        std::fs::remove_file(&token_path).unwrap();
+        std::fs::write(
+            &token_path,
+            b"{\"token\":{\"refresh_token\":\"1//0gLATE\"}}",
+        )
+        .unwrap();
+    }
+
+    // B5: Unknown-byte Unusable snapshot (`before_bytes == None`) must fail
+    // closed instead of equating two `(Unusable, None)` reads.
+    let err_unreadable = publish_gateway_token_atomic(
+        &token_path,
+        &AgyToken::Unusable("unreadable"),
+        None,
+        &Session::Missing,
+        act.placeholder_refresh.expose(),
+        act.placeholder_access.expose(),
+    );
+    assert!(
+        err_unreadable.is_err(),
+        "Unusable with unknown bytes must fail closed"
+    );
+    assert!(
+        std::fs::read_to_string(&token_path)
+            .unwrap()
+            .contains("1//0gLATE")
+    );
+
+    // Matching snapshot writes valid Phase 0 schema with both tokens + empty -session.
+    let (before_kind, before_bytes) = read_agy_token_bytes(&token_path);
+    publish_gateway_token_atomic(
+        &token_path,
+        &before_kind,
+        before_bytes.as_deref(),
+        &Session::Missing,
+        act.placeholder_refresh.expose(),
+        act.placeholder_access.expose(),
+    )
+    .unwrap();
+    let written = std::fs::read(&token_path).unwrap();
+    assert!(matches_gateway_token_bytes(&written, &gw));
+    assert_eq!(read_session(&session_path), Session::Empty);
+
+    // Tampering with access_token fails matches_gateway_token_bytes (`N3`).
+    let tampered = String::from_utf8(written)
+        .unwrap()
+        .replace(act.placeholder_access.expose(), "wrong-access-token");
+    assert!(!matches_gateway_token_bytes(tampered.as_bytes(), &gw));
+}
+
+#[cfg(unix)]
+#[test]
+fn token_lock_fails_non_blockingly_when_busy_and_stays_persistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = try_lock_token_file(dir.path()).unwrap();
+    let lock_path = agy_token_lock_path(dir.path());
+    assert!(lock_path.exists());
+    let err = try_lock_token_file(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("shared agy token file"), "{err}");
+    // B8: try_lock_token_file_if_present also fails closed without unlinking.
+    assert!(try_lock_token_file_if_present(dir.path()).is_err());
+    assert!(lock_path.exists());
+    drop(held);
+    let _again = try_lock_token_file_if_present(dir.path()).unwrap().unwrap();
+    drop(_again);
+    assert!(lock_path.exists(), "shared token lock must stay persistent");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_tty_secret_prompt_restores_echo_on_success_and_eof() {
+    use std::io::Write;
+    use std::os::unix::io::FromRawFd;
+    for input in [b"sk-secret-line\n".as_slice(), b"".as_slice()] {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed");
+        let mut master_file = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave_file = unsafe { std::fs::File::from_raw_fd(slave) };
+        let mut before: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave, &mut before) }, 0);
+        assert_ne!(before.c_lflag & libc::ECHO, 0, "PTY should start with ECHO");
+
+        let expected = if input.is_empty() {
+            ""
+        } else {
+            "sk-secret-line"
+        };
+        let handle = std::thread::spawn(move || read_secret_from_tty_file(slave_file, "key: "));
+        if !input.is_empty() {
+            master_file.write_all(input).unwrap();
+            master_file.flush().unwrap();
+        } else {
+            // Send EOF (Ctrl-D in canonical mode) to trigger read termination.
+            master_file.write_all(&[0x04]).unwrap();
+            master_file.flush().unwrap();
+        }
+        let got = handle.join().unwrap().unwrap();
+        assert_eq!(got, expected);
+
+        let mut after: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(master, &mut after) }, 0);
+        assert_ne!(
+            after.c_lflag & libc::ECHO,
+            0,
+            "ECHO must be restored on the terminal (B1)"
+        );
+    }
+}
+
+#[test]
+fn gateway_logout_marker_protects_unowned_session_and_retires_creds() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let token_path = paths.agy_token();
+    let session_path = agy_session_path(&token_path);
+    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+
+    // Unowned empty -session without marker is NOT deleted.
+    std::fs::write(&session_path, b"").unwrap();
+    let act =
+        crate::agy_gateway::commit_gateway_mode(&paths.root, "https://gw.example.com", "sk-1")
+            .unwrap();
+    let gw = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .unwrap()
+        .unwrap();
+    remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw)).unwrap();
+    assert!(session_path.exists());
+
+    // Marker for another root does NOT allow deletion.
+    write_logout_pending_marker(&token_path, &paths.home.join("other-root")).unwrap();
+    remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw)).unwrap();
+    assert!(session_path.exists());
+
+    // Marker for THIS root removes the empty -session and clears the marker
+    // even when invoked through `logout()` itself with no endpoint (`B3`).
+    write_logout_pending_marker(&token_path, &paths.root).unwrap();
+    let _ = crate::agy_gateway::disable_listener_mode(&paths.root).unwrap();
+    crate::agy_gateway::retire_gateway_credentials(&paths.root).unwrap();
+    logout(&paths).unwrap();
+    assert!(
+        !session_path.exists(),
+        "retry via logout() must remove -session"
+    );
+    assert!(
+        !logout_pending_marker_path(&token_path).exists(),
+        "retry via logout() must clear pending marker"
+    );
+
+    // Gateway placeholder token + empty session removed together.
+    let act2 =
+        crate::agy_gateway::commit_gateway_mode(&paths.root, "https://gw.example.com", "sk-2")
+            .unwrap();
+    let gw2 = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .unwrap()
+        .unwrap();
+    let payload = build_gateway_token_payload(
+        act2.placeholder_refresh.expose(),
+        act2.placeholder_access.expose(),
+    )
+    .unwrap();
+    std::fs::write(&token_path, &payload).unwrap();
+    std::fs::write(&session_path, b"").unwrap();
+    remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw2)).unwrap();
+    assert!(!token_path.exists());
+    assert!(!session_path.exists());
+    let _ = act;
+}
+
+#[test]
+fn require_absent_or_our_ca_refuses_unknown_and_foreign_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("ca.crt");
+    let key = dir.path().join("ca.key");
+    // Absent -> Ok(false).
+    assert!(!require_absent_or_our_ca(&cert).unwrap());
+    // Unknown cert bytes -> refused (`B9`).
+    std::fs::write(&cert, b"not-our-ca").unwrap();
+    assert!(require_absent_or_our_ca(&cert).is_err());
+    // Key without cert -> refused (`B9`).
+    std::fs::remove_file(&cert).unwrap();
+    std::fs::write(&key, b"orphan-key").unwrap();
+    assert!(ensure_private_installation_ca(&cert, &key, "20261223-000000").is_err());
+    assert_eq!(std::fs::read(&key).unwrap(), b"orphan-key");
+
+    // Owned CA cert paired with an existing mismatched/unrelated key -> refused,
+    // leaving the existing key bytes untouched (`B9`).
+    let (our_cert, _our_key) = crate::generate_installation_ca().unwrap();
+    std::fs::write(&cert, our_cert.as_bytes()).unwrap();
+    std::fs::write(&key, b"mismatched-existing-key").unwrap();
+    let err = ensure_private_installation_ca(&cert, &key, "20261223-000000")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not match"), "{err}");
+    assert_eq!(std::fs::read(&key).unwrap(), b"mismatched-existing-key");
+}
+
+#[test]
+fn plan_or_commit_gateway_rotates_healthy_and_resumes_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let base_url = "https://gw.example.com";
+    let api_key = "sk-gw-b6";
+
+    // First commit -> generation 1, must write token.
+    let (gen1, _d1, rt1, at1, write1) = plan_or_commit_gateway(
+        &paths.root,
+        base_url,
+        api_key,
+        None,
+        &Session::Missing,
+        None,
+    )
+    .unwrap();
+    assert_eq!(gen1, 1);
+    assert!(write1);
+    let payload1 = build_gateway_token_payload(rt1.expose(), at1.expose()).unwrap();
+
+    // Interrupted token publication (missing `-session`) -> resumes gen 1, writes token.
+    let (gen_resume_tok, _d, rt_r, at_r, write_r) = plan_or_commit_gateway(
+        &paths.root,
+        base_url,
+        api_key,
+        Some(&payload1),
+        &Session::Missing,
+        None,
+    )
+    .unwrap();
+    assert_eq!(gen_resume_tok, 1);
+    assert_eq!(rt_r.expose(), rt1.expose());
+    assert_eq!(at_r.expose(), at1.expose());
+    assert!(write_r);
+
+    // Healthy token + empty `-session` + residual Broker creds -> resumes gen 1, skips token write.
+    let broker_residual = recorded(&creds::new_placeholder(), None);
+    let (gen_resume_broker, _d, rt_b, at_b, write_b) = plan_or_commit_gateway(
+        &paths.root,
+        base_url,
+        api_key,
+        Some(&payload1),
+        &Session::Empty,
+        Some(&broker_residual),
+    )
+    .unwrap();
+    assert_eq!(gen_resume_broker, 1);
+    assert_eq!(rt_b.expose(), rt1.expose());
+    assert_eq!(at_b.expose(), at1.expose());
+    assert!(!write_b);
+
+    // Healthy repeat init (matching token + empty `-session` + no residual Broker) -> rotates to gen 2.
+    let (gen2, _d2, rt2, at2, write2) = plan_or_commit_gateway(
+        &paths.root,
+        base_url,
+        api_key,
+        Some(&payload1),
+        &Session::Empty,
+        None,
+    )
+    .unwrap();
+    assert_eq!(gen2, 2);
+    assert!(write2);
+    assert_ne!(rt2.expose(), rt1.expose());
+    assert_ne!(at2.expose(), at1.expose());
+}
+
+#[test]
+fn logout_with_disabled_listener_propagates_corrupt_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    // Put listener in V2(Disabled) with NO endpoint file.
+    crate::agy_gateway::commit_gateway_mode(&paths.root, "https://gw.example.com", "sk-1").unwrap();
+    let _ = crate::agy_gateway::disable_listener_mode(&paths.root).unwrap();
+    // Corrupt config file in paths.root: logout MUST enter convergence even
+    // with V2(Disabled) + no endpoint, and propagate the read error (`B3`/`B4`).
+    let cfg_path = paths.root.join(crate::CONFIG_FILENAME.get());
+    std::fs::write(&cfg_path, b"{not-valid-json").unwrap();
+    let err = format!("{:#}", logout(&paths).unwrap_err());
+    assert!(
+        err.contains("cannot read configuration during agy logout"),
+        "expected propagated config error, got: {err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_orphan_shim_record_requires_v2_brand_and_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let shims = root.join(SHIMS_DIR);
+    std::fs::create_dir_all(&shims).unwrap();
+    let record_path = shims.join(SHIM_RECORD);
+
+    // Both agy.exe and agy-shim.json absent -> Absent.
+    assert_eq!(entry_owner(&shims), EntryOwner::Absent);
+
+    // Brandless v1 orphan record without agy.exe -> Foreign.
+    let v1 = serde_json::json!({
+        "version": 1,
+        "program": root.join("bin.exe"),
+        "root": root,
+        "sha256": "0".repeat(64),
+    });
+    std::fs::write(&record_path, serde_json::to_vec(&v1).unwrap()).unwrap();
+    assert_eq!(entry_owner(&shims), EntryOwner::Foreign);
+
+    // Mismatched v2 brand orphan record -> Foreign.
+    let v2_other = ShimRecord {
+        version: 2,
+        brand: Some("other-brand".to_string()),
+        program: root.join("bin.exe"),
+        root: root.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    };
+    std::fs::write(&record_path, serde_json::to_vec(&v2_other).unwrap()).unwrap();
+    assert_eq!(entry_owner(&shims), EntryOwner::Foreign);
+
+    // Valid v2 matching brand + canonical root -> Ours.
+    let v2_ours = ShimRecord {
+        version: 2,
+        brand: Some(BRAND.binary_name.to_string()),
+        program: root.join("bin.exe"),
+        root: root.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    };
+    std::fs::write(&record_path, serde_json::to_vec(&v2_ours).unwrap()).unwrap();
+    assert_eq!(entry_owner(&shims), EntryOwner::Ours);
 }

@@ -47,21 +47,9 @@ const PROFILE_USAGE_REST: &str = "  {bin} rotate-secret                         
                                                                    # (the old one works 30 s more once the proxy applies it;
                                                                    #  exit 0 rotated, 2 refused, 3 saved but not finished)";
 
-const AGY_USAGE: &str = "
-agy (Google Antigravity CLI; sign-in and token refresh through {bin}):
-  {bin} agy login [--no-browser] [--replace]                       # sign agy in through {bin}; puts an `agy` entry first on PATH
-  {bin} agy status                                                 # the entry, PATH, sign-in and listener state
-  {bin} agy logout                                                 # forget the sign-in (removes only {bin}'s placeholder from agy)
-  {bin} agy [--] [agy arguments]                                   # run agy through {bin} (what the `agy` entry does)";
-
 /// The usage tail printed after the unchanged usage text.
 pub(crate) fn usage_tail() -> String {
     format!("{PROFILE_USAGE_TAIL}{PROFILE_USAGE_UI}{PROFILE_USAGE_REST}").replace("{bin}", bin())
-}
-
-/// The `agy` lines of the help (after [`usage_tail`]).
-pub(crate) fn agy_usage() -> String {
-    AGY_USAGE.replace("{bin}", bin())
 }
 
 #[derive(Debug)]

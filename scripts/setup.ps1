@@ -74,6 +74,10 @@ function Install-Aitp {
         [string]$InstallDir = "",
         [switch]$NoStart,
         [switch]$Codex,
+        [switch]$Antigravity,
+        [switch]$AntigravityOnly,
+        [string]$AntigravityApiKey = "",
+        [switch]$AntigravityReplace,
         [switch]$InstallOnly,
         [string]$Proxy = "",
         [switch]$Verbose,
@@ -119,6 +123,15 @@ Usage: Install-Aitp -BaseUrl URL -ApiKey KEY [options]
                         stopped to replace the program is started again) and
                         do not run `aitp migrate` (run it later).
   -Codex                Also configure Codex (`aitp init-codex`).
+  -AntigravityOnly      Only configure Antigravity Gateway mode
+                        (`aitp init-antigravity`); do not configure Claude Code
+                        or Codex.
+  -Antigravity          Also configure Antigravity Gateway mode
+                        (`aitp init-antigravity`). Requires -AntigravityApiKey.
+  -AntigravityApiKey KEY
+                        API key for Antigravity Gateway mode (note: visible in
+                        process argv while `aitp init-antigravity` runs).
+  -AntigravityReplace   Pass --replace to `aitp init-antigravity`.
   -InstallOnly          Only install or update the program; configure nothing
                         and do not run `aitp migrate`
                         (-BaseUrl and -ApiKey are then optional).
@@ -639,6 +652,31 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         $releases = if ($env:AITP_SETUP_RELEASES_URL) { $env:AITP_SETUP_RELEASES_URL } else { $GitHubReleases }
         $directory = if ($InstallDir) { $InstallDir } else { [string]$env:AITP_INSTALL_DIR }
         $key = $ApiKey
+        $agyKey = $AntigravityApiKey
+        $hasKey = $ApiKeyGiven
+        $hasAgyKey = $AntigravityApiKeyGiven
+
+        # Pre-download validation matrix for Antigravity flags (`B14`).
+        if ($InstallOnly) {
+            if ($Antigravity) { throw "-Antigravity cannot be used with -InstallOnly." }
+            if ($AntigravityOnly) { throw "-AntigravityOnly cannot be used with -InstallOnly." }
+            if ($hasAgyKey) { throw "-AntigravityApiKey cannot be used with -InstallOnly." }
+            if ($AntigravityReplace) { throw "-AntigravityReplace cannot be used with -InstallOnly." }
+        }
+        if ($AntigravityOnly) {
+            if ($Codex) { throw "-AntigravityOnly cannot be used with -Codex." }
+            if ($Antigravity) { throw "-AntigravityOnly cannot be used with -Antigravity." }
+            if ($hasKey -and $hasAgyKey -and ($key -cne $agyKey)) {
+                throw "-ApiKey and -AntigravityApiKey conflict (values not shown)."
+            }
+        }
+        if ($Antigravity -and -not $hasAgyKey) {
+            throw "-Antigravity requires -AntigravityApiKey."
+        }
+        if (-not $Antigravity -and -not $AntigravityOnly) {
+            if ($hasAgyKey) { throw "-AntigravityApiKey requires -Antigravity or -AntigravityOnly." }
+            if ($AntigravityReplace) { throw "-AntigravityReplace requires -Antigravity or -AntigravityOnly." }
+        }
 
         if (-not $InstallOnly -and [string]::IsNullOrEmpty($BaseUrl)) {
             Show-Usage
@@ -664,14 +702,30 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         }
 
         if (-not $InstallOnly) {
-            if ([string]::IsNullOrEmpty($key)) {
-                $secure = Read-Host -AsSecureString "API key for $BaseUrl"
-                $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-                try { $key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer) }
-                finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+            if ($AntigravityOnly -and -not $hasAgyKey -and $hasKey) {
+                $agyKey = $key
+                $hasAgyKey = $true
             }
-            if ([string]::IsNullOrWhiteSpace($key)) { throw "The API key is empty." }
-            if ($key.Contains("`r") -or $key.Contains("`n")) { throw "The API key must be a single line." }
+            if (-not $AntigravityOnly) {
+                if ([string]::IsNullOrEmpty($key)) {
+                    $secure = Read-Host -AsSecureString "API key for $BaseUrl"
+                    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+                    try { $key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer) }
+                    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+                }
+                if ([string]::IsNullOrWhiteSpace($key)) { throw "The API key is empty." }
+                if ($key.Contains("`r") -or $key.Contains("`n")) { throw "The API key must be a single line." }
+            }
+            if ($Antigravity -or $AntigravityOnly) {
+                if ([string]::IsNullOrEmpty($agyKey)) {
+                    $secure = Read-Host -AsSecureString "Antigravity Gateway API key for $BaseUrl"
+                    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+                    try { $agyKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer) }
+                    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+                }
+                if ([string]::IsNullOrWhiteSpace($agyKey)) { throw "The Antigravity API key is empty." }
+                if ($agyKey.Contains("`r") -or $agyKey.Contains("`n")) { throw "The Antigravity API key must be a single line." }
+            }
         }
 
         # AITP_SKIP_START=1 skips the start as -NoStart does. Only a run that
@@ -786,10 +840,15 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
                             # `aitp init` has not).
                             $State.Program = $installPath
                             $State.ByDirectory = $false
-                            foreach ($product in @("claude", "codex")) {
+                            $productsToStop = New-Object Collections.ArrayList
+                            foreach ($p in @("claude", "codex")) { $null = $productsToStop.Add($p) }
+                            if (($Antigravity -or $AntigravityOnly) -and -not $productsToStop.Contains("default")) {
+                                $null = $productsToStop.Add("default")
+                            }
+                            foreach ($product in $productsToStop) {
                                 if (-not (Test-ProxyActive $installPath $product)) { continue }
                                 Write-Detail "stopping the AITP local proxy ($product) to replace the program"
-                                $null = $State.Stopped.Add($product)
+                                if (-not $State.Stopped.Contains($product)) { $null = $State.Stopped.Add($product) }
                                 $code = Invoke-Program $installPath @("--environment", $product, "stop") -Quiet:(-not $Verbose)
                                 # Not known to be stopped: nothing is replaced; the
                                 # finally of Install-Aitp starts again what was
@@ -862,19 +921,40 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             if ($ProxyGiven) { Write-Note $proxyHint }
             return
         }
-        Write-Detail "configuring Claude Code (aitp init)"
-        $environment = @{ AITP_BINARY_UPDATED = $(if ($updated) { "1" } else { "0" }); AITP_SKIP_START = $skipStart }
         # aitp prints only warnings; the summary below says the rest.
         $brief = if ($Verbose) { @() } else { @("--brief") }
-        $code = Invoke-Program $installPath (@("init", "--base-url", $BaseUrl, "--api-key", $key) + $brief) $environment
-        if ($code -ne 0) { throw "aitp init failed (exit $code)." }
-        if ($Codex) {
-            Write-Detail "configuring Codex (aitp init-codex)"
-            $environment.AITP_BINARY_UPDATED = "0"
-            $code = Invoke-Program $installPath (@("init-codex", "--base-url", $BaseUrl, "--api-key", $key) + $brief) $environment
-            if ($code -ne 0) { throw "aitp init-codex failed (exit $code)." }
+        $firstInit = $true
+        $environment = @{ AITP_BINARY_UPDATED = "0"; AITP_SKIP_START = $skipStart }
+        if (-not $AntigravityOnly) {
+            Write-Detail "configuring Claude Code (aitp init)"
+            $environment.AITP_BINARY_UPDATED = if ($firstInit -and $updated) { "1" } else { "0" }
+            $firstInit = $false
+            $State.InitArgs = @("init", "--base-url", $BaseUrl, "--api-key", $key) + $brief
+            $code = Invoke-Program $installPath $State.InitArgs $environment
+            $State.InitArgs = $null
+            if ($code -ne 0) { throw "aitp init failed (exit $code)." }
+            if ($Codex) {
+                Write-Detail "configuring Codex (aitp init-codex)"
+                $environment.AITP_BINARY_UPDATED = if ($firstInit -and $updated) { "1" } else { "0" }
+                $firstInit = $false
+                $State.InitArgs = @("init-codex", "--base-url", $BaseUrl, "--api-key", $key) + $brief
+                $code = Invoke-Program $installPath $State.InitArgs $environment
+                $State.InitArgs = $null
+                if ($code -ne 0) { throw "aitp init-codex failed (exit $code)." }
+            }
         }
         $key = $null
+        if ($Antigravity -or $AntigravityOnly) {
+            Write-Detail "configuring Antigravity Gateway mode (aitp init-antigravity)"
+            $environment.AITP_BINARY_UPDATED = if ($firstInit -and $updated) { "1" } else { "0" }
+            $firstInit = $false
+            $replaceArg = if ($AntigravityReplace) { @("--replace") } else { @() }
+            $State.InitArgs = @("init-antigravity", "--base-url", $BaseUrl, "--api-key", $agyKey) + $replaceArg + $brief
+            $code = Invoke-Program $installPath $State.InitArgs $environment
+            $State.InitArgs = $null
+            if ($code -ne 0) { throw "aitp init-antigravity failed (exit $code)." }
+        }
+        $agyKey = $null
 
         if ($migrate) {
             # Moves every environment's local proxy onto the one local service
@@ -901,8 +981,11 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             # (a failure fails the setup), so the summary describes what really
             # runs.
             Assert-ProxiesRestored
-            $started = ($skipStart -ne "1") -or (Test-ProxyActive $installPath "claude")
-            if ($started) { Write-Note "Done: Claude Code now goes through the AITP local proxy." }
+            $checkEnv = if ($AntigravityOnly) { "default" } else { "claude" }
+            $started = ($skipStart -ne "1") -or (Test-ProxyActive $installPath $checkEnv)
+            if ($AntigravityOnly -and -not $started) { Write-Note "Done: Antigravity Gateway mode is set up; setup did not start it." }
+            elseif ($AntigravityOnly) { Write-Note "Done: Antigravity Gateway mode is ready." }
+            elseif ($started) { Write-Note "Done: Claude Code now goes through the AITP local proxy." }
             else { Write-Note "Done: Claude Code is set up for the AITP local proxy; setup did not start it." }
         }
         if (-not $defaultDirectory -and -not $onPath) {
@@ -911,10 +994,15 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         if (-not $migrate) { Write-Note "Next: aitp migrate$newTerminal" }
         # Only what was configured: a bare `start` also refreshes a separately
         # selected Codex environment's running proxy.
-        if (-not $started -and $Codex) { Write-Note "Next: aitp start, then run claude$newTerminal" }
+        if ($AntigravityOnly) {
+            if (-not $started) { Write-Note "Next: aitp --environment default start, then run agy$newTerminal" }
+            else { Write-Note "Next: run agy$newTerminal (or aitp agy)" }
+        }
+        elseif (-not $started -and ($Codex -or $Antigravity)) { Write-Note "Next: aitp start, then run claude$newTerminal" }
         elseif (-not $started) { Write-Note "Next: aitp --environment claude start, then run claude$newTerminal" }
         else { Write-Note "Next: run claude" }
         if ($Codex) { Write-Note "Codex: run aitp codex$newTerminal" }
+        if ($Antigravity) { Write-Note "Antigravity: run agy$newTerminal (or aitp agy)" }
         Write-Note "Check: aitp doctor    Remove: aitp uninstall$newTerminal"
         Write-Note "Manage providers: aitp ui$newTerminal"
         if ($ProxyGiven) { Write-Note $proxyHint }
@@ -924,9 +1012,13 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     # the run ends (a hashtable: the functions change its contents, never the
     # variable). MigratePending: the program was replaced after
     # `aitp migrate --stop-for-update`, and `aitp migrate` has not run yet.
-    $State = @{ Stopped = New-Object Collections.ArrayList; StoppedServices = New-Object Collections.ArrayList; Program = $null; ByDirectory = $false; MigratePending = $false; Reason = "" }
-    # -Proxy given, even empty (an empty value is refused, never ignored).
+    $State = @{ Stopped = New-Object Collections.ArrayList; StoppedServices = New-Object Collections.ArrayList; Program = $null; ByDirectory = $false; MigratePending = $false; Reason = ""; InitArgs = $null }
+    # -Proxy / -ApiKey / -AntigravityApiKey given, even empty (an empty value
+    # is refused, never ignored). Captured here because $PSBoundParameters inside
+    # Invoke-AitpSetup refers to the inner function's parameters.
     $ProxyGiven = $PSBoundParameters.ContainsKey("Proxy")
+    $ApiKeyGiven = $PSBoundParameters.ContainsKey("ApiKey")
+    $AntigravityApiKeyGiven = $PSBoundParameters.ContainsKey("AntigravityApiKey")
     # Windows PowerShell 5.1 shows an uncaught `throw "<text>"` with the text
     # again as its error id (and as the target in its category line), so the
     # reason appeared twice. Thrown on as a record with a short id and no
@@ -947,6 +1039,12 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     catch [Management.Automation.PipelineStoppedException] { throw }
     catch { throw (New-SetupError $_.Exception $_.ErrorDetails) }
     finally {
+        $ApiKey = $null
+        $AntigravityApiKey = $null
+        if ($State.InitArgs) {
+            for ($i = 0; $i -lt $State.InitArgs.Count; $i++) { $State.InitArgs[$i] = $null }
+            $State.InitArgs = $null
+        }
         # On a failure the error that ended the setup stays the one thrown;
         # a proxy that cannot be started again is shown as well.
         $failures = @(Restore-Proxies)

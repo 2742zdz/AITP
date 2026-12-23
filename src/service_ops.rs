@@ -280,6 +280,7 @@ pub(crate) fn dispatch(
             | Command::Status
             | Command::Logs
             | Command::Doctor(DoctorTarget::All)
+            | Command::Doctor(DoctorTarget::Antigravity)
             | Command::RunProxy { .. }
     );
     #[cfg(target_os = "linux")]
@@ -318,23 +319,29 @@ pub(crate) fn dispatch(
         return Ok(Dispatch::Continue);
     }
     let ctx = Ctx { root, home };
-    let target = match &pinned {
-        Some(dir) => {
-            let env = environment_of(&ctx.root, dir).context("not an environment directory")?;
-            if env != EnvId::Default {
-                let identity = EnvIdentity::verify(&ctx.root, &ctx.home, env);
-                if identity.verified != Verified::Confirmed {
-                    bail!(
-                        "{} is not a confirmed environment ({}); nothing was changed. Run `{}`",
-                        dir.display(),
-                        describe_verified(&identity.verified),
-                        env_command(&env, "status")
-                    );
+    let target = if matches!(command, Command::Doctor(DoctorTarget::Antigravity)) {
+        // Resolve the dedicated Antigravity doctor check directly to Default
+        // without consulting unrelated product env overrides (`B11`).
+        Target::Envs(vec![EnvId::Default])
+    } else {
+        match &pinned {
+            Some(dir) => {
+                let env = environment_of(&ctx.root, dir).context("not an environment directory")?;
+                if env != EnvId::Default {
+                    let identity = EnvIdentity::verify(&ctx.root, &ctx.home, env);
+                    if identity.verified != Verified::Confirmed {
+                        bail!(
+                            "{} is not a confirmed environment ({}); nothing was changed. Run `{}`",
+                            dir.display(),
+                            describe_verified(&identity.verified),
+                            env_command(&env, "status")
+                        );
+                    }
                 }
+                Target::Envs(vec![env])
             }
-            Target::Envs(vec![env])
+            None => resolve_target(&ctx, selector.as_ref())?,
         }
-        None => resolve_target(&ctx, selector.as_ref())?,
     };
     match command {
         Command::Start => finish_report(start(&ctx, &target)?),
@@ -346,13 +353,14 @@ pub(crate) fn dispatch(
             status(&ctx, &target)
         }
         Command::Logs => logs(&ctx, &target),
-        Command::Doctor(_) => {
+        Command::Doctor(doc_target) => {
             let failed = doctor_section(&ctx, &target);
             let _ = SERVICE_DOCTOR_FAILED.set(failed);
             // Product checks follow the product variables, as before.
-            if selector
-                .as_ref()
-                .is_some_and(|(_, value)| !matches!(value.as_str(), "default" | "claude" | "codex"))
+            if *doc_target != DoctorTarget::Antigravity
+                && selector.as_ref().is_some_and(|(_, value)| {
+                    !matches!(value.as_str(), "default" | "claude" | "codex")
+                })
             {
                 *selector = None;
             }
@@ -1574,6 +1582,81 @@ fn exit_unconfirmed(message: &str) -> ! {
 
 /// Ends a command after its report was printed: 0 → `Ok`, 1 → an error,
 /// 3 / 4 → that exit code.
+/// Reloads `EnvId::Default` ONLY when the single background service is
+/// positively confirmed `Running` AND `EnvId::Default` is enabled in the
+/// registry (`B2`, `B4`). Holds `service-control.lock` across the state check
+/// and registry restart-counter bump and NEVER invokes `ensure_running()` or
+/// `start()`. Returns `Err` on `State::Unknown` or unreadable/corrupt registry.
+pub(crate) fn reload_default_if_running() -> Result<Option<Report>> {
+    let Some((root, _)) = active_single()? else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + COMMAND_BUDGET;
+    let control = registry::lock_service_control(&root, deadline)?;
+    match platform::state(&root) {
+        platform::State::Running(_) => {}
+        platform::State::Stopped => return Ok(None),
+        platform::State::Unknown(reason) => {
+            bail!(
+                "cannot confirm whether the {} background service is running ({reason}); refusing to assume stopped",
+                BRAND.product_name
+            );
+        }
+    }
+    let snapshot = before_write(&root);
+    let current = read_for_change(&root)?;
+    let env = EnvId::Default;
+    let Some(entry) = current.environments.get(&env.to_string()) else {
+        return Ok(None);
+    };
+    if entry.hold.is_some() {
+        return Err(hold_refusal(&env));
+    }
+    if !entry.enabled {
+        return Ok(None);
+    }
+    let (registry, ()) = transact(&root, deadline, |registry| {
+        let Some(entry) = registry.environments.get_mut(&env.to_string()) else {
+            return Ok(());
+        };
+        if entry.hold.is_some() {
+            return Err(hold_refusal(&env));
+        }
+        if !entry.enabled {
+            return Ok(());
+        }
+        entry.restart = entry
+            .restart
+            .checked_add(1)
+            .context("the restart counter cannot advance any further")?;
+        Ok(())
+    })?;
+    drop(control);
+    let mut report = Report::new();
+    let pending = vec![Pending {
+        op: Operation::Restart(env),
+        written: written(&registry, Some(&env), &snapshot),
+        config: env_config(&root, env),
+        stop_listen: StopListen::Unknown,
+    }];
+    wait_all(&root, pending, deadline, &mut report);
+    Ok(Some(report))
+}
+
+/// Stops and disables the default environment in a single-service root
+/// (used by standalone Antigravity-only `agy logout`). Returns `Ok(None)`
+/// for old-layout or per-environment distributions.
+pub(crate) fn stop_default_env() -> Result<Option<Report>> {
+    let Some((root, _)) = active_single()? else {
+        return Ok(None);
+    };
+    let ctx = Ctx {
+        root,
+        home: home()?,
+    };
+    stop(&ctx, &Target::Envs(vec![EnvId::Default])).map(Some)
+}
+
 pub(crate) fn exit_code(report: &Report) -> Result<()> {
     match report.code() {
         0 => Ok(()),
@@ -1836,7 +1919,23 @@ impl SingleInit {
         binary_changed: bool,
         skip_start: bool,
     ) -> Result<Report> {
-        let report = self.finish_inner(config_changed, binary_changed, skip_start)?;
+        let report = self.finish_inner(config_changed, binary_changed, skip_start, false)?;
+        for line in &report.lines {
+            crate::say!("{line}");
+        }
+        Ok(report)
+    }
+
+    /// Like [`finish`], but ensures the default environment is enabled when
+    /// `!skip_start` (used by `init-antigravity` so a previously stopped
+    /// default environment starts immediately on Gateway activation).
+    pub(crate) fn finish_ensuring_enabled(
+        mut self,
+        config_changed: bool,
+        binary_changed: bool,
+        skip_start: bool,
+    ) -> Result<Report> {
+        let report = self.finish_inner(config_changed, binary_changed, skip_start, true)?;
         for line in &report.lines {
             crate::say!("{line}");
         }
@@ -1848,6 +1947,7 @@ impl SingleInit {
         config_changed: bool,
         binary_changed: bool,
         skip_start: bool,
+        ensure_enabled: bool,
     ) -> Result<Report> {
         let deadline = Instant::now() + COMMAND_BUDGET;
         let key = self.env.to_string();
@@ -1884,6 +1984,9 @@ impl SingleInit {
                 .or_insert_with(|| new_entry(!skip_start));
             if entry.hold.as_ref() == Some(&mine) {
                 entry.hold = None;
+            }
+            if ensure_enabled && !skip_start && !entry.enabled {
+                entry.enabled = true;
             }
             let restarted =
                 !new && entry.enabled && !whole && !skip_start && (config_changed || held);
@@ -1954,7 +2057,7 @@ impl SingleInit {
         if !self.held {
             return Ok(());
         }
-        let report = self.finish_inner(false, false, false)?;
+        let report = self.finish_inner(false, false, false, false)?;
         for line in &report.lines {
             println!("{line}");
         }

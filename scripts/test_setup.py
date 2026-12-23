@@ -877,7 +877,9 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         cls.asset = f"aitp-{system}-{architecture}"
 
     def run_setup(self, base=BASE_URL, key=KEY, download_base=None, no_start=False,
-                  codex=False, install_only=False, environment=None, verbose=False, proxy=None):
+                  codex=False, install_only=False, environment=None, verbose=False, proxy=None,
+                  antigravity=False, antigravity_only=False, antigravity_key=None,
+                  antigravity_replace=False):
         arguments = [self.bash, str(HERE / "setup.sh"), "--install-dir", str(self.install)]
         if base is not None:
             arguments += ["--base-url", base]
@@ -887,10 +889,83 @@ class BashSetupTests(SetupTests, unittest.TestCase):
             arguments += ["--download-base", download_base]
         if proxy is not None:
             arguments += ["--proxy", proxy]
+        if antigravity_key is not None:
+            arguments += ["--antigravity-api-key", antigravity_key]
         arguments += ["--no-start"] * no_start + ["--codex"] * codex + ["--install-only"] * install_only
+        arguments += ["--antigravity"] * antigravity + ["--antigravity-only"] * antigravity_only
+        arguments += ["--antigravity-replace"] * antigravity_replace
         arguments += ["--verbose"] * verbose
         return subprocess.run(arguments, env=environment or self.environment(), capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=120)
+
+    def test_antigravity_validation_matrix_rejects_before_download(self):
+        cases = [
+            dict(antigravity=True, install_only=True, antigravity_key="sk-agy"),
+            dict(antigravity_only=True, install_only=True, antigravity_key="sk-agy"),
+            dict(antigravity_only=True, codex=True, antigravity_key="sk-agy"),
+            dict(antigravity_only=True, antigravity=True, antigravity_key="sk-agy"),
+            dict(antigravity=True),
+            dict(antigravity_key="sk-agy"),
+            dict(antigravity_replace=True),
+            dict(antigravity_only=True, key="sk-one", antigravity_key="sk-two"),
+        ]
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs):
+                before = len(self.mirror.requests)
+                result = self.run_setup(**kwargs)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(self.mirror.requests), before)
+
+    def test_antigravity_only_and_first_command_binary_updated(self):
+        agy_key = "sk-agy-only-secret-123"
+        result = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
+                                antigravity_replace=True, no_start=True)
+        self.assert_ok(result)
+        calls = self.calls()
+        self.assertEqual(len(calls), 1)
+        args = [line[4:] for line in calls[0] if line.startswith("arg=")]
+        self.assertEqual(args[0], "init-antigravity")
+        self.assertIn("--replace", args)
+        self.assertIn("--brief", args)
+        self.assertIn("AITP_BINARY_UPDATED=1", calls[0])
+        self.assertIn("AITP_SKIP_START=1", calls[0])
+        self.assertIn("--environment default start", result.stderr)
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+
+    def test_antigravity_with_claude_and_codex_propagates_updated_only_once(self):
+        agy_key = "sk-agy-combo-secret-456"
+        result = self.run_setup(codex=True, antigravity=True, antigravity_key=agy_key,
+                                antigravity_replace=False, verbose=True)
+        self.assert_ok(result)
+        calls = [
+            c for c in self.calls()
+            if any(line.startswith("arg=init") for line in c)
+        ]
+        cmds = [[line[4:] for line in c if line.startswith("arg=")][0] for c in calls]
+        self.assertEqual(cmds, ["init", "init-codex", "init-antigravity"])
+        updated = [
+            next(line.split("=", 1)[1] for line in c if line.startswith("AITP_BINARY_UPDATED="))
+            for c in calls
+        ]
+        self.assertEqual(updated, ["1", "0", "0"])
+        agy_args = [line[4:] for line in calls[2] if line.startswith("arg=")]
+        self.assertNotIn("--replace", agy_args)
+        self.assertNotIn("--brief", agy_args)
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+
+    def test_antigravity_bash_xtrace_never_leaks_key(self):
+        agy_key = "sk-agy-xtrace-canary-999"
+        result = subprocess.run(
+            [self.bash, "-x", str(HERE / "setup.sh"),
+             "--install-dir", str(self.install),
+             "--base-url", BASE_URL,
+             "--antigravity-only",
+             "--antigravity-api-key", agy_key],
+            env=self.environment(),
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120,
+        )
+        self.assert_ok(result)
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
 
     def test_macos_root_is_refused_before_anything_is_installed(self):
         fake = self.top / "fake-macos-root"
@@ -1036,7 +1111,8 @@ class PowerShellSetupTests(SetupTests):
 
     def run_setup(self, base=BASE_URL, key=KEY, download_base=None, no_start=False,
                   codex=False, install_only=False, environment=None, verbose=False, proxy=None,
-                  to_files=False, timeout=180):
+                  to_files=False, timeout=180, antigravity=False, antigravity_only=False,
+                  antigravity_key=None, antigravity_replace=False):
         # Through -Command with every value quoted, so the key arrives intact
         # in both PowerShells (-File re-parses quotes in Windows PowerShell).
         parts = [f"& {self.quote(str(HERE / 'setup.ps1'))}", "-InstallDir", self.quote(str(self.install))]
@@ -1050,12 +1126,108 @@ class PowerShellSetupTests(SetupTests):
         if proxy is not None:
             # Read into a variable and removed, so the installed program (and
             # anything it starts) never sees it in its environment.
-            prefix = "$testProxy = $env:TEST_PROXY; Remove-Item Env:TEST_PROXY; "
+            prefix += "$testProxy = $env:TEST_PROXY; Remove-Item Env:TEST_PROXY; "
             parts += ["-Proxy", "$testProxy"]
             environment = dict(environment or self.environment(), TEST_PROXY=proxy)
+        if antigravity_key is not None:
+            prefix += "$testAgyKey = $env:TEST_AGY_KEY; Remove-Item Env:TEST_AGY_KEY; "
+            parts += ["-AntigravityApiKey", "$testAgyKey"]
+            environment = dict(environment or self.environment(), TEST_AGY_KEY=antigravity_key)
         parts += ["-NoStart"] * no_start + ["-Codex"] * codex + ["-InstallOnly"] * install_only
+        parts += ["-Antigravity"] * antigravity + ["-AntigravityOnly"] * antigravity_only
+        parts += ["-AntigravityReplace"] * antigravity_replace
         parts += ["-Verbose"] * verbose
         return self.powershell(prefix + " ".join(parts), environment, to_files=to_files, timeout=timeout)
+
+    def test_antigravity_validation_matrix_rejects_before_download(self):
+        cases = [
+            dict(antigravity=True, install_only=True, antigravity_key="sk-agy"),
+            dict(antigravity_only=True, install_only=True, antigravity_key="sk-agy"),
+            dict(antigravity_only=True, codex=True, antigravity_key="sk-agy"),
+            dict(antigravity_only=True, antigravity=True, antigravity_key="sk-agy"),
+            dict(antigravity=True),
+            dict(antigravity_key="sk-agy"),
+            dict(antigravity_replace=True),
+            dict(antigravity_only=True, key="sk-one", antigravity_key="sk-two"),
+        ]
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs):
+                before = len(self.mirror.requests)
+                result = self.run_setup(**kwargs)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(self.mirror.requests), before)
+
+    def test_antigravity_only_setup(self):
+        agy_key = "sk-agy-ps-only-123"
+        result = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
+                                antigravity_replace=True, no_start=True)
+        self.assert_ok(result)
+        calls = self.calls()
+        self.assertEqual(len(calls), 1)
+        args = [line[4:] for line in calls[0] if line.startswith("arg=")]
+        self.assertEqual(args, ["init-antigravity", "--base-url", BASE_URL, "--api-key", agy_key, "--replace", "--brief"])
+        self.assertIn("AITP_BINARY_UPDATED=1", calls[0])
+        self.assertIn("AITP_SKIP_START=1", calls[0])
+        self.assertIn("--environment default start", result.stderr)
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+
+    def test_antigravity_combined_mode_first_command_updated_and_verbose(self):
+        agy_key = "sk-agy-ps-combo-456"
+        result = self.run_setup(codex=True, antigravity=True, antigravity_key=agy_key,
+                                antigravity_replace=False, verbose=True)
+        self.assert_ok(result)
+        calls = [c for c in self.calls() if any(line.startswith("arg=init") for line in c)]
+        cmds = [[line[4:] for line in c if line.startswith("arg=")] for c in calls]
+        self.assertEqual([a[0] for a in cmds], ["init", "init-codex", "init-antigravity"])
+        self.assertEqual(cmds[2], ["init-antigravity", "--base-url", BASE_URL, "--api-key", agy_key])
+        for arg_list in cmds:
+            self.assertNotIn("", arg_list)
+        updated = [
+            next(line.split("=", 1)[1] for line in c if line.startswith("AITP_BINARY_UPDATED="))
+            for c in calls
+        ]
+        self.assertEqual(updated, ["1", "0", "0"])
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+
+    def test_antigravity_no_start_restores_default_and_handles_init_and_migrate_failures(self):
+        # Default env proxy stopped for replacement under -NoStart is restored (`N2`).
+        self.install_old_with_running_proxies()
+        (self.state / "active-default").touch()
+        agy_key = "sk-agy-ps-restore-789"
+        result = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
+                                no_start=True)
+        self.assert_ok(result)
+        actions = self.actions(program=True)
+        self.assertIn("1.2.2: --environment default stop", actions)
+        self.assertIn("1.2.3: --environment default start", actions)
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+
+    def test_antigravity_init_failure_after_replacement(self):
+        # Fresh 1.2.2 installation so replacement + init failure are both exercised (`N2`).
+        self.install_old_with_running_proxies()
+        (self.state / "active-default").touch()
+        agy_key = "sk-agy-ps-init-fail-789"
+        env_fail = self.environment()
+        env_fail["AITP_STUB_FAIL"] = "init-antigravity"
+        res_fail = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
+                                  no_start=True, environment=env_fail)
+        self.assertNotEqual(res_fail.returncode, 0, res_fail.stdout + res_fail.stderr)
+        actions = self.actions(program=True)
+        self.assertIn("1.2.2: --environment default stop", actions)
+        self.assertIn("1.2.3: --environment default start", actions)
+        self.assertNotIn(agy_key, res_fail.stdout + res_fail.stderr)
+
+    def test_antigravity_migrate_failure_after_replacement(self):
+        # Fresh 1.2.2 installation so replacement + migrate failure are both exercised (`N2`).
+        self.install_old_with_running_proxies()
+        agy_key = "sk-agy-ps-mig-fail-789"
+        env_mig = self.environment()
+        env_mig["AITP_STUB_MIGRATE"] = "2"
+        res_mig = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
+                                 environment=env_mig)
+        self.assertNotEqual(res_mig.returncode, 0, res_mig.stdout + res_mig.stderr)
+        self.assertIn(self.stop_for_update_action(), self.actions(program=True))
+        self.assertNotIn(agy_key, res_mig.stdout + res_mig.stderr)
 
     def run_contract(self):
         # Exactly the documented one-liner (plus the test install directory).
