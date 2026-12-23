@@ -59,9 +59,31 @@ fn commands_parse() {
 
 #[test]
 fn the_entry_keeps_sign_in_for_this_program() {
-    assert!(parse_entry(&args(&["login"])).is_err());
-    assert!(parse_entry(&args(&["login", "--no-browser"])).is_err());
-    assert!(parse_entry(&args(&["logout"])).is_err());
+    // On both Unix and Windows, managed subcommand refusal enforces login/logout
+    // ownership while preserving login --status, status, and `-- x` (`B9`).
+    assert!(refuse_managed_agy_subcommand(&args(&["login"]), true).is_err());
+    assert!(refuse_managed_agy_subcommand(&args(&["login"]), false).is_err());
+    assert!(refuse_managed_agy_subcommand(&args(&["login", "--no-browser"]), true).is_err());
+    assert!(refuse_managed_agy_subcommand(&args(&["logout"]), true).is_err());
+    refuse_managed_agy_subcommand(&args(&["login", "--status"]), true).unwrap();
+    refuse_managed_agy_subcommand(&args(&["status"]), true).unwrap();
+    refuse_managed_agy_subcommand(&args(&["--", "x"]), true).unwrap();
+
+    #[cfg(not(windows))]
+    {
+        assert!(parse_entry(&args(&["login"])).is_err());
+        assert!(parse_entry(&args(&["login", "--no-browser"])).is_err());
+        assert!(parse_entry(&args(&["logout"])).is_err());
+    }
+    #[cfg(windows)]
+    {
+        // Windows forwards through `prepare_entry` to `<program> agy -- <args>`
+        // where `launch` enforces `refuse_managed_agy_subcommand` with resolved mode.
+        assert_eq!(
+            parse_entry(&args(&["login"])).unwrap(),
+            AgyCommand::Run(args(&["login"]))
+        );
+    }
     assert_eq!(
         parse_entry(&args(&["login", "--status"])).unwrap(),
         AgyCommand::Run(args(&["login", "--status"]))
