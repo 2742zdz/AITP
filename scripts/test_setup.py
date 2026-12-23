@@ -1157,18 +1157,66 @@ class PowerShellSetupTests(SetupTests):
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(len(self.mirror.requests), before)
 
-    def test_antigravity_only_and_combo_first_command_binary_updated(self):
-        agy_key = "sk-agy-ps-secret-123"
+    def test_antigravity_only_setup(self):
+        agy_key = "sk-agy-ps-only-123"
         result = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
                                 antigravity_replace=True, no_start=True)
         self.assert_ok(result)
         calls = self.calls()
         self.assertEqual(len(calls), 1)
         args = [line[4:] for line in calls[0] if line.startswith("arg=")]
-        self.assertEqual(args[0], "init-antigravity")
-        self.assertIn("--replace", args)
+        self.assertEqual(args, ["init-antigravity", "--base-url", BASE_URL, "--api-key", agy_key, "--replace", "--brief"])
         self.assertIn("AITP_BINARY_UPDATED=1", calls[0])
+        self.assertIn("AITP_SKIP_START=1", calls[0])
+        self.assertIn("--environment default start", result.stderr)
         self.assertNotIn(agy_key, result.stdout + result.stderr)
+
+    def test_antigravity_combined_mode_first_command_updated_and_verbose(self):
+        agy_key = "sk-agy-ps-combo-456"
+        result = self.run_setup(codex=True, antigravity=True, antigravity_key=agy_key,
+                                antigravity_replace=False, verbose=True)
+        self.assert_ok(result)
+        calls = [c for c in self.calls() if any(line.startswith("arg=init") for line in c)]
+        cmds = [[line[4:] for line in c if line.startswith("arg=")] for c in calls]
+        self.assertEqual([a[0] for a in cmds], ["init", "init-codex", "init-antigravity"])
+        self.assertEqual(cmds[2], ["init-antigravity", "--base-url", BASE_URL, "--api-key", agy_key])
+        for arg_list in cmds:
+            self.assertNotIn("", arg_list)
+        updated = [
+            next(line.split("=", 1)[1] for line in c if line.startswith("AITP_BINARY_UPDATED="))
+            for c in calls
+        ]
+        self.assertEqual(updated, ["1", "0", "0"])
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+
+    def test_antigravity_no_start_restores_default_and_handles_init_and_migrate_failures(self):
+        # Default env proxy stopped for replacement under -NoStart is restored (`N2`).
+        self.install_old_with_running_proxies()
+        (self.state / "active-default").touch()
+        agy_key = "sk-agy-ps-restore-789"
+        result = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
+                                no_start=True)
+        self.assert_ok(result)
+        actions = self.actions(program=True)
+        self.assertIn("1.2.2: --environment default stop", actions)
+        self.assertIn("1.2.2: --environment default start", actions)
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+
+        # Init failure after replacement fails cleanly and never leaks the key.
+        env_fail = self.environment()
+        env_fail["AITP_STUB_FAIL"] = "init-antigravity"
+        res_fail = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
+                                  environment=env_fail)
+        self.assertNotEqual(res_fail.returncode, 0, res_fail.stdout + res_fail.stderr)
+        self.assertNotIn(agy_key, res_fail.stdout + res_fail.stderr)
+
+        # Migrate failure fails setup cleanly and never leaks the key.
+        env_mig = self.environment()
+        env_mig["AITP_STUB_MIGRATE"] = "2"
+        res_mig = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
+                                 environment=env_mig)
+        self.assertNotEqual(res_mig.returncode, 0, res_mig.stdout + res_mig.stderr)
+        self.assertNotIn(agy_key, res_mig.stdout + res_mig.stderr)
 
     def run_contract(self):
         # Exactly the documented one-liner (plus the test install directory).

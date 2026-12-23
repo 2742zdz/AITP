@@ -503,6 +503,28 @@ fn run_with_args(
             brand_product = BRAND.product_name
         );
     }
+    // Reject explicit selectors for default-root Antigravity commands BEFORE
+    // `service_ops::dispatch` so selectors like `--environment all` are never
+    // silently stripped (`B11`).
+    if selector.is_some()
+        && matches!(
+            command,
+            Command::Agy(_)
+                | Command::InitAntigravity(_)
+                | Command::Doctor(DoctorTarget::Antigravity)
+        )
+    {
+        let name = match command {
+            Command::InitAntigravity(_) => "init-antigravity",
+            Command::Doctor(DoctorTarget::Antigravity) => "doctor antigravity",
+            _ => "agy",
+        };
+        bail!(
+            "`{brand_binary} {name}` uses the default environment of the program root; remove the environment selector (set {brand_home} to choose another root)",
+            brand_binary = BRAND.binary_name,
+            brand_home = BRAND.env.home
+        );
+    }
     // The single service: service commands of a root that switched to it
     // (old layout: as before).
     if service_ops::dispatch(&command, &mut selector)? == service_ops::Dispatch::Done {
@@ -646,11 +668,9 @@ fn run_in_each_environment(command: &Command) -> Result<()> {
         }
         println!();
     }
-    if !failed.is_empty() {
-        bail!("failed in the {} environment", failed.join(" and "));
-    }
-    // Run Antigravity doctor check exactly once from the parent dispatch when
-    // the default root has active Antigravity configuration (`B11`, `N5`).
+    // Run Antigravity doctor check once from the parent dispatch when the
+    // default root has active Antigravity configuration, even if Claude/Codex
+    // failed above (`B11`).
     if matches!(command, Command::Doctor(DoctorTarget::All))
         && let Ok((_, root)) = environment_scope::layout()
         && agy_gateway::has_any_agy_state(&root)
@@ -667,9 +687,12 @@ fn run_in_each_environment(command: &Command) -> Result<()> {
             .status();
         match status {
             Ok(s) if s.success() => {}
-            Ok(s) => bail!("failed in the Antigravity check ({s})"),
-            Err(error) => bail!("failed in the Antigravity check ({error})"),
+            Ok(s) => failed.push(format!("Antigravity ({s})")),
+            Err(error) => failed.push(format!("Antigravity ({error})")),
         }
+    }
+    if !failed.is_empty() {
+        bail!("failed in the {} check(s)", failed.join(", "));
     }
     Ok(())
 }
@@ -6803,7 +6826,10 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
     let only_agy = target == DoctorTarget::Antigravity || standalone_agy;
     let check_claude = !only_agy && matches!(target, DoctorTarget::All | DoctorTarget::Claude);
     let check_codex = !only_agy && matches!(target, DoctorTarget::All | DoctorTarget::Codex);
-    let check_agy = matches!(target, DoctorTarget::All | DoctorTarget::Antigravity);
+    // Gate implicit Agy checks in bare `doctor` on actual Agy state (`B11`).
+    let check_agy = target == DoctorTarget::Antigravity
+        || (matches!(target, DoctorTarget::All)
+            && root.as_deref().is_some_and(agy_gateway::has_any_agy_state));
 
     // These checks apply Claude Code's conflict rules; program-managed Codex
     // launchers set their own child-only routing environment.
@@ -6949,28 +6975,29 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
                     Err(error) => report.error(&label, format!("{url}: {error:#}")),
                 }
             }
-            match runtime.block_on(check_gateway_health(
-                health_base,
-                &egress,
-                only_agy || policy().health == Health::Lenient,
-            )) {
-                Ok(status) => {
-                    let note = if only_agy {
-                        format!(
-                            "{status} (note: /health does not verify Antigravity group or account availability)"
-                        )
-                    } else {
-                        status
-                    };
-                    report.ok(
-                        &format!("{brand_product} health", brand_product = BRAND.product_name),
-                        note,
-                    );
+            if only_agy {
+                match runtime.block_on(check_antigravity_gateway_health(health_base, &egress)) {
+                    Ok(AntigravityHealth::Ok(msg)) => report.ok("Antigravity Gateway health", msg),
+                    Ok(AntigravityHealth::ReachableUnverified(msg)) => {
+                        report.warn("Antigravity Gateway health", msg)
+                    }
+                    Err(err) => report.error("Antigravity Gateway health", format!("{err:#}")),
                 }
-                Err(err) => report.error(
-                    &format!("{brand_product} health", brand_product = BRAND.product_name),
-                    format!("{err:#}"),
-                ),
+            } else {
+                match runtime.block_on(check_gateway_health(
+                    health_base,
+                    &egress,
+                    policy().health == Health::Lenient,
+                )) {
+                    Ok(status) => report.ok(
+                        &format!("{brand_product} health", brand_product = BRAND.product_name),
+                        status,
+                    ),
+                    Err(err) => report.error(
+                        &format!("{brand_product} health", brand_product = BRAND.product_name),
+                        format!("{err:#}"),
+                    ),
+                }
             }
         }
     }
@@ -8521,6 +8548,43 @@ fn process_name(pid: u32) -> Option<String> {
 /// provider profiles) may have no such endpoint: 401, 403 or 404 there
 /// shows only that the address answers HTTP (over TLS for https), not that
 /// it is a working Gateway; it is reported as such and is not an error.
+enum AntigravityHealth {
+    Ok(String),
+    ReachableUnverified(String),
+}
+
+/// Dedicated Antigravity Gateway `/health` check (`B12`): never gives
+/// Claude-specific advice and separates HTTP 2xx from reachable-but-unverified
+/// 401/403/404 responses and transport/5xx errors.
+async fn check_antigravity_gateway_health(
+    base_url: &str,
+    egress: &Egress,
+) -> Result<AntigravityHealth> {
+    let health_url = format!("{}/health", base_url.trim().trim_end_matches('/'));
+    let response = egress
+        .client_builder(&health_url)?
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("failed to build Antigravity health-check HTTP client")?
+        .get(&health_url)
+        .send()
+        .await
+        .with_context(|| format!("failed to GET {health_url}"))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(AntigravityHealth::Ok(format!(
+            "GET {health_url} returned {status} (checks Gateway /health only; does not verify Antigravity group or account availability)"
+        )));
+    }
+    if matches!(status.as_u16(), 401 | 403 | 404) {
+        return Ok(AntigravityHealth::ReachableUnverified(format!(
+            "GET {health_url} returned {status}: Gateway host is reachable over HTTP, but /health is unverified (does not verify Antigravity group or account availability)"
+        )));
+    }
+    bail!("GET {health_url} returned {status}")
+}
+
 /// Without profiles only a success passes, as before. Connection, DNS,
 /// TLS and timeout failures, redirects (never followed) and other
 /// statuses fail either way.

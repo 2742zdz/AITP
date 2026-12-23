@@ -319,23 +319,29 @@ pub(crate) fn dispatch(
         return Ok(Dispatch::Continue);
     }
     let ctx = Ctx { root, home };
-    let target = match &pinned {
-        Some(dir) => {
-            let env = environment_of(&ctx.root, dir).context("not an environment directory")?;
-            if env != EnvId::Default {
-                let identity = EnvIdentity::verify(&ctx.root, &ctx.home, env);
-                if identity.verified != Verified::Confirmed {
-                    bail!(
-                        "{} is not a confirmed environment ({}); nothing was changed. Run `{}`",
-                        dir.display(),
-                        describe_verified(&identity.verified),
-                        env_command(&env, "status")
-                    );
+    let target = if matches!(command, Command::Doctor(DoctorTarget::Antigravity)) {
+        // Resolve the dedicated Antigravity doctor check directly to Default
+        // without consulting unrelated product env overrides (`B11`).
+        Target::Envs(vec![EnvId::Default])
+    } else {
+        match &pinned {
+            Some(dir) => {
+                let env = environment_of(&ctx.root, dir).context("not an environment directory")?;
+                if env != EnvId::Default {
+                    let identity = EnvIdentity::verify(&ctx.root, &ctx.home, env);
+                    if identity.verified != Verified::Confirmed {
+                        bail!(
+                            "{} is not a confirmed environment ({}); nothing was changed. Run `{}`",
+                            dir.display(),
+                            describe_verified(&identity.verified),
+                            env_command(&env, "status")
+                        );
+                    }
                 }
+                Target::Envs(vec![env])
             }
-            Target::Envs(vec![env])
+            None => resolve_target(&ctx, selector.as_ref())?,
         }
-        None => resolve_target(&ctx, selector.as_ref())?,
     };
     match command {
         Command::Start => finish_report(start(&ctx, &target)?),
@@ -348,17 +354,13 @@ pub(crate) fn dispatch(
         }
         Command::Logs => logs(&ctx, &target),
         Command::Doctor(doc_target) => {
-            let doctor_target = if *doc_target == DoctorTarget::Antigravity {
-                Target::Envs(vec![EnvId::Default])
-            } else {
-                target.clone()
-            };
-            let failed = doctor_section(&ctx, &doctor_target);
+            let failed = doctor_section(&ctx, &target);
             let _ = SERVICE_DOCTOR_FAILED.set(failed);
             // Product checks follow the product variables, as before.
-            if selector
-                .as_ref()
-                .is_some_and(|(_, value)| !matches!(value.as_str(), "default" | "claude" | "codex"))
+            if *doc_target != DoctorTarget::Antigravity
+                && selector.as_ref().is_some_and(|(_, value)| {
+                    !matches!(value.as_str(), "default" | "claude" | "codex")
+                })
             {
                 *selector = None;
             }
@@ -1580,6 +1582,36 @@ fn exit_unconfirmed(message: &str) -> ! {
 
 /// Ends a command after its report was printed: 0 → `Ok`, 1 → an error,
 /// 3 / 4 → that exit code.
+/// Reloads `EnvId::Default` ONLY when it is enabled AND the single background
+/// service is currently running (checks under the service-control lock; never
+/// starts a stopped service, `B2`). Returns `Ok(None)` when not single-layout,
+/// disabled, or not running.
+pub(crate) fn reload_default_if_running() -> Result<Option<Report>> {
+    let Some((root, _)) = active_single()? else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + COMMAND_BUDGET;
+    let control = registry::lock_service_control(&root, deadline)?;
+    let state = platform::state(&root);
+    let enabled = matches!(
+        registry::read_registry(&root),
+        RegistryRead::Ok(ref reg)
+            if reg
+                .environments
+                .get(&EnvId::Default.to_string())
+                .is_some_and(|entry| entry.enabled)
+    );
+    drop(control);
+    if !enabled || state == platform::State::Stopped {
+        return Ok(None);
+    }
+    let ctx = Ctx {
+        root,
+        home: home()?,
+    };
+    restart(&ctx, &Target::Envs(vec![EnvId::Default])).map(Some)
+}
+
 /// Stops and disables the default environment in a single-service root
 /// (used by standalone Antigravity-only `agy logout`). Returns `Ok(None)`
 /// for old-layout or per-environment distributions.

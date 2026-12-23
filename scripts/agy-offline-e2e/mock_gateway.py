@@ -7,11 +7,14 @@ Listens strictly on loopback 127.0.0.1:18080 inside the runner container on the
 (including fetchAvailableModels recommendations + agentModelSorts and SSE
 :streamGenerateContent?alt=sse).
 
-Asserts:
+Audits (B14):
 - Every /antigravity/* request carries exact `Authorization: Bearer <GW_CANARY>`.
-- No local placeholder canary ever appears in headers or body.
-- Logs only metadata (method, path, query, status, body lengths, auth check),
-  never secret values.
+- Decodes gzip bodies (failing on undecodable gzip) before scanning for
+  placeholder canaries and `GW_CANARY`.
+- Scans ALL non-Authorization headers, request path, query string, AND decoded
+  body for both placeholder canaries and `GW_CANARY`.
+- Logs metadata only (method, path, query, status, lengths, boolean audit
+  flags), never secret values.
 """
 
 from __future__ import annotations
@@ -28,7 +31,6 @@ LOG_PATH = os.environ.get("MOCK_GW_LOG", "/logs/mock-gateway.log")
 BIND_HOST = "127.0.0.1"
 BIND_PORT = int(os.environ.get("MOCK_GW_PORT", "18080"))
 GW_CANARY = os.environ["AITP_E2E_GW_CANARY"]
-STATE_PATH = os.environ.get("MOCK_GW_STATE", "/tmp/mock-gateway-state.json")
 
 MODELS_RESPONSE = {
     "models": {
@@ -130,9 +132,7 @@ SSE_CHUNKS = [
             },
         }
     },
-    {
-        "safetySignals": {},
-    },
+    {"safetySignals": {}},
 ]
 
 
@@ -146,6 +146,14 @@ def log_event(event: dict) -> None:
 class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+
+def _contains_placeholder_bytes(data: bytes) -> bool:
+    return b"-agy-gw-rt-" in data or b"-agy-gw-at-" in data or b"aitp-agy-" in data
+
+
+def _contains_placeholder_str(text: str) -> bool:
+    return "-agy-gw-rt-" in text or "-agy-gw-at-" in text or "aitp-agy-" in text
 
 
 class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
@@ -185,46 +193,85 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
         if path == "/health":
-            log_event({"method": "GET", "path": path, "status": 200})
+            log_event(
+                {
+                    "method": "GET",
+                    "path": path,
+                    "status": 200,
+                    "gw_key_in_path_or_query": GW_CANARY in path or GW_CANARY in query,
+                }
+            )
             self._send_json(200, {"status": "ok"})
             return
-        log_event({"method": "GET", "path": path, "status": 404})
+        log_event(
+            {
+                "method": "GET",
+                "path": path,
+                "status": 404,
+                "gw_key_in_path_or_query": GW_CANARY in path or GW_CANARY in query,
+            }
+        )
         self._send_json(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
         raw_path, _, query = self.path.partition("?")
         raw_body = self._read_body()
-        content_encoding = self.headers.get("Content-Encoding", "")
-        decoded_len = len(raw_body)
-        if content_encoding.lower() == "gzip":
+        content_encoding = self.headers.get("Content-Encoding", "").strip().lower()
+        decode_ok = True
+        decoded_body = raw_body
+        if content_encoding == "gzip":
             try:
-                decoded_len = len(gzip.decompress(raw_body))
+                decoded_body = gzip.decompress(raw_body)
             except Exception:
-                decoded_len = -1
+                decode_ok = False
+                decoded_body = b""
+        elif content_encoding not in ("", "identity"):
+            decode_ok = False
+            decoded_body = b""
 
         auth = self.headers.get("Authorization", "")
         auth_ok = auth == f"Bearer {GW_CANARY}"
-        has_local_placeholder = (
-            b"-agy-gw-rt-" in raw_body
-            or b"-agy-gw-at-" in raw_body
-            or "-agy-gw-rt-" in auth
-            or "-agy-gw-at-" in auth
+        canary_bytes = GW_CANARY.encode("utf-8")
+
+        non_auth_headers_leak = False
+        header_placeholder_leak = False
+        for k, v in self.headers.items():
+            if k.lower() == "authorization":
+                continue
+            if GW_CANARY in k or GW_CANARY in v:
+                non_auth_headers_leak = True
+            if _contains_placeholder_str(k) or _contains_placeholder_str(v):
+                header_placeholder_leak = True
+
+        path_or_query_gw_leak = GW_CANARY in raw_path or GW_CANARY in query
+        path_or_query_ph_leak = _contains_placeholder_str(raw_path) or _contains_placeholder_str(
+            query
         )
-        gw_key_in_body = GW_CANARY.encode("utf-8") in raw_body
+        has_local_placeholder = (
+            _contains_placeholder_bytes(raw_body)
+            or _contains_placeholder_bytes(decoded_body)
+            or _contains_placeholder_str(auth)
+            or header_placeholder_leak
+            or path_or_query_ph_leak
+        )
+        gw_key_in_body = canary_bytes in raw_body or canary_bytes in decoded_body
 
         event = {
             "method": "POST",
             "path": raw_path,
             "query": query,
             "auth_exact_gw_canary": auth_ok,
+            "decode_ok": decode_ok,
             "has_local_placeholder": has_local_placeholder,
             "gw_key_in_body": gw_key_in_body,
+            "non_auth_headers_gw_leak": non_auth_headers_leak,
+            "path_or_query_gw_leak": path_or_query_gw_leak,
             "has_encoded_colon": "%3a" in raw_path.lower(),
             "content_encoding": content_encoding,
             "raw_body_len": len(raw_body),
-            "decoded_body_len": decoded_len,
+            "decoded_body_len": len(decoded_body) if decode_ok else -1,
             "x_aicode_account_track": self.headers.get("X-Aicode-Account-Track", ""),
         }
 
@@ -232,6 +279,12 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
             event["status"] = 404
             log_event(event)
             self._send_json(404, {"error": "unexpected_path"})
+            return
+
+        if not decode_ok:
+            event["status"] = 400
+            log_event(event)
+            self._send_json(400, {"error": {"code": 400, "message": "Undecodable body"}})
             return
 
         if not auth_ok or has_local_placeholder:
@@ -264,9 +317,7 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
         elif rpc == "streamGenerateContent":
             event["status"] = 200
             log_event(event)
-            chunks = []
-            for item in SSE_CHUNKS:
-                chunks.append(f"data: {json.dumps(item)}\n\n".encode("utf-8"))
+            chunks = [f"data: {json.dumps(item)}\n\n".encode("utf-8") for item in SSE_CHUNKS]
             body = b"".join(chunks)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")

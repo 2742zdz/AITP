@@ -477,8 +477,9 @@ pub(crate) fn run(args: Args) -> Result<()> {
         }
     }
     // Acquire non-blocking shared home token lock whenever the plan touches
-    // `~/.gemini/antigravity-cli/antigravity-oauth-token-unified` (`B6`, `B10`).
-    let token_lock = if plan.has_agy_token_action {
+    // `~/.gemini/antigravity-cli/antigravity-oauth-token-unified` (`B6`, `B8`, `B10`).
+    // Keep the lock file persistent — never unlink it after dropping the handle!
+    let _token_lock = if plan.has_agy_token_action {
         match crate::agy_cli::try_lock_token_file_if_present(&discovery.home) {
             Ok(held) => held,
             Err(error) => {
@@ -503,12 +504,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
         &discovery.root,
         &mut per_env_agy_locks,
     );
-    if let Some((path, file, pre_existing)) = token_lock {
-        drop(file);
-        if !pre_existing {
-            let _ = fs::remove_file(path);
-        }
-    }
+    drop(_token_lock);
     per_env_agy_locks.release_all_once();
     drop(root_locks);
     drop(locks);
@@ -1632,8 +1628,8 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
     let gw = crate::agy_gateway::read_gateway_inspect(root)
         .ok()
         .flatten();
-    // Snapshot SHA-256 digests of Agy state files for per-env confirmation
-    // verification (`B10`).
+    // Snapshot bounded, no-follow SHA-256 digests of Agy state files for
+    // per-env confirmation verification (`B10`, `N5`).
     for name in [
         crate::agy_credentials::ENABLED_FILE,
         crate::agy_gateway::GATEWAY_FILE,
@@ -1643,7 +1639,7 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
         let path = root.join(name);
         if fs::symlink_metadata(&path).is_ok() {
             plan.confirmed_agy_digests
-                .insert(path.clone(), agy_cli::file_sha256(&path));
+                .insert(path.clone(), agy_state_digest_inspect(&path)?);
         }
     }
     let token = agy_cli::agy_token_path(&discovery.home);
@@ -1826,9 +1822,9 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
                 ),
             }
             // Windows' set-aside copies are Windows' only, and only when the
-            // shim entry is owned by us (or absent with our record) (`B9`).
+            // entry (or verified orphan record) is owned by us (`B7`).
             let owner = agy_cli::entry_owner(&shims);
-            if owner != agy_cli::EntryOwner::Foreign {
+            if owner == agy_cli::EntryOwner::Ours {
                 let leftover = |name: &str| {
                     agy_cli::is_entry_leftover(name)
                         && (cfg!(windows) || !name.starts_with(agy_cli::SET_ASIDE_PREFIX))
@@ -2273,6 +2269,39 @@ fn lock_per_env_agy(root: &Path) -> Result<PerEnvAgyLocks> {
 /// Verifies under the held Agy locks that no new Agy file (including an
 /// independently created lock file!) appeared and the root did not turn into
 /// a symlink between confirmation and execution (B4).
+/// Bounded, no-follow SHA-256 digest of an Agy state file for uninstall
+/// confirmation (`N5`). Refuses symlinks, files over 64 KiB, and unreadable
+/// targets.
+fn agy_state_digest_inspect(path: &Path) -> Result<Option<String>> {
+    use sha2::Digest;
+    match crate::private_file::read_with(
+        path,
+        crate::agy_gateway::MAX_FILE_BYTES,
+        crate::private_file::Repair::Inspect,
+    ) {
+        crate::private_file::PrivateRead::Missing => Ok(None),
+        crate::private_file::PrivateRead::Unreadable(reason) => {
+            bail!(
+                "cannot inspect {} for uninstall confirmation ({reason}); nothing was removed",
+                path.display()
+            );
+        }
+        crate::private_file::PrivateRead::Bytes { bytes, .. } => {
+            if bytes.len() > crate::agy_gateway::MAX_FILE_BYTES {
+                bail!(
+                    "{} exceeds the maximum size for uninstall confirmation; nothing was removed",
+                    path.display()
+                );
+            }
+            let digest = sha2::Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            Ok(Some(digest))
+        }
+    }
+}
+
 fn verify_per_env_agy_unchanged(
     root: &Path,
     confirmed: &Plan,
@@ -2298,7 +2327,7 @@ fn verify_per_env_agy_unchanged(
         }
     }
     for (path, expected_digest) in &confirmed.confirmed_agy_digests {
-        let current_digest = crate::agy_cli::file_sha256(path);
+        let current_digest = agy_state_digest_inspect(path)?;
         if &current_digest != expected_digest {
             bail!(
                 "{} changed after confirmation; rerun `{bin} uninstall`. Nothing was removed",

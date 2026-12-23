@@ -30,7 +30,15 @@ if [ ! -f ca1.pem ]; then
 fi
 
 docker rm -f aitp-agy-e2e-mock aitp-agy-e2e-mitm >/dev/null 2>&1 || true
-docker network inspect $NET >/dev/null 2>&1 || docker network create --internal $NET >/dev/null
+if docker network inspect $NET >/dev/null 2>&1; then
+  INTERNAL=$(docker network inspect $NET --format '{{.Internal}}' 2>/dev/null || echo "false")
+  if [ "$INTERNAL" != "true" ]; then
+    echo "refusing to use existing Docker network $NET: Internal=$INTERNAL (expected true)" >&2
+    exit 2
+  fi
+else
+  docker network create --internal $NET >/dev/null
+fi
 aliases=""
 for host in oauth2.googleapis.com www.googleapis.com play.googleapis.com daily-cloudcode-pa.googleapis.com cloudcode-pa.googleapis.com \
   aicode.googleapis.com businessaicode.googleapis.com lh3.googleusercontent.com antigravity-unleash.goog storage.googleapis.com; do

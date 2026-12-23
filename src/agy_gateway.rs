@@ -622,28 +622,33 @@ pub(crate) fn is_gateway_placeholder_shape(token: &str) -> bool {
 }
 
 /// Brand-independent placeholder detector used ONLY to reject pasting any
-/// kernel brand's placeholder token as a Gateway API key (`B13`). Never use
-/// this as authority to remove or overwrite a user's token file.
+/// kernel brand's placeholder token as a Gateway API key (`B13`, `N4`). Never
+/// use this as authority to remove or overwrite a user's token file.
 pub(crate) fn is_any_brand_agy_placeholder(token: &str) -> bool {
-    let Some((prefix, rest)) = token.split_once("-agy-") else {
+    const RANDOM_LEN: usize = 43;
+    if token.len() <= RANDOM_LEN {
         return false;
-    };
-    if prefix.is_empty()
-        || prefix.len() > 32
-        || !prefix
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    }
+    let split = token.len() - RANDOM_LEN;
+    let (head, random) = token.split_at(split);
+    if !random
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
         return false;
     }
-    let random = rest
-        .strip_prefix("gw-rt-")
-        .or_else(|| rest.strip_prefix("gw-at-"))
-        .unwrap_or(rest);
-    random.len() == 43
-        && random
+    let prefix = head
+        .strip_suffix("-agy-gw-rt-")
+        .or_else(|| head.strip_suffix("-agy-gw-at-"))
+        .or_else(|| head.strip_suffix("-agy-"));
+    let Some(prefix) = prefix else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.len() <= 32
+        && prefix
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 /// Every Gateway refresh placeholder recorded in `store` (`active`, `pending`,
@@ -1898,6 +1903,9 @@ mod tests {
             format!("otherbrand-agy-{}", "A".repeat(43)),
             format!("otherbrand-agy-gw-rt-{}", "B".repeat(43)),
             format!("otherbrand-agy-gw-at-{}", "C".repeat(43)),
+            // Brand name containing `-agy-` (`N4`).
+            format!("my-agy-brand-agy-{}", "D".repeat(43)),
+            format!("my-agy-brand-agy-gw-rt-{}", "E".repeat(43)),
         ] {
             assert!(validate_gateway_api_key(&bad).is_err(), "accepted bad key");
         }

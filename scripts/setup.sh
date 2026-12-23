@@ -271,11 +271,13 @@ read_manifest() {
 # Removed on exit: the work directory and a staged file not yet renamed.
 cleanup_work=""
 staged=""
-# Key-bearing variables cleared on exit even on error.
+# Key-bearing variables cleared on exit even on error (`N1`).
 _cleanup_init_args=()
 _cleanup_codex_args=()
 _cleanup_agy_args=()
 cleanup() {
+  api_key=""
+  agy_api_key=""
   _cleanup_init_args=()
   _cleanup_codex_args=()
   _cleanup_agy_args=()

@@ -1156,6 +1156,7 @@ fn gateway_token_publish_checks_snapshot_and_matches_both_tokens() {
     .unwrap();
     let err = publish_gateway_token_atomic(
         &token_path,
+        &AgyToken::Missing,
         None,
         &Session::Missing,
         act.placeholder_refresh.expose(),
@@ -1168,11 +1169,34 @@ fn gateway_token_publish_checks_snapshot_and_matches_both_tokens() {
             .contains("1//0gLATE")
     );
 
+    // B5: Missing -> NotRegular (symlink/dir) fails closed even though both have bytes == None.
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&token_path);
+        std::os::unix::fs::symlink("/dev/null", &token_path).unwrap();
+        let err_nr = publish_gateway_token_atomic(
+            &token_path,
+            &AgyToken::Missing,
+            None,
+            &Session::Missing,
+            act.placeholder_refresh.expose(),
+            act.placeholder_access.expose(),
+        );
+        assert!(err_nr.is_err(), "Missing -> NotRegular must fail closed");
+        std::fs::remove_file(&token_path).unwrap();
+        std::fs::write(
+            &token_path,
+            b"{\"token\":{\"refresh_token\":\"1//0gLATE\"}}",
+        )
+        .unwrap();
+    }
+
     // Matching snapshot writes valid Phase 0 schema with both tokens + empty -session.
-    let before = std::fs::read(&token_path).unwrap();
+    let (before_kind, before_bytes) = read_agy_token_bytes(&token_path);
     publish_gateway_token_atomic(
         &token_path,
-        Some(&before),
+        &before_kind,
+        before_bytes.as_deref(),
         &Session::Missing,
         act.placeholder_refresh.expose(),
         act.placeholder_access.expose(),
@@ -1191,13 +1215,71 @@ fn gateway_token_publish_checks_snapshot_and_matches_both_tokens() {
 
 #[cfg(unix)]
 #[test]
-fn token_lock_fails_non_blockingly_when_busy() {
+fn token_lock_fails_non_blockingly_when_busy_and_stays_persistent() {
     let dir = tempfile::tempdir().unwrap();
     let held = try_lock_token_file(dir.path()).unwrap();
+    let lock_path = agy_token_lock_path(dir.path());
+    assert!(lock_path.exists());
     let err = try_lock_token_file(dir.path()).unwrap_err().to_string();
     assert!(err.contains("shared agy token file"), "{err}");
+    // B8: try_lock_token_file_if_present also fails closed without unlinking.
+    assert!(try_lock_token_file_if_present(dir.path()).is_err());
+    assert!(lock_path.exists());
     drop(held);
-    let _again = try_lock_token_file(dir.path()).unwrap();
+    let _again = try_lock_token_file_if_present(dir.path()).unwrap().unwrap();
+    drop(_again);
+    assert!(lock_path.exists(), "shared token lock must stay persistent");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_tty_secret_prompt_restores_echo_on_success_and_eof() {
+    use std::io::Write;
+    use std::os::unix::io::FromRawFd;
+    for input in [b"sk-secret-line\n".as_slice(), b"".as_slice()] {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed");
+        let mut master_file = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave_file = unsafe { std::fs::File::from_raw_fd(slave) };
+        let mut before: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave, &mut before) }, 0);
+        assert_ne!(before.c_lflag & libc::ECHO, 0, "PTY should start with ECHO");
+
+        let expected = if input.is_empty() {
+            ""
+        } else {
+            "sk-secret-line"
+        };
+        let handle = std::thread::spawn(move || read_secret_from_tty_file(slave_file, "key: "));
+        if !input.is_empty() {
+            master_file.write_all(input).unwrap();
+            master_file.flush().unwrap();
+        } else {
+            // Send EOF (Ctrl-D in canonical mode) to trigger read termination.
+            master_file.write_all(&[0x04]).unwrap();
+            master_file.flush().unwrap();
+        }
+        let got = handle.join().unwrap().unwrap();
+        assert_eq!(got, expected);
+
+        let mut after: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(master, &mut after) }, 0);
+        assert_ne!(
+            after.c_lflag & libc::ECHO,
+            0,
+            "ECHO must be restored on the terminal (B1)"
+        );
+    }
 }
 
 #[test]
@@ -1224,21 +1306,53 @@ fn gateway_logout_marker_protects_unowned_session_and_retires_creds() {
     remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw)).unwrap();
     assert!(session_path.exists());
 
-    // Marker for THIS root removes the empty -session and clears the marker.
+    // Marker for THIS root removes the empty -session and clears the marker
+    // even when invoked through `logout()` itself with no endpoint (`B3`).
     write_logout_pending_marker(&token_path, &paths.root).unwrap();
-    remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw)).unwrap();
-    assert!(!session_path.exists());
-    assert!(!logout_pending_marker_path(&token_path).exists());
+    let _ = crate::agy_gateway::disable_listener_mode(&paths.root).unwrap();
+    crate::agy_gateway::retire_gateway_credentials(&paths.root).unwrap();
+    logout(&paths).unwrap();
+    assert!(
+        !session_path.exists(),
+        "retry via logout() must remove -session"
+    );
+    assert!(
+        !logout_pending_marker_path(&token_path).exists(),
+        "retry via logout() must clear pending marker"
+    );
 
     // Gateway placeholder token + empty session removed together.
+    let act2 =
+        crate::agy_gateway::commit_gateway_mode(&paths.root, "https://gw.example.com", "sk-2")
+            .unwrap();
+    let gw2 = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .unwrap()
+        .unwrap();
     let payload = build_gateway_token_payload(
-        act.placeholder_refresh.expose(),
-        act.placeholder_access.expose(),
+        act2.placeholder_refresh.expose(),
+        act2.placeholder_access.expose(),
     )
     .unwrap();
     std::fs::write(&token_path, &payload).unwrap();
     std::fs::write(&session_path, b"").unwrap();
-    remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw)).unwrap();
+    remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw2)).unwrap();
     assert!(!token_path.exists());
     assert!(!session_path.exists());
+    let _ = act;
+}
+
+#[test]
+fn require_absent_or_our_ca_refuses_unknown_and_foreign_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("ca.crt");
+    let key = dir.path().join("ca.key");
+    // Absent -> Ok(false).
+    assert!(!require_absent_or_our_ca(&cert).unwrap());
+    // Unknown cert bytes -> refused (`B9`).
+    std::fs::write(&cert, b"not-our-ca").unwrap();
+    assert!(require_absent_or_our_ca(&cert).is_err());
+    // Key without cert -> refused (`B9`).
+    std::fs::remove_file(&cert).unwrap();
+    std::fs::write(&key, b"orphan-key").unwrap();
+    assert!(ensure_private_installation_ca(&cert, &key, "20261223-000000").is_err());
 }
