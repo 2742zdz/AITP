@@ -1199,7 +1199,7 @@ class PowerShellSetupTests(SetupTests):
         self.assert_ok(result)
         actions = self.actions(program=True)
         self.assertIn("1.2.2: --environment default stop", actions)
-        self.assertIn("1.2.2: --environment default start", actions)
+        self.assertIn("1.2.3: --environment default start", actions)
         self.assertNotIn(agy_key, result.stdout + result.stderr)
 
         # Init failure after replacement fails cleanly and never leaks the key.
