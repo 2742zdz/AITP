@@ -673,7 +673,6 @@ fn retired_placeholders_stay_this_roots() {
     assert!(store.load().is_err());
 }
 
-#[cfg(unix)]
 fn sandbox_paths(dir: &Path) -> Paths {
     let root = dir.join("root");
     crate::private_file::create_state_dir(&root).unwrap();

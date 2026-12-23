@@ -653,8 +653,8 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         $directory = if ($InstallDir) { $InstallDir } else { [string]$env:AITP_INSTALL_DIR }
         $key = $ApiKey
         $agyKey = $AntigravityApiKey
-        $hasKey = $PSBoundParameters.ContainsKey("ApiKey")
-        $hasAgyKey = $PSBoundParameters.ContainsKey("AntigravityApiKey")
+        $hasKey = $ApiKeyGiven
+        $hasAgyKey = $AntigravityApiKeyGiven
 
         # Pre-download validation matrix for Antigravity flags (`B14`).
         if ($InstallOnly) {
@@ -1013,8 +1013,12 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
     # variable). MigratePending: the program was replaced after
     # `aitp migrate --stop-for-update`, and `aitp migrate` has not run yet.
     $State = @{ Stopped = New-Object Collections.ArrayList; StoppedServices = New-Object Collections.ArrayList; Program = $null; ByDirectory = $false; MigratePending = $false; Reason = ""; InitArgs = $null }
-    # -Proxy given, even empty (an empty value is refused, never ignored).
+    # -Proxy / -ApiKey / -AntigravityApiKey given, even empty (an empty value
+    # is refused, never ignored). Captured here because $PSBoundParameters inside
+    # Invoke-AitpSetup refers to the inner function's parameters.
     $ProxyGiven = $PSBoundParameters.ContainsKey("Proxy")
+    $ApiKeyGiven = $PSBoundParameters.ContainsKey("ApiKey")
+    $AntigravityApiKeyGiven = $PSBoundParameters.ContainsKey("AntigravityApiKey")
     # Windows PowerShell 5.1 shows an uncaught `throw "<text>"` with the text
     # again as its error id (and as the target in its category line), so the
     # reason appeared twice. Thrown on as a record with a short id and no
