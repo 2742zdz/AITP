@@ -626,11 +626,13 @@ pub(crate) fn is_gateway_placeholder_shape(token: &str) -> bool {
 /// use this as authority to remove or overwrite a user's token file.
 pub(crate) fn is_any_brand_agy_placeholder(token: &str) -> bool {
     const RANDOM_LEN: usize = 43;
-    if token.len() <= RANDOM_LEN {
+    // Reject non-ASCII before byte slicing so multibyte UTF-8 never panics.
+    if !token.is_ascii() || token.len() <= RANDOM_LEN {
         return false;
     }
-    let split = token.len() - RANDOM_LEN;
-    let (head, random) = token.split_at(split);
+    let Some((head, random)) = token.split_at_checked(token.len() - RANDOM_LEN) else {
+        return false;
+    };
     if !random
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
@@ -701,7 +703,7 @@ pub(crate) fn gateway_store_has_creds(store: Option<&GatewayStoreFile>) -> bool 
 }
 
 /// Whether the default root has any Antigravity configuration/state file or
-/// `shims` directory (used by `uninstall` and `doctor`).
+/// `shims` directory (broad discovery predicate used by `uninstall`).
 pub(crate) fn has_any_agy_state(dir: &Path) -> bool {
     [
         creds::ENABLED_FILE,
@@ -714,6 +716,20 @@ pub(crate) fn has_any_agy_state(dir: &Path) -> bool {
     ]
     .iter()
     .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+/// Authoritative doctor-specific predicate (`B11`): returns `true` ONLY when
+/// `agy-listener.json` enables Broker or Gateway mode, OR when it is
+/// malformed/unreadable (so doctor reports the error). Returns `false` for
+/// missing or disabled listeners even if retired creds, shell state, or an
+/// empty `shims/` directory remain.
+pub(crate) fn has_active_or_invalid_agy(dir: &Path) -> bool {
+    match read_listener_inspect(dir) {
+        Ok(ListenerRead::Missing) | Ok(ListenerRead::V1Broker { enabled: false }) => false,
+        Ok(ListenerRead::V1Broker { enabled: true }) => true,
+        Ok(ListenerRead::V2(cfg)) => matches!(cfg.mode, AgyMode::Broker | AgyMode::Gateway),
+        Err(_) => true,
+    }
 }
 
 /// Validates and normalizes an Antigravity Gateway base URL without ever
@@ -1909,6 +1925,60 @@ mod tests {
         ] {
             assert!(validate_gateway_api_key(&bad).is_err(), "accepted bad key");
         }
+        // Multibyte UTF-8 key of length 44 bytes (split index 1 inside `é`)
+        // must never panic or echo the secret value.
+        let multibyte = format!("\u{00e9}{}", "a".repeat(42));
+        if let Err(err) = validate_gateway_api_key(&multibyte) {
+            let text = err.to_string();
+            assert!(
+                !text.contains(&multibyte),
+                "error echoed multibyte key: {text}"
+            );
+        }
+        assert!(!is_any_brand_agy_placeholder(&multibyte));
+    }
+
+    #[test]
+    fn has_active_or_invalid_agy_gates_doctor_strictly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Missing listener + residual files (retired creds, shell state, empty shims) -> false.
+        assert!(!has_active_or_invalid_agy(root));
+        std::fs::create_dir_all(root.join("shims")).unwrap();
+        std::fs::write(root.join("agy-shell.json"), b"{}").unwrap();
+        assert!(has_any_agy_state(root));
+        assert!(!has_active_or_invalid_agy(root));
+
+        // V1 disabled -> false.
+        crate::private_file::write(
+            &root.join(creds::ENABLED_FILE),
+            br#"{"version":1,"enabled":false}"#,
+        )
+        .unwrap();
+        assert!(!has_active_or_invalid_agy(root));
+        // V1 enabled -> true.
+        crate::private_file::write(
+            &root.join(creds::ENABLED_FILE),
+            br#"{"version":1,"enabled":true}"#,
+        )
+        .unwrap();
+        assert!(has_active_or_invalid_agy(root));
+
+        // V2 Gateway -> true.
+        commit_gateway_mode(root, "https://gw.example.com", "sk-1").unwrap();
+        assert!(has_active_or_invalid_agy(root));
+
+        // V2 Disabled (even with gateway store file present) -> false.
+        disable_listener_mode(root).unwrap();
+        assert!(!has_active_or_invalid_agy(root));
+
+        // V2 Broker -> true.
+        commit_broker_mode(root).unwrap();
+        assert!(has_active_or_invalid_agy(root));
+
+        // Malformed listener -> true so doctor surfaces the error.
+        std::fs::write(root.join(creds::ENABLED_FILE), b"{not-json").unwrap();
+        assert!(has_active_or_invalid_agy(root));
     }
 
     #[test]

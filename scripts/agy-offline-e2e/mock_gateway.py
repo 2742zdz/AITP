@@ -26,6 +26,7 @@ import os
 import socketserver
 import sys
 import time
+import urllib.parse
 
 LOG_PATH = os.environ.get("MOCK_GW_LOG", "/logs/mock-gateway.log")
 BIND_HOST = "127.0.0.1"
@@ -156,6 +157,52 @@ def _contains_placeholder_str(text: str) -> bool:
     return "-agy-gw-rt-" in text or "-agy-gw-at-" in text or "aitp-agy-" in text
 
 
+def _unquote_fully(text: str) -> str:
+    current = text
+    for _ in range(5):
+        decoded = urllib.parse.unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return current
+
+
+def _audit_request_meta(headers, raw_path: str, query: str) -> dict:
+    auth = headers.get("Authorization", "")
+    auth_ok = auth == f"Bearer {GW_CANARY}"
+    non_auth_headers_gw_leak = False
+    header_placeholder_leak = False
+    for k, v in headers.items():
+        if k.lower() == "authorization":
+            continue
+        if GW_CANARY in k or GW_CANARY in v:
+            non_auth_headers_gw_leak = True
+        if _contains_placeholder_str(k) or _contains_placeholder_str(v):
+            header_placeholder_leak = True
+    decoded_path = _unquote_fully(raw_path)
+    decoded_query = _unquote_fully(query)
+    path_or_query_gw_leak = (
+        GW_CANARY in raw_path
+        or GW_CANARY in query
+        or GW_CANARY in decoded_path
+        or GW_CANARY in decoded_query
+    )
+    path_or_query_ph_leak = (
+        _contains_placeholder_str(raw_path)
+        or _contains_placeholder_str(query)
+        or _contains_placeholder_str(decoded_path)
+        or _contains_placeholder_str(decoded_query)
+    )
+    return {
+        "auth_exact_gw_canary": auth_ok,
+        "non_auth_headers_gw_leak": non_auth_headers_gw_leak,
+        "path_or_query_gw_leak": path_or_query_gw_leak,
+        "has_local_placeholder": _contains_placeholder_str(auth)
+        or header_placeholder_leak
+        or path_or_query_ph_leak,
+    }
+
+
 class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -194,25 +241,22 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path, _, query = self.path.partition("?")
+        audit = _audit_request_meta(self.headers, path, query)
+        event = {
+            "method": "GET",
+            "path": path,
+            "query": query,
+            "non_auth_headers_gw_leak": audit["non_auth_headers_gw_leak"],
+            "path_or_query_gw_leak": audit["path_or_query_gw_leak"],
+            "has_local_placeholder": audit["has_local_placeholder"],
+        }
         if path == "/health":
-            log_event(
-                {
-                    "method": "GET",
-                    "path": path,
-                    "status": 200,
-                    "gw_key_in_path_or_query": GW_CANARY in path or GW_CANARY in query,
-                }
-            )
+            event["status"] = 200
+            log_event(event)
             self._send_json(200, {"status": "ok"})
             return
-        log_event(
-            {
-                "method": "GET",
-                "path": path,
-                "status": 404,
-                "gw_key_in_path_or_query": GW_CANARY in path or GW_CANARY in query,
-            }
-        )
+        event["status"] = 404
+        log_event(event)
         self._send_json(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
@@ -231,30 +275,13 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
             decode_ok = False
             decoded_body = b""
 
-        auth = self.headers.get("Authorization", "")
-        auth_ok = auth == f"Bearer {GW_CANARY}"
+        audit = _audit_request_meta(self.headers, raw_path, query)
+        auth_ok = audit["auth_exact_gw_canary"]
         canary_bytes = GW_CANARY.encode("utf-8")
-
-        non_auth_headers_leak = False
-        header_placeholder_leak = False
-        for k, v in self.headers.items():
-            if k.lower() == "authorization":
-                continue
-            if GW_CANARY in k or GW_CANARY in v:
-                non_auth_headers_leak = True
-            if _contains_placeholder_str(k) or _contains_placeholder_str(v):
-                header_placeholder_leak = True
-
-        path_or_query_gw_leak = GW_CANARY in raw_path or GW_CANARY in query
-        path_or_query_ph_leak = _contains_placeholder_str(raw_path) or _contains_placeholder_str(
-            query
-        )
         has_local_placeholder = (
-            _contains_placeholder_bytes(raw_body)
+            audit["has_local_placeholder"]
+            or _contains_placeholder_bytes(raw_body)
             or _contains_placeholder_bytes(decoded_body)
-            or _contains_placeholder_str(auth)
-            or header_placeholder_leak
-            or path_or_query_ph_leak
         )
         gw_key_in_body = canary_bytes in raw_body or canary_bytes in decoded_body
 
@@ -266,8 +293,8 @@ class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
             "decode_ok": decode_ok,
             "has_local_placeholder": has_local_placeholder,
             "gw_key_in_body": gw_key_in_body,
-            "non_auth_headers_gw_leak": non_auth_headers_leak,
-            "path_or_query_gw_leak": path_or_query_gw_leak,
+            "non_auth_headers_gw_leak": audit["non_auth_headers_gw_leak"],
+            "path_or_query_gw_leak": audit["path_or_query_gw_leak"],
             "has_encoded_colon": "%3a" in raw_path.lower(),
             "content_encoding": content_encoding,
             "raw_body_len": len(raw_body),

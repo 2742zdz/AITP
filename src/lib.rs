@@ -669,11 +669,11 @@ fn run_in_each_environment(command: &Command) -> Result<()> {
         println!();
     }
     // Run Antigravity doctor check once from the parent dispatch when the
-    // default root has active Antigravity configuration, even if Claude/Codex
-    // failed above (`B11`).
+    // default root has active or invalid Antigravity configuration, even if
+    // Claude/Codex failed above (`B11`).
     if matches!(command, Command::Doctor(DoctorTarget::All))
         && let Ok((_, root)) = environment_scope::layout()
-        && agy_gateway::has_any_agy_state(&root)
+        && agy_gateway::has_active_or_invalid_agy(&root)
     {
         println!(
             "== Antigravity: {} doctor antigravity ==",
@@ -6293,28 +6293,39 @@ pub(crate) fn run_service_restart() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn managed_service_is_active() -> bool {
-    if linux_background_state()
-        .ok()
-        .flatten()
-        .is_some_and(|state| linux_background_state_is_running(&state))
+fn managed_service_is_active_checked() -> Result<bool> {
+    if let Some(state) = linux_background_state()?
+        && linux_background_state_is_running(&state)
     {
-        return true;
+        return Ok(true);
     }
-    ensure_systemd_user_available().is_ok() && service_is_active().unwrap_or(false)
+    if ensure_systemd_user_available().is_ok() {
+        return service_is_active();
+    }
+    Ok(false)
 }
 
 #[cfg(target_os = "macos")]
-fn managed_service_is_active() -> bool {
-    macos_launchd_running().unwrap_or(false)
+fn managed_service_is_active_checked() -> Result<bool> {
+    macos_launchd_running()
 }
 
 #[cfg(target_os = "windows")]
+fn managed_service_is_active_checked() -> Result<bool> {
+    match windows_background_pid()? {
+        Some(pid) => windows_pid_is_running(pid),
+        None => Ok(false),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn managed_service_is_active_checked() -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn managed_service_is_active() -> bool {
-    windows_background_pid()
-        .ok()
-        .flatten()
-        .is_some_and(|pid| windows_pid_is_running(pid).unwrap_or(false))
+    managed_service_is_active_checked().unwrap_or(false)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -6826,10 +6837,13 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
     let only_agy = target == DoctorTarget::Antigravity || standalone_agy;
     let check_claude = !only_agy && matches!(target, DoctorTarget::All | DoctorTarget::Claude);
     let check_codex = !only_agy && matches!(target, DoctorTarget::All | DoctorTarget::Codex);
-    // Gate implicit Agy checks in bare `doctor` on actual Agy state (`B11`).
+    // Gate implicit Agy checks in bare `doctor` on authoritative active or
+    // invalid listener state (`B11`).
     let check_agy = target == DoctorTarget::Antigravity
         || (matches!(target, DoctorTarget::All)
-            && root.as_deref().is_some_and(agy_gateway::has_any_agy_state));
+            && root
+                .as_deref()
+                .is_some_and(agy_gateway::has_active_or_invalid_agy));
 
     // These checks apply Claude Code's conflict rules; program-managed Codex
     // launchers set their own child-only routing environment.

@@ -1875,7 +1875,7 @@ fn prepare_antigravity_config_and_ca(
         let ca_valid = !cfg.ca_cert_path.trim().is_empty()
             && !cfg.ca_key_path.trim().is_empty()
             && matches!(
-                crate::coexistence::classify_ca_file(&cert_path),
+                crate::coexistence::classify_ca_file_unambiguous(&cert_path),
                 crate::coexistence::CertificateOwner::Ours
             )
             && std::fs::read_to_string(&cert_path)
@@ -1951,17 +1951,17 @@ fn require_absent_or_our_ca(cert_path: &Path) -> Result<bool> {
                 cert_path.display()
             );
         }
-        Ok(_) => match crate::coexistence::classify_ca_file(cert_path) {
+        Ok(_) => match crate::coexistence::classify_ca_file_unambiguous(cert_path) {
             crate::coexistence::CertificateOwner::Ours => Ok(true),
             crate::coexistence::CertificateOwner::Foreign(org) => {
                 bail!(
-                    "{} is the installation CA of \"{org}\", another local proxy program; {product} refuses to reuse or overwrite it",
+                    "{} is or contains an installation CA of \"{org}\", another local proxy program; {product} refuses to reuse or overwrite it",
                     cert_path.display()
                 );
             }
             crate::coexistence::CertificateOwner::Unknown => {
                 bail!(
-                    "{} is not a verified {product} installation CA; refusing to reuse or overwrite it",
+                    "{} is not an unambiguous {product} installation CA; refusing to reuse or overwrite it",
                     cert_path.display()
                 );
             }
@@ -2029,6 +2029,76 @@ fn broker_has_residual_creds(broker: Option<&CredentialFile>) -> bool {
             || file.state == CredState::ReauthRequired
             || file.pending_login.as_ref().is_some_and(|w| w.is_open(now))
     })
+}
+
+/// Resume-vs-rotate decision for `init-antigravity` (`B6`).
+///
+/// Reuses the existing committed Gateway credentials WITHOUT rotating
+/// generation ONLY when `(base_url, api_key)` matches AND either
+/// (a) token/`-session` publication is incomplete OR (b) residual Broker
+/// credentials remain. A healthy repeat init MUST call `commit_gateway_mode`
+/// to rotate generation and placeholders cleanly.
+fn plan_or_commit_gateway(
+    root: &Path,
+    base_url: &str,
+    api_key: &str,
+    before_token_bytes: Option<&[u8]>,
+    before_session: &Session,
+    broker: Option<&CredentialFile>,
+) -> Result<(
+    u64,
+    String,
+    crate::agy_gateway::Secret,
+    crate::agy_gateway::Secret,
+    bool,
+)> {
+    let existing_match = match crate::agy_gateway::resolve_activation(root) {
+        crate::agy_gateway::ResolvedActivation::Gateway {
+            creds,
+            config_digest,
+            ..
+        } if creds.base_url == base_url
+            && creds::constant_time_eq(creds.api_key.expose(), api_key) =>
+        {
+            Some((creds, config_digest))
+        }
+        _ => None,
+    };
+    match existing_match {
+        Some((creds, digest)) => {
+            let token_matches = before_token_bytes
+                .is_some_and(|b| matches_gateway_token_bytes(b, &creds))
+                && *before_session == Session::Empty;
+            if !token_matches || broker_has_residual_creds(broker) {
+                Ok((
+                    creds.generation,
+                    digest,
+                    creds.placeholder_refresh,
+                    creds.placeholder_access,
+                    !token_matches,
+                ))
+            } else {
+                let act = crate::agy_gateway::commit_gateway_mode(root, base_url, api_key)?;
+                Ok((
+                    act.generation,
+                    act.config_digest,
+                    act.placeholder_refresh,
+                    act.placeholder_access,
+                    true,
+                ))
+            }
+        }
+        None => {
+            let act = crate::agy_gateway::commit_gateway_mode(root, base_url, api_key)?;
+            Ok((
+                act.generation,
+                act.config_digest,
+                act.placeholder_refresh,
+                act.placeholder_access,
+                true,
+            ))
+        }
+    }
 }
 
 fn check_gateway_token_conflict(
@@ -2150,6 +2220,14 @@ fn publish_gateway_token_atomic(
     ));
 
     let write_res = (|| -> Result<()> {
+        // Refuse to replace an existing file whose exact bytes could not be
+        // established (`B5`: never equate two `(Unusable, None)` snapshots).
+        if *before_token != AgyToken::Missing && before_token_bytes.is_none() {
+            bail!(
+                "agy's token file {} could not be read reliably; aborting without overwriting it",
+                token_path.display()
+            );
+        }
         #[cfg(unix)]
         {
             create_private_temp_file(&token_tmp, &payload)?;
@@ -2189,13 +2267,11 @@ fn publish_gateway_token_atomic(
                 token_path.display()
             );
         }
-        // Re-validate `-session` immediately before its own rename (`B5`).
-        if !matches!(
-            read_session(&session_path),
-            Session::Missing | Session::Empty
-        ) {
+        // Re-validate `-session` against its ORIGINAL snapshot immediately
+        // before its own rename (`B5`).
+        if &read_session(&session_path) != before_session {
             bail!(
-                "agy's session marker {} changed to an unexpected entry while setup was running; aborting without overwriting it",
+                "agy's session marker {} changed while setup was running; aborting without overwriting it",
                 session_path.display()
             );
         }
@@ -2307,57 +2383,15 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
     // WITHOUT rotating generation ONLY when `(base_url, api_key)` matches AND
     // either (a) token/`-session` publication is incomplete OR (b) residual
     // Broker credentials remain. A healthy repeat init MUST rotate generation!
-    let existing_match = match crate::agy_gateway::resolve_activation(&paths.root) {
-        crate::agy_gateway::ResolvedActivation::Gateway {
-            creds,
-            config_digest,
-            ..
-        } if creds.base_url == base_url
-            && creds::constant_time_eq(creds.api_key.expose(), &api_key) =>
-        {
-            Some((creds, config_digest))
-        }
-        _ => None,
-    };
     let (generation, config_digest, placeholder_refresh, placeholder_access, need_token_write) =
-        match existing_match {
-            Some((creds, digest)) => {
-                let token_matches = before_token_bytes
-                    .as_deref()
-                    .is_some_and(|b| matches_gateway_token_bytes(b, &creds))
-                    && before_session == Session::Empty;
-                if !token_matches || broker_has_residual_creds(broker.as_ref()) {
-                    (
-                        creds.generation,
-                        digest,
-                        creds.placeholder_refresh,
-                        creds.placeholder_access,
-                        !token_matches,
-                    )
-                } else {
-                    let act =
-                        crate::agy_gateway::commit_gateway_mode(&paths.root, &base_url, &api_key)?;
-                    (
-                        act.generation,
-                        act.config_digest,
-                        act.placeholder_refresh,
-                        act.placeholder_access,
-                        true,
-                    )
-                }
-            }
-            None => {
-                let act =
-                    crate::agy_gateway::commit_gateway_mode(&paths.root, &base_url, &api_key)?;
-                (
-                    act.generation,
-                    act.config_digest,
-                    act.placeholder_refresh,
-                    act.placeholder_access,
-                    true,
-                )
-            }
-        };
+        plan_or_commit_gateway(
+            &paths.root,
+            &base_url,
+            &api_key,
+            before_token_bytes.as_deref(),
+            &before_session,
+            broker.as_ref(),
+        )?;
 
     if need_token_write {
         publish_gateway_token_atomic(
@@ -2555,46 +2589,53 @@ fn logout(paths: &Paths) -> Result<()> {
     drop(_token_lock);
 
     // 4. Stop/disable standalone Antigravity-only service, or reload ONLY if
-    // running in mixed mode (`B2`, `B3`, `B4`). Never swallow service failures!
-    if is_gateway || has_endpoint {
-        let app_cfg = crate::app_config::read_app_config_if_present()
-            .ok()
-            .flatten();
+    // running in mixed mode (`B2`, `B3`, `B4`). Include `is_disabled` so an
+    // interrupted logout converges on retry even with no published endpoint.
+    if is_gateway || is_disabled || has_endpoint {
+        let app_cfg = crate::app_config::read_app_config_at_if_present(
+            &paths.root.join(crate::CONFIG_FILENAME.get()),
+        )
+        .context("cannot read configuration during agy logout")?;
         let standalone = app_cfg
             .as_ref()
             .is_some_and(|cfg| is_standalone_agy_config(cfg, &paths.root));
-        if standalone {
-            match crate::policy().service_topology {
-                crate::ServiceTopology::Single => {
-                    if let Some(report) = crate::service_ops::stop_default_env()? {
-                        if !report.summary().is_empty() {
-                            println!("{}", report.summary());
+        if app_cfg.is_some() {
+            if standalone {
+                match crate::policy().service_topology {
+                    crate::ServiceTopology::Single => {
+                        if let Some(report) = crate::service_ops::stop_default_env()? {
+                            if !report.summary().is_empty() {
+                                println!("{}", report.summary());
+                            }
+                            crate::service_ops::exit_code(&report)?;
+                        } else {
+                            crate::run_service_stop()?;
                         }
-                        crate::service_ops::exit_code(&report)?;
-                    } else {
+                    }
+                    crate::ServiceTopology::PerEnvironment => {
                         crate::run_service_stop()?;
                     }
                 }
-                crate::ServiceTopology::PerEnvironment => {
-                    crate::run_service_stop()?;
-                }
-            }
-        } else {
-            // Mixed mode: reload ONLY if currently enabled and running (never start a stopped service, `B2`).
-            match crate::policy().service_topology {
-                crate::ServiceTopology::Single
-                    if crate::service_ops::active_single()?.is_some() =>
-                {
-                    if let Some(report) = crate::service_ops::reload_default_if_running()? {
-                        if !report.summary().is_empty() {
-                            println!("{}", report.summary());
+            } else {
+                // Mixed mode: reload ONLY if positively confirmed running (never
+                // start a stopped service; fail on unknown state, `B2`, `B4`).
+                match crate::policy().service_topology {
+                    crate::ServiceTopology::Single
+                        if crate::service_ops::active_single()?.is_some() =>
+                    {
+                        if let Some(report) = crate::service_ops::reload_default_if_running()? {
+                            if !report.summary().is_empty() {
+                                println!("{}", report.summary());
+                            }
+                            crate::service_ops::exit_code(&report)?;
                         }
-                        crate::service_ops::exit_code(&report)?;
                     }
-                }
-                _ => {
-                    if crate::managed_service_is_active() {
-                        crate::run_service_restart()?;
+                    _ => {
+                        if crate::managed_service_is_active_checked().context(
+                            "cannot determine whether the local proxy service is running",
+                        )? {
+                            crate::run_service_restart()?;
+                        }
                     }
                 }
             }
@@ -3355,8 +3396,8 @@ pub(crate) enum EntryOwner {
 
 /// Inspects an orphan Windows `agy-shim.json` when `agy.exe` is absent (`B7`).
 /// Returns `Absent` only when both `agy.exe` and `agy-shim.json` are absent,
-/// `Ours` only when the record parses with matching brand and root, and
-/// `Foreign` otherwise.
+/// `Ours` only when a **v2** record parses with matching brand AND canonical
+/// root (brandless v1 orphan records without an executable return `Foreign`).
 #[cfg(windows)]
 fn classify_orphan_shim_record(shims: &Path) -> EntryOwner {
     let record_path = shims.join(SHIM_RECORD);
@@ -3365,7 +3406,17 @@ fn classify_orphan_shim_record(shims: &Path) -> EntryOwner {
         Err(_) => EntryOwner::Foreign,
         Ok(meta) if !meta.is_file() => EntryOwner::Foreign,
         Ok(_) => {
-            if record_for(shims).is_some() {
+            let Some(record) = read_shim_record(&record_path) else {
+                return EntryOwner::Foreign;
+            };
+            let Some(here) = dunce::canonicalize(shims).ok() else {
+                return EntryOwner::Foreign;
+            };
+            let valid_v2 = record.version == 2
+                && record.brand.as_deref() == Some(BRAND.binary_name)
+                && record.root.is_absolute()
+                && dunce::canonicalize(record.root.join(SHIMS_DIR)).ok() == Some(here);
+            if valid_v2 {
                 EntryOwner::Ours
             } else {
                 EntryOwner::Foreign

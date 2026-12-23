@@ -1582,34 +1582,65 @@ fn exit_unconfirmed(message: &str) -> ! {
 
 /// Ends a command after its report was printed: 0 → `Ok`, 1 → an error,
 /// 3 / 4 → that exit code.
-/// Reloads `EnvId::Default` ONLY when it is enabled AND the single background
-/// service is currently running (checks under the service-control lock; never
-/// starts a stopped service, `B2`). Returns `Ok(None)` when not single-layout,
-/// disabled, or not running.
+/// Reloads `EnvId::Default` ONLY when the single background service is
+/// positively confirmed `Running` AND `EnvId::Default` is enabled in the
+/// registry (`B2`, `B4`). Holds `service-control.lock` across the state check
+/// and registry restart-counter bump and NEVER invokes `ensure_running()` or
+/// `start()`. Returns `Err` on `State::Unknown` or unreadable/corrupt registry.
 pub(crate) fn reload_default_if_running() -> Result<Option<Report>> {
     let Some((root, _)) = active_single()? else {
         return Ok(None);
     };
     let deadline = Instant::now() + COMMAND_BUDGET;
     let control = registry::lock_service_control(&root, deadline)?;
-    let state = platform::state(&root);
-    let enabled = matches!(
-        registry::read_registry(&root),
-        RegistryRead::Ok(ref reg)
-            if reg
-                .environments
-                .get(&EnvId::Default.to_string())
-                .is_some_and(|entry| entry.enabled)
-    );
-    drop(control);
-    if !enabled || state == platform::State::Stopped {
+    match platform::state(&root) {
+        platform::State::Running(_) => {}
+        platform::State::Stopped => return Ok(None),
+        platform::State::Unknown(reason) => {
+            bail!(
+                "cannot confirm whether the {} background service is running ({reason}); refusing to assume stopped",
+                BRAND.product_name
+            );
+        }
+    }
+    let snapshot = before_write(&root);
+    let current = read_for_change(&root)?;
+    let env = EnvId::Default;
+    let Some(entry) = current.environments.get(&env.to_string()) else {
+        return Ok(None);
+    };
+    if entry.hold.is_some() {
+        return Err(hold_refusal(&env));
+    }
+    if !entry.enabled {
         return Ok(None);
     }
-    let ctx = Ctx {
-        root,
-        home: home()?,
-    };
-    restart(&ctx, &Target::Envs(vec![EnvId::Default])).map(Some)
+    let (registry, ()) = transact(&root, deadline, |registry| {
+        let Some(entry) = registry.environments.get_mut(&env.to_string()) else {
+            return Ok(());
+        };
+        if entry.hold.is_some() {
+            return Err(hold_refusal(&env));
+        }
+        if !entry.enabled {
+            return Ok(());
+        }
+        entry.restart = entry
+            .restart
+            .checked_add(1)
+            .context("the restart counter cannot advance any further")?;
+        Ok(())
+    })?;
+    drop(control);
+    let mut report = Report::new();
+    let pending = vec![Pending {
+        op: Operation::Restart(env),
+        written: written(&registry, Some(&env), &snapshot),
+        config: env_config(&root, env),
+        stop_listen: StopListen::Unknown,
+    }];
+    wait_all(&root, pending, deadline, &mut report);
+    Ok(Some(report))
 }
 
 /// Stops and disables the default environment in a single-service root

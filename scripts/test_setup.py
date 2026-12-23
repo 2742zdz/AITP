@@ -1202,20 +1202,31 @@ class PowerShellSetupTests(SetupTests):
         self.assertIn("1.2.3: --environment default start", actions)
         self.assertNotIn(agy_key, result.stdout + result.stderr)
 
-        # Init failure after replacement fails cleanly and never leaks the key.
+    def test_antigravity_init_failure_after_replacement(self):
+        # Fresh 1.2.2 installation so replacement + init failure are both exercised (`N2`).
+        self.install_old_with_running_proxies()
+        (self.state / "active-default").touch()
+        agy_key = "sk-agy-ps-init-fail-789"
         env_fail = self.environment()
         env_fail["AITP_STUB_FAIL"] = "init-antigravity"
         res_fail = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
-                                  environment=env_fail)
+                                  no_start=True, environment=env_fail)
         self.assertNotEqual(res_fail.returncode, 0, res_fail.stdout + res_fail.stderr)
+        actions = self.actions(program=True)
+        self.assertIn("1.2.2: --environment default stop", actions)
+        self.assertIn("1.2.3: --environment default start", actions)
         self.assertNotIn(agy_key, res_fail.stdout + res_fail.stderr)
 
-        # Migrate failure fails setup cleanly and never leaks the key.
+    def test_antigravity_migrate_failure_after_replacement(self):
+        # Fresh 1.2.2 installation so replacement + migrate failure are both exercised (`N2`).
+        self.install_old_with_running_proxies()
+        agy_key = "sk-agy-ps-mig-fail-789"
         env_mig = self.environment()
         env_mig["AITP_STUB_MIGRATE"] = "2"
         res_mig = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
                                  environment=env_mig)
         self.assertNotEqual(res_mig.returncode, 0, res_mig.stdout + res_mig.stderr)
+        self.assertIn(self.stop_for_update_action(), self.actions(program=True))
         self.assertNotIn(agy_key, res_mig.stdout + res_mig.stderr)
 
     def run_contract(self):

@@ -120,6 +120,46 @@ pub(crate) fn classify_ca_file(path: &Path) -> CertificateOwner {
         .unwrap_or(CertificateOwner::Unknown)
 }
 
+/// Strict unambiguous CA ownership check for Antigravity Gateway CA reuse and
+/// repair (`B9`): returns `Ours` ONLY when the PEM contains at least one
+/// certificate and EVERY certificate in the bundle is parseable and belongs to
+/// this brand. Mixed bundles (`[foreign, ours]` or `[ours, foreign]`), unknown
+/// certs, or unparseable PEM blocks fail closed as `Foreign` or `Unknown`.
+pub(crate) fn classify_ca_file_unambiguous(path: &Path) -> CertificateOwner {
+    let Ok(pem) = std::fs::read_to_string(path) else {
+        return CertificateOwner::Unknown;
+    };
+    let Ok(certificates) = pem_certificates(&pem) else {
+        return CertificateOwner::Unknown;
+    };
+    if certificates.is_empty() {
+        return CertificateOwner::Unknown;
+    }
+    let mut foreign = None;
+    let mut all_ours = true;
+    for der in &certificates {
+        match classify_certificate(der) {
+            Ok(CertificateOwner::Ours) => {}
+            Ok(CertificateOwner::Foreign(org)) => {
+                all_ours = false;
+                if foreign.is_none() {
+                    foreign = Some(org);
+                }
+            }
+            Ok(CertificateOwner::Unknown) | Err(_) => {
+                all_ours = false;
+            }
+        }
+    }
+    if all_ours {
+        CertificateOwner::Ours
+    } else if let Some(org) = foreign {
+        CertificateOwner::Foreign(org)
+    } else {
+        CertificateOwner::Unknown
+    }
+}
+
 /// `http(s)://host[:port][/]` with a loopback host.
 pub(crate) fn is_loopback_proxy(value: &str) -> bool {
     let Ok(url) = url::Url::parse(value.trim()) else {
@@ -413,6 +453,59 @@ mod tests {
 
     fn owner(der: &[u8]) -> CertificateOwner {
         classify_certificate(der).unwrap()
+    }
+
+    #[test]
+    fn classify_ca_file_unambiguous_rejects_mixed_bundles() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours_pem = installation_ca("KTEST local installation CA", "KTEST").0;
+        let foreign_pem = installation_ca("OTHER local installation CA", "OTHER").0;
+        let unknown_pem = installation_ca("Random Corp Root CA", "Random Corp").0;
+
+        let path = dir.path().join("ca.crt");
+        // Missing / empty / unparseable -> Unknown.
+        assert_eq!(
+            classify_ca_file_unambiguous(&path),
+            CertificateOwner::Unknown
+        );
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(
+            classify_ca_file_unambiguous(&path),
+            CertificateOwner::Unknown
+        );
+        std::fs::write(&path, "not a pem").unwrap();
+        assert_eq!(
+            classify_ca_file_unambiguous(&path),
+            CertificateOwner::Unknown
+        );
+
+        // Single ours -> Ours.
+        std::fs::write(&path, &ours_pem).unwrap();
+        assert_eq!(classify_ca_file_unambiguous(&path), CertificateOwner::Ours);
+
+        // Mixed [foreign, ours] and [ours, foreign] -> Foreign("OTHER").
+        std::fs::write(&path, format!("{foreign_pem}\n{ours_pem}")).unwrap();
+        assert_eq!(
+            classify_ca_file_unambiguous(&path),
+            CertificateOwner::Foreign("OTHER".to_string())
+        );
+        std::fs::write(&path, format!("{ours_pem}\n{foreign_pem}")).unwrap();
+        assert_eq!(
+            classify_ca_file_unambiguous(&path),
+            CertificateOwner::Foreign("OTHER".to_string())
+        );
+
+        // Mixed [ours, unknown] and [unknown, ours] -> Unknown.
+        std::fs::write(&path, format!("{ours_pem}\n{unknown_pem}")).unwrap();
+        assert_eq!(
+            classify_ca_file_unambiguous(&path),
+            CertificateOwner::Unknown
+        );
+        std::fs::write(&path, format!("{unknown_pem}\n{ours_pem}")).unwrap();
+        assert_eq!(
+            classify_ca_file_unambiguous(&path),
+            CertificateOwner::Unknown
+        );
     }
 
     #[test]

@@ -44,13 +44,13 @@ audit_canaries(){
   local allow_gw_file="${2:-yes}"
   local require_gw_reqs="${3:-0}"
   rc python3 - "$label" "$GW_LOG" "$GW_CANARY" "$HOME" "$allow_gw_file" "$require_gw_reqs" <<'PY'
-import json, pathlib, sys
+import json, os, pathlib, sys
 label, gw_log, canary, home_str, allow_gw_file, min_reqs_str = sys.argv[1:7]
 home = pathlib.Path(home_str)
 min_reqs = int(min_reqs_str)
 canary_b = canary.encode("utf-8")
 
-# 1. Verify mock-gateway structured log events.
+# 1. Verify mock-gateway structured log events (GET + POST).
 events = [json.loads(line) for line in open(gw_log, encoding="utf-8") if line.strip()]
 reqs = [e for e in events if e.get("method") == "POST"]
 if len(reqs) < min_reqs:
@@ -65,30 +65,35 @@ for e in reqs:
     assert e.get("has_encoded_colon") is False, f"{label}: encoded colon: {e}"
 for e in events:
     if e.get("method") == "GET":
-        assert e.get("gw_key_in_path_or_query") is False, f"{label}: gw key in GET path/query: {e}"
+        assert e.get("non_auth_headers_gw_leak") is False, f"{label}: gw key in GET header: {e}"
+        assert e.get("path_or_query_gw_leak") is False, f"{label}: gw key in GET path/query: {e}"
+        assert e.get("has_local_placeholder") is False, f"{label}: placeholder in GET: {e}"
 
-# 2. Scan $HOME, /tmp, and /logs (fail closed on unreadable targets).
+# 2. Scan $HOME, /tmp, and /logs using os.walk(onerror=...) so inaccessible
+# directories explicitly fail the audit (`B14`).
 allowed = (home / ".aitp" / "agy-gateway.json").resolve() if allow_gw_file == "yes" else None
 leaks = []
 unreadable = []
+def on_walk_err(err):
+    unreadable.append(f"walk: {err}")
 for root in (home, pathlib.Path("/tmp"), pathlib.Path("/logs")):
     if not root.exists():
         unreadable.append(str(root))
         continue
-    for p in root.rglob("*"):
-        if p.is_symlink():
-            continue
-        if not p.is_file():
-            continue
-        if allowed is not None and p.resolve() == allowed:
-            continue
-        try:
-            data = p.read_bytes()
-        except OSError as err:
-            unreadable.append(f"{p}: {err}")
-            continue
-        if canary_b in data:
-            leaks.append(str(p))
+    for dirpath, _dirnames, filenames in os.walk(root, onerror=on_walk_err, followlinks=False):
+        for name in filenames:
+            p = pathlib.Path(dirpath) / name
+            if p.is_symlink():
+                continue
+            if allowed is not None and p.resolve() == allowed:
+                continue
+            try:
+                data = p.read_bytes()
+            except OSError as err:
+                unreadable.append(f"{p}: {err}")
+                continue
+            if canary_b in data:
+                leaks.append(str(p))
 
 if unreadable:
     raise AssertionError(f"{label}: unreadable audit targets: {unreadable}")
@@ -186,7 +191,7 @@ check "agy login --no-browser --replace succeeds" '[ $RC -eq 0 ]'
 [ $RC -eq 0 ] || cat /tmp/broker-login.out
 check "listener switched to authoritative broker" 'python3 -c "import json; d=json.load(open(\"/home/u/.aitp/agy-listener.json\")); assert d[\"mode\"]==\"broker\""'
 check "gateway credentials retired (active is null)" 'python3 -c "import json; d=json.load(open(\"/home/u/.aitp/agy-gateway.json\")); assert d[\"active\"] is None and d.get(\"pending\") is None"'
-check "token file switched to Broker placeholder" 'grep -q "\"refresh_token\":\"aitp-agy-" "$T"'
+check "token file holds active Broker placeholder (not Gateway)" 'python3 -c "import json,os; creds=json.load(open(\"/home/u/.aitp/agy-credentials.json\")); tok=json.load(open(\"/home/u/.gemini/antigravity-cli/antigravity-oauth-token-unified\")); assert creds[\"state\"]==\"active\"; rt=tok[\"token\"][\"refresh_token\"]; assert rt==creds[\"active\"][\"placeholder\"]; assert not rt.startswith(\"aitp-agy-gw-\"); assert os.path.isfile(\"/home/u/.gemini/antigravity-cli/antigravity-oauth-token-unified-session\") and os.path.getsize(\"/home/u/.gemini/antigravity-cli/antigravity-oauth-token-unified-session\")==0"'
 check "token endpoint recorded authorization_code exchange" 'grep -q "grant=authorization_code" "$TOKEN_LOG"'
 audit_canaries "phase2-broker" "yes" "0"
 

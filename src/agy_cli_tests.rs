@@ -1191,6 +1191,26 @@ fn gateway_token_publish_checks_snapshot_and_matches_both_tokens() {
         .unwrap();
     }
 
+    // B5: Unknown-byte Unusable snapshot (`before_bytes == None`) must fail
+    // closed instead of equating two `(Unusable, None)` reads.
+    let err_unreadable = publish_gateway_token_atomic(
+        &token_path,
+        &AgyToken::Unusable("unreadable"),
+        None,
+        &Session::Missing,
+        act.placeholder_refresh.expose(),
+        act.placeholder_access.expose(),
+    );
+    assert!(
+        err_unreadable.is_err(),
+        "Unusable with unknown bytes must fail closed"
+    );
+    assert!(
+        std::fs::read_to_string(&token_path)
+            .unwrap()
+            .contains("1//0gLATE")
+    );
+
     // Matching snapshot writes valid Phase 0 schema with both tokens + empty -session.
     let (before_kind, before_bytes) = read_agy_token_bytes(&token_path);
     publish_gateway_token_atomic(
@@ -1355,4 +1375,137 @@ fn require_absent_or_our_ca_refuses_unknown_and_foreign_files() {
     std::fs::remove_file(&cert).unwrap();
     std::fs::write(&key, b"orphan-key").unwrap();
     assert!(ensure_private_installation_ca(&cert, &key, "20261223-000000").is_err());
+}
+
+#[test]
+fn plan_or_commit_gateway_rotates_healthy_and_resumes_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let base_url = "https://gw.example.com";
+    let api_key = "sk-gw-b6";
+
+    // First commit -> generation 1, must write token.
+    let (gen1, _d1, rt1, at1, write1) = plan_or_commit_gateway(
+        &paths.root,
+        base_url,
+        api_key,
+        None,
+        &Session::Missing,
+        None,
+    )
+    .unwrap();
+    assert_eq!(gen1, 1);
+    assert!(write1);
+    let payload1 = build_gateway_token_payload(rt1.expose(), at1.expose()).unwrap();
+
+    // Interrupted token publication (missing `-session`) -> resumes gen 1, writes token.
+    let (gen_resume_tok, _d, rt_r, at_r, write_r) = plan_or_commit_gateway(
+        &paths.root,
+        base_url,
+        api_key,
+        Some(&payload1),
+        &Session::Missing,
+        None,
+    )
+    .unwrap();
+    assert_eq!(gen_resume_tok, 1);
+    assert_eq!(rt_r.expose(), rt1.expose());
+    assert_eq!(at_r.expose(), at1.expose());
+    assert!(write_r);
+
+    // Healthy token + empty `-session` + residual Broker creds -> resumes gen 1, skips token write.
+    let broker_residual = recorded(&creds::new_placeholder(), None);
+    let (gen_resume_broker, _d, rt_b, at_b, write_b) = plan_or_commit_gateway(
+        &paths.root,
+        base_url,
+        api_key,
+        Some(&payload1),
+        &Session::Empty,
+        Some(&broker_residual),
+    )
+    .unwrap();
+    assert_eq!(gen_resume_broker, 1);
+    assert_eq!(rt_b.expose(), rt1.expose());
+    assert_eq!(at_b.expose(), at1.expose());
+    assert!(!write_b);
+
+    // Healthy repeat init (matching token + empty `-session` + no residual Broker) -> rotates to gen 2.
+    let (gen2, _d2, rt2, at2, write2) = plan_or_commit_gateway(
+        &paths.root,
+        base_url,
+        api_key,
+        Some(&payload1),
+        &Session::Empty,
+        None,
+    )
+    .unwrap();
+    assert_eq!(gen2, 2);
+    assert!(write2);
+    assert_ne!(rt2.expose(), rt1.expose());
+    assert_ne!(at2.expose(), at1.expose());
+}
+
+#[test]
+fn logout_with_disabled_listener_propagates_corrupt_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    // Put listener in V2(Disabled) with NO endpoint file.
+    crate::agy_gateway::commit_gateway_mode(&paths.root, "https://gw.example.com", "sk-1").unwrap();
+    let _ = crate::agy_gateway::disable_listener_mode(&paths.root).unwrap();
+    // Corrupt config file in paths.root: logout MUST enter convergence even
+    // with V2(Disabled) + no endpoint, and propagate the read error (`B3`/`B4`).
+    let cfg_path = paths.root.join(crate::CONFIG_FILENAME.get());
+    std::fs::write(&cfg_path, b"{not-valid-json").unwrap();
+    let err = format!("{:#}", logout(&paths).unwrap_err());
+    assert!(
+        err.contains("cannot read configuration during agy logout"),
+        "expected propagated config error, got: {err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_orphan_shim_record_requires_v2_brand_and_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let shims = root.join(SHIMS_DIR);
+    std::fs::create_dir_all(&shims).unwrap();
+    let record_path = shims.join(SHIM_RECORD);
+
+    // Both agy.exe and agy-shim.json absent -> Absent.
+    assert_eq!(entry_owner(&shims), EntryOwner::Absent);
+
+    // Brandless v1 orphan record without agy.exe -> Foreign.
+    let v1 = serde_json::json!({
+        "version": 1,
+        "program": root.join("bin.exe"),
+        "root": root,
+        "sha256": "0".repeat(64),
+    });
+    std::fs::write(&record_path, serde_json::to_vec(&v1).unwrap()).unwrap();
+    assert_eq!(entry_owner(&shims), EntryOwner::Foreign);
+
+    // Mismatched v2 brand orphan record -> Foreign.
+    let v2_other = ShimRecord {
+        version: 2,
+        brand: Some("other-brand".to_string()),
+        program: root.join("bin.exe"),
+        root: root.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    };
+    std::fs::write(&record_path, serde_json::to_vec(&v2_other).unwrap()).unwrap();
+    assert_eq!(entry_owner(&shims), EntryOwner::Foreign);
+
+    // Valid v2 matching brand + canonical root -> Ours.
+    let v2_ours = ShimRecord {
+        version: 2,
+        brand: Some(BRAND.binary_name.to_string()),
+        program: root.join("bin.exe"),
+        root: root.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    };
+    std::fs::write(&record_path, serde_json::to_vec(&v2_ours).unwrap()).unwrap();
+    assert_eq!(entry_owner(&shims), EntryOwner::Ours);
 }
