@@ -431,9 +431,9 @@ fn run_with_args(
     brand::install(distribution)?;
     runtime::install(context)?;
     provider_profiles::install(features)?;
-    // `agy` (the entry `aitp agy login` puts first on PATH): agy's own
-    // arguments, never this program's hidden commands nor selectors.
-    let entry = policy().cli == Cli::Multi && agy_cli::invoked_as_entry();
+    // `agy` (the entry `init-antigravity` or `aitp agy login` puts first on
+    // PATH): agy's own arguments, never this program's hidden commands nor selectors.
+    let entry = agy_cli::invoked_as_entry();
     // The single service's own entry (hidden; unknown in a distribution
     // with one service per environment, where it is parsed as before).
     if !entry
@@ -460,9 +460,10 @@ fn run_with_args(
         return service_ops::run_refresh(&args[1..]);
     }
     let (mut selector, command) = if entry {
-        let command = Command::Agy(agy_cli::parse_entry(&args)?);
+        // Resolve entry root BEFORE inspecting mode (`B9`).
         // Windows: runs the program the entry records (never returns).
         agy_cli::prepare_entry()?;
+        let command = Command::Agy(agy_cli::parse_entry(&args)?);
         (None, command)
     } else {
         let selector = environment_scope::parse_selector(&mut args)?;
@@ -544,8 +545,8 @@ fn run_with_args(
             println!("{USAGE}");
             if policy().cli == Cli::Multi {
                 println!("{}", provider_cli::usage_tail());
-                println!("{}", provider_cli::agy_usage());
             }
+            println!("{}", agy_cli::usage_lines());
             Ok(())
         }
         Command::Profiles(command) => provider_cli::run(command),
@@ -571,6 +572,7 @@ fn run_with_args(
         Command::Version => print_version(),
         Command::Init(init) => init_claude(init),
         Command::InitCodex(init) => init_codex(init),
+        Command::InitAntigravity(init) => agy_cli::init_antigravity(init),
         Command::Claude(args) => claude_launcher::run(&args),
         Command::Codex(args) => run_codex(&args),
         Command::Agy(command) => agy_cli::run(command),
@@ -647,6 +649,28 @@ fn run_in_each_environment(command: &Command) -> Result<()> {
     if !failed.is_empty() {
         bail!("failed in the {} environment", failed.join(" and "));
     }
+    // Run Antigravity doctor check exactly once from the parent dispatch when
+    // the default root has active Antigravity configuration (`B11`, `N5`).
+    if matches!(command, Command::Doctor(DoctorTarget::All))
+        && let Ok((_, root)) = environment_scope::layout()
+        && agy_gateway::has_any_agy_state(&root)
+    {
+        println!(
+            "== Antigravity: {} doctor antigravity ==",
+            BRAND.binary_name
+        );
+        std::io::stdout().flush().ok();
+        let status = ProcessCommand::new(&exe)
+            .args(["doctor", "antigravity"])
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => bail!("failed in the Antigravity check ({s})"),
+            Err(error) => bail!("failed in the Antigravity check ({error})"),
+        }
+    }
     Ok(())
 }
 
@@ -667,6 +691,7 @@ enum Command {
     Version,
     Init(InitArgs),
     InitCodex(InitArgs),
+    InitAntigravity(agy_cli::InitAntigravityArgs),
     Claude(Vec<String>),
     Codex(Vec<String>),
     VSCode,
@@ -791,6 +816,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
                 None => Ok(Command::Doctor(DoctorTarget::All)),
                 Some("claude") if args.len() == 2 => Ok(Command::Doctor(DoctorTarget::Claude)),
                 Some("codex") if args.len() == 2 => Ok(Command::Doctor(DoctorTarget::Codex)),
+                Some("antigravity") if args.len() == 2 => {
+                    Ok(Command::Doctor(DoctorTarget::Antigravity))
+                }
                 Some(value) => bail!("Unexpected doctor target: {value}\n\n{USAGE}"),
             };
         }
@@ -799,6 +827,11 @@ fn parse_command(args: &[String]) -> Result<Command> {
         "init-codex" => {
             return Ok(Command::InitCodex(parse_named_args(
                 "init-codex",
+                &args[1..],
+            )?));
+        }
+        "init-antigravity" => {
+            return Ok(Command::InitAntigravity(agy_cli::parse_init_antigravity(
                 &args[1..],
             )?));
         }
@@ -824,7 +857,7 @@ fn parse_command(args: &[String]) -> Result<Command> {
         "ui" if policy().cli == Cli::Multi => {
             return provider_cli::parse_ui(&args[1..]).map(Command::Profiles);
         }
-        "agy" if policy().cli == Cli::Multi => {
+        "agy" => {
             return agy_cli::parse(&args[1..]).map(Command::Agy);
         }
         "rotate-secret" if policy().cli == Cli::Multi => {
@@ -913,18 +946,22 @@ enum DoctorTarget {
     All,
     Claude,
     Codex,
+    Antigravity,
 }
 
 /// Commands that write provider-profile state (the store, its journal, or
 /// config.json / Claude settings as private files) are refused on a
 /// Windows build without private files before their first side effect.
 /// `restart` recovers the store before starting, so it is refused before
-/// it stops the running service.
+/// it stops the running service. Antigravity commands always require
+/// private files on Windows 1709+ regardless of `strict_private_files`.
 fn private_state_gate(
     command: &Command,
     strict_private_files: bool,
     windows_build: Option<u32>,
 ) -> Result<()> {
+    let always_private = matches!(command, Command::InitAntigravity(_))
+        || matches!(command, Command::Agy(agy) if agy.writes_private_state());
     let writes_private_state = matches!(
         command,
         Command::Init(_)
@@ -933,9 +970,9 @@ fn private_state_gate(
             | Command::UpstreamProxy(Some(_))
             | Command::Restart
             | Command::Migrate(_)
-    ) || matches!(command, Command::Agy(agy) if agy.writes_private_state());
+    );
     match windows_build {
-        Some(build) if strict_private_files && writes_private_state => {
+        Some(build) if always_private || (strict_private_files && writes_private_state) => {
             private_file::require_windows_build(build)
         }
         _ => Ok(()),
@@ -1999,6 +2036,7 @@ fn refuse_foreign_targets(command: &Command) -> Result<()> {
             true,
             args.configure_vscode_editor || args.trust_vscode_ca,
         ),
+        Command::InitAntigravity(_) => (false, false, false),
         Command::VSCode => (false, true, true),
         _ => return Ok(()),
     };
@@ -6733,21 +6771,12 @@ fn run_update() -> Result<()> {
 }
 
 fn run_doctor(target: DoctorTarget) -> Result<()> {
-    let check_claude = matches!(target, DoctorTarget::All | DoctorTarget::Claude);
-    let check_codex = matches!(target, DoctorTarget::All | DoctorTarget::Codex);
     let mut report = DoctorReport::new();
     report.ok(
         "version",
         format!("{} {} ({target:?})", BRAND.binary_name, runtime::version()),
     );
     check_current_binary(&mut report);
-    // These checks apply Claude Code's conflict rules; program-managed Codex
-    // launchers set their own child-only routing environment.
-    if check_claude {
-        check_process_env_conflicts(&mut report);
-        check_systemd_user_env_conflicts(&mut report);
-        check_persistent_env_conflicts(&mut report);
-    }
 
     let config_path = app_config_path().with_context(|| {
         format!(
@@ -6765,9 +6794,30 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
             None
         }
     };
+    let root = app_config_dir().ok();
+    let standalone_agy = matches!(target, DoctorTarget::All)
+        && cfg
+            .as_ref()
+            .zip(root.as_deref())
+            .is_some_and(|(c, r)| agy_cli::is_standalone_agy_only(c, r));
+    let only_agy = target == DoctorTarget::Antigravity || standalone_agy;
+    let check_claude = !only_agy && matches!(target, DoctorTarget::All | DoctorTarget::Claude);
+    let check_codex = !only_agy && matches!(target, DoctorTarget::All | DoctorTarget::Codex);
+    let check_agy = matches!(target, DoctorTarget::All | DoctorTarget::Antigravity);
+
+    // These checks apply Claude Code's conflict rules; program-managed Codex
+    // launchers set their own child-only routing environment.
+    if check_claude {
+        check_process_env_conflicts(&mut report);
+        check_systemd_user_env_conflicts(&mut report);
+        check_persistent_env_conflicts(&mut report);
+    }
 
     if let Some(cfg) = &cfg {
-        check_app_config(&mut report, cfg);
+        check_app_config_with(&mut report, cfg, !only_agy);
+        if standalone_agy {
+            report.ok("default route", "not configured (Antigravity-only mode)");
+        }
         if check_claude {
             check_provider_route(&mut report, cfg, ProviderKind::Claude);
         }
@@ -6809,6 +6859,12 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
         check_vscode_editor_config(&mut report, cfg);
     }
 
+    let agy_gateway_url = if check_agy {
+        agy_cli::check_antigravity(&mut report, cfg.as_ref())
+    } else {
+        None
+    };
+
     if let Some(cfg) = &cfg {
         match read_runtime_ca(cfg) {
             Ok(_) => report.ok(
@@ -6842,64 +6898,80 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
             ),
             Err(err) => report.error("local proxy MITM", format!("{err:#}")),
         }
-        let health_base = match target {
-            DoctorTarget::Claude => provider_route(cfg, ProviderKind::Claude).0,
-            DoctorTarget::Codex => provider_route(cfg, ProviderKind::Codex).0,
-            DoctorTarget::All => cfg.base_url.as_str(),
+        let health_base = if only_agy {
+            agy_gateway_url.as_deref()
+        } else {
+            Some(match target {
+                DoctorTarget::Claude => provider_route(cfg, ProviderKind::Claude).0,
+                DoctorTarget::Codex => provider_route(cfg, ProviderKind::Codex).0,
+                DoctorTarget::All | DoctorTarget::Antigravity => cfg.base_url.as_str(),
+            })
         };
-        let egress = Egress::for_config(cfg);
-        report.ok(
-            "upstream proxy",
-            format!(
-                "{} (as seen by this doctor process; the service logs its own at startup)",
-                egress.upstream.description()
-            ),
-        );
-        if let Some(message) = egress.upstream.unavailable() {
-            report.error("upstream proxy", message);
-        }
-        // A loopback upstream may be another local proxy (possibly one that
-        // routes back here) or a local tunnel: worth a look, not an error.
-        if let Ok(upstream_proxy::Route::Proxy(endpoint)) =
-            upstream_proxy::route_for_url_blocking(&egress.upstream, health_base)
-            && let Some(address) = endpoint.loopback_address()
-        {
-            report.warn(
+        if let Some(health_base) = health_base.filter(|u| !u.trim().is_empty()) {
+            let egress = Egress::for_config(cfg);
+            report.ok(
                 "upstream proxy",
                 format!(
-                    "{brand_product} egress goes through a proxy on this machine ({address}); make sure it is not this program itself or a local proxy that routes back here",
-                    brand_product = BRAND.product_name
+                    "{} (as seen by this doctor process; the service logs its own at startup)",
+                    egress.upstream.description()
                 ),
             );
-        }
-        for (label, url) in [
-            (
+            if let Some(message) = egress.upstream.unavailable() {
+                report.error("upstream proxy", message);
+            }
+            // A loopback upstream may be another local proxy (possibly one that
+            // routes back here) or a local tunnel: worth a look, not an error.
+            if let Ok(upstream_proxy::Route::Proxy(endpoint)) =
+                upstream_proxy::route_for_url_blocking(&egress.upstream, health_base)
+                && let Some(address) = endpoint.loopback_address()
+            {
+                report.warn(
+                    "upstream proxy",
+                    format!(
+                        "{brand_product} egress goes through a proxy on this machine ({address}); make sure it is not this program itself or a local proxy that routes back here",
+                        brand_product = BRAND.product_name
+                    ),
+                );
+            }
+            let mut egress_checks = vec![(
                 format!("{brand_product} egress", brand_product = BRAND.product_name),
                 health_base,
-            ),
-            (
-                "Claude downloads egress".to_string(),
-                "https://downloads.claude.ai",
-            ),
-        ] {
-            match upstream_proxy::route_for_url_blocking(&egress.upstream, url) {
-                Ok(route) => report.ok(&label, format!("{url} {route}")),
-                Err(error) => report.error(&label, format!("{url}: {error:#}")),
+            )];
+            if !only_agy {
+                egress_checks.push((
+                    "Claude downloads egress".to_string(),
+                    "https://downloads.claude.ai",
+                ));
             }
-        }
-        match runtime.block_on(check_gateway_health(
-            health_base,
-            &egress,
-            policy().health == Health::Lenient,
-        )) {
-            Ok(status) => report.ok(
-                &format!("{brand_product} health", brand_product = BRAND.product_name),
-                status,
-            ),
-            Err(err) => report.error(
-                &format!("{brand_product} health", brand_product = BRAND.product_name),
-                format!("{err:#}"),
-            ),
+            for (label, url) in egress_checks {
+                match upstream_proxy::route_for_url_blocking(&egress.upstream, url) {
+                    Ok(route) => report.ok(&label, format!("{url} {route}")),
+                    Err(error) => report.error(&label, format!("{url}: {error:#}")),
+                }
+            }
+            match runtime.block_on(check_gateway_health(
+                health_base,
+                &egress,
+                only_agy || policy().health == Health::Lenient,
+            )) {
+                Ok(status) => {
+                    let note = if only_agy {
+                        format!(
+                            "{status} (note: /health does not verify Antigravity group or account availability)"
+                        )
+                    } else {
+                        status
+                    };
+                    report.ok(
+                        &format!("{brand_product} health", brand_product = BRAND.product_name),
+                        note,
+                    );
+                }
+                Err(err) => report.error(
+                    &format!("{brand_product} health", brand_product = BRAND.product_name),
+                    format!("{err:#}"),
+                ),
+            }
         }
     }
 
@@ -6955,7 +7027,7 @@ fn check_vscode_editor_config(report: &mut DoctorReport, cfg: &AppConfig) {
     }
 }
 
-struct DoctorReport {
+pub(crate) struct DoctorReport {
     errors: usize,
     warnings: usize,
 }
@@ -6968,16 +7040,16 @@ impl DoctorReport {
         }
     }
 
-    fn ok(&self, label: &str, detail: impl AsRef<str>) {
+    pub(crate) fn ok(&self, label: &str, detail: impl AsRef<str>) {
         println!("OK   {label}: {}", detail.as_ref());
     }
 
-    fn warn(&mut self, label: &str, detail: impl AsRef<str>) {
+    pub(crate) fn warn(&mut self, label: &str, detail: impl AsRef<str>) {
         self.warnings += 1;
         println!("WARN {label}: {}", detail.as_ref());
     }
 
-    fn error(&mut self, label: &str, detail: impl AsRef<str>) {
+    pub(crate) fn error(&mut self, label: &str, detail: impl AsRef<str>) {
         self.errors += 1;
         println!("FAIL {label}: {}", detail.as_ref());
     }
@@ -7576,7 +7648,7 @@ fn check_provider_route(report: &mut DoctorReport, cfg: &AppConfig, provider: Pr
     );
 }
 
-fn check_app_config(report: &mut DoctorReport, cfg: &AppConfig) {
+fn check_app_config_with(report: &mut DoctorReport, cfg: &AppConfig, check_default_route: bool) {
     if cfg.version == CONFIG_VERSION.get() {
         report.ok("config version", CONFIG_VERSION.get().to_string());
     } else {
@@ -7586,23 +7658,25 @@ fn check_app_config(report: &mut DoctorReport, cfg: &AppConfig) {
         );
     }
 
-    match Url::parse(cfg.base_url.trim()) {
-        Ok(url)
-            if matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none() =>
-        {
-            report.ok("base_url", cfg.base_url.trim().trim_end_matches('/'));
+    if check_default_route {
+        match Url::parse(cfg.base_url.trim()) {
+            Ok(url)
+                if matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none() =>
+            {
+                report.ok("base_url", cfg.base_url.trim().trim_end_matches('/'));
+            }
+            Ok(url) => report.error(
+                "base_url",
+                format!("must be http(s), include a host, and not include credentials; got {url}"),
+            ),
+            Err(err) => report.error("base_url", err.to_string()),
         }
-        Ok(url) => report.error(
-            "base_url",
-            format!("must be http(s), include a host, and not include credentials; got {url}"),
-        ),
-        Err(err) => report.error("base_url", err.to_string()),
-    }
 
-    check_route_key(report, "api_key", "default", &cfg.api_key);
+        check_route_key(report, "api_key", "default", &cfg.api_key);
+    }
 
     match cfg.listen.parse::<SocketAddr>() {
         Ok(addr) => {
@@ -12676,6 +12750,19 @@ HTTPS_PROXY="http://127.0.0.1:1111"
         ] {
             private_state_gate(&parse(args), true, Some(15063)).unwrap();
         }
+        // Antigravity commands always enforce Windows 1709+ regardless of strict_private_files.
+        let init_agy = parse(&[
+            "init-antigravity",
+            "--base-url",
+            "https://gw.example.com",
+            "--api-key",
+            "sk-test",
+        ]);
+        assert!(private_state_gate(&init_agy, false, Some(15063)).is_err());
+        private_state_gate(&init_agy, false, Some(16299)).unwrap();
+        let agy_logout = parse(&["agy", "logout"]);
+        assert!(private_state_gate(&agy_logout, false, Some(15063)).is_err());
+        private_state_gate(&agy_logout, false, Some(16299)).unwrap();
     }
 
     #[test]

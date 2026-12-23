@@ -243,30 +243,37 @@ fn the_plain_kernel_uninstalls_as_before() {
     );
 }
 
-/// agy is AITP's alone: the plain kernel has no `agy` command, no help
-/// line, and does not turn into the agy entry when started as `agy`.
+/// The plain kernel (`Cli::Single`) supports Antigravity Gateway mode
+/// commands (`init-antigravity`, `agy status`, `agy logout`, `doctor antigravity`)
+/// and refuses Broker-only `agy login`.
 #[test]
 fn the_plain_kernel_has_no_agy_command() {
     let sandbox = Sandbox::new();
     let (code, out, err) = sandbox.run(&["agy", "status"], &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, out, err) = sandbox.run(&["agy", "login"], &[]);
     assert_ne!(code, 0, "{out}{err}");
-    assert!(err.contains("Unknown command: agy"), "{out}{err}");
+    assert!(
+        err.contains("init-antigravity"),
+        "expected Broker login refusal pointing to init-antigravity: {out}{err}"
+    );
     let (code, out, err) = sandbox.run(&["--help"], &[]);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(!out.to_ascii_lowercase().contains("agy"), "{out}");
-    // Started through a link named `agy`: still the plain kernel.
+    assert!(out.contains("init-antigravity"), "{out}");
+    assert!(out.contains("doctor antigravity"), "{out}");
+    assert!(!out.contains("agy login"), "{out}");
+    // Started through a link named `agy`: enforces Gateway/Single behavior.
     let link = sandbox.bin.join("agy");
     std::os::unix::fs::symlink(program(), &link).unwrap();
     let output = Command::new(&link)
-        .arg("--help")
+        .arg("login")
         .env_clear()
         .env("HOME", &sandbox.home)
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    let out = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{output:?}");
-    assert!(out.contains("init"), "{out}");
-    assert!(!out.to_ascii_lowercase().contains("agy"), "{out}");
+    assert!(!output.status.success(), "{output:?}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("init-antigravity"), "{err}");
 }

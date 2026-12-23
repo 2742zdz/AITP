@@ -7,21 +7,37 @@ fn args(list: &[&str]) -> Vec<String> {
 
 #[test]
 fn commands_parse() {
+    // Cli::Single refuses Broker `login` and points to `init-antigravity`.
+    let err = parse_with_cli(&args(&["login"]), crate::product_policy::Cli::Single)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("init-antigravity"), "{err}");
+    // Cli::Multi parses Broker `login`.
     assert_eq!(
-        parse(&args(&["login"])).unwrap(),
+        parse_with_cli(&args(&["login"]), crate::product_policy::Cli::Multi).unwrap(),
         AgyCommand::Login {
             no_browser: false,
             replace: false
         }
     );
     assert_eq!(
-        parse(&args(&["login", "--replace", "--no-browser"])).unwrap(),
+        parse_with_cli(
+            &args(&["login", "--replace", "--no-browser"]),
+            crate::product_policy::Cli::Multi
+        )
+        .unwrap(),
         AgyCommand::Login {
             no_browser: true,
             replace: true
         }
     );
-    assert!(parse(&args(&["login", "--force"])).is_err());
+    assert!(
+        parse_with_cli(
+            &args(&["login", "--force"]),
+            crate::product_policy::Cli::Multi
+        )
+        .is_err()
+    );
     assert_eq!(parse(&args(&["logout"])).unwrap(), AgyCommand::Logout);
     assert_eq!(parse(&args(&["status"])).unwrap(), AgyCommand::Status);
     assert!(parse(&args(&["status", "x"])).is_err());
@@ -172,6 +188,7 @@ fn agy_token_files_are_read_strictly() {
 #[test]
 fn logout_removes_only_a_placeholder_sign_in() {
     let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
     let path = agy_token_path(dir.path());
     let session = agy_session_path(&path);
     let ours = creds::new_placeholder();
@@ -179,22 +196,22 @@ fn logout_removes_only_a_placeholder_sign_in() {
     // agy's own sign-in: kept, marker too.
     write_token(&path, "1//0gREAL");
     std::fs::write(&session, b"").unwrap();
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(path.exists() && session.exists());
     // Unreadable: kept.
     std::fs::write(&path, b"{").unwrap();
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(path.exists() && session.exists());
     // Another home's placeholder (or a forged one): kept.
     write_token(&path, &creds::new_placeholder());
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(path.exists() && session.exists());
     // No record at all: kept.
     write_token(&path, &ours);
-    remove_agy_files_if_ours(&path, None).unwrap();
+    remove_agy_files_if_ours(&path, &root, None, None).unwrap();
     assert!(path.exists() && session.exists());
     // This root's placeholder: both go, nothing set aside is left.
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(!path.exists() && !session.exists());
     assert_eq!(
         std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
@@ -203,18 +220,22 @@ fn logout_removes_only_a_placeholder_sign_in() {
     // A session marker that is not a regular file stays.
     write_token(&path, &ours);
     std::fs::create_dir_all(&session).unwrap();
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(!path.exists() && session.is_dir());
     // Nothing there: no error.
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
-    // An empty marker left without its token file (a removal that stopped
-    // between the two): removed on the retry; one with content stays.
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
+    // An unowned empty marker (no durable logout-pending marker): KEPT (`B8`).
     std::fs::remove_dir(&session).unwrap();
     std::fs::write(&session, b"").unwrap();
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
+    assert!(session.exists());
+    // With a durable logout-pending marker for THIS root: removed on retry.
+    write_logout_pending_marker(&path, &root).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(!session.exists());
+    assert!(!logout_pending_marker_path(&path).exists());
     std::fs::write(&session, b"x").unwrap();
-    remove_agy_files_if_ours(&path, Some(&file)).unwrap();
+    remove_agy_files_if_ours(&path, &root, Some(&file), None).unwrap();
     assert!(session.exists());
 }
 
@@ -761,7 +782,7 @@ fn a_placeholder_left_by_a_failed_login_stays_this_roots() {
             file.as_ref().is_none_or(|file| file.active.is_none()),
             "{case}"
         );
-        may_replace_agy_token(&paths, file.as_ref(), false).unwrap();
+        may_replace_agy_token(&paths, file.as_ref(), None, false).unwrap();
         logout(&paths).unwrap();
         assert_eq!(
             read_agy_token(&paths.agy_token()),
@@ -848,7 +869,7 @@ fn only_an_empty_session_marker_is_agys() {
     assert_eq!(read_session(&session), Session::Missing);
     std::fs::write(&session, b"").unwrap();
     assert_eq!(read_session(&session), Session::Empty);
-    may_replace_agy_token(&paths, None, false).unwrap();
+    may_replace_agy_token(&paths, None, None, false).unwrap();
     for other in ["content", "dir", "link"] {
         let _ = std::fs::remove_file(&session);
         let _ = std::fs::remove_dir(&session);
@@ -859,13 +880,13 @@ fn only_an_empty_session_marker_is_agys() {
         }
         assert_eq!(read_session(&session), Session::Other, "{other}");
         assert!(
-            may_replace_agy_token(&paths, None, true).is_err(),
+            may_replace_agy_token(&paths, None, None, true).is_err(),
             "{other}"
         );
         // The logout removes this root's placeholder but not the marker.
         let file = recorded(&creds::new_placeholder(), None);
         write_token(&token, &file.active.as_ref().unwrap().placeholder);
-        remove_agy_files_if_ours(&token, Some(&file)).unwrap();
+        remove_agy_files_if_ours(&token, &paths.root, Some(&file), None).unwrap();
         assert_eq!(read_agy_token(&token), AgyToken::Missing, "{other}");
         assert_eq!(read_session(&session), Session::Other, "{other}");
     }
@@ -1042,4 +1063,161 @@ fn the_official_agys_version_is_asked_with_a_deadline() {
     let started = Instant::now();
     assert_eq!(agy_version(&paths), None);
     assert!(started.elapsed() < Duration::from_secs(7));
+}
+
+#[test]
+fn parse_init_antigravity_rejects_unknown_flags_without_echoing_secrets() {
+    let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let ok = parse_init_antigravity(&args(&[
+        "--base-url",
+        "https://gw.example.com/",
+        "--api-key",
+        "sk-good-key",
+        "--replace",
+        "--brief",
+    ]))
+    .unwrap();
+    assert_eq!(ok.base_url, "https://gw.example.com");
+    assert_eq!(ok.api_key, "sk-good-key");
+    assert!(ok.replace && ok.brief);
+
+    let pos = parse_init_antigravity(&args(&["http://127.0.0.1:8080", "sk-pos-key"])).unwrap();
+    assert_eq!(pos.base_url, "http://127.0.0.1:8080");
+    assert_eq!(pos.api_key, "sk-pos-key");
+
+    // Unknown option with `=SECRET` never echoes the secret value.
+    let err = parse_init_antigravity(&args(&[
+        "--configure-vscode-editor=SECRET_LEAK_CANARY",
+        "--base-url",
+        "https://gw.example.com",
+        "--api-key",
+        "sk-good",
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(!err.contains("SECRET_LEAK_CANARY"), "leaked secret: {err}");
+
+    // Extra positional never echoes its value.
+    let err2 = parse_init_antigravity(&args(&[
+        "https://gw.example.com",
+        "sk-good",
+        "EXTRA_SECRET_CANARY",
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        !err2.contains("EXTRA_SECRET_CANARY"),
+        "leaked extra positional: {err2}"
+    );
+}
+
+#[test]
+fn gateway_token_publish_checks_snapshot_and_matches_both_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let token_path = paths.agy_token();
+    let session_path = agy_session_path(&token_path);
+    let act =
+        crate::agy_gateway::commit_gateway_mode(&paths.root, "https://gw.example.com", "sk-1")
+            .unwrap();
+    let gw = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+
+    // Snapshot mismatch aborts without overwriting a newly written native token.
+    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &token_path,
+        b"{\"token\":{\"refresh_token\":\"1//0gLATE\"}}",
+    )
+    .unwrap();
+    let err = publish_gateway_token_atomic(
+        &token_path,
+        None,
+        &Session::Missing,
+        act.placeholder_refresh.expose(),
+        act.placeholder_access.expose(),
+    );
+    assert!(err.is_err());
+    assert!(
+        std::fs::read_to_string(&token_path)
+            .unwrap()
+            .contains("1//0gLATE")
+    );
+
+    // Matching snapshot writes valid Phase 0 schema with both tokens + empty -session.
+    let before = std::fs::read(&token_path).unwrap();
+    publish_gateway_token_atomic(
+        &token_path,
+        Some(&before),
+        &Session::Missing,
+        act.placeholder_refresh.expose(),
+        act.placeholder_access.expose(),
+    )
+    .unwrap();
+    let written = std::fs::read(&token_path).unwrap();
+    assert!(matches_gateway_token_bytes(&written, &gw));
+    assert_eq!(read_session(&session_path), Session::Empty);
+
+    // Tampering with access_token fails matches_gateway_token_bytes (`N3`).
+    let tampered = String::from_utf8(written)
+        .unwrap()
+        .replace(act.placeholder_access.expose(), "wrong-access-token");
+    assert!(!matches_gateway_token_bytes(tampered.as_bytes(), &gw));
+}
+
+#[cfg(unix)]
+#[test]
+fn token_lock_fails_non_blockingly_when_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = try_lock_token_file(dir.path()).unwrap();
+    let err = try_lock_token_file(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("shared agy token file"), "{err}");
+    drop(held);
+    let _again = try_lock_token_file(dir.path()).unwrap();
+}
+
+#[test]
+fn gateway_logout_marker_protects_unowned_session_and_retires_creds() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let token_path = paths.agy_token();
+    let session_path = agy_session_path(&token_path);
+    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+
+    // Unowned empty -session without marker is NOT deleted.
+    std::fs::write(&session_path, b"").unwrap();
+    let act =
+        crate::agy_gateway::commit_gateway_mode(&paths.root, "https://gw.example.com", "sk-1")
+            .unwrap();
+    let gw = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .unwrap()
+        .unwrap();
+    remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw)).unwrap();
+    assert!(session_path.exists());
+
+    // Marker for another root does NOT allow deletion.
+    write_logout_pending_marker(&token_path, &paths.home.join("other-root")).unwrap();
+    remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw)).unwrap();
+    assert!(session_path.exists());
+
+    // Marker for THIS root removes the empty -session and clears the marker.
+    write_logout_pending_marker(&token_path, &paths.root).unwrap();
+    remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw)).unwrap();
+    assert!(!session_path.exists());
+    assert!(!logout_pending_marker_path(&token_path).exists());
+
+    // Gateway placeholder token + empty session removed together.
+    let payload = build_gateway_token_payload(
+        act.placeholder_refresh.expose(),
+        act.placeholder_access.expose(),
+    )
+    .unwrap();
+    std::fs::write(&token_path, &payload).unwrap();
+    std::fs::write(&session_path, b"").unwrap();
+    remove_agy_files_if_ours(&token_path, &paths.root, None, Some(&gw)).unwrap();
+    assert!(!token_path.exists());
+    assert!(!session_path.exists());
 }

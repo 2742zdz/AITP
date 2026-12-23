@@ -280,6 +280,7 @@ pub(crate) fn dispatch(
             | Command::Status
             | Command::Logs
             | Command::Doctor(DoctorTarget::All)
+            | Command::Doctor(DoctorTarget::Antigravity)
             | Command::RunProxy { .. }
     );
     #[cfg(target_os = "linux")]
@@ -346,8 +347,13 @@ pub(crate) fn dispatch(
             status(&ctx, &target)
         }
         Command::Logs => logs(&ctx, &target),
-        Command::Doctor(_) => {
-            let failed = doctor_section(&ctx, &target);
+        Command::Doctor(doc_target) => {
+            let doctor_target = if *doc_target == DoctorTarget::Antigravity {
+                Target::Envs(vec![EnvId::Default])
+            } else {
+                target.clone()
+            };
+            let failed = doctor_section(&ctx, &doctor_target);
             let _ = SERVICE_DOCTOR_FAILED.set(failed);
             // Product checks follow the product variables, as before.
             if selector
@@ -1574,6 +1580,20 @@ fn exit_unconfirmed(message: &str) -> ! {
 
 /// Ends a command after its report was printed: 0 → `Ok`, 1 → an error,
 /// 3 / 4 → that exit code.
+/// Stops and disables the default environment in a single-service root
+/// (used by standalone Antigravity-only `agy logout`). Returns `Ok(None)`
+/// for old-layout or per-environment distributions.
+pub(crate) fn stop_default_env() -> Result<Option<Report>> {
+    let Some((root, _)) = active_single()? else {
+        return Ok(None);
+    };
+    let ctx = Ctx {
+        root,
+        home: home()?,
+    };
+    stop(&ctx, &Target::Envs(vec![EnvId::Default])).map(Some)
+}
+
 pub(crate) fn exit_code(report: &Report) -> Result<()> {
     match report.code() {
         0 => Ok(()),
@@ -1836,7 +1856,23 @@ impl SingleInit {
         binary_changed: bool,
         skip_start: bool,
     ) -> Result<Report> {
-        let report = self.finish_inner(config_changed, binary_changed, skip_start)?;
+        let report = self.finish_inner(config_changed, binary_changed, skip_start, false)?;
+        for line in &report.lines {
+            crate::say!("{line}");
+        }
+        Ok(report)
+    }
+
+    /// Like [`finish`], but ensures the default environment is enabled when
+    /// `!skip_start` (used by `init-antigravity` so a previously stopped
+    /// default environment starts immediately on Gateway activation).
+    pub(crate) fn finish_ensuring_enabled(
+        mut self,
+        config_changed: bool,
+        binary_changed: bool,
+        skip_start: bool,
+    ) -> Result<Report> {
+        let report = self.finish_inner(config_changed, binary_changed, skip_start, true)?;
         for line in &report.lines {
             crate::say!("{line}");
         }
@@ -1848,6 +1884,7 @@ impl SingleInit {
         config_changed: bool,
         binary_changed: bool,
         skip_start: bool,
+        ensure_enabled: bool,
     ) -> Result<Report> {
         let deadline = Instant::now() + COMMAND_BUDGET;
         let key = self.env.to_string();
@@ -1884,6 +1921,9 @@ impl SingleInit {
                 .or_insert_with(|| new_entry(!skip_start));
             if entry.hold.as_ref() == Some(&mine) {
                 entry.hold = None;
+            }
+            if ensure_enabled && !skip_start && !entry.enabled {
+                entry.enabled = true;
             }
             let restarted =
                 !new && entry.enabled && !whole && !skip_start && (config_changed || held);
@@ -1954,7 +1994,7 @@ impl SingleInit {
         if !self.held {
             return Ok(());
         }
-        let report = self.finish_inner(false, false, false)?;
+        let report = self.finish_inner(false, false, false, false)?;
         for line in &report.lines {
             println!("{line}");
         }

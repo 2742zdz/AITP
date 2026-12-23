@@ -240,6 +240,12 @@ struct Plan {
     /// (used to fail closed if a lock file appears between confirmation and
     /// lock acquisition, B4).
     confirmed_agy_locks: BTreeSet<PathBuf>,
+    /// SHA-256 digests of confirmed Agy state files (verified under held
+    /// locks in `verify_per_env_agy_unchanged`, `B10`).
+    confirmed_agy_digests: std::collections::BTreeMap<PathBuf, Option<String>>,
+    /// Whether the plan touches the shared `~/.gemini/antigravity-cli/` token
+    /// file (requiring non-blocking `.agy-token.lock`, `B6`, `B10`).
+    has_agy_token_action: bool,
     edit_targets: std::collections::BTreeMap<PathBuf, usize>,
     backups: Vec<PathBuf>,
 }
@@ -470,6 +476,25 @@ pub(crate) fn run(args: Args) -> Result<()> {
             }
         }
     }
+    // Acquire non-blocking shared home token lock whenever the plan touches
+    // `~/.gemini/antigravity-cli/antigravity-oauth-token-unified` (`B6`, `B10`).
+    let token_lock = if plan.has_agy_token_action {
+        match crate::agy_cli::try_lock_token_file_if_present(&discovery.home) {
+            Ok(held) => held,
+            Err(error) => {
+                per_env_agy_locks.release_all_once();
+                drop(root_locks);
+                drop(locks);
+                #[cfg(windows)]
+                if args.relaunched_from.is_some() {
+                    schedule_temporary_copy_removal();
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     execute_with_agy_locks(
         &mut plan,
         &args,
@@ -478,6 +503,12 @@ pub(crate) fn run(args: Args) -> Result<()> {
         &discovery.root,
         &mut per_env_agy_locks,
     );
+    if let Some((path, file, pre_existing)) = token_lock {
+        drop(file);
+        if !pre_existing {
+            let _ = fs::remove_file(path);
+        }
+    }
     per_env_agy_locks.release_all_once();
     drop(root_locks);
     drop(locks);
@@ -1022,9 +1053,7 @@ fn build_plan(discovery: &Discovery, args: &Args, single_service: bool) -> Resul
         }
     }
     // Before the program's user PATH entry (Windows): both edit one value.
-    if crate::policy().cli == crate::Cli::Multi {
-        plan_agy(discovery, &mut plan)?;
-    }
+    plan_agy(discovery, &mut plan)?;
     plan_vscode(discovery, &mut plan);
     plan_certificates(discovery, &mut plan)?;
     plan_data(discovery, &mut plan, single_service)?;
@@ -1574,30 +1603,67 @@ fn plan_codex(_discovery: &Discovery, product: &ProductDir, plan: &mut Plan) {
 
 // --------------------------------------------------------------- agy
 
-/// What `aitp agy login` wrote outside the program root: agy's token file
-/// (only while it holds one of this program's placeholders), the `agy`
-/// entry and the blocks that put it on `PATH` (only as written).
+/// What `init-antigravity` / `aitp agy login` wrote outside the program
+/// root: agy's token file (only while it holds one of this program's Broker
+/// or Gateway placeholders), the `agy` entry and the blocks that put it on
+/// `PATH` (only as written). Read-only inspection only (`Repair::Inspect`,
+/// `B10`); emits zero items when this root has no owned Agy state.
 fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
     use crate::agy_cli::{self, AgyToken};
     let root = &discovery.root;
-    let file = crate::agy_credentials::CredentialStore::new(root.clone())
-        .load()
+    if discovery.home_is_link {
+        if crate::agy_gateway::has_any_agy_state(root) {
+            plan.note(
+                Area::Agy,
+                format!("agy sign-in and entry of {}", root.display()),
+                Outcome::Kept(format!(
+                    "{brand_product} home is reached through a symbolic link; kept with it",
+                    brand_product = BRAND.product_name
+                )),
+            );
+        }
+        return Ok(());
+    }
+    let has_root_agy_state = crate::agy_gateway::has_any_agy_state(root);
+    let broker = crate::agy_credentials::CredentialStore::new(root.clone())
+        .load_inspect()
         .ok()
         .flatten();
-    if discovery.home_is_link {
-        plan.note(
-            Area::Agy,
-            format!("agy sign-in and entry of {}", root.display()),
-            Outcome::Kept(format!(
-                "{brand_product} home is reached through a symbolic link; kept with it",
-                brand_product = BRAND.product_name
-            )),
-        );
-        return Ok(());
+    let gw = crate::agy_gateway::read_gateway_inspect(root)
+        .ok()
+        .flatten();
+    // Snapshot SHA-256 digests of Agy state files for per-env confirmation
+    // verification (`B10`).
+    for name in [
+        crate::agy_credentials::ENABLED_FILE,
+        crate::agy_gateway::GATEWAY_FILE,
+        crate::agy_credentials::CREDENTIALS_FILE,
+        agy_cli::SHELL_STATE_FILE,
+    ] {
+        let path = root.join(name);
+        if fs::symlink_metadata(&path).is_ok() {
+            plan.confirmed_agy_digests
+                .insert(path.clone(), agy_cli::file_sha256(&path));
+        }
     }
     let token = agy_cli::agy_token_path(&discovery.home);
     // One read: what is checked is what the removal compares against.
     let (read, bytes) = agy_cli::read_agy_token_bytes(&token);
+    let token_is_ours = matches!(
+        &read,
+        AgyToken::RefreshToken(value)
+            if crate::agy_gateway::is_recorded_any_placeholder(
+                value,
+                broker.as_ref(),
+                gw.as_ref(),
+            )
+    );
+    // If THIS root has no owned Agy state and the token isn't ours, emit
+    // ZERO items (keeps `plain_uninstall` golden byte-identical and avoids
+    // noisy notes about unrelated native `agy` logins, `B10`).
+    if !has_root_agy_state && !token_is_ours {
+        return Ok(());
+    }
     match (read, bytes) {
         (AgyToken::Missing, _) => {}
         (AgyToken::NotRegular, _) => plan.note(
@@ -1611,8 +1677,13 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
             Outcome::Kept(format!("not checked ({why}); agy's own file")),
         ),
         (AgyToken::RefreshToken(value), Some(original))
-            if agy_cli::is_recorded_placeholder(&value, file.as_ref()) =>
+            if crate::agy_gateway::is_recorded_any_placeholder(
+                &value,
+                broker.as_ref(),
+                gw.as_ref(),
+            ) =>
         {
+            plan.has_agy_token_action = true;
             let index = plan.items.len();
             plan.act(
                 Area::Agy,
@@ -1655,7 +1726,7 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
             )),
         ),
     }
-    let state = agy_cli::read_shell_state(root);
+    let state = agy_cli::read_shell_state_inspect(root);
     for record in &state.files {
         let label = format!("agy entry block in {}", record.path.display());
         match fs::symlink_metadata(&record.path) {
@@ -1754,13 +1825,17 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
                     )),
                 ),
             }
-            // Windows' set-aside copies are Windows' only.
-            let leftover = |name: &str| {
-                agy_cli::is_entry_leftover(name)
-                    && (cfg!(windows) || !name.starts_with(agy_cli::SET_ASIDE_PREFIX))
-            };
-            for path in matching_files(&shims, leftover)? {
-                plan.remove_file(Area::Agy, path);
+            // Windows' set-aside copies are Windows' only, and only when the
+            // shim entry is owned by us (or absent with our record) (`B9`).
+            let owner = agy_cli::entry_owner(&shims);
+            if owner != agy_cli::EntryOwner::Foreign {
+                let leftover = |name: &str| {
+                    agy_cli::is_entry_leftover(name)
+                        && (cfg!(windows) || !name.starts_with(agy_cli::SET_ASIDE_PREFIX))
+                };
+                for path in matching_files(&shims, leftover)? {
+                    plan.remove_file(Area::Agy, path);
+                }
             }
             plan.remove_empty_dir(Area::Agy, shims.clone());
         }
@@ -2218,6 +2293,16 @@ fn verify_per_env_agy_unchanged(
             bail!(
                 "{} appeared after confirmation; rerun `{bin} uninstall`. Nothing was removed",
                 lock.path.display(),
+                bin = BRAND.binary_name
+            );
+        }
+    }
+    for (path, expected_digest) in &confirmed.confirmed_agy_digests {
+        let current_digest = crate::agy_cli::file_sha256(path);
+        if &current_digest != expected_digest {
+            bail!(
+                "{} changed after confirmation; rerun `{bin} uninstall`. Nothing was removed",
+                path.display(),
                 bin = BRAND.binary_name
             );
         }

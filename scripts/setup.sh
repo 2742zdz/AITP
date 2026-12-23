@@ -49,6 +49,17 @@ Usage: setup.sh --base-url URL --api-key KEY [options]
   --no-start           Configure, but do not start the local proxy service
                        and do not run `aitp migrate` (run it later).
   --codex              Also configure Codex (`aitp init-codex`).
+  --antigravity-only   Only configure Antigravity Gateway mode
+                       (`aitp init-antigravity`); do not configure Claude Code
+                       or Codex.
+  --antigravity        Also configure Antigravity Gateway mode
+                       (`aitp init-antigravity`). Requires
+                       --antigravity-api-key.
+  --antigravity-api-key KEY
+                       API key for Antigravity Gateway mode (visible in
+                       process argv while `aitp init-antigravity` runs).
+  --antigravity-replace
+                       Pass --replace to `aitp init-antigravity`.
   --install-only       Only install or update the program; configure nothing
                        and do not run `aitp migrate`
                        (--base-url and --api-key are then optional).
@@ -260,7 +271,14 @@ read_manifest() {
 # Removed on exit: the work directory and a staged file not yet renamed.
 cleanup_work=""
 staged=""
+# Key-bearing variables cleared on exit even on error.
+_cleanup_init_args=()
+_cleanup_codex_args=()
+_cleanup_agy_args=()
 cleanup() {
+  _cleanup_init_args=()
+  _cleanup_codex_args=()
+  _cleanup_agy_args=()
   [ -z "${cleanup_work}" ] || rm -rf -- "${cleanup_work}"
   [ -z "${staged}" ] || rm -f -- "${staged}"
 }
@@ -268,21 +286,24 @@ cleanup() {
 # --- main -------------------------------------------------------------------
 
 main() {
-  local base_url="" api_key="" have_key=0
+  local base_url="" have_key=0 have_agy_key=0
+  local +x api_key="" agy_api_key=""
   local download_base="${AITP_SETUP_DOWNLOAD_BASE:-}" install_dir="${AITP_INSTALL_DIR:-}"
   local releases="${AITP_SETUP_RELEASES_URL:-${GITHUB_RELEASES}}"
-  local no_start=0 codex=0 install_only=0 verbose=0 proxy_given=0
+  local no_start=0 codex=0 antigravity=0 antigravity_only=0 antigravity_replace=0
+  local install_only=0 verbose=0 proxy_given=0
   # Not exported, whatever the caller's environment holds under that name:
   # the proxy must not reach `aitp init` through the environment.
   local +x download_proxy=""
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --base-url|--api-key|--download-base|--install-dir|--proxy)
+      --base-url|--api-key|--antigravity-api-key|--download-base|--install-dir|--proxy)
         [ "$#" -ge 2 ] || die "missing value for $1"
         case "$1" in
           --base-url) base_url="$2" ;;
           --api-key) api_key="$2"; have_key=1 ;;
+          --antigravity-api-key) agy_api_key="$2"; have_agy_key=1 ;;
           --download-base) download_base="$2" ;;
           --install-dir) install_dir="$2" ;;
           --proxy) download_proxy="$2"; proxy_given=1 ;;
@@ -291,11 +312,15 @@ main() {
         ;;
       --base-url=*) base_url="${1#*=}"; shift ;;
       --api-key=*) api_key="${1#*=}"; have_key=1; shift ;;
+      --antigravity-api-key=*) agy_api_key="${1#*=}"; have_agy_key=1; shift ;;
       --download-base=*) download_base="${1#*=}"; shift ;;
       --install-dir=*) install_dir="${1#*=}"; shift ;;
       --proxy=*) download_proxy="${1#*=}"; proxy_given=1; shift ;;
       --no-start) no_start=1; shift ;;
       --codex) codex=1; shift ;;
+      --antigravity) antigravity=1; shift ;;
+      --antigravity-only) antigravity_only=1; shift ;;
+      --antigravity-replace) antigravity_replace=1; shift ;;
       --install-only) install_only=1; shift ;;
       --verbose) verbose=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -309,6 +334,28 @@ main() {
         ;;
     esac
   done
+
+  # Pre-download validation matrix for Antigravity flags (`B14`).
+  if [ "${install_only}" = 1 ]; then
+    [ "${antigravity}" = 0 ] || die "--antigravity cannot be used with --install-only"
+    [ "${antigravity_only}" = 0 ] || die "--antigravity-only cannot be used with --install-only"
+    [ "${have_agy_key}" = 0 ] || die "--antigravity-api-key cannot be used with --install-only"
+    [ "${antigravity_replace}" = 0 ] || die "--antigravity-replace cannot be used with --install-only"
+  fi
+  if [ "${antigravity_only}" = 1 ]; then
+    [ "${codex}" = 0 ] || die "--antigravity-only cannot be used with --codex"
+    [ "${antigravity}" = 0 ] || die "--antigravity-only cannot be used with --antigravity"
+    if [ "${have_key}" = 1 ] && [ "${have_agy_key}" = 1 ] && [ "${api_key}" != "${agy_api_key}" ]; then
+      die "--api-key and --antigravity-api-key conflict (values not shown)"
+    fi
+  fi
+  if [ "${antigravity}" = 1 ] && [ "${have_agy_key}" = 0 ]; then
+    die "--antigravity requires --antigravity-api-key"
+  fi
+  if [ "${antigravity}" = 0 ] && [ "${antigravity_only}" = 0 ]; then
+    [ "${have_agy_key}" = 0 ] || die "--antigravity-api-key requires --antigravity or --antigravity-only"
+    [ "${antigravity_replace}" = 0 ] || die "--antigravity-replace requires --antigravity or --antigravity-only"
+  fi
 
   if [ "${install_only}" = 0 ]; then
     [ -n "${base_url}" ] || { usage >&2; die "--base-url is required"; }
@@ -339,7 +386,11 @@ main() {
     manifest_url="${releases}/latest/download/${MANIFEST_NAME}"
   fi
 
-  if [ "${install_only}" = 0 ] && [ "${have_key}" = 0 ]; then
+  if [ "${install_only}" = 0 ] && [ "${antigravity_only}" = 1 ] && [ "${have_agy_key}" = 0 ] && [ "${have_key}" = 1 ]; then
+    agy_api_key="${api_key}"
+    have_agy_key=1
+  fi
+  if [ "${install_only}" = 0 ] && [ "${antigravity_only}" = 0 ] && [ "${have_key}" = 0 ]; then
     if { : </dev/tty; } 2>/dev/null; then
       printf 'API key for %s: ' "${base_url}" >/dev/tty
       IFS= read -r -s api_key </dev/tty || true
@@ -348,7 +399,16 @@ main() {
       die "--api-key is required (no terminal to ask for it)"
     fi
   fi
-  if [ "${install_only}" = 0 ]; then
+  if [ "${install_only}" = 0 ] && [ "${antigravity_only}" = 1 ] && [ "${have_agy_key}" = 0 ]; then
+    if { : </dev/tty; } 2>/dev/null; then
+      printf 'Antigravity Gateway API key for %s: ' "${base_url}" >/dev/tty
+      IFS= read -r -s agy_api_key </dev/tty || true
+      printf '\n' >/dev/tty
+    else
+      die "--antigravity-api-key (or --api-key) is required (no terminal to ask for it)"
+    fi
+  fi
+  if [ "${install_only}" = 0 ] && [ "${antigravity_only}" = 0 ]; then
     case "${api_key}" in
       ''|*[![:space:]]*) ;;
       *) api_key="" ;;
@@ -356,6 +416,16 @@ main() {
     [ -n "${api_key}" ] || die "the API key is empty"
     case "${api_key}" in
       *$'\n'*|*$'\r'*) die "the API key must be a single line" ;;
+    esac
+  fi
+  if [ "${install_only}" = 0 ] && { [ "${antigravity}" = 1 ] || [ "${antigravity_only}" = 1 ]; }; then
+    case "${agy_api_key}" in
+      ''|*[![:space:]]*) ;;
+      *) agy_api_key="" ;;
+    esac
+    [ -n "${agy_api_key}" ] || die "the Antigravity API key is empty"
+    case "${agy_api_key}" in
+      *$'\n'*|*$'\r'*) die "the Antigravity API key must be a single line" ;;
     esac
   fi
 
@@ -452,22 +522,47 @@ main() {
     detail "done (--install-only: nothing configured)"
   else
     local skip_start="${AITP_SKIP_START:-}"
-    # aitp prints only warnings; the summary below says the rest.
-    local brief=--brief
-    [ "${verbose}" = 0 ] || brief=""
+    local first_init=1
+    local init_updated
     [ "${no_start}" = 0 ] || skip_start=1
-    detail "configuring Claude Code (aitp init)"
-    AITP_BINARY_UPDATED="${updated}" AITP_SKIP_START="${skip_start}" \
-      "${install_path}" init --base-url "${base_url}" --api-key "${api_key}" ${brief:+"${brief}"} </dev/null ||
-      die "aitp init failed"
-    if [ "${codex}" = 1 ]; then
-      detail "configuring Codex (aitp init-codex)"
-      AITP_BINARY_UPDATED=0 AITP_SKIP_START="${skip_start}" \
-        "${install_path}" init-codex --base-url "${base_url}" --api-key "${api_key}" ${brief:+"${brief}"} </dev/null ||
-        die "aitp init-codex failed"
+    if [ "${antigravity_only}" = 0 ]; then
+      init_updated=0
+      if [ "${first_init}" = 1 ]; then init_updated="${updated}"; first_init=0; fi
+      _cleanup_init_args=(init --base-url "${base_url}" --api-key "${api_key}")
+      if [ "${verbose}" = 0 ]; then _cleanup_init_args+=(--brief); fi
+      detail "configuring Claude Code (aitp init)"
+      AITP_BINARY_UPDATED="${init_updated}" AITP_SKIP_START="${skip_start}" \
+        "${install_path}" "${_cleanup_init_args[@]}" </dev/null ||
+        die "aitp init failed"
+      _cleanup_init_args=()
+      if [ "${codex}" = 1 ]; then
+        init_updated=0
+        if [ "${first_init}" = 1 ]; then init_updated="${updated}"; first_init=0; fi
+        _cleanup_codex_args=(init-codex --base-url "${base_url}" --api-key "${api_key}")
+        if [ "${verbose}" = 0 ]; then _cleanup_codex_args+=(--brief); fi
+        detail "configuring Codex (aitp init-codex)"
+        AITP_BINARY_UPDATED="${init_updated}" AITP_SKIP_START="${skip_start}" \
+          "${install_path}" "${_cleanup_codex_args[@]}" </dev/null ||
+          die "aitp init-codex failed"
+        _cleanup_codex_args=()
+      fi
+    fi
+    api_key=""
+    if [ "${antigravity}" = 1 ] || [ "${antigravity_only}" = 1 ]; then
+      init_updated=0
+      if [ "${first_init}" = 1 ]; then init_updated="${updated}"; first_init=0; fi
+      _cleanup_agy_args=(init-antigravity --base-url "${base_url}" --api-key "${agy_api_key}")
+      if [ "${antigravity_replace}" = 1 ]; then _cleanup_agy_args+=(--replace); fi
+      if [ "${verbose}" = 0 ]; then _cleanup_agy_args+=(--brief); fi
+      detail "configuring Antigravity Gateway mode (aitp init-antigravity)"
+      AITP_BINARY_UPDATED="${init_updated}" AITP_SKIP_START="${skip_start}" \
+        "${install_path}" "${_cleanup_agy_args[@]}" </dev/null ||
+        die "aitp init-antigravity failed"
+      _cleanup_agy_args=()
     fi
   fi
   api_key=""
+  agy_api_key=""
 
   # Moves every environment's local proxy onto the one local service and
   # reports each environment. Only its exit status counts: 0 is success,
@@ -488,6 +583,8 @@ main() {
 
   if [ "${install_only}" = 1 ]; then
     note "Done: AITP ${final_version} is installed (nothing configured)."
+  elif [ "${antigravity_only}" = 1 ] && [ "${started}" = 0 ]; then
+    note "Done: Antigravity Gateway mode is set up; setup did not start the local proxy."
   elif [ "${started}" = 0 ]; then
     note "Done: Claude Code is set up for the AITP local proxy; setup did not start it."
   else
@@ -502,10 +599,16 @@ main() {
     note "Next: ${aitp_command} migrate"
   fi
   if [ "${install_only}" = 0 ]; then
-    if [ "${started}" = 0 ]; then
+    if [ "${antigravity_only}" = 1 ]; then
+      if [ "${started}" = 0 ]; then
+        note "Next: ${aitp_command} --environment default start, then run agy"
+      else
+        note "Next: run agy (new terminals) or ${aitp_command} agy"
+      fi
+    elif [ "${started}" = 0 ]; then
       # Only what was configured: a bare `start` also refreshes a separately
       # selected Codex environment's running proxy.
-      if [ "${codex}" = 1 ]; then
+      if [ "${codex}" = 1 ] || [ "${antigravity}" = 1 ]; then
         note "Next: ${aitp_command} start, then run claude"
       else
         note "Next: ${aitp_command} --environment claude start, then run claude"
@@ -515,6 +618,9 @@ main() {
     fi
     if [ "${codex}" = 1 ]; then
       note "Codex: run ${aitp_command} codex"
+    fi
+    if [ "${antigravity}" = 1 ]; then
+      note "Antigravity: run agy (new terminals) or ${aitp_command} agy"
     fi
     note "Check: ${aitp_command} doctor    Remove: ${aitp_command} uninstall"
     note "Manage providers: ${aitp_command} ui"

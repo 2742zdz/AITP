@@ -29,6 +29,13 @@ use std::time::{Duration, Instant};
 const AGY_TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token-unified";
 /// agy writes this next to its token file once a login completed.
 const AGY_SESSION_SUFFIX: &str = "-session";
+/// Brand-independent lock file next to agy's token file (`B6`). Always
+/// acquired non-blockingly (`try_lock`) in every caller so cross-root and
+/// cross-command deadlock is impossible.
+pub(crate) const TOKEN_LOCK_FILE: &str = ".agy-token.lock";
+const TOKEN_LOCK_BUSY_MSG: &str =
+    "another antigravity setup, login, or uninstall is updating the shared agy token file";
+const GATEWAY_ACCESS_TTL_SECS: i64 = 3599;
 /// The directory of the `agy` entry, under the program root.
 pub(crate) const SHIMS_DIR: &str = "shims";
 /// Windows: the entry copy's record of the program and root it runs.
@@ -80,12 +87,14 @@ fn forwarded_variable() -> String {
 
 /// Windows: a record the entry `exe` may follow: an absolute program that
 /// is neither an entry (its own name, a record next to it) nor the entry
-/// itself, for the root whose entry directory holds `exe`.
+/// itself, for the root whose entry directory holds `exe`, and (for v2)
+/// belonging to this brand.
 #[cfg(windows)]
 fn trusted_record(record: &ShimRecord, exe: &Path) -> bool {
     let program = &record.program;
     let entry_dir = exe.parent().and_then(|dir| dunce::canonicalize(dir).ok());
-    program.is_absolute()
+    record.matches_brand()
+        && program.is_absolute()
         && record.root.is_absolute()
         && program.is_file()
         && !program
@@ -119,17 +128,263 @@ impl AgyCommand {
     }
 }
 
-fn usage() -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InitAntigravityArgs {
+    pub(crate) base_url: String,
+    pub(crate) api_key: String,
+    pub(crate) brief: bool,
+    pub(crate) replace: bool,
+}
+
+fn init_antigravity_usage() -> String {
     let bin = BRAND.binary_name;
     format!(
-        "Usage:\n  {bin} agy login [--no-browser] [--replace]\n  {bin} agy logout\n  {bin} agy status\n  {bin} agy [--] [agy arguments]"
+        "Usage:\n  {bin} init-antigravity --base-url <url> [--api-key <key>] [--replace] [--brief]\n  {bin} init-antigravity <base_url> <api_key> [--replace] [--brief]"
     )
+}
+
+pub(crate) fn usage_lines() -> String {
+    let bin = BRAND.binary_name;
+    let mut text = format!(
+        "\n  {bin} init-antigravity --base-url <url> [--api-key <key>] [--replace] [--brief]  # configure Antigravity Gateway mode\n"
+    );
+    if crate::policy().cli == crate::product_policy::Cli::Multi {
+        text.push_str(&format!(
+            "  {bin} agy login [--no-browser] [--replace]                       # sign in to agy through {bin}\n"
+        ));
+    }
+    text.push_str(&format!(
+        "  {bin} agy logout                                                 # sign out of agy\n  {bin} agy status                                                 # show the agy setup and mode\n  {bin} agy [--] [agy arguments]                                   # run agy through {bin} (what the `agy` entry does)\n  {bin} doctor antigravity                                         # check Antigravity configuration"
+    ));
+    text
+}
+
+/// Parses `<bin> init-antigravity ...` without ever echoing raw secret values.
+pub(crate) fn parse_init_antigravity(args: &[String]) -> Result<InitAntigravityArgs> {
+    let mut base_url: Option<String> = None;
+    let mut api_key: Option<String> = None;
+    let mut brief = false;
+    let mut replace = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--base-url" => {
+                i += 1;
+                let value = args.get(i).with_context(|| {
+                    format!(
+                        "Missing value for --base-url\n\n{}",
+                        init_antigravity_usage()
+                    )
+                })?;
+                if base_url.replace(value.clone()).is_some() {
+                    bail!("--base-url given twice");
+                }
+            }
+            "--api-key" => {
+                i += 1;
+                let value = args.get(i).with_context(|| {
+                    format!(
+                        "Missing value for --api-key\n\n{}",
+                        init_antigravity_usage()
+                    )
+                })?;
+                if api_key.replace(value.clone()).is_some() {
+                    bail!("--api-key given twice");
+                }
+            }
+            "--brief" => brief = true,
+            "--replace" => replace = true,
+            "-h" | "--help" => bail!("{}", init_antigravity_usage()),
+            _ if arg.starts_with("--base-url=") => {
+                let value = &arg["--base-url=".len()..];
+                if base_url.replace(value.to_string()).is_some() {
+                    bail!("--base-url given twice");
+                }
+            }
+            _ if arg.starts_with("--api-key=") => {
+                let value = &arg["--api-key=".len()..];
+                if api_key.replace(value.to_string()).is_some() {
+                    bail!("--api-key given twice");
+                }
+            }
+            _ if arg.starts_with('-') => {
+                // Only show the option name (never a value after `=`).
+                let name = arg.split('=').next().unwrap_or(arg);
+                bail!(
+                    "Unknown option for `init-antigravity`: {name}\n\n{}",
+                    init_antigravity_usage()
+                );
+            }
+            value => {
+                if positionals.len() >= 2 {
+                    bail!(
+                        "Unexpected positional argument for `init-antigravity` (value not shown)\n\n{}",
+                        init_antigravity_usage()
+                    );
+                }
+                positionals.push(value.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let mut iter = positionals.into_iter();
+    if base_url.is_none()
+        && let Some(value) = iter.next()
+    {
+        base_url = Some(value);
+    }
+    if api_key.is_none()
+        && let Some(value) = iter.next()
+    {
+        api_key = Some(value);
+    }
+    if iter.next().is_some() {
+        bail!(
+            "Unexpected positional argument for `init-antigravity` (value not shown)\n\n{}",
+            init_antigravity_usage()
+        );
+    }
+
+    let raw_url = base_url
+        .with_context(|| format!("--base-url is required\n\n{}", init_antigravity_usage()))?;
+    let base_url = crate::agy_gateway::validate_gateway_base_url(&raw_url)?;
+    let raw_key = match api_key {
+        Some(key) => key,
+        None => read_secret_from_tty(&format!("Antigravity Gateway API key for {base_url}: "))?,
+    };
+    let api_key = crate::agy_gateway::validate_gateway_api_key(&raw_key)?;
+
+    Ok(InitAntigravityArgs {
+        base_url,
+        api_key,
+        brief,
+        replace,
+    })
+}
+
+fn read_secret_from_tty(prompt: &str) -> Result<String> {
+    use std::io::Write;
+    let bin = BRAND.binary_name;
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::io::AsRawFd;
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .with_context(|| {
+                format!(
+                    "--api-key is required (no terminal to prompt for it; run `{bin} init-antigravity --base-url <url> --api-key <key>`)"
+                )
+            })?;
+        let fd = tty.as_raw_fd();
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+            bail!("--api-key is required (terminal attributes unavailable)");
+        }
+        struct RestoreTermios {
+            fd: libc::c_int,
+            original: libc::termios,
+        }
+        impl Drop for RestoreTermios {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+                }
+            }
+        }
+        let mut hidden = original;
+        hidden.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } != 0 {
+            bail!("--api-key is required (could not disable terminal echo)");
+        }
+        let _restore = RestoreTermios { fd, original };
+        let mut writer = tty.try_clone()?;
+        write!(writer, "{prompt}")?;
+        writer.flush()?;
+        let mut line = String::new();
+        let mut reader = BufReader::new(tty);
+        let read_res = reader.read_line(&mut line);
+        let _ = writeln!(writer);
+        let _ = writer.flush();
+        read_res.context("failed to read API key from terminal")?;
+        // Strip only trailing line endings so raw control chars inside the key
+        // are still rejected by validate_gateway_api_key.
+        while line.ends_with(['\n', '\r']) {
+            line.pop();
+        }
+        Ok(line)
+    }
+    #[cfg(windows)]
+    {
+        use std::io::BufRead;
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let mut mode: u32 = 0;
+        if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+            bail!(
+                "--api-key is required (no interactive console to prompt for it; run `{bin} init-antigravity --base-url <url> --api-key <key>`)"
+            );
+        }
+        struct RestoreConsoleMode {
+            handle: windows_sys::Win32::Foundation::HANDLE,
+            mode: u32,
+        }
+        impl Drop for RestoreConsoleMode {
+            fn drop(&mut self) {
+                unsafe {
+                    SetConsoleMode(self.handle, self.mode);
+                }
+            }
+        }
+        if unsafe { SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) } == 0 {
+            bail!("--api-key is required (could not disable console echo)");
+        }
+        let _restore = RestoreConsoleMode { handle, mode };
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        let read_res = std::io::stdin().lock().read_line(&mut line);
+        eprintln!();
+        read_res.context("failed to read API key from console")?;
+        while line.ends_with(['\n', '\r']) {
+            line.pop();
+        }
+        Ok(line)
+    }
+}
+
+fn usage() -> String {
+    let bin = BRAND.binary_name;
+    if crate::policy().cli == crate::product_policy::Cli::Multi {
+        format!(
+            "Usage:\n  {bin} agy login [--no-browser] [--replace]\n  {bin} agy logout\n  {bin} agy status\n  {bin} agy [--] [agy arguments]"
+        )
+    } else {
+        format!("Usage:\n  {bin} agy logout\n  {bin} agy status\n  {bin} agy [--] [agy arguments]")
+    }
 }
 
 /// `aitp agy …`.
 pub(crate) fn parse(args: &[String]) -> Result<AgyCommand> {
+    parse_with_cli(args, crate::policy().cli)
+}
+
+fn parse_with_cli(args: &[String], cli: crate::product_policy::Cli) -> Result<AgyCommand> {
+    let bin = BRAND.binary_name;
     match args.first().map(String::as_str) {
         Some("login") => {
+            if cli != crate::product_policy::Cli::Multi {
+                bail!(
+                    "Antigravity Broker `login` is not available in this build; run `{bin} init-antigravity --base-url <url>` to configure Gateway mode"
+                );
+            }
             let (mut no_browser, mut replace) = (false, false);
             for arg in &args[1..] {
                 match arg.as_str() {
@@ -164,25 +419,46 @@ pub(crate) fn parse(args: &[String]) -> Result<AgyCommand> {
     }
 }
 
-/// `agy …` through the entry: agy's own arguments, except its sign-in
-/// commands, which this program owns.
-pub(crate) fn parse_entry(args: &[String]) -> Result<AgyCommand> {
+/// Refuses managed `agy login` / `agy logout` subcommands when routed through
+/// this program, preserving `--version`, `--help`, and `login --status`.
+fn refuse_managed_agy_subcommand(args: &[String], gateway: bool) -> Result<()> {
     let bin = BRAND.binary_name;
+    let product = BRAND.product_name;
     match args.first().map(String::as_str) {
-        // A read-only check of the current sign-in goes to agy.
-        Some("login") if args[1..] == ["--status".to_string()] => {
-            Ok(AgyCommand::Run(args.to_vec()))
+        Some("login") if args[1..] == ["--status".to_string()] => Ok(()),
+        Some("login") => {
+            if gateway || crate::policy().cli != crate::product_policy::Cli::Multi {
+                bail!(
+                    "agy is managed in Gateway mode by {product}: run `{bin} init-antigravity --base-url <url>` (or `{bin} agy logout` first)"
+                );
+            }
+            bail!(
+                "agy signs in through {product} here: run `{bin} agy login` (add --no-browser to paste the code by hand)"
+            );
         }
-        Some("login") => bail!(
-            "agy signs in through {product} here: run `{bin} agy login` (add --no-browser to paste the code by hand)",
-            product = BRAND.product_name
-        ),
-        Some("logout") => bail!(
-            "agy signs out through {product} here: run `{bin} agy logout`",
-            product = BRAND.product_name
-        ),
-        _ => Ok(AgyCommand::Run(args.to_vec())),
+        Some("logout") => bail!("agy signs out through {product} here: run `{bin} agy logout`"),
+        _ => Ok(()),
     }
+}
+
+/// `agy …` through the entry: agy's own arguments, except its sign-in
+/// commands, which this program owns. On Windows, `prepare_entry` forwards
+/// to `<program> agy -- <args>` where `launch` enforces the mode-aware check.
+pub(crate) fn parse_entry(args: &[String]) -> Result<AgyCommand> {
+    #[cfg(not(windows))]
+    {
+        let gateway = crate::environment_scope::layout()
+            .ok()
+            .is_some_and(|(_, root)| {
+                matches!(
+                    crate::agy_gateway::read_listener_inspect(&root),
+                    Ok(crate::agy_gateway::ListenerRead::V2(cfg))
+                        if cfg.mode == crate::agy_gateway::AgyMode::Gateway
+                )
+            });
+        refuse_managed_agy_subcommand(args, gateway)?;
+    }
+    Ok(AgyCommand::Run(args.to_vec()))
 }
 
 /// Whether this process was started as the `agy` entry: on Unix through the
@@ -324,6 +600,85 @@ pub(crate) fn agy_session_path(token: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+pub(crate) fn agy_token_lock_path(home: &Path) -> PathBuf {
+    home.join(".gemini")
+        .join("antigravity-cli")
+        .join(TOKEN_LOCK_FILE)
+}
+
+/// Brand-independent non-blocking token lock (`B6`). Creates the parent dir
+/// when missing (used by `init-antigravity`, Broker `agy login`, `agy logout`).
+pub(crate) fn try_lock_token_file(home: &Path) -> Result<std::fs::File> {
+    let path = agy_token_lock_path(home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let file = crate::private_file::open_lock(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("{TOKEN_LOCK_BUSY_MSG}"),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
+/// Read-safe non-blocking token lock for `uninstall`: returns `Ok(None)` when
+/// `~/.gemini/antigravity-cli` does not exist (never creates Google's dir).
+pub(crate) fn try_lock_token_file_if_present(
+    home: &Path,
+) -> Result<Option<(PathBuf, std::fs::File, bool)>> {
+    let path = agy_token_lock_path(home);
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    if !parent.is_dir() {
+        return Ok(None);
+    }
+    let pre_existing = std::fs::symlink_metadata(&path).is_ok();
+    let file = crate::private_file::open_lock(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some((path, file, pre_existing))),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("{TOKEN_LOCK_BUSY_MSG}"),
+        Err(std::fs::TryLockError::Error(error)) => {
+            drop(file);
+            if !pre_existing {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(error).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
+fn logout_pending_marker_path(token_path: &Path) -> PathBuf {
+    token_path.with_file_name(format!(".agy-logout-pending.{}", BRAND.binary_name))
+}
+
+fn write_logout_pending_marker(token_path: &Path, root: &Path) -> Result<()> {
+    let marker = logout_pending_marker_path(token_path);
+    let payload = serde_json::json!({ "root": root.to_string_lossy() });
+    let bytes = serde_json::to_vec(&payload)?;
+    crate::private_file::write(&marker, &bytes)
+}
+
+fn logout_pending_marker_matches(token_path: &Path, root: &Path) -> bool {
+    let marker = logout_pending_marker_path(token_path);
+    let Ok(bytes) = std::fs::read(&marker) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value.get("root").and_then(|v| v.as_str()) == Some(&*root.to_string_lossy())
+}
+
+fn clear_logout_pending_marker(token_path: &Path, root: &Path) {
+    if logout_pending_marker_matches(token_path, root) {
+        let _ = creds::remove_if_present(&logout_pending_marker_path(token_path));
+    }
+}
+
 // ------------------------------------------------------------------ agy's token file
 
 /// What agy's own token file holds.
@@ -342,11 +697,36 @@ pub(crate) enum AgyToken {
 #[derive(Deserialize)]
 struct TokenFile {
     token: TokenPart,
+    #[serde(default)]
+    auth_method: Option<String>,
+    #[serde(default)]
+    unified: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct TokenPart {
     refresh_token: String,
+    #[serde(default)]
+    access_token: Option<String>,
+}
+
+/// Validates whether `bytes` matches a Gateway placeholder token file exactly
+/// (both `refresh_token` AND `access_token`, plus `auth_method`/`unified`, `N3`).
+pub(crate) fn matches_gateway_token_bytes(
+    bytes: &[u8],
+    gw: &crate::agy_gateway::GatewayCredentials,
+) -> bool {
+    let Ok(parsed) = serde_json::from_slice::<TokenFile>(bytes) else {
+        return false;
+    };
+    creds::constant_time_eq(&parsed.token.refresh_token, gw.placeholder_refresh.expose())
+        && parsed
+            .token
+            .access_token
+            .as_deref()
+            .is_some_and(|at| creds::constant_time_eq(at, gw.placeholder_access.expose()))
+        && parsed.auth_method.as_deref() == Some("consumer")
+        && parsed.unified == Some(true)
 }
 
 /// agy's token file in `bytes` (a field given twice is refused).
@@ -420,18 +800,26 @@ pub(crate) fn is_recorded_placeholder(token: &str, file: Option<&CredentialFile>
 }
 
 /// Removes agy's token file and its session marker when the file holds a
-/// placeholder this root recorded; what was done. The file is moved aside
-/// first and removed only when it still holds the bytes that were checked
-/// (a sign-in written meanwhile is put back or kept).
-fn remove_agy_files_if_ours(token_path: &Path, file: Option<&CredentialFile>) -> Result<String> {
+/// placeholder this root recorded (Broker or Gateway); what was done. The file
+/// is moved aside first and removed only when it still holds the bytes that
+/// were checked (a sign-in written meanwhile is put back or kept). A durable
+/// `.agy-logout-pending.<brand>` marker proves ownership of an empty
+/// `-session` left behind if removal was interrupted between the two files.
+fn remove_agy_files_if_ours(
+    token_path: &Path,
+    root: &Path,
+    broker: Option<&CredentialFile>,
+    gw: Option<&crate::agy_gateway::GatewayStoreFile>,
+) -> Result<String> {
     let (token, checked) = read_agy_token_bytes(token_path);
     match token {
         AgyToken::Missing => {
-            // An empty marker left by an earlier removal that stopped
-            // between the two files.
             let session = agy_session_path(token_path);
-            if read_session(&session) == Session::Empty {
+            if read_session(&session) == Session::Empty
+                && logout_pending_marker_matches(token_path, root)
+            {
                 creds::remove_if_present(&session)?;
+                clear_logout_pending_marker(token_path, root);
                 return Ok(format!("removed agy's leftover {}", session.display()));
             }
             Ok("agy has no saved sign-in".into())
@@ -444,7 +832,10 @@ fn remove_agy_files_if_ours(token_path: &Path, file: Option<&CredentialFile>) ->
             "agy's token file {} was left as it is ({why})",
             token_path.display()
         )),
-        AgyToken::RefreshToken(token) if is_recorded_placeholder(&token, file) => {
+        AgyToken::RefreshToken(token)
+            if crate::agy_gateway::is_recorded_any_placeholder(&token, broker, gw) =>
+        {
+            write_logout_pending_marker(token_path, root)?;
             let name = token_path
                 .file_name()
                 .and_then(OsStr::to_str)
@@ -459,6 +850,7 @@ fn remove_agy_files_if_ours(token_path: &Path, file: Option<&CredentialFile>) ->
             let unchanged = is_regular_file(&aside)
                 && std::fs::read(&aside).ok().as_deref() == checked.as_deref();
             if !unchanged {
+                clear_logout_pending_marker(token_path, root);
                 if std::fs::symlink_metadata(token_path).is_err() {
                     std::fs::rename(&aside, token_path)
                         .with_context(|| format!("failed to put {} back", token_path.display()))?;
@@ -478,12 +870,15 @@ fn remove_agy_files_if_ours(token_path: &Path, file: Option<&CredentialFile>) ->
             if read_session(&session) == Session::Empty {
                 creds::remove_if_present(&session)?;
             }
+            clear_logout_pending_marker(token_path, root);
             Ok("removed agy's saved placeholder sign-in".into())
         }
         AgyToken::RefreshToken(token) => Ok(format!(
             "agy's token file {} holds {}, not this {product} home's; left as it is",
             token_path.display(),
-            if creds::is_placeholder_shape(&token) {
+            if creds::is_placeholder_shape(&token)
+                || crate::agy_gateway::is_gateway_placeholder_shape(&token)
+            {
                 format!("another {} sign-in", BRAND.product_name)
             } else {
                 "agy's own sign-in".to_string()
@@ -518,6 +913,7 @@ fn is_entry_dir(directory: &Path) -> bool {
                 SHELL_STATE_FILE,
                 creds::ENABLED_FILE,
                 creds::CREDENTIALS_FILE,
+                crate::agy_gateway::GATEWAY_FILE,
             ]
             .iter()
             .any(|file| root.join(file).exists())
@@ -936,6 +1332,47 @@ fn informational(args: &[String]) -> bool {
     )
 }
 
+fn ensure_gateway_ready(
+    paths: &Paths,
+    config: &crate::AppConfig,
+    desired: &crate::agy_gateway::ListenerConfig,
+) -> Result<SocketAddr> {
+    let ca_pem = std::fs::read_to_string(&config.ca_cert_path)
+        .with_context(|| format!("failed to read {}", config.ca_cert_path))?;
+    let ca_key_pem = std::fs::read_to_string(&config.ca_key_path)
+        .with_context(|| format!("failed to read {}", config.ca_key_path))?;
+    if let Ok(address) =
+        crate::agy_gateway::verify_readiness(&paths.root, &ca_pem, &ca_key_pem, desired)
+    {
+        return Ok(address);
+    }
+    match crate::policy().service_topology {
+        crate::ServiceTopology::Single if crate::service_ops::active_single()?.is_some() => {
+            if let Err(reload_err) = crate::service_ops::reload_active() {
+                crate::service_ops::start_active().with_context(|| {
+                    format!("failed to start service after reload failed: {reload_err:#}")
+                })?;
+            }
+        }
+        _ => {
+            crate::start_managed_service_after_initialization(true)?;
+        }
+    }
+    crate::agy_gateway::wait_for_desired_state(
+        &paths.root,
+        &ca_pem,
+        &ca_key_pem,
+        desired,
+        Instant::now() + READY_WAIT,
+    )?
+    .with_context(|| {
+        format!(
+            "the agy Gateway listener did not become ready; see `{bin} logs`",
+            bin = BRAND.binary_name
+        )
+    })
+}
+
 fn launch(paths: &Paths, args: &[String]) -> Result<()> {
     if informational(args) {
         // Nothing to sign in or refresh (also before the setup): agy as it
@@ -945,6 +1382,61 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
         return run_agy(command);
     }
     let bin = BRAND.binary_name;
+    let listener = crate::agy_gateway::read_listener_strict(&paths.root)
+        .map_err(|error| anyhow::anyhow!("cannot read agy listener state ({error})"))?;
+    if let crate::agy_gateway::ListenerRead::V2(ref cfg) = listener
+        && cfg.mode == crate::agy_gateway::AgyMode::Gateway
+    {
+        refuse_managed_agy_subcommand(args, true)?;
+        let config = configured()?;
+        let (gw_creds, config_digest) = match crate::agy_gateway::resolve_activation(&paths.root) {
+            crate::agy_gateway::ResolvedActivation::Gateway {
+                creds,
+                config_digest,
+                ..
+            } => (creds, config_digest),
+            other => bail!(
+                "Antigravity Gateway configuration is invalid ({other:?}); run `{bin} init-antigravity --base-url <url>` to repair it"
+            ),
+        };
+        let token_path = paths.agy_token();
+        let (token, token_bytes) = read_agy_token_bytes(&token_path);
+        match (token, token_bytes) {
+            (AgyToken::RefreshToken(_), Some(bytes))
+                if matches_gateway_token_bytes(&bytes, &gw_creds) => {}
+            (AgyToken::Missing, _) => bail!(
+                "agy has no saved Gateway placeholder token; run `{bin} init-antigravity --base-url <url>`"
+            ),
+            (AgyToken::NotRegular, _) => bail!(
+                "agy's token file {} is not a regular file; remove it yourself, then run `{bin} init-antigravity --base-url <url>`",
+                token_path.display()
+            ),
+            _ => bail!(
+                "agy's token file {} does not match this {product} home's Gateway credentials; run `{bin} init-antigravity --base-url <url> --replace`",
+                token_path.display(),
+                product = BRAND.product_name
+            ),
+        }
+        if read_session(&agy_session_path(&token_path)) != Session::Empty {
+            bail!(
+                "agy's session marker is missing or invalid; run `{bin} init-antigravity --base-url <url>`"
+            );
+        }
+        #[cfg(windows)]
+        refresh_entry(&paths.root);
+        let desired =
+            crate::agy_gateway::ListenerConfig::gateway(gw_creds.generation, config_digest);
+        let endpoint = ensure_gateway_ready(paths, &config, &desired)?;
+        let mut command = agy_command(paths, Some((endpoint, &config.ca_cert_path)))?;
+        command.args(args);
+        return run_agy(command);
+    }
+    if crate::policy().cli != crate::product_policy::Cli::Multi {
+        bail!(
+            "Antigravity Gateway mode is not configured; run `{bin} init-antigravity --base-url <url>`"
+        );
+    }
+    refuse_managed_agy_subcommand(args, false)?;
     ensure_not_gateway_mode(&paths.root)?;
     let config = configured()?;
     let file = paths.store().load().ok().flatten();
@@ -1153,18 +1645,38 @@ pub(crate) fn read_session(path: &Path) -> Session {
 fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
     let bin = BRAND.binary_name;
     let product = BRAND.product_name;
+    if crate::policy().cli != crate::product_policy::Cli::Multi {
+        bail!(
+            "Antigravity Broker `login` is not available in this build; run `{bin} init-antigravity --base-url <url>` to configure Gateway mode"
+        );
+    }
     let config = configured()?;
     if crate::service_ops::active_single()?.is_none() {
         bail!("agy needs the single background service; run `{bin} migrate` first");
     }
     let _lock = lock_command(&paths.root)?;
-    let _listener = ensure_not_gateway_mode(&paths.root)?;
+    let listener = crate::agy_gateway::read_listener_strict(&paths.root)
+        .map_err(|error| anyhow::anyhow!("cannot read agy listener state ({error})"))?;
+    let is_gateway = matches!(
+        listener,
+        crate::agy_gateway::ListenerRead::V2(ref cfg)
+            if cfg.mode == crate::agy_gateway::AgyMode::Gateway
+    );
+    if is_gateway && !replace {
+        bail!(
+            "Antigravity is configured in Gateway mode; run `{bin} agy logout` or `{bin} agy login --replace` to switch to Broker mode"
+        );
+    }
     let store = paths.store();
     let file = store
         .load()
         .map_err(|error| anyhow::anyhow!("cannot read {}: {error:?}", store.path().display()))?;
+    let gw = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .map_err(|error| anyhow::anyhow!("cannot read agy gateway state ({error})"))?;
+    // Acquire the shared home token lock from preflight through finish_login (`B6`).
+    let _token_lock = try_lock_token_file(&paths.home)?;
     // A sign-in that is not this root's is never replaced unless asked to.
-    may_replace_agy_token(paths, file.as_ref(), replace)?;
+    may_replace_agy_token(paths, file.as_ref(), gw.as_ref(), replace)?;
     let search = std::env::var_os("PATH").unwrap_or_default();
     if find_real_agy(&search, &paths.home, &paths.shims()).is_none() {
         bail!(
@@ -1175,7 +1687,16 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
     for line in install_entry(paths)? {
         println!("{line}");
     }
-    ensure_broker_listener_enabled(&paths.root)?;
+    if is_gateway {
+        crate::agy_gateway::commit_broker_mode(&paths.root)?;
+        crate::agy_gateway::retire_gateway_credentials(&paths.root)?;
+    } else {
+        ensure_broker_listener_enabled(&paths.root)?;
+        // Independent residual Gateway cleanup even when already in Broker mode (`B7`).
+        if crate::agy_gateway::gateway_store_has_creds(gw.as_ref()) {
+            crate::agy_gateway::retire_gateway_credentials(&paths.root)?;
+        }
+    }
     let endpoint = ensure_ready(paths, &config, true)?;
     let mut command = agy_command(paths, Some((endpoint, &config.ca_cert_path)))?;
     command.arg("login");
@@ -1184,7 +1705,10 @@ fn login(paths: &Paths, no_browser: bool, replace: bool) -> Result<()> {
     }
     // Again right before agy may write its file (time passed).
     let file = store.load().ok().flatten();
-    may_replace_agy_token(paths, file.as_ref(), replace)?;
+    let gw = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .ok()
+        .flatten();
+    may_replace_agy_token(paths, file.as_ref(), gw.as_ref(), replace)?;
     // agy gives up after 5 minutes without an authorization code.
     println!(
         "Finish signing in within 5 minutes: agy stops waiting for the authorization code after that (run `{bin} agy login` again then)."
@@ -1221,6 +1745,7 @@ fn finish_login(
 fn may_replace_agy_token(
     paths: &Paths,
     file: Option<&CredentialFile>,
+    gw: Option<&crate::agy_gateway::GatewayStoreFile>,
     replace: bool,
 ) -> Result<()> {
     let bin = BRAND.binary_name;
@@ -1235,16 +1760,25 @@ fn may_replace_agy_token(
     }
     match read_agy_token(&path) {
         AgyToken::Missing => Ok(()),
-        AgyToken::RefreshToken(token) if is_recorded_placeholder(&token, file) => Ok(()),
+        AgyToken::RefreshToken(token)
+            if crate::agy_gateway::is_recorded_any_placeholder(&token, file, gw) =>
+        {
+            Ok(())
+        }
         AgyToken::NotRegular => bail!(
             "agy's token file {} is not a regular file; {product} does not write through it. Remove it yourself and run `{bin} agy login` again",
             path.display()
         ),
         _ if replace => Ok(()),
-        AgyToken::RefreshToken(token) if creds::is_placeholder_shape(&token) => bail!(
-            "agy is signed in through another {product} home ({}); run `{bin} agy login --replace` to sign in through this one instead",
-            path.display()
-        ),
+        AgyToken::RefreshToken(token)
+            if creds::is_placeholder_shape(&token)
+                || crate::agy_gateway::is_gateway_placeholder_shape(&token) =>
+        {
+            bail!(
+                "agy is signed in through another {product} home ({}); run `{bin} agy login --replace` to sign in through this one instead",
+                path.display()
+            )
+        }
         AgyToken::RefreshToken(_) => bail!(
             "agy is already signed in with its own Google login ({}); run `{bin} agy login --replace` to sign in through {product} instead (that sign-in is not kept)",
             path.display()
@@ -1284,20 +1818,691 @@ fn run_login(
         .with_context(|| format!("the login did not complete through this program; {retry}"))
 }
 
+// ------------------------------------------------------------------ init-antigravity
+
+fn is_standalone_agy_config(cfg: &crate::AppConfig, root: &Path) -> bool {
+    let no_default = cfg.base_url.trim().is_empty() && cfg.api_key.trim().is_empty();
+    let no_providers = cfg.providers.claude.is_none() && cfg.providers.codex.is_none();
+    let no_active_store = crate::policy().claude_routing != crate::ClaudeRouting::Store
+        || !root.join(crate::provider_store::STORE_FILE).exists();
+    no_default && no_providers && no_active_store
+}
+
+pub(crate) fn is_standalone_agy_only(cfg: &crate::AppConfig, root: &Path) -> bool {
+    is_standalone_agy_config(cfg, root)
+        && matches!(
+            crate::agy_gateway::read_listener_inspect(root),
+            Ok(crate::agy_gateway::ListenerRead::V2(c))
+                if c.mode == crate::agy_gateway::AgyMode::Gateway
+        )
+}
+
+fn gateway_url_host(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "<invalid>".to_string())
+}
+
+fn prepare_antigravity_config_and_ca(
+    paths: &Paths,
+    timestamp: &str,
+) -> Result<(crate::AppConfig, bool)> {
+    let config_path = crate::app_config_path()?;
+    // Open provider-store writer first when Store routing is enabled (`B4`):
+    // this recovers any pending store journal before checking config.json.
+    let writer =
+        crate::provider_cli::ConfigWriter::open(crate::provider_store::Op::AntigravityInit)?;
+    let existing = crate::app_config::read_app_config_at_if_present(&config_path)?;
+    let (config, ca_changed) = if let Some(mut cfg) = existing {
+        // Keep base_url, api_key, providers, listen, upstream_proxy untouched.
+        let cert_path = PathBuf::from(&cfg.ca_cert_path);
+        let key_path = PathBuf::from(&cfg.ca_key_path);
+        let ca_valid = !cfg.ca_cert_path.trim().is_empty()
+            && !cfg.ca_key_path.trim().is_empty()
+            && matches!(
+                crate::coexistence::classify_ca_file(&cert_path),
+                crate::coexistence::CertificateOwner::Ours
+            )
+            && std::fs::read_to_string(&cert_path)
+                .ok()
+                .zip(std::fs::read_to_string(&key_path).ok())
+                .is_some_and(|(cert, key)| {
+                    crate::local_proxy::validate_tls_config(&cert, &key).is_ok()
+                });
+        if ca_valid {
+            let key_pem = std::fs::read_to_string(&key_path)?;
+            crate::protect_existing_ca_key(&key_path, &key_pem, true)?;
+            (cfg, false)
+        } else {
+            // Never overwrite a foreign CA!
+            if !cfg.ca_cert_path.trim().is_empty() {
+                crate::refuse_foreign_ca_file(&cert_path)?;
+            }
+            let target_cert = paths.root.join(crate::CA_FILENAME.get());
+            let target_key = paths.root.join(crate::CA_KEY_FILENAME.get());
+            crate::refuse_foreign_ca_file(&target_cert)?;
+            let changed = ensure_private_installation_ca(&target_cert, &target_key, timestamp)?;
+            cfg.ca_cert_path = target_cert.to_string_lossy().into_owned();
+            cfg.ca_key_path = target_key.to_string_lossy().into_owned();
+            match &writer {
+                Some(w) => w.write(&config_path, &cfg)?,
+                None => crate::app_config::write_app_config_at(&config_path, &cfg)?,
+            }
+            (cfg, changed)
+        }
+    } else {
+        crate::private_file::create_state_dir(&paths.root)
+            .with_context(|| format!("failed to create {}", paths.root.display()))?;
+        let target_cert = paths.root.join(crate::CA_FILENAME.get());
+        let target_key = paths.root.join(crate::CA_KEY_FILENAME.get());
+        crate::refuse_foreign_ca_file(&target_cert)?;
+        let _ = ensure_private_installation_ca(&target_cert, &target_key, timestamp)?;
+        let listen = crate::app_config::select_local_proxy_listen(None)?;
+        let cfg = crate::AppConfig {
+            version: crate::CONFIG_VERSION.get(),
+            base_url: String::new(),
+            api_key: String::new(),
+            listen,
+            ca_cert_path: target_cert.to_string_lossy().into_owned(),
+            ca_key_path: target_key.to_string_lossy().into_owned(),
+            chatgpt_chat_passthrough: true,
+            desktop_browser_use: true,
+            upstream_proxy: None,
+            providers: Default::default(),
+        };
+        match &writer {
+            Some(w) => w.write(&config_path, &cfg)?,
+            None => crate::app_config::write_app_config_at(&config_path, &cfg)?,
+        }
+        (cfg, true)
+    };
+    drop(writer);
+    Ok((config, ca_changed))
+}
+
+fn ensure_private_installation_ca(
+    cert_path: &Path,
+    key_path: &Path,
+    timestamp: &str,
+) -> Result<bool> {
+    crate::refuse_foreign_ca_file(cert_path)?;
+    if let (Ok(cert_pem), Ok(key_pem)) = (
+        std::fs::read_to_string(cert_path),
+        std::fs::read_to_string(key_path),
+    ) && crate::local_proxy::validate_tls_config(&cert_pem, &key_pem).is_ok()
+    {
+        crate::protect_existing_ca_key(key_path, &key_pem, true)?;
+        return Ok(false);
+    }
+    crate::backup_if_exists(cert_path, timestamp)?;
+    crate::private_file::backup(key_path, timestamp)?;
+    let (cert_pem, key_pem) = crate::generate_installation_ca()?;
+    crate::local_proxy::validate_tls_config(&cert_pem, &key_pem)?;
+    crate::write_bytes_atomic(cert_path, cert_pem.as_bytes(), 0o644)
+        .with_context(|| format!("failed to write {}", cert_path.display()))?;
+    crate::private_file::write(key_path, key_pem.as_bytes())
+        .with_context(|| format!("failed to write {}", key_path.display()))?;
+    Ok(true)
+}
+
+fn broker_has_conflict(
+    listener: &crate::agy_gateway::ListenerRead,
+    broker: Option<&CredentialFile>,
+) -> bool {
+    let listener_broker = matches!(
+        listener,
+        crate::agy_gateway::ListenerRead::V1Broker { enabled: true }
+            | crate::agy_gateway::ListenerRead::V2(crate::agy_gateway::ListenerConfig {
+                mode: crate::agy_gateway::AgyMode::Broker,
+                ..
+            })
+    );
+    if listener_broker {
+        return true;
+    }
+    broker_has_residual_creds(broker)
+}
+
+fn broker_has_residual_creds(broker: Option<&CredentialFile>) -> bool {
+    let now = creds::now_unix();
+    broker.is_some_and(|file| {
+        file.active.is_some()
+            || file.pending.is_some()
+            || file.state == CredState::ReauthRequired
+            || file.pending_login.as_ref().is_some_and(|w| w.is_open(now))
+    })
+}
+
+fn check_gateway_token_conflict(
+    paths: &Paths,
+    gw: Option<&crate::agy_gateway::GatewayStoreFile>,
+    replace: bool,
+) -> Result<()> {
+    let bin = BRAND.binary_name;
+    let product = BRAND.product_name;
+    let token_path = paths.agy_token();
+    let session_path = agy_session_path(&token_path);
+    if read_session(&session_path) == Session::Other {
+        bail!(
+            "agy's session file {} is a link, a directory or not empty; {product} does not replace it. Move it away yourself and run `{bin} init-antigravity` again",
+            session_path.display()
+        );
+    }
+    match read_agy_token(&token_path) {
+        AgyToken::Missing => Ok(()),
+        AgyToken::NotRegular => bail!(
+            "agy's token file {} is not a regular file; {product} does not write through it. Remove it yourself and run `{bin} init-antigravity` again",
+            token_path.display()
+        ),
+        AgyToken::RefreshToken(token)
+            if crate::agy_gateway::is_recorded_gateway_placeholder(&token, gw) =>
+        {
+            Ok(())
+        }
+        _ if replace => Ok(()),
+        AgyToken::RefreshToken(token)
+            if creds::is_placeholder_shape(&token)
+                || crate::agy_gateway::is_gateway_placeholder_shape(&token) =>
+        {
+            bail!(
+                "agy is signed in with another placeholder token ({}); run `{bin} init-antigravity --base-url <url> --replace` to replace it",
+                token_path.display()
+            )
+        }
+        AgyToken::RefreshToken(_) => bail!(
+            "agy is already signed in with its own Google login ({}); run `{bin} init-antigravity --base-url <url> --replace` to replace it (that sign-in is not kept)",
+            token_path.display()
+        ),
+        AgyToken::Unusable(why) => bail!(
+            "agy's token file {} cannot be checked ({why}); run `{bin} init-antigravity --base-url <url> --replace` to replace it",
+            token_path.display()
+        ),
+    }
+}
+
+fn build_gateway_token_payload(
+    refresh_placeholder: &str,
+    access_placeholder: &str,
+) -> Result<Vec<u8>> {
+    let expiry = (chrono::Utc::now() + chrono::Duration::seconds(GATEWAY_ACCESS_TTL_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let value = serde_json::json!({
+        "token": {
+            "access_token": access_placeholder,
+            "token_type": "Bearer",
+            "refresh_token": refresh_placeholder,
+            "expiry": expiry,
+        },
+        "auth_method": "consumer",
+        "unified": true,
+    });
+    serde_json::to_vec(&value).context("failed to encode agy Gateway placeholder token")
+}
+
+fn create_private_temp_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("failed to create {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_private_temp_file_win(path: &Path, bytes: &[u8]) -> Result<()> {
+    crate::private_file::write(path, bytes)
+}
+
+/// Pre-staged atomic publish of `antigravity-oauth-token-unified` and its
+/// empty `-session` marker (`B5`). Verifies the snapshot right before renaming
+/// so a concurrent native sign-in written after preflight is never clobbered.
+fn publish_gateway_token_atomic(
+    token_path: &Path,
+    before_token_bytes: Option<&[u8]>,
+    before_session: &Session,
+    refresh_placeholder: &str,
+    access_placeholder: &str,
+) -> Result<()> {
+    let session_path = agy_session_path(token_path);
+    let parent = token_path
+        .parent()
+        .context("agy token path has no parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+    let payload = build_gateway_token_payload(refresh_placeholder, access_placeholder)?;
+    let id = uuid::Uuid::new_v4().simple();
+    let token_tmp = token_path.with_file_name(format!(
+        ".antigravity-oauth-token-unified.{}-tmp-{id}",
+        BRAND.binary_name
+    ));
+    let session_tmp = session_path.with_file_name(format!(
+        ".antigravity-oauth-token-unified-session.{}-tmp-{id}",
+        BRAND.binary_name
+    ));
+
+    let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        {
+            create_private_temp_file(&token_tmp, &payload)?;
+            create_private_temp_file(&session_tmp, &[])?;
+        }
+        #[cfg(windows)]
+        {
+            create_private_temp_file_win(&token_tmp, &payload)?;
+            create_private_temp_file_win(&session_tmp, &[])?;
+        }
+        // Snapshot check immediately before rename (`B5`).
+        let (_, current_token_bytes) = read_agy_token_bytes(token_path);
+        let current_session = read_session(&session_path);
+        if current_token_bytes.as_deref() != before_token_bytes
+            || &current_session != before_session
+        {
+            bail!(
+                "agy's token or session file changed while setup was running; aborting without overwriting it"
+            );
+        }
+        std::fs::rename(&token_tmp, token_path)
+            .with_context(|| format!("failed to write {}", token_path.display()))?;
+        let (_, read_back) = read_agy_token_bytes(token_path);
+        if read_back.as_deref() != Some(payload.as_slice()) {
+            bail!(
+                "agy's token file {} could not be verified after writing",
+                token_path.display()
+            );
+        }
+        std::fs::rename(&session_tmp, &session_path)
+            .with_context(|| format!("failed to write {}", session_path.display()))?;
+        if read_session(&session_path) != Session::Empty {
+            bail!(
+                "agy's session marker {} could not be verified after writing",
+                session_path.display()
+            );
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&token_tmp);
+        let _ = std::fs::remove_file(&session_tmp);
+    }
+    write_res
+}
+
+pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
+    crate::set_brief_output(args.brief);
+    let bin = BRAND.binary_name;
+    let product = BRAND.product_name;
+    // 1. Validate before taking any locks.
+    let base_url = crate::agy_gateway::validate_gateway_base_url(&args.base_url)?;
+    let api_key = crate::agy_gateway::validate_gateway_api_key(&args.api_key)?;
+    // 2. Resolve paths, sanitize proxy env, acquire agy-command.lock.
+    let paths = Paths::resolve()?;
+    let mut own = Vec::new();
+    if let Some(endpoint) = creds::read_endpoint(&paths.root) {
+        own.push(endpoint.listen);
+    }
+    if let Ok(Some(config)) = crate::app_config::read_app_config_if_present()
+        && let Ok(listen) = config.listen.parse::<SocketAddr>()
+    {
+        own.push(listen);
+    }
+    sanitize_proxy_environment(&own);
+    let _cmd_lock = lock_command(&paths.root)?;
+
+    // 3. Preflight official agy binary and foreign shim check.
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    if find_real_agy(&search, &paths.home, &paths.shims()).is_none() {
+        bail!(
+            "the official agy was not found on PATH or in {}; install it first",
+            paths.home.join(".local").join("bin").display()
+        );
+    }
+    let shims = paths.shims();
+    if let Ok(meta) = std::fs::symlink_metadata(&shims)
+        && !meta.is_dir()
+    {
+        bail!(
+            "{} is not a directory (a link is not followed); remove it and run `{bin} init-antigravity` again",
+            shims.display()
+        );
+    }
+    if entry_owner(&shims) == EntryOwner::Foreign {
+        bail!(
+            "{} is not an entry {product} made; remove it yourself and run `{bin} init-antigravity` again",
+            entry_path(&shims).display()
+        );
+    }
+
+    // 4. Acquire initialization.lock (L2), recheck foreign targets, SingleInit, config & CA.
+    let _init_lock = crate::lock_initialization()?;
+    crate::refuse_foreign_targets(&crate::Command::InitAntigravity(args.clone()))?;
+    let single = crate::service_ops::SingleInit::begin(true)?;
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
+    let (config, _ca_changed) = prepare_antigravity_config_and_ca(&paths, &timestamp)?;
+
+    // 5. Strictly read Broker & Gateway & Token state.
+    let listener = crate::agy_gateway::read_listener_strict(&paths.root)
+        .map_err(|error| anyhow::anyhow!("cannot read agy listener state ({error})"))?;
+    let store = paths.store();
+    let broker = store
+        .load()
+        .map_err(|error| anyhow::anyhow!("cannot read {}: {error:?}", store.path().display()))?;
+    let gw = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .map_err(|error| anyhow::anyhow!("cannot read agy gateway state ({error})"))?;
+    if broker_has_conflict(&listener, broker.as_ref()) && !args.replace {
+        bail!(
+            "Antigravity Broker mode or saved Broker sign-in exists; run `{bin} init-antigravity --base-url <url> --replace` to switch to Gateway mode"
+        );
+    }
+    check_gateway_token_conflict(&paths, gw.as_ref(), args.replace)?;
+
+    // 6. Install/refresh shims/agy and PATH; always print warnings even in --brief (`N2`).
+    for line in install_entry(&paths)? {
+        if line.starts_with("warning:") {
+            println!("{line}");
+        } else {
+            crate::say!("{line}");
+        }
+    }
+
+    // 7. Recoverable commit + pre-staged external token/session publication (`B5`, `B6`, `B7`).
+    let token_path = paths.agy_token();
+    let session_path = agy_session_path(&token_path);
+    let token_lock = try_lock_token_file(&paths.home)?;
+    let (_, before_token_bytes) = read_agy_token_bytes(&token_path);
+    let before_session = read_session(&session_path);
+    // Revalidate ownership under token lock.
+    check_gateway_token_conflict(&paths, gw.as_ref(), args.replace)?;
+
+    // Resume predicate (`B5`, `B7`): reuse existing committed Gateway credentials
+    // without rotating generation when listener & (base_url, api_key) already match
+    // and only token/session publication or residual Broker cleanup remains.
+    let existing_match = match crate::agy_gateway::resolve_activation(&paths.root) {
+        crate::agy_gateway::ResolvedActivation::Gateway {
+            creds,
+            config_digest,
+            ..
+        } if creds.base_url == base_url
+            && creds::constant_time_eq(creds.api_key.expose(), &api_key) =>
+        {
+            Some((creds, config_digest))
+        }
+        _ => None,
+    };
+    let (generation, config_digest, placeholder_refresh, placeholder_access, need_token_write) =
+        if let Some((creds, digest)) = existing_match {
+            let token_matches = before_token_bytes
+                .as_deref()
+                .is_some_and(|b| matches_gateway_token_bytes(b, &creds))
+                && before_session == Session::Empty;
+            (
+                creds.generation,
+                digest,
+                creds.placeholder_refresh,
+                creds.placeholder_access,
+                !token_matches,
+            )
+        } else {
+            let act = crate::agy_gateway::commit_gateway_mode(&paths.root, &base_url, &api_key)?;
+            (
+                act.generation,
+                act.config_digest,
+                act.placeholder_refresh,
+                act.placeholder_access,
+                true,
+            )
+        };
+
+    if need_token_write {
+        publish_gateway_token_atomic(
+            &token_path,
+            before_token_bytes.as_deref(),
+            &before_session,
+            placeholder_refresh.expose(),
+            placeholder_access.expose(),
+        )?;
+    }
+
+    // Independent residual Broker cleanup (`B7`) AFTER verified token/session publish.
+    if broker_has_residual_creds(broker.as_ref()) {
+        creds::forget(&store)?;
+    }
+    drop(token_lock);
+
+    // 8. Topology-aware service activation & live readiness (`B3`, `B12`).
+    let binary_changed = crate::binary_changed_during_initialization(
+        std::env::var(BRAND.env.binary_updated).ok().as_deref(),
+    );
+    let skipped = crate::should_skip_initialization_proxy_start(
+        std::env::var(BRAND.env.skip_start).ok().as_deref(),
+    );
+    let desired = crate::agy_gateway::ListenerConfig::gateway(generation, config_digest);
+    match single {
+        Some(single) => {
+            let report = single
+                .finish_ensuring_enabled(true, binary_changed, skipped)
+                .with_context(|| format!("failed to start or refresh the {product} local proxy"))?;
+            if !report.summary().is_empty() {
+                crate::say!("{}", report.summary());
+            }
+            drop(_init_lock);
+            if !skipped {
+                let ca_pem = std::fs::read_to_string(&config.ca_cert_path)
+                    .with_context(|| format!("failed to read {}", config.ca_cert_path))?;
+                let ca_key_pem = std::fs::read_to_string(&config.ca_key_path)
+                    .with_context(|| format!("failed to read {}", config.ca_key_path))?;
+                crate::agy_gateway::wait_for_desired_state(
+                    &paths.root,
+                    &ca_pem,
+                    &ca_key_pem,
+                    &desired,
+                    Instant::now() + READY_WAIT,
+                )?;
+            }
+            crate::service_ops::exit_code(&report)?;
+        }
+        None => {
+            if !skipped {
+                crate::start_managed_service_after_initialization(true)?;
+            }
+            drop(_init_lock);
+            if !skipped {
+                let ca_pem = std::fs::read_to_string(&config.ca_cert_path)
+                    .with_context(|| format!("failed to read {}", config.ca_cert_path))?;
+                let ca_key_pem = std::fs::read_to_string(&config.ca_key_path)
+                    .with_context(|| format!("failed to read {}", config.ca_key_path))?;
+                crate::agy_gateway::wait_for_desired_state(
+                    &paths.root,
+                    &ca_pem,
+                    &ca_key_pem,
+                    &desired,
+                    Instant::now() + READY_WAIT,
+                )?;
+            }
+        }
+    }
+    crate::say!(
+        "{product} configured Antigravity Gateway mode (generation {generation}, host {}).",
+        gateway_url_host(&base_url)
+    );
+    crate::say!("Run `agy` (new terminals) or `{bin} agy`.");
+    Ok(())
+}
+
 // ------------------------------------------------------------------ logout
 
 fn logout(paths: &Paths) -> Result<()> {
     let _lock = lock_command(&paths.root)?;
-    ensure_not_gateway_mode(&paths.root)?;
+    let listener = crate::agy_gateway::read_listener_strict(&paths.root)
+        .map_err(|error| anyhow::anyhow!("cannot read agy listener state ({error})"))?;
     let store = paths.store();
-    // The generation moves first (a refresh in flight is void); the
-    // placeholders are retired, so a removal that fails can be retried.
-    creds::forget(&store)?;
-    let file = store.load().ok().flatten();
+    let gw = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .map_err(|error| anyhow::anyhow!("cannot read agy gateway state ({error})"))?;
+    let is_broker = matches!(
+        listener,
+        crate::agy_gateway::ListenerRead::V1Broker { enabled: true }
+            | crate::agy_gateway::ListenerRead::V2(crate::agy_gateway::ListenerConfig {
+                mode: crate::agy_gateway::AgyMode::Broker,
+                ..
+            })
+    );
+    if is_broker {
+        // Authoritative Broker logout + retire any residual Gateway credentials
+        // without overwriting the Broker marker (`B8`).
+        let _token_lock = try_lock_token_file(&paths.home)?;
+        creds::forget(&store)?;
+        if crate::agy_gateway::gateway_store_has_creds(gw.as_ref()) {
+            crate::agy_gateway::retire_gateway_credentials(&paths.root)?;
+        }
+        let file = store.load().ok().flatten();
+        let gw_after = crate::agy_gateway::read_gateway_strict(&paths.root)
+            .ok()
+            .flatten();
+        println!(
+            "{}",
+            remove_agy_files_if_ours(
+                &paths.agy_token(),
+                &paths.root,
+                file.as_ref(),
+                gw_after.as_ref()
+            )?
+        );
+        println!(
+            "agy is signed out of {}; nothing was revoked at Google.",
+            BRAND.product_name
+        );
+        return Ok(());
+    }
+
+    let is_gateway = matches!(
+        listener,
+        crate::agy_gateway::ListenerRead::V2(ref cfg)
+            if cfg.mode == crate::agy_gateway::AgyMode::Gateway
+    );
+    let has_gw_creds = crate::agy_gateway::gateway_store_has_creds(gw.as_ref());
+    let has_endpoint = paths.root.join(creds::ENDPOINT_FILE).exists();
+    let broker = store.load().ok().flatten();
+    let token_is_ours = match read_agy_token(&paths.agy_token()) {
+        AgyToken::RefreshToken(t) => {
+            crate::agy_gateway::is_recorded_any_placeholder(&t, broker.as_ref(), gw.as_ref())
+        }
+        _ => false,
+    };
+    let should_clean = is_gateway || has_gw_creds || token_is_ours || has_endpoint;
+    if !should_clean {
+        println!(
+            "agy is signed out of {}; nothing was revoked at Google.",
+            BRAND.product_name
+        );
+        return Ok(());
+    }
+
+    // 1. Disable listener marker if Gateway mode is active.
+    let disabled_cfg = match listener {
+        crate::agy_gateway::ListenerRead::V2(ref cfg)
+            if cfg.mode == crate::agy_gateway::AgyMode::Gateway =>
+        {
+            Some(crate::agy_gateway::disable_listener_mode(&paths.root)?)
+        }
+        crate::agy_gateway::ListenerRead::V2(ref cfg)
+            if cfg.mode == crate::agy_gateway::AgyMode::Disabled =>
+        {
+            Some(cfg.clone())
+        }
+        _ => None,
+    };
+    // 2. Retire any stored Gateway credentials (preserving last_generation).
+    if has_gw_creds {
+        crate::agy_gateway::retire_gateway_credentials(&paths.root)?;
+    }
+    // 3. Remove placeholder token + session marker under non-blocking .agy-token.lock.
+    let _token_lock = try_lock_token_file(&paths.home)?;
+    let gw_after = crate::agy_gateway::read_gateway_strict(&paths.root)
+        .ok()
+        .flatten();
     println!(
         "{}",
-        remove_agy_files_if_ours(&paths.agy_token(), file.as_ref())?
+        remove_agy_files_if_ours(
+            &paths.agy_token(),
+            &paths.root,
+            broker.as_ref(),
+            gw_after.as_ref()
+        )?
     );
+    drop(_token_lock);
+
+    // 4. Stop/disable standalone Antigravity-only service, or reload if running in mixed mode.
+    if disabled_cfg.is_some() || has_endpoint {
+        let app_cfg = crate::app_config::read_app_config_if_present()
+            .ok()
+            .flatten();
+        let standalone = app_cfg
+            .as_ref()
+            .is_some_and(|cfg| is_standalone_agy_config(cfg, &paths.root));
+        if standalone {
+            match crate::policy().service_topology {
+                crate::ServiceTopology::Single => {
+                    if let Some(report) = crate::service_ops::stop_default_env()? {
+                        if !report.summary().is_empty() {
+                            println!("{}", report.summary());
+                        }
+                    } else {
+                        let _ = crate::run_service_stop();
+                    }
+                }
+                crate::ServiceTopology::PerEnvironment => {
+                    let _ = crate::run_service_stop();
+                }
+            }
+        } else {
+            // Mixed mode: reload ONLY if currently running (never start a stopped service).
+            match crate::policy().service_topology {
+                crate::ServiceTopology::Single
+                    if crate::service_ops::active_single()?.is_some() =>
+                {
+                    let _ = crate::service_ops::reload_active();
+                }
+                _ => {
+                    if crate::managed_service_is_active() {
+                        let _ = crate::run_service_restart();
+                    }
+                }
+            }
+        }
+        // Confirm shutdown via wait_for_desired_state (non-zero error if old listener still answers).
+        if let Some(ref cfg) = disabled_cfg {
+            let ca_pem = app_cfg
+                .as_ref()
+                .and_then(|c| std::fs::read_to_string(&c.ca_cert_path).ok())
+                .unwrap_or_default();
+            let ca_key_pem = app_cfg
+                .as_ref()
+                .and_then(|c| std::fs::read_to_string(&c.ca_key_path).ok())
+                .unwrap_or_default();
+            crate::agy_gateway::wait_for_desired_state(
+                &paths.root,
+                &ca_pem,
+                &ca_key_pem,
+                cfg,
+                Instant::now() + READY_WAIT,
+            )
+            .with_context(|| {
+                format!(
+                    "the old agy listener did not shut down cleanly; run `{bin} stop` or `{bin} restart` and rerun `{bin} agy logout`",
+                    bin = BRAND.binary_name
+                )
+            })?;
+        }
+    }
     println!(
         "agy is signed out of {}; nothing was revoked at Google.",
         BRAND.product_name
@@ -1363,15 +2568,81 @@ fn status(paths: &Paths) -> Result<()> {
             if cfg.mode == crate::agy_gateway::AgyMode::Gateway =>
         {
             println!("agy mode: gateway (generation {})", cfg.generation);
+            let gw = crate::agy_gateway::read_gateway_strict(&paths.root)
+                .ok()
+                .flatten();
+            let gw_creds = match crate::agy_gateway::resolve_activation(&paths.root) {
+                crate::agy_gateway::ResolvedActivation::Gateway { creds, .. } => {
+                    println!("gateway host: {}", gateway_url_host(&creds.base_url));
+                    Some(creds)
+                }
+                crate::agy_gateway::ResolvedActivation::Invalid(reason) => {
+                    println!("gateway state: invalid ({reason})");
+                    None
+                }
+                _ => None,
+            };
             match crate::agy_gateway::read_endpoint_v2(&paths.root) {
                 Some(endpoint) => {
+                    let verdict = if !probed_address(endpoint.listen) {
+                        "not a local address; not probed"
+                    } else if crate::app_config::read_app_config_if_present()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| {
+                            std::fs::read_to_string(&c.ca_cert_path)
+                                .ok()
+                                .zip(std::fs::read_to_string(&c.ca_key_path).ok())
+                                .is_some_and(|(ca, key)| {
+                                    crate::agy_gateway::verify_readiness(
+                                        &paths.root,
+                                        &ca,
+                                        &key,
+                                        &cfg,
+                                    )
+                                    .is_ok()
+                                })
+                        })
+                    {
+                        "ready"
+                    } else {
+                        "not answering"
+                    };
                     println!(
-                        "agy listener address: {} (mode {:?}, generation {})",
+                        "agy listener address: {} ({verdict}, mode {:?}, generation {})",
                         endpoint.listen, endpoint.mode, endpoint.generation
                     );
                 }
                 None => println!("agy listener address: none published"),
             }
+            let token = paths.agy_token();
+            let verdict = match (read_agy_token_bytes(&token), gw_creds.as_ref()) {
+                ((AgyToken::Missing, _), _) => "none".to_string(),
+                ((AgyToken::NotRegular, _), _) => "not a regular file".to_string(),
+                ((AgyToken::Unusable(why), _), _) => format!("cannot be checked ({why})"),
+                ((AgyToken::RefreshToken(_), Some(bytes)), Some(creds))
+                    if matches_gateway_token_bytes(&bytes, creds) =>
+                {
+                    format!("{product}'s Gateway placeholder (current)")
+                }
+                ((AgyToken::RefreshToken(v), _), _)
+                    if crate::agy_gateway::is_recorded_gateway_placeholder(&v, gw.as_ref()) =>
+                {
+                    format!(
+                        "stale {product} Gateway placeholder; run `{bin} init-antigravity --base-url <url>`"
+                    )
+                }
+                _ => "does not match this home's Gateway credentials".to_string(),
+            };
+            println!("agy token file {}: {verdict}", token.display());
+            println!(
+                "agy session marker: {}",
+                match read_session(&agy_session_path(&token)) {
+                    Session::Empty => "present",
+                    Session::Missing => "missing",
+                    Session::Other => "invalid (not an empty regular file)",
+                }
+            );
             return Ok(());
         }
         Ok(_) => {}
@@ -1650,10 +2921,26 @@ fn entry_is_current(shims: &Path) -> bool {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShimRecord {
     pub(crate) version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) brand: Option<String>,
     pub(crate) program: PathBuf,
     pub(crate) root: PathBuf,
     /// SHA-256 (hex) of the entry as it was written.
     pub(crate) sha256: String,
+    /// Previous entry SHA-256 retained across the crash window during rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_sha256: Option<String>,
+}
+
+#[cfg(windows)]
+impl ShimRecord {
+    pub(crate) fn matches_brand(&self) -> bool {
+        match self.version {
+            1 => self.brand.is_none() && self.previous_sha256.is_none(),
+            2 => self.brand.as_deref() == Some(BRAND.binary_name),
+            _ => false,
+        }
+    }
 }
 
 /// SHA-256 (lowercase hex) of the file at `path`.
@@ -1674,7 +2961,7 @@ pub(crate) fn read_shim_record(path: &Path) -> Option<ShimRecord> {
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice::<ShimRecord>(&bytes)
         .ok()
-        .filter(|record| record.version == 1)
+        .filter(|record| matches!(record.version, 1 | 2))
 }
 
 /// Creates or refreshes the entry and puts its directory first on `PATH`
@@ -1840,18 +3127,28 @@ fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
             let _ = std::fs::remove_file(&temporary);
             return Err(error).with_context(|| format!("failed to create {}", temporary.display()));
         }
-        let record = ShimRecord {
-            version: 1,
-            program: exe,
-            root: root.to_path_buf(),
-            sha256: file_sha256(&temporary)
-                .with_context(|| format!("failed to read {}", temporary.display()))?,
+        let new_sha256 = file_sha256(&temporary)
+            .with_context(|| format!("failed to read {}", temporary.display()))?;
+        let old_sha256 = if entry.exists() {
+            file_sha256(&entry)
+        } else {
+            None
         };
-        crate::private_file::write(&shims.join(SHIM_RECORD), &serde_json::to_vec(&record)?)?;
+        let record_path = shims.join(SHIM_RECORD);
+        // Step 2: write v2 record recognizing BOTH old and new exe across crash boundary (`B9`).
+        let record = ShimRecord {
+            version: 2,
+            brand: Some(BRAND.binary_name.to_string()),
+            program: exe.clone(),
+            root: root.to_path_buf(),
+            sha256: new_sha256.clone(),
+            previous_sha256: old_sha256,
+        };
+        crate::private_file::write(&record_path, &serde_json::to_vec(&record)?)?;
         // A running entry cannot be replaced, only renamed: set it aside
         // (removed now, or by a later refresh or uninstall once it exited).
         remove_set_aside(shims);
-        if entry.exists() {
+        let aside_path = if entry.exists() {
             let aside = shims.join(format!(
                 "{SET_ASIDE_PREFIX}{}.exe",
                 uuid::Uuid::new_v4().simple()
@@ -1861,15 +3158,38 @@ fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
                 return Err(error)
                     .with_context(|| format!("failed to replace {}", entry.display()));
             }
+            Some(aside)
+        } else {
+            None
+        };
+        if let Err(error) = std::fs::rename(&temporary, &entry) {
+            let _ = std::fs::remove_file(&temporary);
+            if let Some(aside) = aside_path {
+                let _ = std::fs::rename(&aside, &entry);
+            }
+            return Err(error).with_context(|| format!("failed to replace {}", entry.display()));
         }
+        // Step 4: finalize clearing previous_sha256 (best-effort; leaving it keeps EntryOwner::Ours).
+        let final_record = ShimRecord {
+            version: 2,
+            brand: Some(BRAND.binary_name.to_string()),
+            program: exe,
+            root: root.to_path_buf(),
+            sha256: new_sha256,
+            previous_sha256: None,
+        };
+        let _ = crate::private_file::write(&record_path, &serde_json::to_vec(&final_record)?);
+        remove_set_aside(shims);
+        return Ok(true);
     }
-    if let Err(error) = std::fs::rename(&temporary, &entry) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("failed to replace {}", entry.display()));
+    #[cfg(not(windows))]
+    {
+        if let Err(error) = std::fs::rename(&temporary, &entry) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error).with_context(|| format!("failed to replace {}", entry.display()));
+        }
+        Ok(true)
     }
-    #[cfg(windows)]
-    remove_set_aside(shims);
-    Ok(true)
 }
 
 /// Windows: entries set aside by [`write_entry`] (and its temporaries).
@@ -1920,7 +3240,13 @@ pub(crate) fn entry_owner(shims: &Path) -> EntryOwner {
     let ours = meta.is_file()
         && record_for(shims).is_some_and(|record| {
             (identity(&entry).is_some() && identity(&entry) == identity(&record.program))
-                || file_sha256(&entry).is_some_and(|sha| sha.eq_ignore_ascii_case(&record.sha256))
+                || file_sha256(&entry).is_some_and(|sha| {
+                    sha.eq_ignore_ascii_case(&record.sha256)
+                        || record
+                            .previous_sha256
+                            .as_deref()
+                            .is_some_and(|prev| sha.eq_ignore_ascii_case(prev))
+                })
         });
     if ours {
         EntryOwner::Ours
@@ -1930,12 +3256,13 @@ pub(crate) fn entry_owner(shims: &Path) -> EntryOwner {
 }
 
 /// Windows: the entry record in `shims` when it is one for the root that
-/// holds `shims`.
+/// holds `shims` and belongs to this brand.
 #[cfg(windows)]
 pub(crate) fn record_for(shims: &Path) -> Option<ShimRecord> {
     let record = read_shim_record(&shims.join(SHIM_RECORD))?;
     let here = dunce::canonicalize(shims).ok()?;
-    (record.root.is_absolute()
+    (record.matches_brand()
+        && record.root.is_absolute()
         && dunce::canonicalize(record.root.join(SHIMS_DIR)).ok() == Some(here))
     .then_some(record)
 }
@@ -1957,13 +3284,22 @@ fn remove_set_aside(shims: &Path) {
 }
 
 /// Windows: after an update the entry (a copy of the old program) is
-/// replaced by a copy of this one, best effort (it only starts the program
-/// it records, so an old copy still works).
+/// replaced by a copy of this one, best effort (serialized under non-blocking
+/// `agy-command.lock` with a warning logged on failure).
 #[cfg(windows)]
 fn refresh_entry(root: &Path) {
     let shims = root.join(SHIMS_DIR);
-    if entry_path(&shims).exists() {
-        let _ = write_entry(&shims, root);
+    if !entry_path(&shims).exists() {
+        return;
+    }
+    let Ok(Some(_lock)) = try_lock_command(&root.join(COMMAND_LOCK)) else {
+        eprintln!(
+            "agy: warning: skipped refreshing Windows agy shim because another agy command is running"
+        );
+        return;
+    };
+    if let Err(error) = write_entry(&shims, root) {
+        eprintln!("agy: warning: failed to refresh Windows agy shim: {error:#}");
     }
 }
 
@@ -1999,6 +3335,144 @@ pub(crate) fn read_shell_state(root: &Path) -> ShellState {
             serde_json::from_slice(&bytes).unwrap_or_default()
         }
         _ => ShellState::default(),
+    }
+}
+
+/// Read-only shell state reader (never repairs permissions; used by `uninstall --dry-run`).
+pub(crate) fn read_shell_state_inspect(root: &Path) -> ShellState {
+    match crate::private_file::read_with(
+        &root.join(SHELL_STATE_FILE),
+        64 * 1024,
+        crate::private_file::Repair::Inspect,
+    ) {
+        crate::private_file::PrivateRead::Bytes { bytes, .. } => {
+            serde_json::from_slice(&bytes).unwrap_or_default()
+        }
+        _ => ShellState::default(),
+    }
+}
+
+/// Populates `doctor` checks for Antigravity configuration, shim, listener
+/// readiness, token file, and session marker. Returns the Gateway base URL
+/// when Gateway mode is active (for non-Claude `/health` probing).
+pub(crate) fn check_antigravity(
+    report: &mut crate::DoctorReport,
+    cfg: Option<&crate::AppConfig>,
+) -> Option<String> {
+    let Ok(paths) = Paths::resolve() else {
+        report.error(
+            "Antigravity paths",
+            "could not resolve default program root",
+        );
+        return None;
+    };
+    let listener = match crate::agy_gateway::read_listener_inspect(&paths.root) {
+        Ok(l) => l,
+        Err(error) => {
+            report.error(
+                "Antigravity mode",
+                format!("invalid listener state ({error})"),
+            );
+            return None;
+        }
+    };
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    match find_real_agy(&search, &paths.home, &paths.shims()) {
+        Some(real) => report.ok("official agy", real.display().to_string()),
+        None => report.warn(
+            "official agy",
+            "official `agy` binary not found on PATH or ~/.local/bin",
+        ),
+    }
+    let entry = entry_path(&paths.shims());
+    if entry_is_current(&paths.shims()) {
+        report.ok("agy shim", entry.display().to_string());
+    } else {
+        report.warn(
+            "agy shim",
+            format!("{} is missing or outdated", entry.display()),
+        );
+    }
+    match listener {
+        crate::agy_gateway::ListenerRead::V2(ref lc)
+            if lc.mode == crate::agy_gateway::AgyMode::Gateway =>
+        {
+            report.ok(
+                "Antigravity mode",
+                format!("gateway (generation {})", lc.generation),
+            );
+            let gw_url = match crate::agy_gateway::resolve_activation(&paths.root) {
+                crate::agy_gateway::ResolvedActivation::Gateway { creds, .. } => {
+                    report.ok(
+                        "Antigravity Gateway",
+                        format!("host {}", gateway_url_host(&creds.base_url)),
+                    );
+                    let token_path = paths.agy_token();
+                    match read_agy_token_bytes(&token_path) {
+                        (AgyToken::RefreshToken(_), Some(bytes))
+                            if matches_gateway_token_bytes(&bytes, &creds) =>
+                        {
+                            report.ok("agy token", "matches current Gateway placeholder");
+                        }
+                        _ => report.error(
+                            "agy token",
+                            format!(
+                                "does not match Gateway credentials; run `{} init-antigravity --base-url <url> --replace`",
+                                BRAND.binary_name
+                            ),
+                        ),
+                    }
+                    match read_session(&agy_session_path(&token_path)) {
+                        Session::Empty => report.ok("agy session marker", "present"),
+                        _ => report.error(
+                            "agy session marker",
+                            format!(
+                                "missing or invalid; run `{} init-antigravity --base-url <url>`",
+                                BRAND.binary_name
+                            ),
+                        ),
+                    }
+                    Some(creds.base_url)
+                }
+                crate::agy_gateway::ResolvedActivation::Invalid(reason) => {
+                    report.error("Antigravity Gateway", format!("invalid ({reason})"));
+                    None
+                }
+                _ => None,
+            };
+            if let Some(c) = cfg {
+                match (
+                    std::fs::read_to_string(&c.ca_cert_path),
+                    std::fs::read_to_string(&c.ca_key_path),
+                ) {
+                    (Ok(ca), Ok(key)) => {
+                        match crate::agy_gateway::verify_readiness(&paths.root, &ca, &key, lc) {
+                            Ok(addr) => report.ok(
+                                "Antigravity listener",
+                                format!("http://{addr} (ready, generation {})", lc.generation),
+                            ),
+                            Err(err) => {
+                                report.warn("Antigravity listener", format!("not ready: {err:#}"))
+                            }
+                        }
+                    }
+                    _ => report.error("Antigravity listener", "could not read installation CA"),
+                }
+            }
+            gw_url
+        }
+        crate::agy_gateway::ListenerRead::V1Broker { enabled: true }
+        | crate::agy_gateway::ListenerRead::V2(crate::agy_gateway::ListenerConfig {
+            mode: crate::agy_gateway::AgyMode::Broker,
+            ..
+        }) => {
+            report.ok("Antigravity mode", "broker");
+            None
+        }
+        _ => {
+            report.ok("Antigravity mode", "not configured");
+            None
+        }
     }
 }
 

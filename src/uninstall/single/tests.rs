@@ -137,6 +137,8 @@ fn the_single_service_plan_names_every_file_it_may_create() {
             "file migrate-intent.json",
             "file ktest.lock",
             "temporaries true",
+            "lock agy-mode.lock",
+            "lock agy-command.lock",
             "lock supervisor.lock",
             "lock services.lock",
             "lock service-control.lock",

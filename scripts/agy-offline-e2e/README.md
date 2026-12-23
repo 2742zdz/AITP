@@ -53,7 +53,8 @@ image with `MITMPROXY_IMAGE`).
 ```sh
 export WORK=/tmp/aitp-agy-e2e          # certificates, logs, the test HOME
 scripts/agy-offline-e2e/setup.sh
-scripts/agy-offline-e2e/run.sh /path/to/agy-dir target/debug/aitp
+scripts/agy-offline-e2e/run.sh /path/to/agy-dir target/debug/aitp               # Broker mode (full.sh)
+scripts/agy-offline-e2e/run.sh --mode gateway /path/to/agy-dir target/debug/aitp # Gateway mode (gateway.sh)
 scripts/agy-offline-e2e/teardown.sh
 ```
 

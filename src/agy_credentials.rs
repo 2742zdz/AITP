@@ -314,11 +314,28 @@ impl CredentialStore {
 
     /// The file as it is now; `None` when there is none.
     pub(crate) fn load(&self) -> Result<Option<CredentialFile>, LoadError> {
-        Ok(self.load_bytes()?.map(|(file, _)| file))
+        Ok(self
+            .load_bytes_with(crate::private_file::Repair::Fix)?
+            .map(|(file, _)| file))
+    }
+
+    /// Read-only inspection (never repairs permissions or writes anything;
+    /// used by `uninstall --dry-run`).
+    pub(crate) fn load_inspect(&self) -> Result<Option<CredentialFile>, LoadError> {
+        Ok(self
+            .load_bytes_with(crate::private_file::Repair::Inspect)?
+            .map(|(file, _)| file))
     }
 
     fn load_bytes(&self) -> Result<Option<(CredentialFile, Vec<u8>)>, LoadError> {
-        let bytes = match crate::private_file::read(&self.path(), MAX_FILE_BYTES) {
+        self.load_bytes_with(crate::private_file::Repair::Fix)
+    }
+
+    fn load_bytes_with(
+        &self,
+        repair: crate::private_file::Repair,
+    ) -> Result<Option<(CredentialFile, Vec<u8>)>, LoadError> {
+        let bytes = match crate::private_file::read_with(&self.path(), MAX_FILE_BYTES, repair) {
             crate::private_file::PrivateRead::Missing => return Ok(None),
             crate::private_file::PrivateRead::Unreadable(_) => return Err(LoadError::Unreadable),
             crate::private_file::PrivateRead::Bytes { bytes, .. } => bytes,

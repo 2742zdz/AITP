@@ -621,6 +621,96 @@ pub(crate) fn is_gateway_placeholder_shape(token: &str) -> bool {
     is_gateway_refresh_placeholder(token) || is_gateway_access_placeholder(token)
 }
 
+/// Brand-independent placeholder detector used ONLY to reject pasting any
+/// kernel brand's placeholder token as a Gateway API key (`B13`). Never use
+/// this as authority to remove or overwrite a user's token file.
+pub(crate) fn is_any_brand_agy_placeholder(token: &str) -> bool {
+    let Some((prefix, rest)) = token.split_once("-agy-") else {
+        return false;
+    };
+    if prefix.is_empty()
+        || prefix.len() > 32
+        || !prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return false;
+    }
+    let random = rest
+        .strip_prefix("gw-rt-")
+        .or_else(|| rest.strip_prefix("gw-at-"))
+        .unwrap_or(rest);
+    random.len() == 43
+        && random
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Every Gateway refresh placeholder recorded in `store` (`active`, `pending`,
+/// and `retired_placeholders`).
+pub(crate) fn known_gateway_placeholders(store: Option<&GatewayStoreFile>) -> Vec<String> {
+    store
+        .into_iter()
+        .flat_map(|store| {
+            store
+                .active
+                .iter()
+                .map(|c| c.placeholder_refresh.expose().to_string())
+                .chain(
+                    store
+                        .pending
+                        .iter()
+                        .map(|c| c.placeholder_refresh.expose().to_string()),
+                )
+                .chain(store.retired_placeholders.iter().cloned())
+        })
+        .collect()
+}
+
+/// Whether `token` matches a Gateway refresh placeholder recorded by THIS
+/// program root (active, pending, or retired).
+pub(crate) fn is_recorded_gateway_placeholder(
+    token: &str,
+    store: Option<&GatewayStoreFile>,
+) -> bool {
+    is_gateway_refresh_placeholder(token)
+        && known_gateway_placeholders(store)
+            .iter()
+            .any(|known| constant_time_eq(known, token))
+}
+
+/// Whether `token` matches either a Broker OR Gateway placeholder recorded by
+/// THIS program root.
+pub(crate) fn is_recorded_any_placeholder(
+    token: &str,
+    broker: Option<&creds::CredentialFile>,
+    gw: Option<&GatewayStoreFile>,
+) -> bool {
+    crate::agy_cli::is_recorded_placeholder(token, broker)
+        || is_recorded_gateway_placeholder(token, gw)
+}
+
+/// Whether `store` currently holds any active or pending Gateway credentials.
+pub(crate) fn gateway_store_has_creds(store: Option<&GatewayStoreFile>) -> bool {
+    store.is_some_and(|s| s.active.is_some() || s.pending.is_some())
+}
+
+/// Whether the default root has any Antigravity configuration/state file or
+/// `shims` directory (used by `uninstall` and `doctor`).
+pub(crate) fn has_any_agy_state(dir: &Path) -> bool {
+    [
+        creds::ENABLED_FILE,
+        GATEWAY_FILE,
+        creds::ENDPOINT_FILE,
+        creds::CREDENTIALS_FILE,
+        creds::LAST_REFRESH_FILE,
+        crate::agy_cli::SHELL_STATE_FILE,
+        crate::agy_cli::SHIMS_DIR,
+    ]
+    .iter()
+    .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
 /// Validates and normalizes an Antigravity Gateway base URL without ever
 /// echoing the raw URL in error messages.
 pub(crate) fn validate_gateway_base_url(raw: &str) -> Result<String> {
@@ -667,6 +757,10 @@ pub(crate) fn validate_gateway_base_url(raw: &str) -> Result<String> {
 
 /// Validates a Gateway API key without echoing its value in errors.
 pub(crate) fn validate_gateway_api_key(raw: &str) -> Result<String> {
+    // Reject raw control characters BEFORE trimming (`B13`).
+    if raw.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        bail!("Antigravity Gateway API key contains invalid characters");
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("Antigravity Gateway API key is required");
@@ -680,7 +774,10 @@ pub(crate) fn validate_gateway_api_key(raw: &str) -> Result<String> {
     if crate::local_secret::issuer(trimmed).is_some() {
         bail!("Antigravity Gateway API key cannot be a local proxy secret");
     }
-    if creds::is_placeholder_shape(trimmed) || is_gateway_placeholder_shape(trimmed) {
+    if creds::is_placeholder_shape(trimmed)
+        || is_gateway_placeholder_shape(trimmed)
+        || is_any_brand_agy_placeholder(trimmed)
+    {
         bail!("Antigravity Gateway API key cannot be a placeholder token");
     }
     Ok(trimmed.to_string())
@@ -791,11 +888,12 @@ struct VersionProbe {
     version: u64,
 }
 
-fn read_private_bounded(
+fn read_private_bounded_with(
     path: &Path,
     max_bytes: usize,
+    repair: crate::private_file::Repair,
 ) -> std::result::Result<Option<Vec<u8>>, AgyStoreError> {
-    match crate::private_file::read(path, max_bytes) {
+    match crate::private_file::read_with(path, max_bytes, repair) {
         crate::private_file::PrivateRead::Missing => Ok(None),
         crate::private_file::PrivateRead::Unreadable(error) => {
             let text = error.to_string();
@@ -813,6 +911,13 @@ fn read_private_bounded(
             }
         }
     }
+}
+
+fn read_private_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> std::result::Result<Option<Vec<u8>>, AgyStoreError> {
+    read_private_bounded_with(path, max_bytes, crate::private_file::Repair::Fix)
 }
 
 /// Rejects duplicate JSON object keys anywhere in a value (prevents
@@ -906,10 +1011,12 @@ pub(crate) fn read_listener_strict(dir: &Path) -> std::result::Result<ListenerRe
     read_listener_with_bytes(dir).map(|(parsed, _)| parsed)
 }
 
-fn read_gateway_with_bytes(
+fn read_gateway_with_bytes_repair(
     dir: &Path,
+    repair: crate::private_file::Repair,
 ) -> std::result::Result<Option<(GatewayStoreFile, Vec<u8>)>, AgyStoreError> {
-    let Some(bytes) = read_private_bounded(&dir.join(GATEWAY_FILE), MAX_FILE_BYTES)? else {
+    let Some(bytes) = read_private_bounded_with(&dir.join(GATEWAY_FILE), MAX_FILE_BYTES, repair)?
+    else {
         return Ok(None);
     };
     let probe: VersionProbe = parse_strict_json(&bytes).map_err(AgyStoreError::Corrupt)?;
@@ -921,10 +1028,54 @@ fn read_gateway_with_bytes(
     Ok(Some((store, bytes)))
 }
 
+fn read_gateway_with_bytes(
+    dir: &Path,
+) -> std::result::Result<Option<(GatewayStoreFile, Vec<u8>)>, AgyStoreError> {
+    read_gateway_with_bytes_repair(dir, crate::private_file::Repair::Fix)
+}
+
 pub(crate) fn read_gateway_strict(
     dir: &Path,
 ) -> std::result::Result<Option<GatewayStoreFile>, AgyStoreError> {
     read_gateway_with_bytes(dir).map(|opt| opt.map(|(store, _)| store))
+}
+
+/// Read-only inspection of `agy-gateway.json` (never repairs permissions;
+/// used by `uninstall --dry-run` and `doctor`).
+pub(crate) fn read_gateway_inspect(
+    dir: &Path,
+) -> std::result::Result<Option<GatewayStoreFile>, AgyStoreError> {
+    read_gateway_with_bytes_repair(dir, crate::private_file::Repair::Inspect)
+        .map(|opt| opt.map(|(store, _)| store))
+}
+
+/// Read-only inspection of `agy-listener.json` (never repairs permissions).
+pub(crate) fn read_listener_inspect(
+    dir: &Path,
+) -> std::result::Result<ListenerRead, AgyStoreError> {
+    let Some(bytes) = read_private_bounded_with(
+        &dir.join(creds::ENABLED_FILE),
+        MAX_LISTENER_BYTES,
+        crate::private_file::Repair::Inspect,
+    )?
+    else {
+        return Ok(ListenerRead::Missing);
+    };
+    let probe: VersionProbe = parse_strict_json(&bytes).map_err(AgyStoreError::Corrupt)?;
+    match probe.version {
+        LISTENER_VERSION_V1 => {
+            let v1: ListenerV1 = parse_strict_json(&bytes).map_err(AgyStoreError::Corrupt)?;
+            Ok(ListenerRead::V1Broker {
+                enabled: v1.enabled,
+            })
+        }
+        LISTENER_VERSION_V2 => {
+            let v2: ListenerConfig = parse_strict_json(&bytes).map_err(AgyStoreError::Corrupt)?;
+            v2.validate().map_err(AgyStoreError::Corrupt)?;
+            Ok(ListenerRead::V2(v2))
+        }
+        other => Err(AgyStoreError::UnsupportedVersion(other)),
+    }
 }
 
 fn encode_gateway(store: &GatewayStoreFile) -> Result<Vec<u8>> {
@@ -1737,10 +1888,16 @@ mod tests {
             "".to_string(),
             "a".repeat(MAX_API_KEY_BYTES + 1),
             "bad\r\nheader".to_string(),
+            "\nsk-leading-nl".to_string(),
+            "sk-trailing-cr\r".to_string(),
+            "sk-nul\0byte".to_string(),
             crate::local_secret::issue(),
             creds::new_placeholder(),
             new_gateway_refresh_placeholder(),
             new_gateway_access_placeholder(),
+            format!("otherbrand-agy-{}", "A".repeat(43)),
+            format!("otherbrand-agy-gw-rt-{}", "B".repeat(43)),
+            format!("otherbrand-agy-gw-at-{}", "C".repeat(43)),
         ] {
             assert!(validate_gateway_api_key(&bad).is_err(), "accepted bad key");
         }

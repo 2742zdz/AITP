@@ -1917,3 +1917,58 @@ async fn b5_generation_stays_starting_until_required_publish_and_real_lifecycle(
 
     TEST_MULTI_ROOTS.lock().unwrap().retain(|p| p != root);
 }
+
+#[test]
+fn plain_kernel_prepare_activation_allows_gateway_refuses_broker_and_has_zero_side_effects() {
+    // Deliberately do NOT insert `root` into `TEST_MULTI_ROOTS` (`B1`).
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let identity = crate::env_identity::EnvIdentity::verify(
+        root,
+        home.path(),
+        crate::env_identity::EnvId::Default,
+    );
+    let env = EnvContext::registered(root.to_path_buf(), identity);
+
+    // 1. Unused root -> PreparedAgy::None and zero lock files created.
+    assert!(matches!(
+        agy::prepare_activation(&env),
+        agy::PreparedAgy::None
+    ));
+    assert!(!root.join(crate::agy_gateway::ENDPOINT_LOCK_FILE).exists());
+
+    // 2. Gateway mode activates even on Cli::Single without TEST_MULTI_ROOTS.
+    let _act =
+        crate::agy_gateway::commit_gateway_mode(root, "https://gw.example.com", "sk-1").unwrap();
+    assert!(matches!(
+        agy::prepare_activation(&env),
+        agy::PreparedAgy::Active {
+            activation: crate::agy_gateway::ResolvedActivation::Gateway { .. },
+            ..
+        }
+    ));
+
+    // 3. Broker mode is refused on Cli::Single without TEST_MULTI_ROOTS.
+    let _broker = crate::agy_gateway::commit_broker_mode(root).unwrap();
+    assert!(matches!(
+        agy::prepare_activation(&env),
+        agy::PreparedAgy::None
+    ));
+    // With a stale endpoint file, returns CleanupStale so it gets removed.
+    let endpoint = crate::agy_gateway::endpoint_v2_bytes(
+        "127.0.0.1:41111".parse().unwrap(),
+        "127.0.0.1:19908",
+        crate::agy_gateway::AgyMode::Broker,
+        2,
+        None,
+        "stale-owner",
+    )
+    .unwrap();
+    crate::private_file::write(&root.join(crate::agy_credentials::ENDPOINT_FILE), &endpoint)
+        .unwrap();
+    assert!(matches!(
+        agy::prepare_activation(&env),
+        agy::PreparedAgy::CleanupStale { .. }
+    ));
+}

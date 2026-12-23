@@ -19,7 +19,7 @@ if [ ! -f ca1.pem ]; then
       -subj "/CN=aitp agy offline e2e $ca" -addext basicConstraints=critical,CA:TRUE \
       -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
   done
-  hosts="www.googleapis.com play.googleapis.com daily-cloudcode-pa.googleapis.com cloudcode-pa.googleapis.com aicode.googleapis.com businessaicode.googleapis.com lh3.googleusercontent.com antigravity-unleash.goog storage.googleapis.com"
+  hosts="oauth2.googleapis.com www.googleapis.com play.googleapis.com daily-cloudcode-pa.googleapis.com cloudcode-pa.googleapis.com aicode.googleapis.com businessaicode.googleapis.com lh3.googleusercontent.com antigravity-unleash.goog storage.googleapis.com"
   san=$(printf 'DNS:%s,' $hosts); san=${san%,}
   printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "$san" > leaf.ext
   openssl req -newkey rsa:2048 -nodes -keyout leaf.key -out leaf.csr -subj "/CN=www.googleapis.com" 2>/dev/null
@@ -32,7 +32,7 @@ fi
 docker rm -f aitp-agy-e2e-mock aitp-agy-e2e-mitm >/dev/null 2>&1 || true
 docker network inspect $NET >/dev/null 2>&1 || docker network create --internal $NET >/dev/null
 aliases=""
-for host in www.googleapis.com play.googleapis.com daily-cloudcode-pa.googleapis.com cloudcode-pa.googleapis.com \
+for host in oauth2.googleapis.com www.googleapis.com play.googleapis.com daily-cloudcode-pa.googleapis.com cloudcode-pa.googleapis.com \
   aicode.googleapis.com businessaicode.googleapis.com lh3.googleusercontent.com antigravity-unleash.goog storage.googleapis.com; do
   aliases="$aliases --network-alias $host"
 done

@@ -302,12 +302,20 @@ pub(crate) fn initialize(
         return Ok(Resolution::Single);
     }
     let (home, root) = layout()?;
-    // agy works on the program root's default environment, whatever
-    // CLAUDE_CONFIG_DIR / CODEX_HOME select (set AITP_HOME for another root).
-    if matches!(command, Command::Agy(_)) {
+    // agy and init-antigravity work on the program root's default environment,
+    // whatever CLAUDE_CONFIG_DIR / CODEX_HOME select (set AITP_HOME for another root).
+    if matches!(
+        command,
+        Command::Agy(_) | Command::InitAntigravity(_) | Command::Doctor(DoctorTarget::Antigravity)
+    ) {
         if selector.is_some() {
+            let name = match command {
+                Command::InitAntigravity(_) => "init-antigravity",
+                Command::Doctor(DoctorTarget::Antigravity) => "doctor antigravity",
+                _ => "agy",
+            };
             bail!(
-                "`{} agy` uses the default environment of the program root; remove the environment selector (set {} to choose another root)",
+                "`{} {name}` uses the default environment of the program root; remove the environment selector (set {} to choose another root)",
                 BRAND.binary_name,
                 BRAND.env.home
             );
