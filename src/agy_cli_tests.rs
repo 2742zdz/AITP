@@ -714,6 +714,16 @@ fn fake_agy_login(
     exit: u8,
     session: bool,
 ) -> (std::process::Command, std::thread::JoinHandle<String>) {
+    fake_agy_login_with_handshake(paths, exit, session, None)
+}
+
+#[cfg(unix)]
+fn fake_agy_login_with_handshake(
+    paths: &Paths,
+    exit: u8,
+    session: bool,
+    handshake: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+) -> (std::process::Command, std::thread::JoinHandle<String>) {
     let handoff = paths.root.join("placeholder.txt");
     let script = r#"i=0
 while [ ! -s "$HANDOFF" ]; do i=$((i+1)); [ $i -gt 400 ] && exit 9; sleep 0.05; done
@@ -738,6 +748,10 @@ exit "$CODE""#;
                 let (placeholder, _) =
                     creds::record_pending(&store, &window.login_id, "1//0gREAL").unwrap();
                 let placeholder = placeholder.unwrap();
+                if let Some((recorded_tx, armed_rx)) = handshake {
+                    recorded_tx.send(()).unwrap();
+                    armed_rx.recv().unwrap();
+                }
                 std::fs::write(&handoff, &placeholder).unwrap();
                 return placeholder;
             }
@@ -759,23 +773,19 @@ fn a_placeholder_left_by_a_failed_login_stays_this_roots() {
         let dir = tempfile::tempdir().unwrap();
         let paths = sandbox_paths(dir.path());
         let store = paths.store();
-        let (mut command, proxy) = match case {
-            "exit 1" => fake_agy_login(&paths, 1, true),
-            "no session" => fake_agy_login(&paths, 0, false),
-            _ => fake_agy_login(&paths, 0, true),
-        };
-        let fault = case == "promotion fails";
-        let result = if fault {
+        let (proxy, result) = if case == "promotion fails" {
+            let (recorded_tx, recorded_rx) = std::sync::mpsc::channel();
+            let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+            let (mut command, proxy) =
+                fake_agy_login_with_handshake(&paths, 0, true, Some((recorded_tx, armed_rx)));
             // The promotion's write fails (and the cancel's with it).
-            let watcher = {
-                let handoff = paths.root.join("placeholder.txt");
+            let result = {
                 let store = &store;
                 std::thread::scope(|scope| {
-                    let waiter = scope.spawn(|| {
-                        while !handoff.exists() {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
+                    let waiter = scope.spawn(move || {
+                        recorded_rx.recv().unwrap();
                         *store.fault.lock().unwrap() = Some(creds::WriteFault::BeforeRename);
+                        armed_tx.send(()).unwrap();
                     });
                     let result = finish_login(&paths, store, &mut command);
                     waiter.join().unwrap();
@@ -783,9 +793,14 @@ fn a_placeholder_left_by_a_failed_login_stays_this_roots() {
                 })
             };
             *store.fault.lock().unwrap() = None;
-            watcher
+            (proxy, result)
         } else {
-            finish_login(&paths, &store, &mut command)
+            let (mut command, proxy) = match case {
+                "exit 1" => fake_agy_login(&paths, 1, true),
+                _ => fake_agy_login(&paths, 0, false),
+            };
+            let result = finish_login(&paths, &store, &mut command);
+            (proxy, result)
         };
         assert!(result.is_err(), "{case}");
         let placeholder = proxy.join().unwrap();
