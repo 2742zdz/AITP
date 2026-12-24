@@ -7186,6 +7186,11 @@ impl DoctorReport {
         println!("FAIL {label}: {}", detail.as_ref());
     }
 
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.errors, self.warnings)
+    }
+
     fn finish(&self) -> Result<()> {
         println!();
         println!(

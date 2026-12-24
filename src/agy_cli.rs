@@ -3564,6 +3564,74 @@ pub(crate) fn read_shell_state_inspect(root: &Path) -> ShellState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AgyPathStatus {
+    Ok(String),
+    Warn(String),
+}
+
+#[cfg(not(windows))]
+fn path_fix_hint(shims: &Path) -> String {
+    let shims_text = shims.to_string_lossy();
+    let bin = BRAND.binary_name;
+    if shims_text.contains([':', '\n', '\r']) {
+        format!(
+            "cannot add {} as one PATH entry (it contains `:` or a line break); run `{bin} agy`",
+            shims.display()
+        )
+    } else if shims_text.contains([
+        ' ', '\t', '$', '`', '"', '\\', '\'', ';', '&', '|', '(', ')', '<', '>',
+    ]) {
+        format!(
+            "open a new terminal, run `export PATH={}:\"$PATH\" && hash -r`, or run `{bin} agy`",
+            single_quoted(&shims_text)
+        )
+    } else {
+        format!(
+            "open a new terminal, run `export PATH=\"{shims_text}:$PATH\" && hash -r`, or run `{bin} agy`"
+        )
+    }
+}
+
+#[cfg(windows)]
+fn path_fix_hint(shims: &Path) -> String {
+    format!(
+        "open a new terminal, put {} first on PATH, or run `{} agy`",
+        shims.display(),
+        BRAND.binary_name
+    )
+}
+
+fn evaluate_agy_on_path(paths: &Paths, entry: &Path, search: &OsStr) -> AgyPathStatus {
+    match first_on_path(search) {
+        Some(first) if identity(&first).is_some() && identity(&first) == identity(entry) => {
+            AgyPathStatus::Ok(format!("{} (managed shim)", first.display()))
+        }
+        Some(first) => AgyPathStatus::Warn(format!(
+            "resolves to {} instead of managed shim {}; {}",
+            first.display(),
+            entry.display(),
+            path_fix_hint(&paths.shims())
+        )),
+        None => AgyPathStatus::Warn(format!(
+            "not found on current PATH; {}",
+            path_fix_hint(&paths.shims())
+        )),
+    }
+}
+
+fn check_agy_on_path(
+    report: &mut crate::DoctorReport,
+    paths: &Paths,
+    entry: &Path,
+    search: &OsStr,
+) {
+    match evaluate_agy_on_path(paths, entry, search) {
+        AgyPathStatus::Ok(detail) => report.ok("agy on PATH", detail),
+        AgyPathStatus::Warn(detail) => report.warn("agy on PATH", detail),
+    }
+}
+
 /// Populates `doctor` checks for Antigravity configuration, shim, listener
 /// readiness, token file, and session marker. Returns the Gateway base URL
 /// when Gateway mode is active (for non-Claude `/health` probing).
@@ -3578,6 +3646,16 @@ pub(crate) fn check_antigravity(
         );
         return None;
     };
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    check_antigravity_with(report, cfg, &paths, &search)
+}
+
+fn check_antigravity_with(
+    report: &mut crate::DoctorReport,
+    cfg: Option<&crate::AppConfig>,
+    paths: &Paths,
+    search: &OsStr,
+) -> Option<String> {
     let listener = match crate::agy_gateway::read_listener_inspect(&paths.root) {
         Ok(l) => l,
         Err(error) => {
@@ -3588,8 +3666,7 @@ pub(crate) fn check_antigravity(
             return None;
         }
     };
-    let search = std::env::var_os("PATH").unwrap_or_default();
-    match find_real_agy(&search, &paths.home, &paths.shims()) {
+    match find_real_agy(search, &paths.home, &paths.shims()) {
         Some(real) => report.ok("official agy", real.display().to_string()),
         None => report.warn(
             "official agy",
@@ -3597,13 +3674,29 @@ pub(crate) fn check_antigravity(
         ),
     }
     let entry = entry_path(&paths.shims());
-    if entry_is_current(&paths.shims()) {
+    let entry_current = entry_is_current(&paths.shims());
+    if entry_current {
         report.ok("agy shim", entry.display().to_string());
     } else {
         report.warn(
             "agy shim",
             format!("{} is missing or outdated", entry.display()),
         );
+    }
+    let is_active = matches!(
+        listener,
+        crate::agy_gateway::ListenerRead::V2(ref lc)
+            if lc.mode == crate::agy_gateway::AgyMode::Gateway
+    ) || matches!(
+        listener,
+        crate::agy_gateway::ListenerRead::V1Broker { enabled: true }
+            | crate::agy_gateway::ListenerRead::V2(crate::agy_gateway::ListenerConfig {
+                mode: crate::agy_gateway::AgyMode::Broker,
+                ..
+            })
+    );
+    if is_active && entry_current {
+        check_agy_on_path(report, paths, &entry, search);
     }
     match listener {
         crate::agy_gateway::ListenerRead::V2(ref lc)
