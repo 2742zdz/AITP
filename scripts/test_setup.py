@@ -917,7 +917,7 @@ class BashSetupTests(SetupTests, unittest.TestCase):
                 self.assertEqual(len(self.mirror.requests), before)
 
     def test_antigravity_only_and_first_command_binary_updated(self):
-        agy_key = "sk-agy-only-secret-123"
+        agy_key = "TEST_ONLY_AGY_ONLY_SECRET_123"
         result = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
                                 antigravity_replace=True, no_start=True)
         self.assert_ok(result)
@@ -933,7 +933,7 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         self.assertNotIn(agy_key, result.stdout + result.stderr)
 
     def test_antigravity_with_claude_and_codex_propagates_updated_only_once(self):
-        agy_key = "sk-agy-combo-secret-456"
+        agy_key = "TEST_ONLY_AGY_COMBO_SECRET_456"
         result = self.run_setup(codex=True, antigravity=True, antigravity_key=agy_key,
                                 antigravity_replace=False, verbose=True)
         self.assert_ok(result)
@@ -954,7 +954,7 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         self.assertNotIn(agy_key, result.stdout + result.stderr)
 
     def test_antigravity_bash_xtrace_never_leaks_key(self):
-        agy_key = "sk-agy-xtrace-canary-999"
+        agy_key = "TEST_ONLY_AGY_XTRACE_CANARY_999"
         result = subprocess.run(
             [self.bash, "-x", str(HERE / "setup.sh"),
              "--install-dir", str(self.install),
@@ -1158,7 +1158,7 @@ class PowerShellSetupTests(SetupTests):
                 self.assertEqual(len(self.mirror.requests), before)
 
     def test_antigravity_only_setup(self):
-        agy_key = "sk-agy-ps-only-123"
+        agy_key = "TEST_ONLY_AGY_PS_ONLY_123"
         result = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
                                 antigravity_replace=True, no_start=True)
         self.assert_ok(result)
@@ -1172,7 +1172,7 @@ class PowerShellSetupTests(SetupTests):
         self.assertNotIn(agy_key, result.stdout + result.stderr)
 
     def test_antigravity_combined_mode_first_command_updated_and_verbose(self):
-        agy_key = "sk-agy-ps-combo-456"
+        agy_key = "TEST_ONLY_AGY_PS_COMBO_456"
         result = self.run_setup(codex=True, antigravity=True, antigravity_key=agy_key,
                                 antigravity_replace=False, verbose=True)
         self.assert_ok(result)
@@ -1193,7 +1193,7 @@ class PowerShellSetupTests(SetupTests):
         # Default env proxy stopped for replacement under -NoStart is restored (`N2`).
         self.install_old_with_running_proxies()
         (self.state / "active-default").touch()
-        agy_key = "sk-agy-ps-restore-789"
+        agy_key = "TEST_ONLY_AGY_PS_RESTORE_789"
         result = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
                                 no_start=True)
         self.assert_ok(result)
@@ -1206,7 +1206,7 @@ class PowerShellSetupTests(SetupTests):
         # Fresh 1.2.2 installation so replacement + init failure are both exercised (`N2`).
         self.install_old_with_running_proxies()
         (self.state / "active-default").touch()
-        agy_key = "sk-agy-ps-init-fail-789"
+        agy_key = "TEST_ONLY_AGY_PS_INIT_FAIL_789"
         env_fail = self.environment()
         env_fail["AITP_STUB_FAIL"] = "init-antigravity"
         res_fail = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,
@@ -1220,7 +1220,7 @@ class PowerShellSetupTests(SetupTests):
     def test_antigravity_migrate_failure_after_replacement(self):
         # Fresh 1.2.2 installation so replacement + migrate failure are both exercised (`N2`).
         self.install_old_with_running_proxies()
-        agy_key = "sk-agy-ps-mig-fail-789"
+        agy_key = "TEST_ONLY_AGY_PS_MIG_FAIL_789"
         env_mig = self.environment()
         env_mig["AITP_STUB_MIGRATE"] = "2"
         res_mig = self.run_setup(key=None, antigravity_only=True, antigravity_key=agy_key,

@@ -4,7 +4,7 @@ use super::super::tests::test_ca;
 use super::*;
 use crate::agy_gateway::{self as gw_store, AgyMode, DesiredEndpoint, ListenerConfig};
 
-const GW_API_KEY: &str = "sk-agy-gw-CANARY_secret_key_0123456789";
+const GW_API_KEY: &str = "TEST_ONLY_AGY_GW_CANARY_KEY_0123456789";
 
 fn test_gateway_proxy(base_url: String) -> Arc<GatewayProxy> {
     let creds = gw_store::GatewayCredentials {

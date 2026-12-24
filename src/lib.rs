@@ -6491,6 +6491,24 @@ fn gateway_update_urls(channel: &str, base_url: &str, asset: &str) -> (String, S
     )
 }
 
+fn gateway_update_base_url(cfg: &AppConfig, config_dir: &Path) -> Result<String> {
+    if !cfg.base_url.trim().is_empty() {
+        return Ok(cfg.base_url.clone());
+    }
+    match agy_gateway::resolve_activation(config_dir) {
+        agy_gateway::ResolvedActivation::Gateway { creds, .. } => Ok(creds.base_url),
+        agy_gateway::ResolvedActivation::Invalid(reason) => bail!(
+            "Antigravity Gateway configuration is invalid ({reason}); run `{brand_binary} init-antigravity` or setup again to update.",
+            brand_binary = BRAND.binary_name
+        ),
+        agy_gateway::ResolvedActivation::AbsentOrDisabled
+        | agy_gateway::ResolvedActivation::Broker { .. } => bail!(
+            "No Gateway base URL is configured for `{brand_binary} update`; run setup again to update.",
+            brand_binary = BRAND.binary_name
+        ),
+    }
+}
+
 /// Where this run downloads its update from.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 enum UpdateOrigin {
@@ -6530,13 +6548,20 @@ fn run_update() -> Result<()> {
     };
     let (origin, asset) = match &BRAND.update.source {
         UpdateSource::GatewayChannel { channel_path } => {
-            let cfg = match &root_config {
-                Some(path) => read_app_config_at_if_present(path)?
-                    .with_context(|| format!("{} is missing", path.display()))?,
-                None => read_app_config()?,
+            let (cfg, config_dir) = match &root_config {
+                Some(path) => (
+                    read_app_config_at_if_present(path)?
+                        .with_context(|| format!("{} is missing", path.display()))?,
+                    match path.parent() {
+                        Some(parent) => parent.to_path_buf(),
+                        None => app_config_dir()?,
+                    },
+                ),
+                None => (read_app_config()?, app_config_dir()?),
             };
+            let update_base_url = gateway_update_base_url(&cfg, &config_dir)?;
             let asset = current_platform_asset_name()?;
-            let (manifest_url, url) = gateway_update_urls(channel_path, &cfg.base_url, &asset);
+            let (manifest_url, url) = gateway_update_urls(channel_path, &update_base_url, &asset);
             let origin = UpdateOrigin::Gateway {
                 cfg,
                 manifest_url,
@@ -15409,5 +15434,91 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             fs::read_to_string(backup_path).unwrap(),
             r#"{"claudeAiOauth":{"accessToken":"old"}}"#,
         );
+    }
+
+    fn test_app_config(base_url: &str) -> AppConfig {
+        AppConfig {
+            version: 1,
+            base_url: base_url.to_string(),
+            api_key: String::new(),
+            listen: "127.0.0.1:0".to_string(),
+            ca_cert_path: String::new(),
+            ca_key_path: String::new(),
+            chatgpt_chat_passthrough: false,
+            desktop_browser_use: false,
+            upstream_proxy: None,
+            providers: ProviderCredentials::default(),
+        }
+    }
+
+    #[test]
+    fn gateway_update_base_url_preserves_configured_base_url() {
+        let dir = TempDir::new().unwrap();
+        agy_gateway::commit_gateway_mode(
+            dir.path(),
+            "https://agy-gw.example.com",
+            "TEST_ONLY_AGY_UPDATE_KEY_0123456789",
+        )
+        .unwrap();
+        let cfg = test_app_config("https://primary-gw.example.com/");
+        let resolved = gateway_update_base_url(&cfg, dir.path()).unwrap();
+        assert_eq!(resolved, "https://primary-gw.example.com/");
+    }
+
+    #[test]
+    fn gateway_update_base_url_uses_active_antigravity_gateway_when_empty() {
+        let dir = TempDir::new().unwrap();
+        agy_gateway::commit_gateway_mode(
+            dir.path(),
+            "https://agy-gw.example.com/",
+            "TEST_ONLY_AGY_UPDATE_KEY_0123456789",
+        )
+        .unwrap();
+        let cfg = test_app_config("   ");
+        let resolved = gateway_update_base_url(&cfg, dir.path()).unwrap();
+        assert_eq!(resolved, "https://agy-gw.example.com");
+        let (manifest_url, asset_url) =
+            gateway_update_urls("channel", &resolved, "tool-linux-x86_64");
+        assert_eq!(
+            manifest_url,
+            "https://agy-gw.example.com/channel/manifest.json"
+        );
+        assert_eq!(
+            asset_url,
+            "https://agy-gw.example.com/channel/tool-linux-x86_64"
+        );
+    }
+
+    #[test]
+    fn gateway_update_base_url_errors_when_empty_and_antigravity_inactive() {
+        let dir = TempDir::new().unwrap();
+        let cfg = test_app_config("");
+        let err = gateway_update_base_url(&cfg, dir.path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("No Gateway base URL is configured"), "{msg}");
+        assert!(msg.contains("run setup again to update"), "{msg}");
+    }
+
+    #[test]
+    fn gateway_update_base_url_errors_when_antigravity_state_invalid() {
+        let dir = TempDir::new().unwrap();
+        agy_gateway::commit_gateway_mode(
+            dir.path(),
+            "https://agy-gw.example.com",
+            "TEST_ONLY_AGY_UPDATE_KEY_0123456789",
+        )
+        .unwrap();
+        write_str(
+            &dir.path().join(agy_gateway::GATEWAY_FILE),
+            "{not-valid-json",
+        );
+        let cfg = test_app_config("");
+        let err = gateway_update_base_url(&cfg, dir.path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Antigravity Gateway configuration is invalid"),
+            "{msg}"
+        );
+        assert!(msg.contains("gateway_invalid"), "{msg}");
     }
 }
