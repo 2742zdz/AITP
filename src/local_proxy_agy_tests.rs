@@ -1781,7 +1781,7 @@ async fn literal_local_targets_are_refused_on_the_agy_entry() {
     // Private and public addresses and other names still tunnel.
     for host in [
         "10.0.0.1",
-        "192.168.1.8",
+        "198.51.100.8",
         "8.8.8.8",
         "[2001:db8::1]",
         "1e100.net",
@@ -2358,7 +2358,7 @@ async fn the_listener_reuses_its_port_unless_reserved() {
 fn the_agy_entry_needs_aitp_the_default_environment_and_the_switch() {
     let dir = tempfile::tempdir().unwrap();
     creds::enable_listener(dir.path()).unwrap();
-    // Unit tests run as a distribution without `Cli::Multi` (SAIAI): off,
+    // Unit tests run as a distribution without `Cli::Multi`: off,
     // whatever the switch says.
     assert_ne!(crate::policy().cli, crate::product_policy::Cli::Multi);
     assert!(enabled_dir(&EnvContext::process()).is_none());
