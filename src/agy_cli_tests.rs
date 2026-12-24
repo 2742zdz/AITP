@@ -1536,3 +1536,170 @@ fn windows_orphan_shim_record_requires_v2_brand_and_root() {
     std::fs::write(&record_path, serde_json::to_vec(&v2_ours).unwrap()).unwrap();
     assert_eq!(entry_owner(&shims), EntryOwner::Ours);
 }
+
+fn write_fake_official_agy(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+    std::fs::write(&path, b"#!/bin/sh\necho 1.0.0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+fn setup_active_gateway_with_shim(dir: &Path) -> (Paths, PathBuf) {
+    let paths = sandbox_paths(dir);
+    let (_gen, _d, rt, at, _write) = plan_or_commit_gateway(
+        &paths.root,
+        "https://gw.example.com",
+        "sk-test-key",
+        None,
+        &Session::Missing,
+        None,
+    )
+    .unwrap();
+    let token_path = paths.agy_token();
+    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+    let payload = build_gateway_token_payload(rt.expose(), at.expose()).unwrap();
+    crate::private_file::write(&token_path, &payload).unwrap();
+    crate::private_file::write(&agy_session_path(&token_path), b"").unwrap();
+    std::fs::create_dir_all(paths.shims()).unwrap();
+    write_entry(&paths.shims(), &paths.root).unwrap();
+    let entry = entry_path(&paths.shims());
+    assert!(entry_is_current(&paths.shims()));
+    (paths, entry)
+}
+
+#[test]
+fn doctor_antigravity_path_check_ok_when_shim_is_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (paths, entry) = setup_active_gateway_with_shim(dir.path());
+    let official_dir = dir.path().join("official");
+    write_fake_official_agy(&official_dir);
+
+    let search = std::env::join_paths([paths.shims(), official_dir]).unwrap();
+    assert_eq!(
+        evaluate_agy_on_path(&paths, &entry, &search),
+        AgyPathStatus::Ok(format!("{} (managed shim)", entry.display()))
+    );
+
+    let mut report = crate::DoctorReport::new();
+    let gw_url = check_antigravity_with(&mut report, None, &paths, &search);
+    assert_eq!(gw_url.as_deref(), Some("https://gw.example.com"));
+    assert_eq!(report.counts(), (0, 0));
+}
+
+#[test]
+fn doctor_antigravity_path_check_warns_when_official_agy_shadows_shim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (paths, entry) = setup_active_gateway_with_shim(dir.path());
+    let official_dir = dir.path().join("official");
+    let official_agy = write_fake_official_agy(&official_dir);
+
+    let search = std::env::join_paths([official_dir, paths.shims()]).unwrap();
+    let status = evaluate_agy_on_path(&paths, &entry, &search);
+    match status {
+        AgyPathStatus::Warn(detail) => {
+            assert!(
+                detail.contains(&official_agy.display().to_string()),
+                "{detail}"
+            );
+            assert!(detail.contains(&entry.display().to_string()), "{detail}");
+            assert!(
+                detail.contains(&format!("{} agy", BRAND.binary_name)),
+                "{detail}"
+            );
+            #[cfg(not(windows))]
+            assert!(detail.contains("export PATH="), "{detail}");
+            #[cfg(windows)]
+            assert!(detail.contains("first on PATH"), "{detail}");
+        }
+        AgyPathStatus::Ok(detail) => panic!("expected warning, got ok: {detail}"),
+    }
+
+    let mut report = crate::DoctorReport::new();
+    check_antigravity_with(&mut report, None, &paths, &search);
+    assert_eq!(report.counts(), (0, 1));
+}
+
+#[test]
+fn doctor_antigravity_path_check_warns_when_agy_missing_from_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (paths, entry) = setup_active_gateway_with_shim(dir.path());
+    let empty_dir = dir.path().join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    let search = std::env::join_paths([&empty_dir]).unwrap();
+    let status = evaluate_agy_on_path(&paths, &entry, &search);
+    match status {
+        AgyPathStatus::Warn(detail) => {
+            assert!(detail.contains("not found on current PATH"), "{detail}");
+            assert!(
+                detail.contains(&format!("{} agy", BRAND.binary_name)),
+                "{detail}"
+            );
+            #[cfg(not(windows))]
+            assert!(detail.contains("export PATH="), "{detail}");
+            #[cfg(windows)]
+            assert!(detail.contains("first on PATH"), "{detail}");
+        }
+        AgyPathStatus::Ok(detail) => panic!("expected warning, got ok: {detail}"),
+    }
+
+    // Neither shim nor official agy exists on PATH or ~/.local/bin:
+    // 1 warning for `official agy` + 1 warning for `agy on PATH`.
+    let mut report = crate::DoctorReport::new();
+    check_antigravity_with(&mut report, None, &paths, &search);
+    assert_eq!(report.counts(), (0, 2));
+
+    // Official agy installed in ~/.local/bin (outside current PATH):
+    // `official agy` is OK, so `agy on PATH` is the sole warning.
+    write_fake_official_agy(&paths.home.join(".local").join("bin"));
+    let mut report_with_fallback = crate::DoctorReport::new();
+    check_antigravity_with(&mut report_with_fallback, None, &paths, &search);
+    assert_eq!(report_with_fallback.counts(), (0, 1));
+}
+
+#[test]
+fn doctor_antigravity_path_check_skipped_when_not_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    // Install a valid current shim AND put official agy ahead on PATH so that
+    // the check would warn if it were not gated on active mode.
+    std::fs::create_dir_all(paths.shims()).unwrap();
+    write_entry(&paths.shims(), &paths.root).unwrap();
+    assert!(entry_is_current(&paths.shims()));
+    let official_dir = dir.path().join("official");
+    write_fake_official_agy(&official_dir);
+
+    let search = std::env::join_paths([official_dir]).unwrap();
+    let mut report = crate::DoctorReport::new();
+    let gw_url = check_antigravity_with(&mut report, None, &paths, &search);
+    assert!(gw_url.is_none());
+    assert_eq!(report.counts(), (0, 0));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn path_fix_hint_quotes_special_unix_paths() {
+    let bin = BRAND.binary_name;
+    let plain = path_fix_hint(Path::new("/home/alice/.aitp/shims"));
+    assert_eq!(
+        plain,
+        format!(
+            "open a new terminal, run `export PATH=\"/home/alice/.aitp/shims:$PATH\" && hash -r`, or run `{bin} agy`"
+        )
+    );
+    let spaced = path_fix_hint(Path::new("/tmp/my $dir/shims"));
+    assert_eq!(
+        spaced,
+        format!(
+            "open a new terminal, run `export PATH='/tmp/my $dir/shims':\"$PATH\" && hash -r`, or run `{bin} agy`"
+        )
+    );
+    let colon = path_fix_hint(Path::new("/tmp/a:b/shims"));
+    assert!(colon.contains("cannot add"), "{colon}");
+    assert!(colon.contains(&format!("run `{bin} agy`")), "{colon}");
+}
