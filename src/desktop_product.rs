@@ -8,6 +8,7 @@ pub enum DesktopProduct {
     ChatGPT,
     Claude,
     Gemini,
+    Antigravity,
 }
 
 impl DesktopProduct {
@@ -17,8 +18,11 @@ impl DesktopProduct {
             "chatgpt" | "openai" => Ok(Self::ChatGPT),
             "claude" | "anthropic" => Ok(Self::Claude),
             "gemini" | "google" => Ok(Self::Gemini),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
             other => {
-                bail!("unknown Desktop product {other}; expected codex, chatgpt, claude, or gemini")
+                bail!(
+                    "unknown Desktop product {other}; expected codex, chatgpt, claude, gemini, or antigravity"
+                )
             }
         }
     }
@@ -29,6 +33,7 @@ impl DesktopProduct {
             Self::ChatGPT => "ChatGPT",
             Self::Claude => "Claude",
             Self::Gemini => "Gemini",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -37,7 +42,7 @@ impl DesktopProduct {
         // OpenAI Desktop contract of this program covers only its Codex surface.
         // Ordinary Chat has a distinct account/history/settings protocol and
         // must not be implied by a working Codex launcher.
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Codex | Self::Claude | Self::Antigravity)
     }
 }
 
@@ -46,10 +51,26 @@ mod tests {
     use super::DesktopProduct;
 
     #[test]
-    fn codex_and_claude_have_desktop_adapters() {
+    fn codex_claude_and_antigravity_have_desktop_adapters() {
         assert!(DesktopProduct::Codex.has_adapter());
         assert!(!DesktopProduct::ChatGPT.has_adapter());
         assert!(DesktopProduct::Claude.has_adapter());
         assert!(!DesktopProduct::Gemini.has_adapter());
+        assert!(DesktopProduct::Antigravity.has_adapter());
+    }
+
+    #[test]
+    fn parses_antigravity_and_agy_aliases() {
+        assert_eq!(
+            DesktopProduct::parse("antigravity").unwrap(),
+            DesktopProduct::Antigravity
+        );
+        assert_eq!(
+            DesktopProduct::parse("AGY").unwrap(),
+            DesktopProduct::Antigravity
+        );
+        assert_eq!(DesktopProduct::Antigravity.label(), "Antigravity");
+        let err = DesktopProduct::parse("unknown").unwrap_err().to_string();
+        assert!(err.contains("antigravity"), "{err}");
     }
 }

@@ -2135,3 +2135,35 @@ fn takeover_root_adopts_previous_roots_preserved_official_binary() {
     assert!(!root_b.join(VSCODE_STATE_FILE).exists());
     assert!(!root_b.join(VSCODE_REAL_DIR).exists());
 }
+
+#[test]
+fn desktop_only_init_target_and_doctor_allow_missing_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let vscode_bin = paths.vscode_bin();
+
+    // Neither CLI nor Desktop -> fails closed mentioning both.
+    let err = resolve_init_install_targets(false, false, &paths.home, &vscode_bin)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("agy") && err.contains("Antigravity Desktop App"),
+        "{err}"
+    );
+    // Desktop-only -> succeeds and skips CLI shim installation.
+    assert!(!resolve_init_install_targets(false, true, &paths.home, &vscode_bin).unwrap());
+    // CLI present -> installs CLI shims.
+    assert!(resolve_init_install_targets(true, false, &paths.home, &vscode_bin).unwrap());
+    assert!(resolve_init_install_targets(true, true, &paths.home, &vscode_bin).unwrap());
+
+    // Gateway mode active with NO CLI binary, NO shims, NO ~/.gemini tokens.
+    crate::agy_gateway::commit_gateway_mode(
+        &paths.root,
+        "https://gw.example.com",
+        "sk-desktop-only-test-key",
+    )
+    .unwrap();
+    let mut report = crate::DoctorReport::new();
+    check_antigravity_with_desktop(&mut report, None, &paths, std::ffi::OsStr::new(""), true);
+    assert_eq!(report.counts(), (0, 0));
+}
