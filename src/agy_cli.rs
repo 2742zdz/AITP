@@ -27,22 +27,34 @@ use std::time::{Duration, Instant};
 /// agy's own file token store (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`),
 /// relative to the home directory.
 const AGY_TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token-unified";
+/// agy hub / standalone (VS Code extension & Desktop App) file token store,
+/// relative to the home directory.
+const AGY_STANDALONE_TOKEN_FILE: &str = ".gemini/jetski-standalone-oauth-token-unified";
 /// agy writes this next to its token file once a login completed.
 const AGY_SESSION_SUFFIX: &str = "-session";
 /// Brand-independent lock file next to agy's token file (`B6`). Always
 /// acquired non-blockingly (`try_lock`) in every caller so cross-root and
 /// cross-command deadlock is impossible.
 pub(crate) const TOKEN_LOCK_FILE: &str = ".agy-token.lock";
+/// Sibling lock file under `~/.gemini/` used by `uninstall` when
+/// `~/.gemini/antigravity-cli` is absent but the standalone token exists.
+pub(crate) const STANDALONE_TOKEN_LOCK_FILE: &str = ".agy-standalone-token.lock";
 const TOKEN_LOCK_BUSY_MSG: &str =
     "another antigravity setup, login, or uninstall is updating the shared agy token file";
 const GATEWAY_ACCESS_TTL_SECS: i64 = 3599;
 /// The directory of the `agy` entry, under the program root.
 pub(crate) const SHIMS_DIR: &str = "shims";
-/// Windows: the entry copy's record of the program and root it runs.
+/// The entry copy's record of the program and root it runs (Windows shims and
+/// `~/.gemini/bin` VS Code backend shim on both Unix and Windows).
 pub(crate) const SHIM_RECORD: &str = "agy-shim.json";
 /// What this program wrote into shell files and the user PATH (uninstall
 /// removes exactly that).
 pub(crate) const SHELL_STATE_FILE: &str = "agy-shell.json";
+/// What this program manages for the official Antigravity VS Code extension.
+pub(crate) const VSCODE_STATE_FILE: &str = "agy-vscode.json";
+/// Preserved official `~/.gemini/bin/agy(.exe)` binary when no separate CLI
+/// binary existed outside `~/.gemini/bin`.
+pub(crate) const VSCODE_REAL_DIR: &str = "agy-vscode-real";
 const AGY_TOKEN_MAX: usize = 64 * 1024;
 /// Environment of the agy child that would make it sign in another way or
 /// trust or route elsewhere.
@@ -56,6 +68,9 @@ const CONFLICTING_ENV: &[&str] = &[
     "all_proxy",
     "no_proxy",
     "AGY_CA_CERT",
+    "AGY_LLM_GATEWAY_CA_CERT",
+    "AGY_LLM_GATEWAY_PROXY_URL",
+    "AGY_PROXY_STRICT_SSL",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "AGY_ADC_AUTH",
@@ -85,14 +100,29 @@ fn forwarded_variable() -> String {
     format!("{}_AGY_ENTRY", BRAND.binary_name.to_ascii_uppercase())
 }
 
+fn dir_is_vscode_bin(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|name| name == "bin")
+        && dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == ".gemini")
+}
+
 /// Windows: a record the entry `exe` may follow: an absolute program that
 /// is neither an entry (its own name, a record next to it) nor the entry
-/// itself, for the root whose entry directory holds `exe`, and (for v2)
-/// belonging to this brand.
+/// itself, for the root whose entry directory holds `exe` (or `~/.gemini/bin`),
+/// and (for v2) belonging to this brand.
 #[cfg(windows)]
 fn trusted_record(record: &ShimRecord, exe: &Path) -> bool {
     let program = &record.program;
     let entry_dir = exe.parent().and_then(|dir| dunce::canonicalize(dir).ok());
+    let dir_ok = entry_dir.as_ref().is_some_and(|dir| {
+        dunce::canonicalize(record.root.join(SHIMS_DIR))
+            .ok()
+            .as_ref()
+            == Some(dir)
+            || dir_is_vscode_bin(dir)
+    });
     record.matches_brand()
         && program.is_absolute()
         && record.root.is_absolute()
@@ -103,8 +133,24 @@ fn trusted_record(record: &ShimRecord, exe: &Path) -> bool {
         && !program.with_file_name(SHIM_RECORD).exists()
         && identity(program).is_some()
         && identity(program) != identity(exe)
-        && entry_dir.is_some()
-        && dunce::canonicalize(record.root.join(SHIMS_DIR)).ok() == entry_dir
+        && dir_ok
+}
+
+/// Unix: a record next to `~/.gemini/bin/agy` that names this executable and
+/// an absolute program root for this brand.
+#[cfg(not(windows))]
+fn trusted_record_unix(record: &ShimRecord, entry: &Path, exe: &Path) -> bool {
+    let Some(entry_dir) = entry.parent() else {
+        return false;
+    };
+    let canonical_exe = std::fs::canonicalize(exe).ok();
+    let canonical_program = std::fs::canonicalize(&record.program).ok();
+    record.matches_brand()
+        && record.program.is_absolute()
+        && record.root.is_absolute()
+        && dir_is_vscode_bin(entry_dir)
+        && canonical_exe.is_some()
+        && canonical_program == canonical_exe
 }
 
 // ------------------------------------------------------------------ commands
@@ -542,24 +588,41 @@ fn is_default_root(root: &Path) -> bool {
 }
 
 /// The program root of the entry that ran: the `shims` directory holding
-/// the `agy` named by `argv[0]` (found on `PATH` when it has no directory).
+/// the `agy` named by `argv[0]` (found on `PATH` when it has no directory),
+/// or the root recorded by the sibling `agy-shim.json` in `~/.gemini/bin`.
 #[cfg(not(windows))]
 fn unix_entry_root() -> Option<PathBuf> {
     let first = PathBuf::from(std::env::args_os().next()?);
+    let exe = std::env::current_exe().ok()?;
     let entry = if first.components().count() > 1 {
         first
     } else {
         let path = std::env::var_os("PATH")?;
-        let exe = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+        let exe_canon = std::fs::canonicalize(&exe).ok()?;
         std::env::split_paths(&path)
             .map(|directory| directory.join("agy"))
-            .find(|candidate| std::fs::canonicalize(candidate).ok().as_ref() == Some(&exe))?
+            .find(|candidate| std::fs::canonicalize(candidate).ok().as_ref() == Some(&exe_canon))?
     };
+    unix_entry_root_for(&entry, &exe)
+}
+
+#[cfg(not(windows))]
+fn unix_entry_root_for(entry: &Path, exe: &Path) -> Option<PathBuf> {
     let parent = entry.parent()?;
     let directory = std::fs::canonicalize(parent)
         .or_else(|_| std::path::absolute(parent))
         .ok()?;
-    (directory.file_name()? == SHIMS_DIR).then(|| directory.parent().map(Path::to_path_buf))?
+    if directory.file_name()? == SHIMS_DIR {
+        return directory.parent().map(Path::to_path_buf);
+    }
+    if dir_is_vscode_bin(&directory) {
+        let record = read_shim_record(&directory.join(SHIM_RECORD))?;
+        let normalized_entry = directory.join(entry.file_name()?);
+        if trusted_record_unix(&record, &normalized_entry, exe) {
+            return Some(record.root);
+        }
+    }
+    None
 }
 
 // ------------------------------------------------------------------ paths
@@ -594,10 +657,75 @@ impl Paths {
     fn agy_token(&self) -> PathBuf {
         agy_token_path(&self.home)
     }
+
+    fn agy_standalone_token(&self) -> PathBuf {
+        agy_standalone_token_path(&self.home)
+    }
+
+    fn vscode_bin(&self) -> PathBuf {
+        vscode_bin_dir(&self.home)
+    }
 }
 
 pub(crate) fn agy_token_path(home: &Path) -> PathBuf {
     home.join(AGY_TOKEN_FILE)
+}
+
+pub(crate) fn agy_standalone_token_path(home: &Path) -> PathBuf {
+    home.join(AGY_STANDALONE_TOKEN_FILE)
+}
+
+pub(crate) fn vscode_bin_dir(home: &Path) -> PathBuf {
+    home.join(".gemini").join("bin")
+}
+
+pub(crate) fn vscode_real_backup_path(root: &Path) -> PathBuf {
+    root.join(VSCODE_REAL_DIR)
+        .join(if cfg!(windows) { "agy.exe" } else { "agy" })
+}
+
+pub(crate) fn vscode_version_sidecar_path(bin_dir: &Path) -> PathBuf {
+    bin_dir.join("agy.version.json")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VscodeAgyState {
+    #[serde(default)]
+    pub(crate) shim_path: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) real_backup_path: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) settings_paths: Vec<PathBuf>,
+}
+
+pub(crate) fn read_vscode_state(root: &Path) -> VscodeAgyState {
+    match crate::private_file::read(&root.join(VSCODE_STATE_FILE), 64 * 1024) {
+        crate::private_file::PrivateRead::Bytes { bytes, .. } => {
+            serde_json::from_slice(&bytes).unwrap_or_default()
+        }
+        _ => VscodeAgyState::default(),
+    }
+}
+
+pub(crate) fn read_vscode_state_inspect(root: &Path) -> VscodeAgyState {
+    match crate::private_file::read_with(
+        &root.join(VSCODE_STATE_FILE),
+        64 * 1024,
+        crate::private_file::Repair::Inspect,
+    ) {
+        crate::private_file::PrivateRead::Bytes { bytes, .. } => {
+            serde_json::from_slice(&bytes).unwrap_or_default()
+        }
+        _ => VscodeAgyState::default(),
+    }
+}
+
+pub(crate) fn write_vscode_state(root: &Path, state: &VscodeAgyState) -> Result<()> {
+    crate::private_file::write(
+        &root.join(VSCODE_STATE_FILE),
+        &serde_json::to_vec_pretty(state)?,
+    )
 }
 
 pub(crate) fn agy_session_path(token: &Path) -> PathBuf {
@@ -610,6 +738,10 @@ pub(crate) fn agy_token_lock_path(home: &Path) -> PathBuf {
     home.join(".gemini")
         .join("antigravity-cli")
         .join(TOKEN_LOCK_FILE)
+}
+
+pub(crate) fn agy_standalone_token_lock_path(home: &Path) -> PathBuf {
+    home.join(".gemini").join(STANDALONE_TOKEN_LOCK_FILE)
 }
 
 /// Brand-independent non-blocking token lock (`B6`). Creates the parent dir
@@ -631,17 +763,27 @@ pub(crate) fn try_lock_token_file(home: &Path) -> Result<std::fs::File> {
 }
 
 /// Read-safe non-blocking token lock for `uninstall`: returns `Ok(None)` when
-/// `~/.gemini/antigravity-cli` does not exist (never creates Google's dir).
-/// The lock file stays persistent — never unlinked on error or drop (`B8`) so
-/// cross-root serialization on Unix inode locks cannot be broken.
+/// neither `~/.gemini/antigravity-cli` nor a standalone token exists (never
+/// creates Google's dir). The lock file stays persistent — never unlinked on
+/// error or drop (`B8`) so cross-root serialization on Unix inode locks cannot
+/// be broken.
 pub(crate) fn try_lock_token_file_if_present(home: &Path) -> Result<Option<std::fs::File>> {
-    let path = agy_token_lock_path(home);
-    let Some(parent) = path.parent() else {
-        return Ok(None);
+    let primary = agy_token_lock_path(home);
+    let path = if primary.parent().is_some_and(Path::is_dir) {
+        primary
+    } else {
+        let standalone = agy_standalone_token_path(home);
+        let standalone_session = agy_session_path(&standalone);
+        let gemini_dir = home.join(".gemini");
+        if gemini_dir.is_dir()
+            && (std::fs::symlink_metadata(&standalone).is_ok()
+                || std::fs::symlink_metadata(&standalone_session).is_ok())
+        {
+            agy_standalone_token_lock_path(home)
+        } else {
+            return Ok(None);
+        }
     };
-    if !parent.is_dir() {
-        return Ok(None);
-    }
     let file = crate::private_file::open_lock(&path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
@@ -921,10 +1063,20 @@ fn is_entry_dir(directory: &Path) -> bool {
         })
 }
 
-/// The official agy: the first `agy` on `search` (then the official
-/// install location) that is neither this program nor an entry of it (of
-/// any program root).
+/// The official agy: the first `agy` on `search`, then `~/.local/bin`, then
+/// an optional preserved backup binary (`<root>/agy-vscode-real/agy(.exe)`),
+/// skipping this program, any `shims` entry dir, and `~/.gemini/bin` when it
+/// holds our shim.
 pub(crate) fn find_real_agy(search: &OsStr, home: &Path, shims: &Path) -> Option<PathBuf> {
+    find_real_agy_with_backup(search, home, shims, None)
+}
+
+pub(crate) fn find_real_agy_with_backup(
+    search: &OsStr,
+    home: &Path,
+    shims: &Path,
+    backup: Option<&Path>,
+) -> Option<PathBuf> {
     let own = std::env::current_exe().ok().and_then(|exe| identity(&exe));
     let shims_canonical = std::fs::canonicalize(shims).ok();
     let in_shims = |directory: &Path| {
@@ -933,21 +1085,50 @@ pub(crate) fn find_real_agy(search: &OsStr, home: &Path, shims: &Path) -> Option
                 .ok()
                 .is_some_and(|canonical| Some(&canonical) == shims_canonical.as_ref())
     };
+    let is_our_vscode_bin = |directory: &Path| {
+        dir_is_vscode_bin(directory) && entry_owner(directory) == EntryOwner::Ours
+    };
     let name = if cfg!(windows) { "agy.exe" } else { "agy" };
     let fallback = home.join(".local").join("bin");
+    let valid = |candidate: &Path| {
+        is_program(candidate)
+            && identity(candidate).is_some()
+            && identity(candidate) != own
+            // A copy of this program made as an entry elsewhere.
+            && !candidate.with_file_name(SHIM_RECORD).exists()
+    };
     std::env::split_paths(search)
         .chain(std::iter::once(fallback))
         .filter(|directory| {
-            !directory.as_os_str().is_empty() && !in_shims(directory) && !is_entry_dir(directory)
+            !directory.as_os_str().is_empty()
+                && !in_shims(directory)
+                && !is_entry_dir(directory)
+                && !is_our_vscode_bin(directory)
         })
         .map(|directory| directory.join(name))
-        .find(|candidate| {
-            is_program(candidate)
-                && identity(candidate).is_some()
-                && identity(candidate) != own
-                // A copy of this program made as an entry elsewhere.
-                && !candidate.with_file_name(SHIM_RECORD).exists()
+        .find(|candidate| valid(candidate))
+        .or_else(|| {
+            backup
+                .filter(|candidate| valid(candidate))
+                .map(Path::to_path_buf)
         })
+}
+
+fn find_real_agy_for_paths(search: &OsStr, paths: &Paths) -> Option<PathBuf> {
+    let state = read_vscode_state_inspect(&paths.root);
+    let backup = state.real_backup_path.filter(|path| path.is_file());
+    find_real_agy_with_backup(search, &paths.home, &paths.shims(), backup.as_deref()).or_else(
+        || {
+            let gemini_bin = paths.vscode_bin();
+            let candidate = entry_path(&gemini_bin);
+            let own = std::env::current_exe().ok().and_then(|exe| identity(&exe));
+            (entry_owner(&gemini_bin) == EntryOwner::Foreign
+                && is_program(&candidate)
+                && identity(&candidate).is_some()
+                && identity(&candidate) != own)
+                .then_some(candidate)
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -960,7 +1141,8 @@ fn is_program(path: &Path) -> bool {
     path.is_file()
 }
 
-/// `PATH` without the entry directory (the agy child never finds the entry).
+/// `PATH` without the entry directory (or `~/.gemini/bin` when it holds our
+/// shim) so the agy child never finds the entry again.
 fn path_without(search: &OsStr, shims: &Path) -> OsString {
     let shims_canonical = std::fs::canonicalize(shims).ok();
     let kept = std::env::split_paths(search).filter(|directory| {
@@ -969,6 +1151,7 @@ fn path_without(search: &OsStr, shims: &Path) -> OsString {
             && !std::fs::canonicalize(directory)
                 .ok()
                 .is_some_and(|canonical| Some(&canonical) == shims_canonical.as_ref())
+            && !(dir_is_vscode_bin(directory) && entry_owner(directory) == EntryOwner::Ours)
     });
     std::env::join_paths(kept).unwrap_or_else(|_| search.to_os_string())
 }
@@ -1297,10 +1480,11 @@ fn agy_command(paths: &Paths, route: Option<(SocketAddr, &str)>) -> Result<std::
     if depth >= MAX_DEPTH {
         bail!("the agy entry started itself again; the agy it found is not the official program");
     }
-    let real = find_real_agy(&search, &paths.home, &paths.shims()).with_context(|| {
+    let real = find_real_agy_for_paths(&search, paths).with_context(|| {
         format!(
-            "the official agy was not found on PATH or in {}; install it first",
-            paths.home.join(".local").join("bin").display()
+            "the official agy was not found on PATH, in {}, or in {}; install it first",
+            paths.home.join(".local").join("bin").display(),
+            paths.vscode_bin().display()
         )
     })?;
     let mut command = std::process::Command::new(real);
@@ -1400,13 +1584,19 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
                 "Antigravity Gateway configuration is invalid ({other:?}); run `{bin} init-antigravity --base-url <url>` to repair it"
             ),
         };
-        let token_path = paths.agy_token();
+        let is_hub = args.iter().any(|arg| arg == "--hub");
+        let token_path = if is_hub {
+            paths.agy_standalone_token()
+        } else {
+            paths.agy_token()
+        };
         let (token, token_bytes) = read_agy_token_bytes(&token_path);
         match (token, token_bytes) {
             (AgyToken::RefreshToken(_), Some(bytes))
                 if matches_gateway_token_bytes(&bytes, &gw_creds) => {}
             (AgyToken::Missing, _) => bail!(
-                "agy has no saved Gateway placeholder token; run `{bin} init-antigravity --base-url <url>`"
+                "agy has no saved Gateway placeholder token at {}; run `{bin} init-antigravity --base-url <url>`",
+                token_path.display()
             ),
             (AgyToken::NotRegular, _) => bail!(
                 "agy's token file {} is not a regular file; remove it yourself, then run `{bin} init-antigravity --base-url <url>`",
@@ -1420,7 +1610,8 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
         }
         if read_session(&agy_session_path(&token_path)) != Session::Empty {
             bail!(
-                "agy's session marker is missing or invalid; run `{bin} init-antigravity --base-url <url>`"
+                "agy's session marker at {} is missing or invalid; run `{bin} init-antigravity --base-url <url>`",
+                agy_session_path(&token_path).display()
             );
         }
         #[cfg(windows)]
@@ -2041,21 +2232,25 @@ fn broker_has_residual_creds(broker: Option<&CredentialFile>) -> bool {
 ///
 /// Reuses the existing committed Gateway credentials WITHOUT rotating
 /// generation ONLY when `(base_url, api_key)` matches AND either
-/// (a) token/`-session` publication is incomplete OR (b) residual Broker
-/// credentials remain. A healthy repeat init MUST call `commit_gateway_mode`
-/// to rotate generation and placeholders cleanly.
+/// (a) CLI or standalone token/`-session` publication is incomplete OR
+/// (b) residual Broker credentials remain. A healthy repeat init MUST call
+/// `commit_gateway_mode` to rotate generation and placeholders cleanly.
+#[allow(clippy::too_many_arguments)]
 fn plan_or_commit_gateway(
     root: &Path,
     base_url: &str,
     api_key: &str,
     before_token_bytes: Option<&[u8]>,
     before_session: &Session,
+    before_standalone_bytes: Option<&[u8]>,
+    before_standalone_session: &Session,
     broker: Option<&CredentialFile>,
 ) -> Result<(
     u64,
     String,
     crate::agy_gateway::Secret,
     crate::agy_gateway::Secret,
+    bool,
     bool,
 )> {
     let existing_match = match crate::agy_gateway::resolve_activation(root) {
@@ -2072,16 +2267,20 @@ fn plan_or_commit_gateway(
     };
     match existing_match {
         Some((creds, digest)) => {
-            let token_matches = before_token_bytes
+            let cli_matches = before_token_bytes
                 .is_some_and(|b| matches_gateway_token_bytes(b, &creds))
                 && *before_session == Session::Empty;
-            if !token_matches || broker_has_residual_creds(broker) {
+            let standalone_matches = before_standalone_bytes
+                .is_some_and(|b| matches_gateway_token_bytes(b, &creds))
+                && *before_standalone_session == Session::Empty;
+            if !cli_matches || !standalone_matches || broker_has_residual_creds(broker) {
                 Ok((
                     creds.generation,
                     digest,
                     creds.placeholder_refresh,
                     creds.placeholder_access,
-                    !token_matches,
+                    !cli_matches,
+                    !standalone_matches,
                 ))
             } else {
                 let act = crate::agy_gateway::commit_gateway_mode(root, base_url, api_key)?;
@@ -2090,6 +2289,7 @@ fn plan_or_commit_gateway(
                     act.config_digest,
                     act.placeholder_refresh,
                     act.placeholder_access,
+                    true,
                     true,
                 ))
             }
@@ -2102,27 +2302,27 @@ fn plan_or_commit_gateway(
                 act.placeholder_refresh,
                 act.placeholder_access,
                 true,
+                true,
             ))
         }
     }
 }
 
-fn check_gateway_token_conflict(
-    paths: &Paths,
+fn check_gateway_token_conflict_at(
+    token_path: &Path,
     gw: Option<&crate::agy_gateway::GatewayStoreFile>,
     replace: bool,
 ) -> Result<()> {
     let bin = BRAND.binary_name;
     let product = BRAND.product_name;
-    let token_path = paths.agy_token();
-    let session_path = agy_session_path(&token_path);
+    let session_path = agy_session_path(token_path);
     if read_session(&session_path) == Session::Other {
         bail!(
             "agy's session file {} is a link, a directory or not empty; {product} does not replace it. Move it away yourself and run `{bin} init-antigravity` again",
             session_path.display()
         );
     }
-    match read_agy_token(&token_path) {
+    match read_agy_token(token_path) {
         AgyToken::Missing => Ok(()),
         AgyToken::NotRegular => bail!(
             "agy's token file {} is not a regular file; {product} does not write through it. Remove it yourself and run `{bin} init-antigravity` again",
@@ -2152,6 +2352,16 @@ fn check_gateway_token_conflict(
             token_path.display()
         ),
     }
+}
+
+fn check_gateway_token_conflict(
+    paths: &Paths,
+    gw: Option<&crate::agy_gateway::GatewayStoreFile>,
+    replace: bool,
+) -> Result<()> {
+    check_gateway_token_conflict_at(&paths.agy_token(), gw, replace)?;
+    check_gateway_token_conflict_at(&paths.agy_standalone_token(), gw, replace)?;
+    Ok(())
 }
 
 fn build_gateway_token_payload(
@@ -2216,12 +2426,14 @@ fn publish_gateway_token_atomic(
         .with_context(|| format!("failed to create {}", parent.display()))?;
     let payload = build_gateway_token_payload(refresh_placeholder, access_placeholder)?;
     let id = uuid::Uuid::new_v4().simple();
-    let token_tmp = token_path.with_file_name(format!(
-        ".antigravity-oauth-token-unified.{}-tmp-{id}",
-        BRAND.binary_name
-    ));
+    let base_name = token_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("agy-token");
+    let token_tmp =
+        token_path.with_file_name(format!(".{base_name}.{}-tmp-{id}", BRAND.binary_name));
     let session_tmp = session_path.with_file_name(format!(
-        ".antigravity-oauth-token-unified-session.{}-tmp-{id}",
+        ".{base_name}-session.{}-tmp-{id}",
         BRAND.binary_name
     ));
 
@@ -2299,6 +2511,28 @@ fn publish_gateway_token_atomic(
     write_res
 }
 
+fn restore_token_snapshot(
+    token_path: &Path,
+    before_token: &AgyToken,
+    before_token_bytes: Option<&[u8]>,
+    before_session: &Session,
+) {
+    let session_path = agy_session_path(token_path);
+    match before_token {
+        AgyToken::Missing => {
+            let _ = creds::remove_if_present(token_path);
+        }
+        _ => {
+            if let Some(bytes) = before_token_bytes {
+                let _ = crate::private_file::write(token_path, bytes);
+            }
+        }
+    }
+    if *before_session == Session::Missing && read_session(&session_path) == Session::Empty {
+        let _ = creds::remove_if_present(&session_path);
+    }
+}
+
 pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
     crate::set_brief_output(args.brief);
     let bin = BRAND.binary_name;
@@ -2320,12 +2554,14 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
     sanitize_proxy_environment(&own);
     let _cmd_lock = lock_command(&paths.root)?;
 
-    // 3. Preflight official agy binary and foreign shim check.
+    // 3. Preflight official agy binary (including real ~/.gemini/bin/agy and backup)
+    // and foreign shim check.
     let search = std::env::var_os("PATH").unwrap_or_default();
-    if find_real_agy(&search, &paths.home, &paths.shims()).is_none() {
+    if find_real_agy_for_paths(&search, &paths).is_none() {
         bail!(
-            "the official agy was not found on PATH or in {}; install it first",
-            paths.home.join(".local").join("bin").display()
+            "the official agy was not found on PATH, in {}, or in {}; install it first",
+            paths.home.join(".local").join("bin").display(),
+            paths.vscode_bin().display()
         );
     }
     let shims = paths.shims();
@@ -2376,30 +2612,39 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
         }
     }
 
-    // 7. Recoverable commit + pre-staged external token/session publication (`B5`, `B6`, `B7`).
+    // 7. Recoverable commit + pre-staged external token/session publication (`B5`, `B6`, `B7`)
+    // for BOTH CLI and standalone hub token files.
     let token_path = paths.agy_token();
     let session_path = agy_session_path(&token_path);
+    let standalone_path = paths.agy_standalone_token();
+    let standalone_session_path = agy_session_path(&standalone_path);
     let token_lock = try_lock_token_file(&paths.home)?;
     let (before_token, before_token_bytes) = read_agy_token_bytes(&token_path);
     let before_session = read_session(&session_path);
-    // Revalidate ownership under token lock.
+    let (before_standalone, before_standalone_bytes) = read_agy_token_bytes(&standalone_path);
+    let before_standalone_session = read_session(&standalone_session_path);
+    // Revalidate ownership under token lock for both files.
     check_gateway_token_conflict(&paths, gw.as_ref(), args.replace)?;
 
-    // Resume predicate (`B6`): reuse existing committed Gateway credentials
-    // WITHOUT rotating generation ONLY when `(base_url, api_key)` matches AND
-    // either (a) token/`-session` publication is incomplete OR (b) residual
-    // Broker credentials remain. A healthy repeat init MUST rotate generation!
-    let (generation, config_digest, placeholder_refresh, placeholder_access, need_token_write) =
-        plan_or_commit_gateway(
-            &paths.root,
-            &base_url,
-            &api_key,
-            before_token_bytes.as_deref(),
-            &before_session,
-            broker.as_ref(),
-        )?;
+    let (
+        generation,
+        config_digest,
+        placeholder_refresh,
+        placeholder_access,
+        need_cli_write,
+        need_standalone_write,
+    ) = plan_or_commit_gateway(
+        &paths.root,
+        &base_url,
+        &api_key,
+        before_token_bytes.as_deref(),
+        &before_session,
+        before_standalone_bytes.as_deref(),
+        &before_standalone_session,
+        broker.as_ref(),
+    )?;
 
-    if need_token_write {
+    if need_cli_write {
         publish_gateway_token_atomic(
             &token_path,
             &before_token,
@@ -2409,12 +2654,43 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
             placeholder_access.expose(),
         )?;
     }
+    if need_standalone_write
+        && let Err(err) = publish_gateway_token_atomic(
+            &standalone_path,
+            &before_standalone,
+            before_standalone_bytes.as_deref(),
+            &before_standalone_session,
+            placeholder_refresh.expose(),
+            placeholder_access.expose(),
+        )
+    {
+        if need_cli_write {
+            restore_token_snapshot(
+                &token_path,
+                &before_token,
+                before_token_bytes.as_deref(),
+                &before_session,
+            );
+        }
+        return Err(err);
+    }
 
     // Independent residual Broker cleanup (`B7`) AFTER verified token/session publish.
     if broker_has_residual_creds(broker.as_ref()) {
         creds::forget(&store)?;
     }
     drop(token_lock);
+
+    // 7b. Install VS Code backend shim at ~/.gemini/bin/agy(.exe) (preserving
+    // any real official binary) and apply antigravity.releaseBaseUrl updater
+    // guard to existing VS Code settings.json files.
+    for line in install_vscode_integration(&paths)? {
+        if line.starts_with("warning:") {
+            println!("{line}");
+        } else {
+            crate::say!("{line}");
+        }
+    }
 
     // 8. Topology-aware service activation & live readiness (`B3`, `B12`, `N3`).
     let binary_changed = crate::binary_changed_during_initialization(
@@ -2538,7 +2814,8 @@ fn logout(paths: &Paths) -> Result<()> {
     );
     let has_gw_creds = crate::agy_gateway::gateway_store_has_creds(gw.as_ref());
     let has_endpoint = paths.root.join(creds::ENDPOINT_FILE).exists();
-    let has_pending_marker = logout_pending_marker_matches(&paths.agy_token(), &paths.root);
+    let has_pending_marker = logout_pending_marker_matches(&paths.agy_token(), &paths.root)
+        || logout_pending_marker_matches(&paths.agy_standalone_token(), &paths.root);
     let broker = store.load().ok().flatten();
     let token_is_ours = match read_agy_token(&paths.agy_token()) {
         AgyToken::RefreshToken(t) => {
@@ -2546,11 +2823,21 @@ fn logout(paths: &Paths) -> Result<()> {
         }
         _ => false,
     };
+    let standalone_token_is_ours = match read_agy_token(&paths.agy_standalone_token()) {
+        AgyToken::RefreshToken(t) => {
+            crate::agy_gateway::is_recorded_any_placeholder(&t, broker.as_ref(), gw.as_ref())
+        }
+        _ => false,
+    };
+    let has_vscode_state =
+        paths.root.join(VSCODE_STATE_FILE).exists() || paths.root.join(VSCODE_REAL_DIR).exists();
     let should_clean = is_gateway
         || has_gw_creds
         || token_is_ours
+        || standalone_token_is_ours
         || has_endpoint
         || has_pending_marker
+        || has_vscode_state
         || is_disabled;
     if !should_clean {
         println!(
@@ -2578,7 +2865,7 @@ fn logout(paths: &Paths) -> Result<()> {
     if has_gw_creds {
         crate::agy_gateway::retire_gateway_credentials(&paths.root)?;
     }
-    // 3. Remove placeholder token + session marker under non-blocking .agy-token.lock.
+    // 3. Remove placeholder tokens + session markers under non-blocking .agy-token.lock.
     let _token_lock = try_lock_token_file(&paths.home)?;
     let gw_after = crate::agy_gateway::read_gateway_strict(&paths.root)
         .ok()
@@ -2592,7 +2879,28 @@ fn logout(paths: &Paths) -> Result<()> {
             gw_after.as_ref()
         )?
     );
+    if standalone_token_is_ours
+        || logout_pending_marker_matches(&paths.agy_standalone_token(), &paths.root)
+        || is_gateway
+        || has_vscode_state
+    {
+        println!(
+            "{}",
+            remove_agy_files_if_ours(
+                &paths.agy_standalone_token(),
+                &paths.root,
+                broker.as_ref(),
+                gw_after.as_ref()
+            )?
+        );
+    }
     drop(_token_lock);
+
+    // 3b. Remove VS Code backend shim (restoring preserved real binary),
+    // managed antigravity.releaseBaseUrl, and <root>/agy-vscode.json + real backup.
+    for line in remove_vscode_integration(paths) {
+        println!("{line}");
+    }
 
     // 4. Stop/disable standalone Antigravity-only service, or reload ONLY if
     // running in mixed mode (`B2`, `B3`, `B4`). Include `is_disabled` so an
@@ -3053,15 +3361,16 @@ fn first_on_path(search: &OsStr) -> Option<PathBuf> {
 
 // ------------------------------------------------------------------ the entry
 
-fn entry_path(shims: &Path) -> PathBuf {
+pub(crate) fn entry_path(shims: &Path) -> PathBuf {
     shims.join(if cfg!(windows) { "agy.exe" } else { "agy" })
 }
 
-/// Whether the entry runs this program.
-fn entry_is_current(shims: &Path) -> bool {
+/// Whether the entry runs this program for `root`.
+fn entry_is_current_for(shims: &Path, root: &Path) -> bool {
     let entry = entry_path(shims);
     #[cfg(unix)]
     {
+        let _ = root;
         let own = std::env::current_exe()
             .ok()
             .and_then(|exe| std::fs::canonicalize(exe).ok());
@@ -3077,12 +3386,10 @@ fn entry_is_current(shims: &Path) -> bool {
                 (Ok(entry), Some(Ok(own))) => entry == own,
                 _ => false,
             };
-        let root = shims
-            .parent()
-            .and_then(|root| dunce::canonicalize(root).ok());
+        let canon_root = dunce::canonicalize(root).ok();
         same && entry_owner(shims) == EntryOwner::Ours
             && read_shim_record(&shims.join(SHIM_RECORD)).is_some_and(|record| {
-                root.is_some() && dunce::canonicalize(&record.root).ok() == root
+                canon_root.is_some() && dunce::canonicalize(&record.root).ok() == canon_root
             })
             && read_shim_record(&shims.join(SHIM_RECORD)).is_some_and(|record| {
                 own.as_ref().is_some_and(|own| {
@@ -3092,8 +3399,15 @@ fn entry_is_current(shims: &Path) -> bool {
     }
 }
 
-#[cfg(windows)]
-#[derive(Serialize, Deserialize)]
+/// Whether the `shims` entry runs this program.
+fn entry_is_current(shims: &Path) -> bool {
+    let Some(root) = shims.parent() else {
+        return false;
+    };
+    entry_is_current_for(shims, root)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShimRecord {
     pub(crate) version: u64,
@@ -3108,7 +3422,6 @@ pub(crate) struct ShimRecord {
     pub(crate) previous_sha256: Option<String>,
 }
 
-#[cfg(windows)]
 impl ShimRecord {
     pub(crate) fn matches_brand(&self) -> bool {
         match self.version {
@@ -3120,7 +3433,6 @@ impl ShimRecord {
 }
 
 /// SHA-256 (lowercase hex) of the file at `path`.
-#[cfg_attr(not(windows), allow(dead_code))] // the Windows entry's record
 pub(crate) fn file_sha256(path: &Path) -> Option<String> {
     use sha2::Digest;
     let bytes = std::fs::read(path).ok()?;
@@ -3132,7 +3444,6 @@ pub(crate) fn file_sha256(path: &Path) -> Option<String> {
     )
 }
 
-#[cfg(windows)]
 pub(crate) fn read_shim_record(path: &Path) -> Option<ShimRecord> {
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice::<ShimRecord>(&bytes)
@@ -3270,34 +3581,62 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
 /// Creates or replaces the entry in `shims` unless it already runs this
 /// program; whether it wrote it.
 fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
-    if !std::fs::symlink_metadata(shims).is_ok_and(|meta| meta.is_dir()) {
+    write_entry_at(shims, root, false)
+}
+
+fn write_entry_at(dir: &Path, root: &Path, write_unix_record: bool) -> Result<bool> {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
         bail!(
             "{} is not a directory (a link is not followed); remove it and run the login again",
-            shims.display()
+            dir.display()
         );
     }
-    if entry_is_current(shims) {
+    let record_path = dir.join(SHIM_RECORD);
+    let current = entry_is_current_for(dir, root)
+        && (!cfg!(unix) || !write_unix_record || {
+            let exe = std::env::current_exe()
+                .ok()
+                .and_then(|e| std::fs::canonicalize(e).ok());
+            read_shim_record(&record_path).is_some_and(|record| {
+                record.matches_brand()
+                    && std::fs::canonicalize(&record.root).ok() == std::fs::canonicalize(root).ok()
+                    && std::fs::canonicalize(&record.program).ok() == exe
+            })
+        });
+    if current {
         return Ok(false);
     }
-    if entry_owner(shims) == EntryOwner::Foreign {
+    if entry_owner(dir) == EntryOwner::Foreign {
         bail!(
             "{} is not an entry {} made; remove it yourself and run the login again",
-            entry_path(shims).display(),
+            entry_path(dir).display(),
             BRAND.product_name
         );
     }
     let exe = std::env::current_exe().context("failed to resolve this program")?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let entry = entry_path(shims);
-    let temporary = shims.join(format!(".agy.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let entry = entry_path(dir);
+    let temporary = dir.join(format!(".agy.{}.tmp", uuid::Uuid::new_v4().simple()));
     #[cfg(unix)]
     {
-        let _ = root;
+        if write_unix_record {
+            let sha256 = file_sha256(&exe).unwrap_or_default();
+            let record = ShimRecord {
+                version: 2,
+                brand: Some(BRAND.binary_name.to_string()),
+                program: exe.clone(),
+                root: root.to_path_buf(),
+                sha256,
+                previous_sha256: None,
+            };
+            crate::private_file::write(&record_path, &serde_json::to_vec(&record)?)?;
+        }
         std::os::unix::fs::symlink(&exe, &temporary)
             .with_context(|| format!("failed to create {}", temporary.display()))?;
     }
     #[cfg(windows)]
     {
+        let _ = write_unix_record;
         let exe = dunce::simplified(&exe).to_path_buf();
         if let Err(error) = std::fs::copy(&exe, &temporary) {
             let _ = std::fs::remove_file(&temporary);
@@ -3310,7 +3649,6 @@ fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
         } else {
             None
         };
-        let record_path = shims.join(SHIM_RECORD);
         // Step 2: write v2 record recognizing BOTH old and new exe across crash boundary (`B9`).
         let record = ShimRecord {
             version: 2,
@@ -3323,9 +3661,9 @@ fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
         crate::private_file::write(&record_path, &serde_json::to_vec(&record)?)?;
         // A running entry cannot be replaced, only renamed: set it aside
         // (removed now, or by a later refresh or uninstall once it exited).
-        remove_set_aside(shims);
+        remove_set_aside(dir);
         let aside_path = if entry.exists() {
-            let aside = shims.join(format!(
+            let aside = dir.join(format!(
                 "{SET_ASIDE_PREFIX}{}.exe",
                 uuid::Uuid::new_v4().simple()
             ));
@@ -3355,7 +3693,7 @@ fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
             previous_sha256: None,
         };
         let _ = crate::private_file::write(&record_path, &serde_json::to_vec(&final_record)?);
-        remove_set_aside(shims);
+        remove_set_aside(dir);
         return Ok(true);
     }
     #[cfg(not(windows))]
@@ -3366,6 +3704,377 @@ fn write_entry(shims: &Path, root: &Path) -> Result<bool> {
         }
         Ok(true)
     }
+}
+
+/// Copies `source` atomically to `dest` (preserving executable permissions on
+/// Unix) without losing `dest` on failure.
+pub(crate) fn copy_executable_atomic(source: &Path, dest: &Path) -> Result<()> {
+    let parent = dest
+        .parent()
+        .context("backup executable path has no parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+    let tmp = parent.join(format!(".agy-backup.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let res = (|| -> Result<()> {
+        let mut src = std::fs::File::open(source)
+            .with_context(|| format!("failed to open {}", source.display()))?;
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to create {}", tmp.display()))?;
+        std::io::copy(&mut src, &mut dst)
+            .with_context(|| format!("failed to copy {}", source.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(source)
+                .map(|m| m.permissions().mode() & 0o7777)
+                .unwrap_or(0o755);
+            dst.set_permissions(std::fs::Permissions::from_mode(mode | 0o100))?;
+        }
+        dst.sync_all()?;
+        drop(dst);
+        std::fs::rename(&tmp, dest)
+            .with_context(|| format!("failed to place {}", dest.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn remove_stale_version_sidecar(bin_dir: &Path) {
+    let sidecar = vscode_version_sidecar_path(bin_dir);
+    if is_regular_file(&sidecar) {
+        let _ = std::fs::remove_file(&sidecar);
+    }
+}
+
+/// Returns whether the `~/.gemini/bin` shim record belongs to `root` (or when
+/// absent on Unix, whether `state.shim_path` recorded it).
+pub(crate) fn vscode_shim_owned_by_root(home: &Path, root: &Path) -> bool {
+    let bin_dir = vscode_bin_dir(home);
+    if entry_owner(&bin_dir) != EntryOwner::Ours {
+        return false;
+    }
+    let record_path = bin_dir.join(SHIM_RECORD);
+    if let Some(record) = read_shim_record(&record_path) {
+        return record.matches_brand()
+            && std::fs::canonicalize(&record.root).ok() == std::fs::canonicalize(root).ok();
+    }
+    let state = read_vscode_state_inspect(root);
+    state
+        .shim_path
+        .as_ref()
+        .is_some_and(|p| p == &entry_path(&bin_dir))
+}
+
+/// Returns whether `~/.gemini/bin/agy(.exe)` is currently owned by a different
+/// existing program root (via a brand-matching `agy-shim.json` record whose
+/// `root` differs from `root` and whose directory still exists).
+pub(crate) fn vscode_shim_owned_by_other_root(home: &Path, root: &Path) -> bool {
+    let bin_dir = vscode_bin_dir(home);
+    if entry_owner(&bin_dir) != EntryOwner::Ours {
+        return false;
+    }
+    let Some(record) = read_shim_record(&bin_dir.join(SHIM_RECORD)) else {
+        return false;
+    };
+    if !record.matches_brand() || !record.root.is_absolute() || !record.root.is_dir() {
+        return false;
+    }
+    let canon_or_abs = |p: &Path| {
+        std::fs::canonicalize(p)
+            .or_else(|_| std::path::absolute(p))
+            .ok()
+    };
+    match (canon_or_abs(root), canon_or_abs(&record.root)) {
+        (Some(self_root), Some(other_root)) => other_root != self_root,
+        _ => false,
+    }
+}
+
+/// Installs the managed VS Code backend shim at `~/.gemini/bin/agy(.exe)`
+/// (preserving any existing official binary to `<root>/agy-vscode-real/`) and
+/// applies the `antigravity.releaseBaseUrl` updater guard to existing VS Code
+/// `settings.json` files.
+fn install_vscode_integration(paths: &Paths) -> Result<Vec<String>> {
+    let bin = BRAND.binary_name;
+    let bin_dir = paths.vscode_bin();
+    let entry = entry_path(&bin_dir);
+    let mut lines = Vec::new();
+    let mut state = read_vscode_state(&paths.root);
+
+    // Reject a non-directory `~/.gemini/bin` (e.g. a symlink).
+    if let Ok(meta) = std::fs::symlink_metadata(&bin_dir) {
+        if !meta.is_dir() {
+            bail!(
+                "{} is not a directory (a link is not followed); remove it and run `{bin} init-antigravity` again",
+                bin_dir.display()
+            );
+        }
+    } else {
+        std::fs::create_dir_all(&bin_dir)
+            .with_context(|| format!("failed to create {}", bin_dir.display()))?;
+    }
+
+    let mut backup_written: Option<PathBuf> = None;
+    // Preserve any real official binary at `~/.gemini/bin/agy(.exe)` before
+    // replacing it with our shim.
+    if entry_owner(&bin_dir) == EntryOwner::Foreign {
+        let own = std::env::current_exe().ok().and_then(|exe| identity(&exe));
+        let meta = std::fs::symlink_metadata(&entry)
+            .with_context(|| format!("failed to inspect {}", entry.display()))?;
+        if meta.is_dir() {
+            bail!(
+                "{} is a directory; remove it yourself and run `{bin} init-antigravity` again",
+                entry.display()
+            );
+        }
+        if identity(&entry).is_some() && identity(&entry) != own && is_program(&entry) {
+            let backup = vscode_real_backup_path(&paths.root);
+            copy_executable_atomic(&entry, &backup)?;
+            state.real_backup_path = Some(backup.clone());
+            // Persist backup path BEFORE removing the original entry.
+            write_vscode_state(&paths.root, &state)?;
+            backup_written = Some(backup.clone());
+            lines.push(format!(
+                "preserved official VS Code backend binary at {}",
+                backup.display()
+            ));
+        } else {
+            bail!(
+                "{} is not a regular official agy binary or {product} shim; remove it yourself and run `{bin} init-antigravity` again",
+                entry.display(),
+                product = BRAND.product_name
+            );
+        }
+        // Remove the foreign file/symlink atomically only after backup succeeded.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&entry)
+                .with_context(|| format!("failed to replace {}", entry.display()))?;
+        }
+        #[cfg(windows)]
+        {
+            let aside = bin_dir.join(format!(
+                "{SET_ASIDE_PREFIX}{}.exe",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::rename(&entry, &aside)
+                .with_context(|| format!("failed to replace {}", entry.display()))?;
+            let _ = std::fs::remove_file(&aside);
+        }
+    }
+
+    // When taking over `~/.gemini/bin/agy(.exe)` from a different active root
+    // that preserved the original official binary, adopt that backup BEFORE
+    // overwriting `agy-shim.json` so the original binary survives the previous
+    // root's logout/uninstall.
+    if entry_owner(&bin_dir) == EntryOwner::Ours
+        && state.real_backup_path.as_ref().is_none_or(|p| !p.is_file())
+        && let Some(record) = read_shim_record(&bin_dir.join(SHIM_RECORD))
+        && record.matches_brand()
+        && record.root.is_absolute()
+        && record.root.is_dir()
+    {
+        let canon_or_abs = |p: &Path| {
+            std::fs::canonicalize(p)
+                .or_else(|_| std::path::absolute(p))
+                .ok()
+        };
+        let different = matches!(
+            (canon_or_abs(&paths.root), canon_or_abs(&record.root)),
+            (Some(self_root), Some(prev_root)) if prev_root != self_root
+        );
+        if different {
+            let prev_backup = read_vscode_state_inspect(&record.root)
+                .real_backup_path
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let default = vscode_real_backup_path(&record.root);
+                    default.is_file().then_some(default)
+                });
+            if let Some(prev_backup) = prev_backup {
+                let our_backup = vscode_real_backup_path(&paths.root);
+                copy_executable_atomic(&prev_backup, &our_backup)?;
+                state.real_backup_path = Some(our_backup.clone());
+                write_vscode_state(&paths.root, &state)?;
+                lines.push(format!(
+                    "adopted preserved official VS Code backend binary at {}",
+                    our_backup.display()
+                ));
+            }
+        }
+    }
+
+    match write_entry_at(&bin_dir, &paths.root, true) {
+        Ok(true) => {
+            remove_stale_version_sidecar(&bin_dir);
+            lines.push(format!("VS Code backend shim: {}", entry.display()));
+        }
+        Ok(false) => {}
+        Err(err) => {
+            if let Some(backup) = backup_written {
+                let _ = copy_executable_atomic(&backup, &entry);
+            }
+            return Err(err);
+        }
+    }
+    state.shim_path = Some(entry);
+
+    // Apply antigravity.releaseBaseUrl updater guard to existing VS Code settings.
+    let (changed_settings, preserved_settings) =
+        crate::vscode::configure_antigravity_updater_guard(&paths.home)?;
+    for path in &changed_settings {
+        if !state.settings_paths.contains(path) {
+            state.settings_paths.push(path.clone());
+        }
+        lines.push(format!(
+            "added Antigravity VS Code updater guard in {}",
+            path.display()
+        ));
+    }
+    // Also record settings files that already carry our managed updater guard
+    // (e.g. written by another root we are taking over from) so our later
+    // logout cleans them up when we own the shim.
+    for path in crate::vscode::settings_paths(&paths.home) {
+        if !state.settings_paths.contains(&path)
+            && std::fs::read_to_string(&path)
+                .is_ok_and(|raw| crate::vscode::has_managed_antigravity_updater_guard(&raw))
+        {
+            state.settings_paths.push(path);
+        }
+    }
+    for path in preserved_settings {
+        lines.push(format!(
+            "warning: {} already has a custom antigravity.releaseBaseUrl; left unchanged (VS Code auto-update may overwrite ~/.gemini/bin/agy)",
+            path.display()
+        ));
+    }
+    write_vscode_state(&paths.root, &state)?;
+    Ok(lines)
+}
+
+/// Removes managed VS Code backend shim (restoring preserved real binary if
+/// present), managed `antigravity.releaseBaseUrl` settings, and
+/// `<root>/agy-vscode.json` + `<root>/agy-vscode-real/`.
+fn remove_vscode_integration(paths: &Paths) -> Vec<String> {
+    remove_vscode_integration_with(paths, copy_executable_atomic)
+}
+
+fn remove_vscode_integration_with(
+    paths: &Paths,
+    restore_fn: impl Fn(&Path, &Path) -> Result<()>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let bin_dir = paths.vscode_bin();
+    let entry = entry_path(&bin_dir);
+    let state = read_vscode_state_inspect(&paths.root);
+    let backup_path = state
+        .real_backup_path
+        .clone()
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let default = vscode_real_backup_path(&paths.root);
+            default.is_file().then_some(default)
+        });
+
+    let owned_by_this_root = vscode_shim_owned_by_root(&paths.home, &paths.root);
+    let owned_by_other_root = vscode_shim_owned_by_other_root(&paths.home, &paths.root);
+    let mut restore_failed = false;
+
+    if owned_by_this_root {
+        if let Err(err) = std::fs::remove_file(&entry) {
+            lines.push(format!(
+                "warning: failed to remove {}: {err}",
+                entry.display()
+            ));
+        } else {
+            lines.push(format!("removed VS Code backend shim {}", entry.display()));
+        }
+        let record_path = bin_dir.join(SHIM_RECORD);
+        if std::fs::symlink_metadata(&record_path).is_ok() {
+            let _ = std::fs::remove_file(&record_path);
+        }
+        remove_stale_version_sidecar(&bin_dir);
+        if let Some(backup) = &backup_path {
+            match restore_fn(backup, &entry) {
+                Ok(()) => lines.push(format!(
+                    "restored official VS Code backend binary to {}",
+                    entry.display()
+                )),
+                Err(err) => {
+                    restore_failed = true;
+                    lines.push(format!(
+                        "warning: failed to restore {} from {}: {err:#}",
+                        entry.display(),
+                        backup.display()
+                    ));
+                }
+            }
+        }
+    } else if !owned_by_other_root
+        && let Some(backup) = &backup_path
+        && std::fs::symlink_metadata(&entry).is_err()
+    {
+        match restore_fn(backup, &entry) {
+            Ok(()) => lines.push(format!(
+                "restored official VS Code backend binary to {}",
+                entry.display()
+            )),
+            Err(err) => {
+                restore_failed = true;
+                lines.push(format!(
+                    "warning: failed to restore {} from {}: {err:#}",
+                    entry.display(),
+                    backup.display()
+                ));
+            }
+        }
+    }
+
+    if owned_by_other_root {
+        lines.push(format!(
+            "kept Antigravity VS Code updater guard (still owned by another {} root)",
+            BRAND.product_name
+        ));
+    } else if owned_by_this_root || !state.settings_paths.is_empty() {
+        let targets = if !state.settings_paths.is_empty() {
+            state.settings_paths.clone()
+        } else {
+            crate::vscode::settings_paths(&paths.home)
+        };
+        match crate::vscode::remove_antigravity_updater_guard_paths(&targets) {
+            Ok(removed) => {
+                for path in removed {
+                    lines.push(format!(
+                        "removed Antigravity VS Code updater guard from {}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(err) => lines.push(format!(
+                "warning: failed to remove Antigravity VS Code updater guard: {err:#}"
+            )),
+        }
+    }
+
+    if restore_failed {
+        lines.push(format!(
+            "warning: kept preserved official VS Code backend backup at {} because restoration failed",
+            paths.root.join(VSCODE_REAL_DIR).display()
+        ));
+    } else {
+        let _ = creds::remove_if_present(&paths.root.join(VSCODE_STATE_FILE));
+        let real_dir = paths.root.join(VSCODE_REAL_DIR);
+        if real_dir.exists() {
+            let _ = std::fs::remove_dir_all(&real_dir);
+        }
+    }
+    lines
 }
 
 /// Windows: entries set aside by [`write_entry`] (and its temporaries).
@@ -3442,11 +4151,22 @@ pub(crate) fn entry_owner(shims: &Path) -> EntryOwner {
     };
     #[cfg(unix)]
     let ours = meta.file_type().is_symlink() && {
-        let named = std::fs::read_link(&entry)
-            .ok()
-            .is_some_and(|target| target.file_name() == Some(OsStr::new(BRAND.binary_name)));
         let own = std::env::current_exe().ok().and_then(|exe| identity(&exe));
-        named || (own.is_some() && identity(&entry) == own)
+        let matches_own = own.is_some() && identity(&entry) == own;
+        if dir_is_vscode_bin(shims) {
+            let matches_record = read_shim_record(&shims.join(SHIM_RECORD)).is_some_and(|record| {
+                record.matches_brand()
+                    && record.program.is_absolute()
+                    && std::fs::canonicalize(&entry).ok()
+                        == std::fs::canonicalize(&record.program).ok()
+            });
+            matches_record || matches_own
+        } else {
+            let named = std::fs::read_link(&entry)
+                .ok()
+                .is_some_and(|target| target.file_name() == Some(OsStr::new(BRAND.binary_name)));
+            named || matches_own
+        }
     };
     #[cfg(windows)]
     let ours = meta.is_file()
@@ -3467,16 +4187,15 @@ pub(crate) fn entry_owner(shims: &Path) -> EntryOwner {
     }
 }
 
-/// Windows: the entry record in `shims` when it is one for the root that
-/// holds `shims` and belongs to this brand.
+/// Windows: the entry record in `shims` (or `~/.gemini/bin`) when it is one
+/// for the root that holds `shims` and belongs to this brand.
 #[cfg(windows)]
 pub(crate) fn record_for(shims: &Path) -> Option<ShimRecord> {
     let record = read_shim_record(&shims.join(SHIM_RECORD))?;
     let here = dunce::canonicalize(shims).ok()?;
-    (record.matches_brand()
-        && record.root.is_absolute()
-        && dunce::canonicalize(record.root.join(SHIMS_DIR)).ok() == Some(here))
-    .then_some(record)
+    let dir_ok = dunce::canonicalize(record.root.join(SHIMS_DIR)).ok() == Some(here.clone())
+        || dir_is_vscode_bin(&here);
+    (record.matches_brand() && record.root.is_absolute() && dir_ok).then_some(record)
 }
 
 #[cfg(windows)]
@@ -3497,11 +4216,16 @@ fn remove_set_aside(shims: &Path) {
 
 /// Windows: after an update the entry (a copy of the old program) is
 /// replaced by a copy of this one, best effort (serialized under non-blocking
-/// `agy-command.lock` with a warning logged on failure).
+/// `agy-command.lock` with a warning logged on failure). Also refreshes
+/// `~/.gemini/bin/agy.exe` when managed for `root`.
 #[cfg(windows)]
 fn refresh_entry(root: &Path) {
     let shims = root.join(SHIMS_DIR);
-    if !entry_path(&shims).exists() {
+    let vscode_bin = read_vscode_state_inspect(root)
+        .shim_path
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|dir| dir_is_vscode_bin(dir) && entry_owner(dir) == EntryOwner::Ours);
+    if !entry_path(&shims).exists() && vscode_bin.is_none() {
         return;
     }
     let Ok(Some(_lock)) = try_lock_command(&root.join(COMMAND_LOCK)) else {
@@ -3510,8 +4234,15 @@ fn refresh_entry(root: &Path) {
         );
         return;
     };
-    if let Err(error) = write_entry(&shims, root) {
+    if entry_path(&shims).exists()
+        && let Err(error) = write_entry(&shims, root)
+    {
         eprintln!("agy: warning: failed to refresh Windows agy shim: {error:#}");
+    }
+    if let Some(dir) = vscode_bin
+        && let Err(error) = write_entry_at(&dir, root, true)
+    {
+        eprintln!("agy: warning: failed to refresh Windows VS Code agy shim: {error:#}");
     }
 }
 
@@ -3666,11 +4397,11 @@ fn check_antigravity_with(
             return None;
         }
     };
-    match find_real_agy(search, &paths.home, &paths.shims()) {
+    match find_real_agy_for_paths(search, paths) {
         Some(real) => report.ok("official agy", real.display().to_string()),
         None => report.warn(
             "official agy",
-            "official `agy` binary not found on PATH or ~/.local/bin",
+            "official `agy` binary not found on PATH, ~/.local/bin, or ~/.gemini/bin",
         ),
     }
     let entry = entry_path(&paths.shims());
@@ -3736,6 +4467,114 @@ fn check_antigravity_with(
                                 BRAND.binary_name
                             ),
                         ),
+                    }
+                    let standalone_path = paths.agy_standalone_token();
+                    match read_agy_token_bytes(&standalone_path) {
+                        (AgyToken::RefreshToken(_), Some(bytes))
+                            if matches_gateway_token_bytes(&bytes, &creds) =>
+                        {
+                            report.ok(
+                                "agy standalone token",
+                                "matches current Gateway placeholder",
+                            );
+                        }
+                        _ => report.error(
+                            "agy standalone token",
+                            format!(
+                                "{} does not match Gateway credentials; run `{} init-antigravity --base-url <url> --replace`",
+                                standalone_path.display(),
+                                BRAND.binary_name
+                            ),
+                        ),
+                    }
+                    match read_session(&agy_session_path(&standalone_path)) {
+                        Session::Empty => report.ok("agy standalone session", "present"),
+                        _ => report.error(
+                            "agy standalone session",
+                            format!(
+                                "missing or invalid at {}; run `{} init-antigravity --base-url <url>`",
+                                agy_session_path(&standalone_path).display(),
+                                BRAND.binary_name
+                            ),
+                        ),
+                    }
+                    let gemini_bin = paths.vscode_bin();
+                    let gemini_entry = entry_path(&gemini_bin);
+                    match entry_owner(&gemini_bin) {
+                        EntryOwner::Ours if entry_is_current_for(&gemini_bin, &paths.root) => {
+                            report.ok("agy VS Code shim", gemini_entry.display().to_string());
+                        }
+                        EntryOwner::Ours => report.warn(
+                            "agy VS Code shim",
+                            format!(
+                                "{} is outdated; run `{} init-antigravity --base-url <url>` to refresh",
+                                gemini_entry.display(),
+                                BRAND.binary_name
+                            ),
+                        ),
+                        EntryOwner::Foreign => report.warn(
+                            "agy VS Code shim",
+                            format!(
+                                "{} was overwritten by another binary (possibly VS Code auto-update); run `{} init-antigravity --base-url <url>` to restore",
+                                gemini_entry.display(),
+                                BRAND.binary_name
+                            ),
+                        ),
+                        EntryOwner::Absent => report.warn(
+                            "agy VS Code shim",
+                            format!(
+                                "{} is missing; run `{} init-antigravity --base-url <url>` to enable VS Code extension support",
+                                gemini_entry.display(),
+                                BRAND.binary_name
+                            ),
+                        ),
+                    }
+                    let vscode_paths = crate::vscode::settings_paths(&paths.home);
+                    if !vscode_paths.is_empty() {
+                        let mut missing = 0usize;
+                        let mut foreign = 0usize;
+                        let mut guarded = 0usize;
+                        for settings_path in &vscode_paths {
+                            match std::fs::read_to_string(settings_path) {
+                                Ok(raw) => {
+                                    match crate::vscode::antigravity_release_base_url_value(&raw) {
+                                        Some(val)
+                                            if val
+                                                == crate::vscode::ANTIGRAVITY_UPDATER_DISABLED_URL =>
+                                        {
+                                            guarded += 1;
+                                        }
+                                        Some(_) => foreign += 1,
+                                        None => missing += 1,
+                                    }
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                    missing += 1;
+                                }
+                                Err(_) => missing += 1,
+                            }
+                        }
+                        if missing == 0 && foreign == 0 {
+                            report.ok(
+                                "VS Code updater guard",
+                                format!("enabled in {guarded} settings file(s)"),
+                            );
+                        } else if foreign > 0 {
+                            report.warn(
+                                "VS Code updater guard",
+                                format!(
+                                    "{guarded} enabled, {foreign} custom user URL preserved, {missing} missing"
+                                ),
+                            );
+                        } else {
+                            report.warn(
+                                "VS Code updater guard",
+                                format!(
+                                    "missing in {missing} VS Code settings file(s); run `{} init-antigravity --base-url <url>`",
+                                    BRAND.binary_name
+                                ),
+                            );
+                        }
                     }
                     Some(creds.base_url)
                 }

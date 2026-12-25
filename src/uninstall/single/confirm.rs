@@ -75,6 +75,10 @@ pub(crate) enum Entry {
         original: String,
     },
     RemoveFile(RawPath),
+    RestoreFile {
+        from: RawPath,
+        to: RawPath,
+    },
     RemoveTree(RawPath),
     RemoveEmptyDir(RawPath),
     /// Temporary files of atomic writes in a directory.
@@ -261,7 +265,13 @@ fn entries_of(action: &Action) -> Vec<Entry> {
         | Action::RemoveFileAfter { path: file, .. }
         | Action::RemoveRootLock(file)
         | Action::RemoveIntent(file) => Entry::RemoveFile(raw(file)),
-        Action::RemoveTree(dir) => Entry::RemoveTree(raw(dir)),
+        Action::RestoreFile { from, to, .. } => Entry::RestoreFile {
+            from: raw(from),
+            to: raw(to),
+        },
+        Action::RemoveTree(dir) | Action::RemoveTreeAfter { path: dir, .. } => {
+            Entry::RemoveTree(raw(dir))
+        }
         Action::RemoveEmptyDir(dir) => Entry::RemoveEmptyDir(raw(dir)),
         Action::RemoveRoot(dir) => Entry::RemoveRoot(raw(dir)),
         Action::RemoveRegistry(root) => Entry::Registry(raw(root)),
@@ -380,6 +390,9 @@ fn describe(entry: &Entry) -> String {
             format!("delete {} (its content changed)", show(path))
         }
         Entry::RemoveFile(path) | Entry::Registry(path) => format!("remove {}", show(path)),
+        Entry::RestoreFile { from, to } => {
+            format!("restore {} from {}", show(to), show(from))
+        }
         Entry::RemoveTree(path) => format!("remove directory {}", show(path)),
         Entry::RemoveEmptyDir(path) | Entry::RemoveRoot(path) => {
             format!("remove directory {} if empty", show(path))

@@ -2733,6 +2733,40 @@ fn handle_gateway_userinfo(gw: &GatewayProxy) -> Reply {
     Broker::checked(200, payload, &secrets, "gateway_userinfo_ok")
 }
 
+/// Strictly parses `/oauth2/v3/tokeninfo?access_token=<value>`: requires
+/// exactly one non-empty `access_token` query parameter and no other params.
+fn extract_single_tokeninfo_param(
+    query: Option<&str>,
+) -> std::result::Result<Zeroizing<String>, &'static str> {
+    let Some(query) = query.filter(|q| !q.is_empty()) else {
+        return Err("invalid_bearer");
+    };
+    if query.contains('&') {
+        return Err("invalid_bearer");
+    }
+    let Some((raw_name, raw_value)) = query.split_once('=') else {
+        return Err("invalid_bearer");
+    };
+    let name = decode_component(raw_name).ok_or("invalid_bearer")?;
+    let value = Zeroizing::new(decode_component(raw_value).ok_or("invalid_bearer")?);
+    if name != "access_token" || value.is_empty() {
+        return Err("invalid_bearer");
+    }
+    Ok(value)
+}
+
+fn handle_gateway_tokeninfo(gw: &GatewayProxy) -> Reply {
+    let payload = json!({
+        "azp": "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com",
+        "aud": "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com",
+        "scope": "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode",
+        "expires_in": "3599",
+        "access_type": "offline",
+    });
+    let secrets = [gw.api_key.expose()];
+    Broker::checked(200, payload, &secrets, "tokeninfo_ok")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_gateway_rpc<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -2982,6 +3016,70 @@ async fn serve_gateway_host(
                 return Ok(());
             }
             GatewayIntercept::UserInfo => {
+                let (path, query) = head
+                    .target
+                    .split_once('?')
+                    .map_or((head.target.as_str(), None), |(p, q)| (p, Some(q)));
+                // Both VS Code `agy --hub` and Desktop `language_server` call
+                // GET /oauth2/v3/tokeninfo?access_token=<placeholder> with NO
+                // Authorization header. Handle before Bearer verification.
+                if head.method == "GET" && path == "/oauth2/v3/tokeninfo" {
+                    let framing =
+                        match parse_gateway_framing(&head.headers, GATEWAY_MAX_CONTROL_BYTES) {
+                            Ok(framing) => framing,
+                            Err(err) => {
+                                let (status, reason) = err.status_and_reason();
+                                let reply = gateway_error_reply(status, reason);
+                                log_event(format!(
+                                    "gateway tokeninfo status={status} reason={reason}"
+                                ));
+                                let _ = write_reply(reader.get_mut(), &reply, true).await;
+                                return Ok(());
+                            }
+                        };
+                    let body = match read_gateway_body(
+                        &mut reader,
+                        &framing,
+                        GATEWAY_MAX_CONTROL_BYTES,
+                        AGY_BODY_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Ok(body) => body,
+                        Err(err) => {
+                            let (status, reason) = err.status_and_reason();
+                            let reply = gateway_error_reply(status, reason);
+                            log_event(format!("gateway tokeninfo status={status} reason={reason}"));
+                            let _ = write_reply(reader.get_mut(), &reply, true).await;
+                            return Ok(());
+                        }
+                    };
+                    if !body.is_empty() {
+                        let reply = gateway_error_reply(400, "unexpected_body");
+                        log_event(
+                            "gateway tokeninfo status=400 reason=unexpected_body".to_string(),
+                        );
+                        let _ = write_reply(reader.get_mut(), &reply, true).await;
+                        return Ok(());
+                    }
+                    let token_ok = extract_single_tokeninfo_param(query).is_ok_and(|token| {
+                        constant_time_eq(&token, gw.placeholder_access.expose())
+                    });
+                    let reply = if token_ok {
+                        handle_gateway_tokeninfo(&gw)
+                    } else {
+                        gateway_error_reply(401, "invalid_bearer")
+                    };
+                    let close = client_close || reply.status != 200;
+                    log_event(format!(
+                        "gateway tokeninfo status={} reason={}",
+                        reply.status, reply.reason
+                    ));
+                    if write_reply(reader.get_mut(), &reply, close).await.is_err() || close {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 if !verify_gateway_bearer(&head.headers, &gw) {
                     let reply = gateway_error_reply(401, "invalid_bearer");
                     log_event("gateway userinfo status=401 reason=invalid_bearer".to_string());
@@ -3008,6 +3106,61 @@ async fn serve_gateway_host(
                     log_event("gateway cloudcode status=401 reason=invalid_bearer".to_string());
                     let _ = write_reply(reader.get_mut(), &reply, true).await;
                     return Ok(());
+                }
+                let cloud_path = head
+                    .target
+                    .split_once('?')
+                    .map_or(head.target.as_str(), |(p, _)| p);
+                if head.method == "GET" && cloud_path == "/v1internal/buildWithGooglePlugins" {
+                    let framing = match parse_gateway_framing(
+                        &head.headers,
+                        GATEWAY_MAX_CONTROL_BYTES,
+                    ) {
+                        Ok(framing) => framing,
+                        Err(err) => {
+                            let (status, reason) = err.status_and_reason();
+                            let reply = gateway_error_reply(status, reason);
+                            log_event(format!(
+                                "gateway rpc=buildWithGooglePlugins status={status} reason={reason}"
+                            ));
+                            let _ = write_reply(reader.get_mut(), &reply, true).await;
+                            return Ok(());
+                        }
+                    };
+                    if let Err(err) = read_gateway_body(
+                        &mut reader,
+                        &framing,
+                        GATEWAY_MAX_CONTROL_BYTES,
+                        AGY_BODY_TIMEOUT,
+                    )
+                    .await
+                    {
+                        let (status, reason) = err.status_and_reason();
+                        let reply = gateway_error_reply(status, reason);
+                        log_event(format!(
+                            "gateway rpc=buildWithGooglePlugins status={status} reason={reason}"
+                        ));
+                        let _ = write_reply(reader.get_mut(), &reply, true).await;
+                        return Ok(());
+                    }
+                    let reply = Reply {
+                        status: 200,
+                        body: Zeroizing::new(b"{}".to_vec()),
+                        retry_after: None,
+                        reason: "plugins_empty_ok",
+                    };
+                    log_event(
+                        "gateway rpc=buildWithGooglePlugins status=200 reason=plugins_empty_ok"
+                            .to_string(),
+                    );
+                    if write_reply(reader.get_mut(), &reply, client_close)
+                        .await
+                        .is_err()
+                        || client_close
+                    {
+                        return Ok(());
+                    }
+                    continue;
                 }
                 if head.method == "POST" && head.target == "/v1internal:fetchUserInfo" {
                     let framing =

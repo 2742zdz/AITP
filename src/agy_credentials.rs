@@ -59,6 +59,7 @@ pub(crate) fn is_agy_file(name: &str) -> bool {
         crate::agy_gateway::MODE_LOCK_FILE,
         crate::agy_gateway::ENDPOINT_LOCK_FILE,
         crate::agy_cli::SHELL_STATE_FILE,
+        crate::agy_cli::VSCODE_STATE_FILE,
         crate::agy_cli::COMMAND_LOCK,
     ]
     .iter()

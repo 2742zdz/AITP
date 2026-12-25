@@ -1411,41 +1411,67 @@ fn plan_or_commit_gateway_rotates_healthy_and_resumes_interrupted() {
     let base_url = "https://gw.example.com";
     let api_key = "sk-gw-b6";
 
-    // First commit -> generation 1, must write token.
-    let (gen1, _d1, rt1, at1, write1) = plan_or_commit_gateway(
+    // First commit -> generation 1, must write both CLI and standalone tokens.
+    let (gen1, _d1, rt1, at1, write_cli1, write_sa1) = plan_or_commit_gateway(
         &paths.root,
         base_url,
         api_key,
+        None,
+        &Session::Missing,
         None,
         &Session::Missing,
         None,
     )
     .unwrap();
     assert_eq!(gen1, 1);
-    assert!(write1);
+    assert!(write_cli1);
+    assert!(write_sa1);
     let payload1 = build_gateway_token_payload(rt1.expose(), at1.expose()).unwrap();
 
-    // Interrupted token publication (missing `-session`) -> resumes gen 1, writes token.
-    let (gen_resume_tok, _d, rt_r, at_r, write_r) = plan_or_commit_gateway(
+    // Interrupted CLI token publication (missing `-session`) -> resumes gen 1, writes CLI token.
+    let (gen_resume_tok, _d, rt_r, at_r, write_cli_r, write_sa_r) = plan_or_commit_gateway(
         &paths.root,
         base_url,
         api_key,
         Some(&payload1),
         &Session::Missing,
+        Some(&payload1),
+        &Session::Empty,
         None,
     )
     .unwrap();
     assert_eq!(gen_resume_tok, 1);
     assert_eq!(rt_r.expose(), rt1.expose());
     assert_eq!(at_r.expose(), at1.expose());
-    assert!(write_r);
+    assert!(write_cli_r);
+    assert!(!write_sa_r);
 
-    // Healthy token + empty `-session` + residual Broker creds -> resumes gen 1, skips token write.
-    let broker_residual = recorded(&creds::new_placeholder(), None);
-    let (gen_resume_broker, _d, rt_b, at_b, write_b) = plan_or_commit_gateway(
+    // Interrupted standalone token publication -> resumes gen 1, writes standalone only.
+    let (gen_resume_sa, _d, rt_s, at_s, write_cli_s, write_sa_s) = plan_or_commit_gateway(
         &paths.root,
         base_url,
         api_key,
+        Some(&payload1),
+        &Session::Empty,
+        None,
+        &Session::Missing,
+        None,
+    )
+    .unwrap();
+    assert_eq!(gen_resume_sa, 1);
+    assert_eq!(rt_s.expose(), rt1.expose());
+    assert_eq!(at_s.expose(), at1.expose());
+    assert!(!write_cli_s);
+    assert!(write_sa_s);
+
+    // Healthy tokens + empty `-session` + residual Broker creds -> resumes gen 1, skips token writes.
+    let broker_residual = recorded(&creds::new_placeholder(), None);
+    let (gen_resume_broker, _d, rt_b, at_b, write_cli_b, write_sa_b) = plan_or_commit_gateway(
+        &paths.root,
+        base_url,
+        api_key,
+        Some(&payload1),
+        &Session::Empty,
         Some(&payload1),
         &Session::Empty,
         Some(&broker_residual),
@@ -1454,20 +1480,24 @@ fn plan_or_commit_gateway_rotates_healthy_and_resumes_interrupted() {
     assert_eq!(gen_resume_broker, 1);
     assert_eq!(rt_b.expose(), rt1.expose());
     assert_eq!(at_b.expose(), at1.expose());
-    assert!(!write_b);
+    assert!(!write_cli_b);
+    assert!(!write_sa_b);
 
-    // Healthy repeat init (matching token + empty `-session` + no residual Broker) -> rotates to gen 2.
-    let (gen2, _d2, rt2, at2, write2) = plan_or_commit_gateway(
+    // Healthy repeat init (matching tokens + empty `-session` + no residual Broker) -> rotates to gen 2.
+    let (gen2, _d2, rt2, at2, write_cli2, write_sa2) = plan_or_commit_gateway(
         &paths.root,
         base_url,
         api_key,
+        Some(&payload1),
+        &Session::Empty,
         Some(&payload1),
         &Session::Empty,
         None,
     )
     .unwrap();
     assert_eq!(gen2, 2);
-    assert!(write2);
+    assert!(write_cli2);
+    assert!(write_sa2);
     assert_ne!(rt2.expose(), rt1.expose());
     assert_ne!(at2.expose(), at1.expose());
 }
@@ -1551,22 +1581,27 @@ fn write_fake_official_agy(dir: &Path) -> PathBuf {
 
 fn setup_active_gateway_with_shim(dir: &Path) -> (Paths, PathBuf) {
     let paths = sandbox_paths(dir);
-    let (_gen, _d, rt, at, _write) = plan_or_commit_gateway(
+    let (_gen, _d, rt, at, _write_cli, _write_sa) = plan_or_commit_gateway(
         &paths.root,
         "https://gw.example.com",
         "sk-test-key",
         None,
         &Session::Missing,
         None,
+        &Session::Missing,
+        None,
     )
     .unwrap();
-    let token_path = paths.agy_token();
-    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
     let payload = build_gateway_token_payload(rt.expose(), at.expose()).unwrap();
-    crate::private_file::write(&token_path, &payload).unwrap();
-    crate::private_file::write(&agy_session_path(&token_path), b"").unwrap();
+    for token_path in [paths.agy_token(), paths.agy_standalone_token()] {
+        std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+        crate::private_file::write(&token_path, &payload).unwrap();
+        crate::private_file::write(&agy_session_path(&token_path), b"").unwrap();
+    }
     std::fs::create_dir_all(paths.shims()).unwrap();
     write_entry(&paths.shims(), &paths.root).unwrap();
+    std::fs::create_dir_all(paths.vscode_bin()).unwrap();
+    write_entry_at(&paths.vscode_bin(), &paths.root, true).unwrap();
     let entry = entry_path(&paths.shims());
     assert!(entry_is_current(&paths.shims()));
     (paths, entry)
@@ -1702,4 +1737,401 @@ fn path_fix_hint_quotes_special_unix_paths() {
     let colon = path_fix_hint(Path::new("/tmp/a:b/shims"));
     assert!(colon.contains("cannot add"), "{colon}");
     assert!(colon.contains(&format!("run `{bin} agy`")), "{colon}");
+}
+
+#[test]
+fn standalone_token_conflict_guard_and_conflicting_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let standalone = paths.agy_standalone_token();
+    std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+
+    // Real Google OAuth login in standalone token file is refused without --replace.
+    let real_token = serde_json::json!({
+        "token": { "refresh_token": "1//0gRealGoogleRefreshToken" },
+        "auth_method": "consumer",
+        "unified": true,
+    });
+    std::fs::write(&standalone, serde_json::to_vec(&real_token).unwrap()).unwrap();
+    let err = check_gateway_token_conflict(&paths, None, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("own Google login"), "{err}");
+    check_gateway_token_conflict(&paths, None, true).unwrap();
+
+    // Conflicting VS Code proxy/CA env vars are removed while Hub vars are preserved.
+    for name in [
+        "AGY_LLM_GATEWAY_CA_CERT",
+        "AGY_LLM_GATEWAY_PROXY_URL",
+        "AGY_PROXY_STRICT_SSL",
+    ] {
+        assert!(
+            CONFLICTING_ENV.contains(&name),
+            "missing {name} in CONFLICTING_ENV"
+        );
+    }
+    for keep in [
+        "AGY_ENABLE_HUB",
+        "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP",
+        "ANTIGRAVITY_VSCODE_HOST",
+        "ANTIGRAVITY_AUTH_SUCCESS_APP",
+        "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+        "ANTIGRAVITY_REMOTE_OOB_AUTH",
+    ] {
+        assert!(!CONFLICTING_ENV.contains(&keep), "must not strip {keep}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn vscode_shim_preserves_restores_real_binary_and_resolves_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let gemini_bin = paths.vscode_bin();
+    let real_bytes = b"#!/bin/sh\necho official-agy-vscode\n";
+    std::fs::create_dir_all(&gemini_bin).unwrap();
+    let gemini_entry = entry_path(&gemini_bin);
+    std::fs::write(&gemini_entry, real_bytes).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gemini_entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        vscode_version_sidecar_path(&gemini_bin),
+        b"{\"version\":\"1.6.4\"}",
+    )
+    .unwrap();
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Foreign);
+
+    // Precheck finds the real official binary in ~/.gemini/bin even with empty PATH.
+    assert_eq!(
+        find_real_agy_for_paths(OsStr::new(""), &paths),
+        Some(gemini_entry.clone())
+    );
+
+    // Installing VS Code integration preserves the binary, writes shim + record,
+    // removes stale version sidecar.
+    let lines = install_vscode_integration(&paths).unwrap();
+    assert!(
+        lines.iter().any(|l| l.contains("preserved official")),
+        "{lines:?}"
+    );
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Ours);
+    assert!(entry_is_current_for(&gemini_bin, &paths.root));
+    assert!(!vscode_version_sidecar_path(&gemini_bin).exists());
+
+    let backup = vscode_real_backup_path(&paths.root);
+    assert_eq!(std::fs::read(&backup).unwrap(), real_bytes);
+
+    // unix_entry_root_for resolves `<root>` from `~/.gemini/bin/agy` sibling record.
+    let exe = std::env::current_exe().unwrap();
+    assert_eq!(
+        unix_entry_root_for(&gemini_entry, &exe),
+        Some(paths.root.clone())
+    );
+
+    // find_real_agy_for_paths skips our `~/.gemini/bin/agy` shim and returns the backup!
+    let search = std::env::join_paths([&gemini_bin]).unwrap();
+    assert_eq!(
+        find_real_agy_for_paths(&search, &paths),
+        Some(backup.clone())
+    );
+    // path_without strips ~/.gemini/bin when it holds our shim.
+    assert!(path_without(&search, &paths.shims()).is_empty());
+
+    // Removing VS Code integration removes shim + record and restores original binary.
+    let _ = remove_vscode_integration(&paths);
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Foreign);
+    assert_eq!(std::fs::read(&gemini_entry).unwrap(), real_bytes);
+    assert!(!gemini_bin.join(SHIM_RECORD).exists());
+    assert!(!paths.root.join(VSCODE_STATE_FILE).exists());
+    assert!(!paths.root.join(VSCODE_REAL_DIR).exists());
+}
+
+#[test]
+fn doctor_antigravity_reports_foreign_vscode_shim_and_missing_standalone_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (paths, _entry) = setup_active_gateway_with_shim(dir.path());
+    let official_dir = dir.path().join("official");
+    write_fake_official_agy(&official_dir);
+    let search = std::env::join_paths([paths.shims(), official_dir]).unwrap();
+
+    // Remove standalone token -> 1 error (standalone token; session marker still present).
+    std::fs::remove_file(paths.agy_standalone_token()).unwrap();
+    // Overwrite VS Code shim with a foreign binary -> 1 warning.
+    let gemini_entry = entry_path(&paths.vscode_bin());
+    std::fs::remove_file(&gemini_entry).unwrap();
+    std::fs::write(&gemini_entry, b"#!/bin/sh\necho overwritten\n").unwrap();
+    let mut report = crate::DoctorReport::new();
+    check_antigravity_with(&mut report, None, &paths, &search);
+    assert_eq!(report.counts(), (1, 1));
+}
+
+#[test]
+fn uninstall_lock_if_present_handles_standalone_without_creating_gemini_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // Neither ~/.gemini nor ~/.gemini/antigravity-cli exists -> Ok(None), never created.
+    assert!(try_lock_token_file_if_present(&home).unwrap().is_none());
+    assert!(!home.join(".gemini").exists());
+
+    // Only standalone token exists (no antigravity-cli dir) -> locks standalone lock file.
+    let sa = agy_standalone_token_path(&home);
+    std::fs::create_dir_all(sa.parent().unwrap()).unwrap();
+    std::fs::write(&sa, b"{}").unwrap();
+    let lock = try_lock_token_file_if_present(&home).unwrap();
+    assert!(lock.is_some());
+    assert!(agy_standalone_token_lock_path(&home).exists());
+    assert!(!home.join(".gemini").join("antigravity-cli").exists());
+    assert!(try_lock_token_file_if_present(&home).is_err());
+    drop(lock);
+}
+
+#[cfg(unix)]
+#[test]
+fn vscode_shim_preserves_foreign_symlink_named_like_brand_or_agy() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let gemini_bin = paths.vscode_bin();
+    std::fs::create_dir_all(&gemini_bin).unwrap();
+    let gemini_entry = entry_path(&gemini_bin);
+
+    // Case 1: symlink ~/.gemini/bin/agy -> /.../official/ktest (matches BRAND.binary_name!)
+    // without a valid agy-shim.json MUST still be classified as Foreign and backed up.
+    let official_dir = dir.path().join("official");
+    std::fs::create_dir_all(&official_dir).unwrap();
+    let official_target = official_dir.join(BRAND.binary_name);
+    let official_bytes = b"#!/bin/sh\necho official-symlink-target\n";
+    std::fs::write(&official_target, official_bytes).unwrap();
+    std::fs::set_permissions(&official_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&official_target, &gemini_entry).unwrap();
+
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Foreign);
+    let lines = install_vscode_integration(&paths).unwrap();
+    assert!(
+        lines.iter().any(|l| l.contains("preserved official")),
+        "{lines:?}"
+    );
+    let backup = vscode_real_backup_path(&paths.root);
+    assert_eq!(std::fs::read(&backup).unwrap(), official_bytes);
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Ours);
+
+    // Logout restores the official binary cleanly.
+    let _ = remove_vscode_integration(&paths);
+    assert_eq!(std::fs::read(&gemini_entry).unwrap(), official_bytes);
+    assert!(!backup.exists());
+    assert!(!gemini_bin.join(SHIM_RECORD).exists());
+
+    // Case 2: symlink ~/.gemini/bin/agy -> /.../official/agy even WITH a stale
+    // agy-shim.json naming our executable MUST still be classified as Foreign!
+    std::fs::remove_file(&gemini_entry).unwrap();
+    let official_agy = official_dir.join("agy");
+    std::fs::write(&official_agy, official_bytes).unwrap();
+    std::fs::set_permissions(&official_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&official_agy, &gemini_entry).unwrap();
+    let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+    let stale_rec = ShimRecord {
+        version: 2,
+        brand: Some(BRAND.binary_name.to_string()),
+        program: exe,
+        root: paths.root.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    };
+    std::fs::write(
+        gemini_bin.join(SHIM_RECORD),
+        serde_json::to_vec(&stale_rec).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Foreign);
+    let _ = install_vscode_integration(&paths).unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), official_bytes);
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Ours);
+    let _ = remove_vscode_integration(&paths);
+    assert_eq!(std::fs::read(&gemini_entry).unwrap(), official_bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn logout_preserves_other_active_roots_vscode_shim_and_updater_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let root_a = dir.path().join("root-a");
+    let root_b = dir.path().join("root-b");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let vscode_dir = home.join(".vscode-server/data/Machine");
+    std::fs::create_dir_all(&vscode_dir).unwrap();
+    let settings = vscode_dir.join("settings.json");
+    std::fs::write(
+        &settings,
+        "{\n  \"http.proxy\": \"http://127.0.0.1:9999\"\n}\n",
+    )
+    .unwrap();
+
+    let paths_a = Paths {
+        root: root_a.clone(),
+        home: home.clone(),
+    };
+    let paths_b = Paths {
+        root: root_b.clone(),
+        home: home.clone(),
+    };
+
+    // Root A installs first, then Root B takes over ~/.gemini/bin/agy.
+    let _ = install_vscode_integration(&paths_a).unwrap();
+    let updated = match crate::vscode::merge_antigravity_release_base_url(
+        &std::fs::read_to_string(&settings).unwrap(),
+    )
+    .unwrap()
+    {
+        crate::vscode::AntigravityMerge::Updated(text) => text,
+        crate::vscode::AntigravityMerge::Unchanged => std::fs::read_to_string(&settings).unwrap(),
+        other => panic!("unexpected merge result: {other:?}"),
+    };
+    std::fs::write(&settings, &updated).unwrap();
+    let mut state_a = read_vscode_state(&root_a);
+    state_a.settings_paths = vec![settings.clone()];
+    write_vscode_state(&root_a, &state_a).unwrap();
+
+    let _ = install_vscode_integration(&paths_b).unwrap();
+    let mut state_b = read_vscode_state(&root_b);
+    state_b.settings_paths = vec![settings.clone()];
+    write_vscode_state(&root_b, &state_b).unwrap();
+
+    assert!(vscode_shim_owned_by_root(&home, &root_b));
+    assert!(vscode_shim_owned_by_other_root(&home, &root_a));
+    assert!(!vscode_shim_owned_by_other_root(&home, &root_b));
+
+    // Root A logs out -> Root B's shim AND updater guard MUST remain intact!
+    let lines_a = remove_vscode_integration(&paths_a);
+    assert!(
+        lines_a
+            .iter()
+            .any(|l| l.contains("kept Antigravity VS Code updater guard")),
+        "{lines_a:?}"
+    );
+    assert!(vscode_shim_owned_by_root(&home, &root_b));
+    let after_a = std::fs::read_to_string(&settings).unwrap();
+    assert!(crate::vscode::has_managed_antigravity_updater_guard(
+        &after_a
+    ));
+    assert_eq!(
+        crate::vscode::antigravity_release_base_url_value(&after_a).as_deref(),
+        Some(crate::vscode::ANTIGRAVITY_UPDATER_DISABLED_URL)
+    );
+    assert!(!root_a.join(VSCODE_STATE_FILE).exists());
+
+    // Root B logs out -> shim AND updater guard are cleanly removed while http.proxy stays!
+    let _ = remove_vscode_integration(&paths_b);
+    assert!(!entry_path(&vscode_bin_dir(&home)).exists());
+    assert!(!vscode_bin_dir(&home).join(SHIM_RECORD).exists());
+    let after_b = std::fs::read_to_string(&settings).unwrap();
+    assert!(!crate::vscode::has_managed_antigravity_updater_guard(
+        &after_b
+    ));
+    assert!(after_b.contains("\"http.proxy\": \"http://127.0.0.1:9999\""));
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_vscode_integration_keeps_backup_when_restore_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let gemini_bin = paths.vscode_bin();
+    let real_bytes = b"#!/bin/sh\necho official-keep-on-fail\n";
+    std::fs::create_dir_all(&gemini_bin).unwrap();
+    let gemini_entry = entry_path(&gemini_bin);
+    std::fs::write(&gemini_entry, real_bytes).unwrap();
+    std::fs::set_permissions(&gemini_entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _ = install_vscode_integration(&paths).unwrap();
+    let backup = vscode_real_backup_path(&paths.root);
+    assert_eq!(std::fs::read(&backup).unwrap(), real_bytes);
+
+    let lines = remove_vscode_integration_with(&paths, |_from, _to| {
+        anyhow::bail!("simulated restore failure")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("kept preserved official VS Code backend backup")),
+        "{lines:?}"
+    );
+    assert!(
+        backup.is_file(),
+        "backup must be preserved when restore fails"
+    );
+    assert_eq!(std::fs::read(&backup).unwrap(), real_bytes);
+    assert!(
+        paths.root.join(VSCODE_STATE_FILE).is_file(),
+        "agy-vscode.json must be preserved when restore fails"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn takeover_root_adopts_previous_roots_preserved_official_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let root_a = dir.path().join("root-a");
+    let root_b = dir.path().join("root-b");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let gemini_bin = vscode_bin_dir(&home);
+    std::fs::create_dir_all(&gemini_bin).unwrap();
+    let gemini_entry = entry_path(&gemini_bin);
+    let real_bytes = b"#!/bin/sh\necho official-before-takeover\n";
+    std::fs::write(&gemini_entry, real_bytes).unwrap();
+    std::fs::set_permissions(&gemini_entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let paths_a = Paths {
+        root: root_a.clone(),
+        home: home.clone(),
+    };
+    let paths_b = Paths {
+        root: root_b.clone(),
+        home: home.clone(),
+    };
+
+    // Root A installs -> preserves official binary.
+    let _ = install_vscode_integration(&paths_a).unwrap();
+    assert_eq!(
+        std::fs::read(vscode_real_backup_path(&root_a)).unwrap(),
+        real_bytes
+    );
+
+    // Root B takes over -> adopts Root A's backup before overwriting agy-shim.json.
+    let lines_b = install_vscode_integration(&paths_b).unwrap();
+    assert!(
+        lines_b
+            .iter()
+            .any(|l| l.contains("adopted preserved official")),
+        "{lines_b:?}"
+    );
+    assert_eq!(
+        std::fs::read(vscode_real_backup_path(&root_b)).unwrap(),
+        real_bytes
+    );
+
+    // Root A logs out -> Root B's shim and backup remain intact.
+    let _ = remove_vscode_integration(&paths_a);
+    assert!(vscode_shim_owned_by_root(&home, &root_b));
+    assert!(!root_a.join(VSCODE_STATE_FILE).exists());
+    assert!(!root_a.join(VSCODE_REAL_DIR).exists());
+
+    // Root B logs out -> original official binary is restored to ~/.gemini/bin/agy!
+    let _ = remove_vscode_integration(&paths_b);
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Foreign);
+    assert_eq!(std::fs::read(&gemini_entry).unwrap(), real_bytes);
+    assert!(!gemini_bin.join(SHIM_RECORD).exists());
+    assert!(!root_b.join(VSCODE_STATE_FILE).exists());
+    assert!(!root_b.join(VSCODE_REAL_DIR).exists());
 }

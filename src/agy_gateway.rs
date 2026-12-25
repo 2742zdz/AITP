@@ -712,6 +712,8 @@ pub(crate) fn has_any_agy_state(dir: &Path) -> bool {
         creds::CREDENTIALS_FILE,
         creds::LAST_REFRESH_FILE,
         crate::agy_cli::SHELL_STATE_FILE,
+        crate::agy_cli::VSCODE_STATE_FILE,
+        crate::agy_cli::VSCODE_REAL_DIR,
         crate::agy_cli::SHIMS_DIR,
     ]
     .iter()

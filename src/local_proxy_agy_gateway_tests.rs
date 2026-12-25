@@ -1972,3 +1972,119 @@ fn plain_kernel_prepare_activation_allows_gateway_refuses_broker_and_has_zero_si
         agy::PreparedAgy::CleanupStale { .. }
     ));
 }
+
+#[tokio::test]
+async fn gateway_tokeninfo_and_plugins_hub_endpoints() {
+    let gw = test_gateway_proxy("http://127.0.0.1:9".into());
+    let access = gw.placeholder_access.expose().to_string();
+    let (state, ca_pem, _) = gateway_state(Arc::clone(&gw), "http://127.0.0.1:9");
+    let (proxy_addr, server) = start_agy_server(state).await;
+
+    // 1. GET /oauth2/v3/tokeninfo?access_token=<placeholder> with NO Authorization header -> 200 JSON.
+    let mut tls = tls_connect(proxy_addr, &ca_pem, USERINFO_HOST).await;
+    let req = format!(
+        "GET /oauth2/v3/tokeninfo?access_token={access} HTTP/1.1\r\nHost: {USERINFO_HOST}\r\n\r\n"
+    );
+    let (status, _head, body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 200, "body={}", String::from_utf8_lossy(&body));
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["azp"],
+        "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"
+    );
+    assert_eq!(json["aud"], json["azp"]);
+    assert_eq!(json["expires_in"], "3599");
+    assert_eq!(json["access_type"], "offline");
+    let scopes = json["scope"].as_str().unwrap();
+    for expected_scope in [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+        "https://www.googleapis.com/auth/cclog",
+        "https://www.googleapis.com/auth/experimentsandconfigs",
+        "https://www.googleapis.com/auth/aicode",
+    ] {
+        assert!(
+            scopes.contains(expected_scope),
+            "missing scope: {expected_scope}"
+        );
+    }
+    drop(tls);
+
+    // 2. Rejected tokeninfo variants -> 401 invalid_bearer, and secret never logged.
+    let wrong_canary = "WRONG_CANARY_TOKEN_987654321";
+    for target in [
+        "/oauth2/v3/tokeninfo".to_string(),
+        "/oauth2/v3/tokeninfo?".to_string(),
+        format!("/oauth2/v3/tokeninfo?access_token={wrong_canary}"),
+        format!("/oauth2/v3/tokeninfo?access_token={access}&access_token={access}"),
+        format!("/oauth2/v3/tokeninfo?access_token={access}&extra=1"),
+        format!("/oauth2/v3/tokeninfo?other={access}"),
+    ] {
+        let mut tls = tls_connect(proxy_addr, &ca_pem, USERINFO_HOST).await;
+        let req = format!("GET {target} HTTP/1.1\r\nHost: {USERINFO_HOST}\r\n\r\n");
+        let (status, _head, body) = send_raw(&mut tls, req.as_bytes()).await;
+        assert_eq!(
+            status,
+            401,
+            "target={target} body={}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let logs = LOG_CAPTURE.lock().unwrap().join("\n");
+    assert!(
+        !logs.contains(wrong_canary),
+        "tokeninfo leaked query value in logs"
+    );
+    assert!(
+        !logs.contains(&access),
+        "tokeninfo leaked placeholder access token in logs"
+    );
+    assert!(logs.contains("gateway tokeninfo status=200 reason=tokeninfo_ok"));
+
+    // 3. Non-empty body on GET /oauth2/v3/tokeninfo -> 400.
+    let mut tls = tls_connect(proxy_addr, &ca_pem, USERINFO_HOST).await;
+    let req = format!(
+        "GET /oauth2/v3/tokeninfo?access_token={access} HTTP/1.1\r\nHost: {USERINFO_HOST}\r\nContent-Length: 5\r\n\r\nhello"
+    );
+    let (status, _head, _body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 400);
+
+    // 4. GET /oauth2/v2/userinfo still requires Bearer auth.
+    let mut tls = tls_connect(proxy_addr, &ca_pem, USERINFO_HOST).await;
+    let req = format!("GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: {USERINFO_HOST}\r\n\r\n");
+    let (status, _head, _body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 401);
+
+    // 5. GET /v1internal/buildWithGooglePlugins (with & without query) -> 200 {} with Bearer, 401 without.
+    let mut tls = tls_connect(proxy_addr, &ca_pem, CLOUDCODE_HOST).await;
+    let req = format!(
+        "GET /v1internal/buildWithGooglePlugins?page_size=1000 HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\n\r\n"
+    );
+    let (status, _head, _body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 401);
+
+    let mut tls = tls_connect(proxy_addr, &ca_pem, CLOUDCODE_HOST).await;
+    for target in [
+        "/v1internal/buildWithGooglePlugins?page_size=1000",
+        "/v1internal/buildWithGooglePlugins",
+    ] {
+        let req = format!(
+            "GET {target} HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\n\r\n"
+        );
+        let (status, _head, body) = send_raw(&mut tls, req.as_bytes()).await;
+        assert_eq!(status, 200, "target={target}");
+        assert_eq!(body, b"{}");
+    }
+    let logs = LOG_CAPTURE.lock().unwrap().join("\n");
+    assert!(logs.contains("gateway rpc=buildWithGooglePlugins status=200 reason=plugins_empty_ok"));
+
+    // 6. Unknown Cloud Code RPC still returns 501.
+    let req = format!(
+        "GET /v1internal/unknownEndpoint HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\n\r\n"
+    );
+    let (status, _head, _body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 501);
+
+    server.abort();
+}
