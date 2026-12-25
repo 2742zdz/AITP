@@ -159,6 +159,19 @@ enum Action {
         path: PathBuf,
         after: usize,
     },
+    /// Restores a preserved binary (`from` -> `to`) after optional step `after`
+    /// removed our shim occupying `to`.
+    RestoreFile {
+        from: PathBuf,
+        to: PathBuf,
+        after: Option<usize>,
+    },
+    /// Removes a directory tree only once step `after` succeeded (e.g.
+    /// `<root>/agy-vscode-real` after restoring the official binary).
+    RemoveTreeAfter {
+        path: PathBuf,
+        after: usize,
+    },
     RemoveTree(PathBuf),
     RemoveEmptyDir(PathBuf),
     /// The single service's supervisor (`single`).
@@ -1604,6 +1617,75 @@ fn plan_codex(_discovery: &Discovery, product: &ProductDir, plan: &mut Plan) {
 /// or Gateway placeholders), the `agy` entry and the blocks that put it on
 /// `PATH` (only as written). Read-only inspection only (`Repair::Inspect`,
 /// `B10`); emits zero items when this root has no owned Agy state.
+fn plan_agy_token_file(
+    token: &Path,
+    broker: Option<&crate::agy_credentials::CredentialFile>,
+    gw: Option<&crate::agy_gateway::GatewayStoreFile>,
+    plan: &mut Plan,
+) -> Result<()> {
+    use crate::agy_cli::{self, AgyToken};
+    let (read, bytes) = agy_cli::read_agy_token_bytes(token);
+    match (read, bytes) {
+        (AgyToken::Missing, _) => {}
+        (AgyToken::NotRegular, _) => plan.note(
+            Area::Agy,
+            token.display().to_string(),
+            Outcome::Kept("not a regular file; nothing is removed through it".into()),
+        ),
+        (AgyToken::Unusable(why), _) => plan.note(
+            Area::Agy,
+            token.display().to_string(),
+            Outcome::Kept(format!("not checked ({why}); agy's own file")),
+        ),
+        (AgyToken::RefreshToken(value), Some(original))
+            if crate::agy_gateway::is_recorded_any_placeholder(&value, broker, gw) =>
+        {
+            plan.has_agy_token_action = true;
+            let index = plan.items.len();
+            plan.act(
+                Area::Agy,
+                format!(
+                    "remove {} (agy's sign-in through {brand_product})",
+                    token.display(),
+                    brand_product = BRAND.product_name
+                ),
+                Action::Edit {
+                    path: token.to_path_buf(),
+                    original,
+                    replacement: None,
+                    private: false,
+                },
+            );
+            let session = agy_cli::agy_session_path(token);
+            match agy_cli::read_session(&session) {
+                agy_cli::Session::Missing => {}
+                agy_cli::Session::Empty => plan.act(
+                    Area::Agy,
+                    format!("remove {}", session.display()),
+                    Action::RemoveFileAfter {
+                        path: session,
+                        after: index,
+                    },
+                ),
+                agy_cli::Session::Other => plan.note(
+                    Area::Agy,
+                    session.display().to_string(),
+                    Outcome::Kept("a link, a directory or not empty; not agy's marker".into()),
+                ),
+            }
+        }
+        (AgyToken::RefreshToken(_), _) => plan.note(
+            Area::Agy,
+            token.display().to_string(),
+            Outcome::Kept(format!(
+                "not this {brand_product} home's sign-in",
+                brand_product = BRAND.product_name
+            )),
+        ),
+    }
+    Ok(())
+}
+
 fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
     use crate::agy_cli::{self, AgyToken};
     let root = &discovery.root;
@@ -1635,6 +1717,7 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
         crate::agy_gateway::GATEWAY_FILE,
         crate::agy_credentials::CREDENTIALS_FILE,
         agy_cli::SHELL_STATE_FILE,
+        agy_cli::VSCODE_STATE_FILE,
     ] {
         let path = root.join(name);
         if fs::symlink_metadata(&path).is_ok() {
@@ -1643,84 +1726,107 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
         }
     }
     let token = agy_cli::agy_token_path(&discovery.home);
-    // One read: what is checked is what the removal compares against.
-    let (read, bytes) = agy_cli::read_agy_token_bytes(&token);
+    let standalone_token = agy_cli::agy_standalone_token_path(&discovery.home);
     let token_is_ours = matches!(
-        &read,
+        agy_cli::read_agy_token_bytes(&token).0,
         AgyToken::RefreshToken(value)
             if crate::agy_gateway::is_recorded_any_placeholder(
-                value,
+                &value,
+                broker.as_ref(),
+                gw.as_ref(),
+            )
+    ) || matches!(
+        agy_cli::read_agy_token_bytes(&standalone_token).0,
+        AgyToken::RefreshToken(value)
+            if crate::agy_gateway::is_recorded_any_placeholder(
+                &value,
                 broker.as_ref(),
                 gw.as_ref(),
             )
     );
-    // If THIS root has no owned Agy state and the token isn't ours, emit
+    // If THIS root has no owned Agy state and neither token is ours, emit
     // ZERO items (keeps `plain_uninstall` golden byte-identical and avoids
     // noisy notes about unrelated native `agy` logins, `B10`).
     if !has_root_agy_state && !token_is_ours {
         return Ok(());
     }
-    match (read, bytes) {
-        (AgyToken::Missing, _) => {}
-        (AgyToken::NotRegular, _) => plan.note(
-            Area::Agy,
-            token.display().to_string(),
-            Outcome::Kept("not a regular file; nothing is removed through it".into()),
-        ),
-        (AgyToken::Unusable(why), _) => plan.note(
-            Area::Agy,
-            token.display().to_string(),
-            Outcome::Kept(format!("not checked ({why}); agy's own file")),
-        ),
-        (AgyToken::RefreshToken(value), Some(original))
-            if crate::agy_gateway::is_recorded_any_placeholder(
-                &value,
-                broker.as_ref(),
-                gw.as_ref(),
-            ) =>
-        {
-            plan.has_agy_token_action = true;
-            let index = plan.items.len();
+    plan_agy_token_file(&token, broker.as_ref(), gw.as_ref(), plan)?;
+    if fs::symlink_metadata(&standalone_token).is_ok() {
+        plan_agy_token_file(&standalone_token, broker.as_ref(), gw.as_ref(), plan)?;
+    }
+
+    // Managed VS Code backend shim at `~/.gemini/bin/agy(.exe)` and optional
+    // preserved official binary under `<root>/agy-vscode-real/`.
+    let vscode_state = agy_cli::read_vscode_state_inspect(root);
+    let gemini_bin = agy_cli::vscode_bin_dir(&discovery.home);
+    let gemini_entry = agy_cli::entry_path(&gemini_bin);
+    let real_dir = root.join(agy_cli::VSCODE_REAL_DIR);
+    let backup_path = vscode_state
+        .real_backup_path
+        .clone()
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let default = agy_cli::vscode_real_backup_path(root);
+            default.is_file().then_some(default)
+        });
+    let mut removed_gemini_index = None;
+    if agy_cli::vscode_shim_owned_by_root(&discovery.home, root) {
+        let idx = plan.items.len();
+        plan.remove_file(Area::Agy, gemini_entry.clone());
+        removed_gemini_index = Some(idx);
+        let record_path = gemini_bin.join(agy_cli::SHIM_RECORD);
+        if fs::symlink_metadata(&record_path).is_ok() {
+            plan.remove_file(Area::Agy, record_path);
+        }
+        let sidecar = agy_cli::vscode_version_sidecar_path(&gemini_bin);
+        if agy_cli::is_regular_file(&sidecar) {
+            plan.remove_file(Area::Agy, sidecar);
+        }
+    }
+    if let Some(backup) = backup_path {
+        let should_restore =
+            removed_gemini_index.is_some() || fs::symlink_metadata(&gemini_entry).is_err();
+        if should_restore {
+            let restore_idx = plan.items.len();
             plan.act(
                 Area::Agy,
                 format!(
-                    "remove {} (agy's sign-in through {brand_product})",
-                    token.display(),
-                    brand_product = BRAND.product_name
+                    "restore official VS Code backend binary {} from {}",
+                    gemini_entry.display(),
+                    backup.display()
                 ),
-                Action::Edit {
-                    path: token.clone(),
-                    original,
-                    replacement: None,
-                    private: false,
+                Action::RestoreFile {
+                    from: backup,
+                    to: gemini_entry,
+                    after: removed_gemini_index,
                 },
             );
-            let session = agy_cli::agy_session_path(&token);
-            match agy_cli::read_session(&session) {
-                agy_cli::Session::Missing => {}
-                agy_cli::Session::Empty => plan.act(
+            if fs::symlink_metadata(&real_dir).is_ok() {
+                plan.act(
                     Area::Agy,
-                    format!("remove {}", session.display()),
-                    Action::RemoveFileAfter {
-                        path: session,
-                        after: index,
+                    format!("remove {}", real_dir.display()),
+                    Action::RemoveTreeAfter {
+                        path: real_dir,
+                        after: restore_idx,
                     },
-                ),
-                agy_cli::Session::Other => plan.note(
-                    Area::Agy,
-                    session.display().to_string(),
-                    Outcome::Kept("a link, a directory or not empty; not agy's marker".into()),
-                ),
+                );
             }
+        } else if fs::symlink_metadata(&real_dir).is_ok() {
+            plan.note(
+                Area::Agy,
+                real_dir.display().to_string(),
+                Outcome::Kept(format!(
+                    "{} already holds another binary; preserved backup was kept",
+                    gemini_entry.display()
+                )),
+            );
         }
-        (AgyToken::RefreshToken(_), _) => plan.note(
+    } else if fs::symlink_metadata(&real_dir).is_ok() {
+        plan.act(
             Area::Agy,
-            token.display().to_string(),
-            Outcome::Kept(format!(
-                "not this {brand_product} home's sign-in",
-                brand_product = BRAND.product_name
-            )),
-        ),
+            format!("remove {}", real_dir.display()),
+            Action::RemoveTree(real_dir),
+        );
     }
     let state = agy_cli::read_shell_state_inspect(root);
     for record in &state.files {
@@ -1855,13 +1961,18 @@ fn plan_vscode(discovery: &Discovery, plan: &mut Plan) {
     let Some(home) = crate::home_dir() else {
         return;
     };
+    plan_vscode_in(discovery, &home, plan);
+}
+
+fn plan_vscode_in(discovery: &Discovery, home: &Path, plan: &mut Plan) {
     let proxies = discovery
         .instances
         .iter()
         .filter_map(|instance| instance.listen.as_deref())
         .filter_map(vscode::managed_proxy_url)
         .collect::<Vec<_>>();
-    for settings in vscode::settings_paths(&home) {
+    let skip_updater_guard = crate::agy_cli::vscode_shim_owned_by_other_root(home, &discovery.root);
+    for settings in vscode::settings_paths(home) {
         let Some((path, label, _)) = edit_target(&settings, Area::VSCode, plan) else {
             continue;
         };
@@ -1880,6 +1991,10 @@ fn plan_vscode(discovery: &Discovery, plan: &mut Plan) {
         let Ok(raw) = String::from_utf8(original.clone()) else {
             continue;
         };
+        let mut next_raw = raw.clone();
+        let mut edit_parts = Vec::new();
+        let mut kept_items: Vec<String> = Vec::new();
+        let mut failed_err = None;
         match vscode::remove_managed_proxy(&raw, &proxies) {
             Ok(vscode::ManagedRemoval::NotManaged) => {}
             Ok(vscode::ManagedRemoval::OtherProxy(proxy)) => plan.note(
@@ -1895,40 +2010,89 @@ fn plan_vscode(discovery: &Discovery, plan: &mut Plan) {
                 removed,
                 kept,
             }) => {
+                next_raw = content;
                 let mut listed = removed.join(", ");
                 if !listed.is_empty() {
                     listed.push_str(" and ");
                 }
-                plan.act(
-                    Area::VSCode,
-                    format!(
-                        "edit {}: remove {listed}the {brand_product} marker",
-                        label,
-                        brand_product = BRAND.product_name
-                    ),
-                    Action::Edit {
-                        path: path.clone(),
-                        original,
-                        replacement: Some(content.into_bytes()),
-                        private: false,
-                    },
-                );
-                if !kept.is_empty() {
-                    plan.note(
-                        Area::VSCode,
-                        format!("{}: {}", label, kept.join(", ")),
-                        Outcome::Kept(format!(
-                            "value differs from what {brand_product} wrote",
-                            brand_product = BRAND.product_name
-                        )),
-                    );
+                edit_parts.push(format!(
+                    "remove {listed}the {brand_product} marker",
+                    brand_product = BRAND.product_name
+                ));
+                for k in kept {
+                    kept_items.push(k.to_string());
                 }
             }
-            Err(error) => plan.note(
+            Err(error) => failed_err = Some(error),
+        }
+        if skip_updater_guard {
+            if vscode::has_managed_antigravity_updater_guard(&next_raw) {
+                plan.note(
+                    Area::VSCode,
+                    format!("{label}: {}", vscode::ANTIGRAVITY_RELEASE_BASE_URL_KEY),
+                    Outcome::Kept(format!(
+                        "still owned by another {brand_product} root",
+                        brand_product = BRAND.product_name
+                    )),
+                );
+            }
+        } else {
+            match vscode::remove_managed_antigravity_release_base_url(&next_raw) {
+                Ok(vscode::AntigravityRemoval::NotManaged) => {}
+                Ok(vscode::AntigravityRemoval::Owned {
+                    content,
+                    removed_key,
+                    kept_key,
+                }) => {
+                    next_raw = content;
+                    if removed_key {
+                        edit_parts.push(format!(
+                            "remove {} and its updater guard marker",
+                            vscode::ANTIGRAVITY_RELEASE_BASE_URL_KEY
+                        ));
+                    } else {
+                        edit_parts.push("remove the Antigravity updater guard marker".into());
+                    }
+                    if kept_key {
+                        kept_items.push(vscode::ANTIGRAVITY_RELEASE_BASE_URL_KEY.to_string());
+                    }
+                }
+                Err(error) => {
+                    if failed_err.is_none() {
+                        failed_err = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = failed_err {
+            plan.note(
                 Area::VSCode,
                 label.clone(),
                 Outcome::Failed(format!("{error:#}; not changed")),
-            ),
+            );
+            continue;
+        }
+        if !edit_parts.is_empty() {
+            plan.act(
+                Area::VSCode,
+                format!("edit {}: {}", label, edit_parts.join("; ")),
+                Action::Edit {
+                    path: path.clone(),
+                    original,
+                    replacement: Some(next_raw.into_bytes()),
+                    private: false,
+                },
+            );
+        }
+        if !kept_items.is_empty() {
+            plan.note(
+                Area::VSCode,
+                format!("{}: {}", label, kept_items.join(", ")),
+                Outcome::Kept(format!(
+                    "value differs from what {brand_product} wrote",
+                    brand_product = BRAND.product_name
+                )),
+            );
         }
     }
 }
@@ -3874,19 +4038,35 @@ fn execute_item(action: &Action, args: &Args) -> Result<Outcome> {
             )),
             crate::agy_cli::Session::Empty => execute_remove_file(path, args),
         },
-        Action::RemoveTree(path) => match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Outcome::Absent),
-            Ok(meta) if !meta.is_dir() => {
-                fs::remove_file(path)
-                    .with_context(|| format!("failed to remove {}", path.display()))?;
-                Ok(Outcome::Done)
+        Action::RestoreFile { from, to, .. } => {
+            if !from.is_file() {
+                return Ok(Outcome::Absent);
             }
-            _ => {
-                fs::remove_dir_all(path)
-                    .with_context(|| format!("failed to remove {}", path.display()))?;
-                Ok(Outcome::Done)
+            if fs::symlink_metadata(to).is_ok() {
+                return Ok(Outcome::Kept(format!(
+                    "{} already exists; backup kept at {}",
+                    to.display(),
+                    from.display()
+                )));
             }
-        },
+            crate::agy_cli::copy_executable_atomic(from, to)?;
+            Ok(Outcome::Done)
+        }
+        Action::RemoveTree(path) | Action::RemoveTreeAfter { path, .. } => {
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(Outcome::Absent),
+                Ok(meta) if !meta.is_dir() => {
+                    fs::remove_file(path)
+                        .with_context(|| format!("failed to remove {}", path.display()))?;
+                    Ok(Outcome::Done)
+                }
+                _ => {
+                    fs::remove_dir_all(path)
+                        .with_context(|| format!("failed to remove {}", path.display()))?;
+                    Ok(Outcome::Done)
+                }
+            }
+        }
         Action::RemoveEmptyDir(path) => execute_remove_empty_dir(path),
         Action::RemoveTemporaries(dir) => single::remove_temporaries(dir),
         Action::RemoveRoot(root) => single::remove_root(root),
@@ -4108,7 +4288,11 @@ fn execute_with_agy_locks(
             let dependency_failed = matches!(&item.action, Action::RecordProductDir { after, .. }
                 if plan.items[after.clone()].iter().any(|other| !other.outcome.succeeded()))
                 || matches!(&item.action, Action::RemoveFileAfter { after, .. }
-                    if plan.items[*after].outcome != Outcome::Done);
+                    if plan.items[*after].outcome != Outcome::Done)
+                || matches!(&item.action, Action::RestoreFile { after: Some(after), .. }
+                    if !plan.items[*after].outcome.succeeded())
+                || matches!(&item.action, Action::RemoveTreeAfter { after, .. }
+                    if !plan.items[*after].outcome.succeeded());
             let outcome = if stopped_short
                 || dependency_failed
                 || (gated && gate_blocked(&plan.items, item.area))
@@ -5319,6 +5503,7 @@ mod tests {
             "agy-credentials.json",
             "agy-listener.json",
             "agy-endpoint.json",
+            "agy-vscode.json",
         ] {
             assert!(is_app_home_file(name), "{name}");
         }
@@ -5562,5 +5747,189 @@ mod tests {
         drop(held);
         assert!(mode_lock.exists(), "abort must preserve pre-existing lock");
         assert!(!cmd_lock.exists(), "abort must remove newly-created lock");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_vscode_uninstall_cleans_standalone_token_and_restores_real_binary() {
+        use crate::agy_cli;
+        let dir = tempfile::tempdir().unwrap();
+        let discovery = agy_discovery(dir.path());
+        let root = &discovery.root;
+        let home = &discovery.home;
+
+        // Commit Gateway creds so standalone token matches this root.
+        let act = crate::agy_gateway::commit_gateway_mode(
+            root,
+            "https://gw.example.com",
+            "sk-uninstall-test",
+        )
+        .unwrap();
+        let standalone = agy_cli::agy_standalone_token_path(home);
+        let standalone_session = agy_cli::agy_session_path(&standalone);
+        std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        let payload = serde_json::json!({
+            "token": {
+                "refresh_token": act.placeholder_refresh.expose(),
+                "access_token": act.placeholder_access.expose(),
+            },
+            "auth_method": "consumer",
+            "unified": true,
+        });
+        std::fs::write(&standalone, serde_json::to_vec(&payload).unwrap()).unwrap();
+        std::fs::write(&standalone_session, b"").unwrap();
+
+        // Install fake VS Code shim owned by this root + preserved backup + stale version sidecar.
+        let gemini_bin = agy_cli::vscode_bin_dir(home);
+        std::fs::create_dir_all(&gemini_bin).unwrap();
+        let gemini_entry = agy_cli::entry_path(&gemini_bin);
+        let exe = std::env::current_exe().unwrap();
+        std::os::unix::fs::symlink(&exe, &gemini_entry).unwrap();
+        let rec = agy_cli::ShimRecord {
+            version: 2,
+            brand: Some(BRAND.binary_name.to_string()),
+            program: std::fs::canonicalize(&exe).unwrap(),
+            root: root.clone(),
+            sha256: "0".repeat(64),
+            previous_sha256: None,
+        };
+        std::fs::write(
+            gemini_bin.join(agy_cli::SHIM_RECORD),
+            serde_json::to_vec(&rec).unwrap(),
+        )
+        .unwrap();
+        let sidecar = agy_cli::vscode_version_sidecar_path(&gemini_bin);
+        std::fs::write(&sidecar, b"{\"version\":\"1.6.4\"}").unwrap();
+        let backup = agy_cli::vscode_real_backup_path(root);
+        let real_bytes = b"#!/bin/sh\necho restored-official\n";
+        agy_cli::copy_executable_atomic(
+            &{
+                let src = dir.path().join("src-official");
+                std::fs::write(&src, real_bytes).unwrap();
+                src
+            },
+            &backup,
+        )
+        .unwrap();
+        agy_cli::write_vscode_state(
+            root,
+            &agy_cli::VscodeAgyState {
+                shim_path: Some(gemini_entry.clone()),
+                real_backup_path: Some(backup.clone()),
+                settings_paths: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let mut plan = Plan::default();
+        plan_agy(&discovery, &mut plan).unwrap();
+        assert!(plan.has_agy_token_action);
+        // Execute plan items (no locks needed in isolated tempdir).
+        let args = Args::default();
+        for i in 0..plan.items.len() {
+            if plan.items[i].outcome == Outcome::Pending {
+                plan.items[i].outcome = execute_item(&plan.items[i].action, &args).unwrap();
+            }
+        }
+        assert!(!standalone.exists());
+        assert!(!standalone_session.exists());
+        assert!(!gemini_bin.join(agy_cli::SHIM_RECORD).exists());
+        assert!(!sidecar.exists());
+        assert_eq!(std::fs::read(&gemini_entry).unwrap(), real_bytes);
+        assert!(!root.join(agy_cli::VSCODE_REAL_DIR).exists());
+
+        // Foreign standalone token is preserved (not deleted).
+        let foreign = serde_json::json!({
+            "token": { "refresh_token": "1//0gForeignGoogleToken" },
+            "auth_method": "consumer",
+            "unified": true,
+        });
+        std::fs::write(&standalone, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        let mut plan2 = Plan::default();
+        plan_agy(&discovery, &mut plan2).unwrap();
+        assert!(!plan2.has_agy_token_action);
+        assert!(
+            plan2
+                .items
+                .iter()
+                .any(|item| matches!(item.outcome, Outcome::Kept(_))
+                    && item.text.contains("jetski-standalone-oauth-token-unified"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_vscode_preserves_updater_guard_owned_by_another_root() {
+        use crate::agy_cli;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root_a = dir.path().join("root-a");
+        let root_b = dir.path().join("root-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let vscode_dir = home.join(".vscode-server/data/Machine");
+        std::fs::create_dir_all(&vscode_dir).unwrap();
+        let settings = vscode_dir.join("settings.json");
+        let original = "{\n  \"editor.fontSize\": 14\n}\n";
+        std::fs::write(&settings, original).unwrap();
+        let updated = match vscode::merge_antigravity_release_base_url(original).unwrap() {
+            vscode::AntigravityMerge::Updated(text) => text,
+            other => panic!("expected Updated, got {other:?}"),
+        };
+        std::fs::write(&settings, &updated).unwrap();
+
+        // Root B owns ~/.gemini/bin/agy.
+        let gemini_bin = agy_cli::vscode_bin_dir(&home);
+        std::fs::create_dir_all(&gemini_bin).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let gemini_entry = agy_cli::entry_path(&gemini_bin);
+        std::os::unix::fs::symlink(&exe, &gemini_entry).unwrap();
+        let rec_b = agy_cli::ShimRecord {
+            version: 2,
+            brand: Some(BRAND.binary_name.to_string()),
+            program: std::fs::canonicalize(&exe).unwrap(),
+            root: root_b.clone(),
+            sha256: "0".repeat(64),
+            previous_sha256: None,
+        };
+        std::fs::write(
+            gemini_bin.join(agy_cli::SHIM_RECORD),
+            serde_json::to_vec(&rec_b).unwrap(),
+        )
+        .unwrap();
+
+        // Uninstalling Root A must NOT remove Root B's updater guard.
+        let mut discovery_a = agy_discovery(dir.path());
+        discovery_a.root = root_a;
+        discovery_a.home = home.clone();
+        let mut plan_a = Plan::default();
+        // Directly inspect `settings` using the same skip_updater_guard predicate.
+        let raw = std::fs::read_to_string(&settings).unwrap();
+        assert!(vscode::has_managed_antigravity_updater_guard(&raw));
+        assert!(agy_cli::vscode_shim_owned_by_other_root(
+            &home,
+            &discovery_a.root
+        ));
+        assert!(!agy_cli::vscode_shim_owned_by_other_root(&home, &root_b));
+        // Exercise plan_vscode_in: it MUST visit `settings`, keep Root B's
+        // updater guard, and emit zero edits removing it.
+        plan_vscode_in(&discovery_a, &home, &mut plan_a);
+        assert!(
+            plan_a.items.iter().any(|item| {
+                matches!(item.outcome, Outcome::Kept(_))
+                    && item.text.contains(vscode::ANTIGRAVITY_RELEASE_BASE_URL_KEY)
+            }),
+            "expected explicit Kept note for Root B's updater guard, got: {:?}",
+            plan_a.items.iter().map(|i| &i.text).collect::<Vec<_>>()
+        );
+        assert!(
+            !plan_a.items.iter().any(|item| {
+                matches!(&item.action, Action::Edit { path, replacement: Some(bytes), .. }
+                    if path == &settings
+                        && !vscode::has_managed_antigravity_updater_guard(&String::from_utf8_lossy(bytes)))
+            }),
+            "plan_a unexpectedly stripped Root B's updater guard: {:?}",
+            plan_a.items.iter().map(|i| &i.text).collect::<Vec<_>>()
+        );
     }
 }

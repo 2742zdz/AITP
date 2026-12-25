@@ -829,6 +829,249 @@ fn whole_line(raw: &str, span: Range<usize>) -> Range<usize> {
     }
 }
 
+pub const ANTIGRAVITY_RELEASE_BASE_URL_KEY: &str = "antigravity.releaseBaseUrl";
+pub const ANTIGRAVITY_UPDATER_DISABLED_URL: &str =
+    "http://127.0.0.1:1/antigravity-updater-disabled";
+
+fn antigravity_updater_marker() -> String {
+    format!(
+        "// {} managed Antigravity VSCode updater guard",
+        BRAND.product_name
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AntigravityMerge {
+    /// Already set to the disabled updater URL (managed or already matching).
+    Unchanged,
+    /// Updated JSONC content with managed marker and `antigravity.releaseBaseUrl`.
+    Updated(String),
+    /// Existing unmanaged user `antigravity.releaseBaseUrl`; left untouched.
+    PreservedForeign,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AntigravityRemoval {
+    NotManaged,
+    Owned {
+        content: String,
+        removed_key: bool,
+        kept_key: bool,
+    },
+}
+
+pub fn has_managed_antigravity_updater_guard(raw: &str) -> bool {
+    let marker = antigravity_updater_marker();
+    match parse_document(raw) {
+        Ok(document) => document
+            .comments
+            .iter()
+            .any(|span| raw[span.clone()].trim() == marker),
+        Err(_) => raw.lines().any(|line| line.trim() == marker),
+    }
+}
+
+/// Returns the current `antigravity.releaseBaseUrl` string value, if set.
+pub fn antigravity_release_base_url_value(raw: &str) -> Option<String> {
+    parse_document(raw)
+        .ok()?
+        .parsed
+        .get(ANTIGRAVITY_RELEASE_BASE_URL_KEY)?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Inserts or validates `"antigravity.releaseBaseUrl"` with a brand-derived
+/// comment marker without touching `http.proxy`, `http.proxySupport`, or any
+/// other setting.
+pub fn merge_antigravity_release_base_url(raw: &str) -> Result<AntigravityMerge> {
+    let document = parse_document(raw)?;
+    let marker = antigravity_updater_marker();
+    let markers: Vec<_> = document
+        .comments
+        .iter()
+        .filter(|span| raw[(*span).clone()].trim() == marker)
+        .collect();
+    if markers.len() > 1 {
+        bail!(
+            "VSCode settings contain multiple {brand_product} Antigravity updater guard markers",
+            brand_product = BRAND.product_name
+        );
+    }
+    if let Some(current) = document.parsed.get(ANTIGRAVITY_RELEASE_BASE_URL_KEY) {
+        if current.as_str() == Some(ANTIGRAVITY_UPDATER_DISABLED_URL) {
+            return Ok(AntigravityMerge::Unchanged);
+        }
+        return Ok(AntigravityMerge::PreservedForeign);
+    }
+    let serialized = serde_json::to_string(ANTIGRAVITY_UPDATER_DISABLED_URL)?;
+    let mut replacements = Vec::new();
+    if let Some(span) = markers.first() {
+        let _ = span;
+        let closing = document.tokens.last().unwrap().start;
+        let previous = &document.tokens[document.tokens.len() - 2];
+        replacements.push((
+            closing..closing,
+            format!("\n  \"{ANTIGRAVITY_RELEASE_BASE_URL_KEY}\": {serialized}\n"),
+        ));
+        if &raw[previous.clone()] != "{" && &raw[previous.clone()] != "," {
+            replacements.push((previous.end..previous.end, ",".into()));
+        }
+    } else {
+        let closing = document.tokens.last().unwrap().start;
+        let previous = &document.tokens[document.tokens.len() - 2];
+        replacements.push((
+            closing..closing,
+            format!("\n  {marker}\n  \"{ANTIGRAVITY_RELEASE_BASE_URL_KEY}\": {serialized}\n"),
+        ));
+        if &raw[previous.clone()] != "{" && &raw[previous.clone()] != "," {
+            replacements.push((previous.end..previous.end, ",".into()));
+        }
+    }
+    replacements.sort_by_key(|replacement| std::cmp::Reverse(replacement.0.start));
+    let mut merged = raw.to_owned();
+    for (span, value) in replacements {
+        merged.replace_range(span, &value);
+    }
+    let check = parse_document(&merged)?;
+    if check.parsed.get(ANTIGRAVITY_RELEASE_BASE_URL_KEY)
+        != Some(&json!(ANTIGRAVITY_UPDATER_DISABLED_URL))
+    {
+        bail!("VSCode settings could not be updated with Antigravity updater guard");
+    }
+    Ok(AntigravityMerge::Updated(merged))
+}
+
+/// Removes the brand-managed Antigravity updater guard marker and, if its
+/// value still matches `ANTIGRAVITY_UPDATER_DISABLED_URL`, the key itself.
+pub fn remove_managed_antigravity_release_base_url(raw: &str) -> Result<AntigravityRemoval> {
+    let marker = antigravity_updater_marker();
+    let document = match parse_document(raw) {
+        Ok(document) => document,
+        Err(error) if has_managed_antigravity_updater_guard(raw) => return Err(error),
+        Err(_) => return Ok(AntigravityRemoval::NotManaged),
+    };
+    let markers: Vec<_> = document
+        .comments
+        .iter()
+        .filter(|span| raw[(*span).clone()].trim() == marker)
+        .collect();
+    if markers.is_empty() {
+        return Ok(AntigravityRemoval::NotManaged);
+    }
+    if markers.len() > 1 {
+        bail!(
+            "VSCode settings contain multiple {brand_product} Antigravity updater guard markers",
+            brand_product = BRAND.product_name
+        );
+    }
+    let mut expected = document.parsed.clone();
+    let mut content = raw.to_owned();
+    let mut removed_key = false;
+    let mut kept_key = false;
+    match document.parsed.get(ANTIGRAVITY_RELEASE_BASE_URL_KEY) {
+        Some(current) if current == &json!(ANTIGRAVITY_UPDATER_DISABLED_URL) => {
+            content = remove_member(&content, ANTIGRAVITY_RELEASE_BASE_URL_KEY)?;
+            expected
+                .as_object_mut()
+                .unwrap()
+                .remove(ANTIGRAVITY_RELEASE_BASE_URL_KEY);
+            removed_key = true;
+        }
+        Some(_) => kept_key = true,
+        None => {}
+    }
+    let updated = parse_document(&content)?;
+    let span = updated
+        .comments
+        .iter()
+        .find(|span| content[(*span).clone()].trim() == marker)
+        .cloned()
+        .with_context(|| {
+            format!(
+                "{brand_product} Antigravity updater guard marker disappeared during removal",
+                brand_product = BRAND.product_name
+            )
+        })?;
+    let line_span =
+        if content[..span.start].ends_with("{\n  ") && content[span.end..].starts_with('\n') {
+            span.start - 3..span.end + 1
+        } else {
+            whole_line(&content, span)
+        };
+    content.replace_range(line_span, "");
+    if parse_document(&content)?.parsed != expected {
+        bail!("VSCode settings could not be edited without changing other values");
+    }
+    Ok(AntigravityRemoval::Owned {
+        content,
+        removed_key,
+        kept_key,
+    })
+}
+
+/// Applies the `antigravity.releaseBaseUrl` updater guard to every existing
+/// VS Code user/machine `settings.json` directory. Never creates VS Code
+/// directories on headless machines. Returns `(changed_paths, preserved_foreign_paths)`.
+pub fn configure_antigravity_updater_guard(home: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    configure_antigravity_updater_guard_paths(&settings_paths(home))
+}
+
+fn configure_antigravity_updater_guard_paths(
+    paths: &[PathBuf],
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut updates = Vec::new();
+    let mut preserved = Vec::new();
+    for path in paths {
+        let raw = read_settings(path)?;
+        match merge_antigravity_release_base_url(&raw).with_context(|| {
+            format!(
+                "could not configure Antigravity updater guard at {}",
+                path.display()
+            )
+        })? {
+            AntigravityMerge::Unchanged => {}
+            AntigravityMerge::PreservedForeign => preserved.push(path.clone()),
+            AntigravityMerge::Updated(merged) => updates.push((path.clone(), raw, merged)),
+        }
+    }
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
+    let mut changed = Vec::new();
+    for (path, original, merged) in updates {
+        if read_settings(&path)? != original {
+            bail!("VSCode settings changed during initialization; no overwrite was attempted");
+        }
+        super::backup_if_exists(&path, &timestamp)?;
+        super::write_bytes_atomic(&path, merged.as_bytes(), 0o600)?;
+        changed.push(path);
+    }
+    Ok((changed, preserved))
+}
+
+/// Removes managed `antigravity.releaseBaseUrl` from the specified VS Code
+/// `settings.json` paths (used by `agy logout`). Returns removed paths.
+pub fn remove_antigravity_updater_guard_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut changed = Vec::new();
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
+    for path in paths {
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        if let AntigravityRemoval::Owned { content, .. } =
+            remove_managed_antigravity_release_base_url(&raw)?
+            && content != raw
+        {
+            super::backup_if_exists(path, &timestamp)?;
+            super::write_bytes_atomic(path, content.as_bytes(), 0o600)?;
+            changed.push(path.clone());
+        }
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,4 +1517,115 @@ fn editor_diagnostics_require_an_actual_managed_proxy_marker() {
     assert!(has_managed_proxy(
         "{\n // KTEST managed VSCode proxy: http://127.0.0.1:19908\n broken json\n"
     ));
+}
+
+#[test]
+fn antigravity_updater_guard_insert_idempotent_preserve_foreign_and_remove() {
+    // 1. Insert alongside existing http.proxy without modifying http.proxy.
+    let existing = "{\n  // keep me\n  \"http.proxy\": \"http://127.0.0.1:9999\",\n  \"editor.fontSize\": 14\n}\n";
+    let updated = match merge_antigravity_release_base_url(existing).unwrap() {
+        AntigravityMerge::Updated(text) => text,
+        other => panic!("expected Updated, got {other:?}"),
+    };
+    let parsed = parse_document(&updated).unwrap().parsed;
+    assert_eq!(parsed["http.proxy"], json!("http://127.0.0.1:9999"));
+    assert_eq!(parsed["editor.fontSize"], json!(14));
+    assert_eq!(
+        parsed[ANTIGRAVITY_RELEASE_BASE_URL_KEY],
+        json!(ANTIGRAVITY_UPDATER_DISABLED_URL)
+    );
+    assert!(has_managed_antigravity_updater_guard(&updated));
+
+    // 2. Idempotent repeat.
+    assert_eq!(
+        merge_antigravity_release_base_url(&updated).unwrap(),
+        AntigravityMerge::Unchanged
+    );
+
+    // 3. Remove restores document cleanly while preserving http.proxy and comments.
+    let removed = match remove_managed_antigravity_release_base_url(&updated).unwrap() {
+        AntigravityRemoval::Owned {
+            content,
+            removed_key,
+            kept_key,
+        } => {
+            assert!(removed_key);
+            assert!(!kept_key);
+            content
+        }
+        other => panic!("expected Owned, got {other:?}"),
+    };
+    assert_eq!(
+        parse_document(&removed).unwrap().parsed,
+        parse_document(existing).unwrap().parsed
+    );
+    assert!(removed.contains("// keep me"));
+    assert!(!has_managed_antigravity_updater_guard(&removed));
+
+    // 4. Preserve foreign user-set antigravity.releaseBaseUrl.
+    let foreign = r#"{"antigravity.releaseBaseUrl": "https://mirror.example.com/agy"}"#;
+    assert_eq!(
+        merge_antigravity_release_base_url(foreign).unwrap(),
+        AntigravityMerge::PreservedForeign
+    );
+    assert_eq!(
+        remove_managed_antigravity_release_base_url(foreign).unwrap(),
+        AntigravityRemoval::NotManaged
+    );
+
+    // 5. User-edited value under our marker is kept on removal while marker is dropped.
+    let edited = updated.replace(
+        ANTIGRAVITY_UPDATER_DISABLED_URL,
+        "https://custom.example.com/agy",
+    );
+    match remove_managed_antigravity_release_base_url(&edited).unwrap() {
+        AntigravityRemoval::Owned {
+            content,
+            removed_key,
+            kept_key,
+        } => {
+            assert!(!removed_key);
+            assert!(kept_key);
+            assert_eq!(
+                parse_document(&content).unwrap().parsed[ANTIGRAVITY_RELEASE_BASE_URL_KEY],
+                json!("https://custom.example.com/agy")
+            );
+            assert!(!has_managed_antigravity_updater_guard(&content));
+        }
+        other => panic!("expected Owned, got {other:?}"),
+    }
+
+    // 6. Empty object round-trip & coexistence with managed proxy.
+    let empty_updated = match merge_antigravity_release_base_url("{}").unwrap() {
+        AntigravityMerge::Updated(text) => text,
+        other => panic!("expected Updated, got {other:?}"),
+    };
+    let with_proxy = merge_settings(&empty_updated, "127.0.0.1:53940").unwrap();
+    let without_proxy =
+        match remove_managed_proxy(&with_proxy, &["http://127.0.0.1:53940".into()]).unwrap() {
+            ManagedRemoval::Owned { content, .. } => content,
+            other => panic!("expected Owned, got {other:?}"),
+        };
+    let parsed_after = parse_document(&without_proxy).unwrap().parsed;
+    assert!(parsed_after.get("http.proxy").is_none());
+    assert_eq!(
+        parsed_after[ANTIGRAVITY_RELEASE_BASE_URL_KEY],
+        json!(ANTIGRAVITY_UPDATER_DISABLED_URL)
+    );
+    let clean = match remove_managed_antigravity_release_base_url(&without_proxy).unwrap() {
+        AntigravityRemoval::Owned { content, .. } => content,
+        other => panic!("expected Owned, got {other:?}"),
+    };
+    assert_eq!(parse_document(&clean).unwrap().parsed, json!({}));
+
+    // 7. File helper reports changed vs preserved foreign paths.
+    let dir = tempfile::tempdir().unwrap();
+    let s1 = dir.path().join("s1.json");
+    let s2 = dir.path().join("s2.json");
+    fs::write(&s1, r#"{"http.proxy":"http://127.0.0.1:8888"}"#).unwrap();
+    fs::write(&s2, foreign).unwrap();
+    let (changed, preserved) =
+        configure_antigravity_updater_guard_paths(&[s1.clone(), s2.clone()]).unwrap();
+    assert_eq!(changed, vec![s1]);
+    assert_eq!(preserved, vec![s2]);
 }
