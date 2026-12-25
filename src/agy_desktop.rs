@@ -1045,6 +1045,18 @@ mod tests {
             "/root/ca.crt",
         );
         let vars: HashMap<_, _> = command.get_envs().collect();
+        let lookup = |name: &str| -> Option<Option<&OsStr>> {
+            #[cfg(windows)]
+            {
+                vars.iter()
+                    .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
+                    .map(|(_, v)| *v)
+            }
+            #[cfg(not(windows))]
+            {
+                vars.get(OsStr::new(name)).copied()
+            }
+        };
         for key in agy_cli::CONFLICTING_ENV {
             let expected = match *key {
                 "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "http_proxy" | "https_proxy"
@@ -1053,7 +1065,7 @@ mod tests {
                 "AGY_CA_CERT" => Some(OsStr::new("/root/ca.crt")),
                 _ => None,
             };
-            assert_eq!(vars.get(OsStr::new(key)), Some(&expected), "{key}");
+            assert_eq!(lookup(key), Some(expected), "{key}");
         }
         assert_eq!(
             vars.get(OsStr::new("NODE_TLS_REJECT_UNAUTHORIZED")),
