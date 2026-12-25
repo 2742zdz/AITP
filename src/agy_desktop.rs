@@ -540,7 +540,7 @@ foreach ($root in $roots) {
     if !status.success() {
         return None;
     }
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     let mut buf = Vec::new();
     stdout.take(64 * 1024).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8(buf).ok()?;

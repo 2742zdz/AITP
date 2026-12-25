@@ -4544,7 +4544,6 @@ fn open_terminal() -> std::io::Result<fs::File> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     fn agy_discovery(home: &Path) -> Discovery {
         Discovery {
             home: home.to_path_buf(),
@@ -4555,6 +4554,8 @@ mod tests {
             products: Vec::new(),
             install_dirs: Vec::new(),
             default_install_dir: None,
+            #[cfg(windows)]
+            worker_executables: Vec::new(),
             kept: Vec::new(),
         }
     }
