@@ -58,7 +58,7 @@ pub(crate) const VSCODE_REAL_DIR: &str = "agy-vscode-real";
 const AGY_TOKEN_MAX: usize = 64 * 1024;
 /// Environment of the agy child that would make it sign in another way or
 /// trust or route elsewhere.
-const CONFLICTING_ENV: &[&str] = &[
+pub(crate) const CONFLICTING_ENV: &[&str] = &[
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
@@ -627,13 +627,13 @@ fn unix_entry_root_for(entry: &Path, exe: &Path) -> Option<PathBuf> {
 
 // ------------------------------------------------------------------ paths
 
-struct Paths {
-    root: PathBuf,
-    home: PathBuf,
+pub(crate) struct Paths {
+    pub(crate) root: PathBuf,
+    pub(crate) home: PathBuf,
 }
 
 impl Paths {
-    fn resolve() -> Result<Self> {
+    pub(crate) fn resolve() -> Result<Self> {
         let (home, root) = crate::environment_scope::layout()?;
         if let (parent, Some(_)) = crate::service_ops::service_root_of(&root) {
             bail!(
@@ -1462,7 +1462,7 @@ pub(crate) fn run(command: AgyCommand) -> Result<()> {
     }
 }
 
-fn configured() -> Result<crate::AppConfig> {
+pub(crate) fn configured() -> Result<crate::AppConfig> {
     crate::app_config::read_app_config_if_present()?.with_context(|| {
         format!(
             "{product} is not set up yet; run the {product} setup (`{bin} init …`) first",
@@ -1517,7 +1517,7 @@ fn informational(args: &[String]) -> bool {
     )
 }
 
-fn ensure_gateway_ready(
+pub(crate) fn ensure_gateway_ready(
     paths: &Paths,
     config: &crate::AppConfig,
     desired: &crate::agy_gateway::ListenerConfig,
@@ -2042,7 +2042,7 @@ pub(crate) fn is_standalone_agy_only(cfg: &crate::AppConfig, root: &Path) -> boo
         )
 }
 
-fn gateway_url_host(url: &str) -> String {
+pub(crate) fn gateway_url_host(url: &str) -> String {
     url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
@@ -2364,7 +2364,7 @@ fn check_gateway_token_conflict(
     Ok(())
 }
 
-fn build_gateway_token_payload(
+pub(crate) fn build_gateway_token_payload(
     refresh_placeholder: &str,
     access_placeholder: &str,
 ) -> Result<Vec<u8>> {
@@ -2533,6 +2533,22 @@ fn restore_token_snapshot(
     }
 }
 
+fn resolve_init_install_targets(
+    has_cli: bool,
+    has_desktop: bool,
+    home: &Path,
+    vscode_bin: &Path,
+) -> Result<bool> {
+    if !has_cli && !has_desktop {
+        bail!(
+            "neither the official `agy` CLI (on PATH, in {}, or in {}) nor the Antigravity Desktop App was found; install `agy` CLI or Antigravity Desktop App first",
+            home.join(".local").join("bin").display(),
+            vscode_bin.display()
+        );
+    }
+    Ok(has_cli)
+}
+
 pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
     crate::set_brief_output(args.brief);
     let bin = BRAND.binary_name;
@@ -2554,30 +2570,29 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
     sanitize_proxy_environment(&own);
     let _cmd_lock = lock_command(&paths.root)?;
 
-    // 3. Preflight official agy binary (including real ~/.gemini/bin/agy and backup)
-    // and foreign shim check.
+    // 3. Preflight official agy CLI binary OR Antigravity Desktop App, and
+    // foreign shim check when installing CLI shims.
     let search = std::env::var_os("PATH").unwrap_or_default();
-    if find_real_agy_for_paths(&search, &paths).is_none() {
-        bail!(
-            "the official agy was not found on PATH, in {}, or in {}; install it first",
-            paths.home.join(".local").join("bin").display(),
-            paths.vscode_bin().display()
-        );
-    }
-    let shims = paths.shims();
-    if let Ok(meta) = std::fs::symlink_metadata(&shims)
-        && !meta.is_dir()
-    {
-        bail!(
-            "{} is not a directory (a link is not followed); remove it and run `{bin} init-antigravity` again",
-            shims.display()
-        );
-    }
-    if entry_owner(&shims) == EntryOwner::Foreign {
-        bail!(
-            "{} is not an entry {product} made; remove it yourself and run `{bin} init-antigravity` again",
-            entry_path(&shims).display()
-        );
+    let has_cli = find_real_agy_for_paths(&search, &paths).is_some();
+    let has_desktop = crate::agy_desktop::has_installed_executable(&paths.home);
+    let install_cli_shims =
+        resolve_init_install_targets(has_cli, has_desktop, &paths.home, &paths.vscode_bin())?;
+    if install_cli_shims {
+        let shims = paths.shims();
+        if let Ok(meta) = std::fs::symlink_metadata(&shims)
+            && !meta.is_dir()
+        {
+            bail!(
+                "{} is not a directory (a link is not followed); remove it and run `{bin} init-antigravity` again",
+                shims.display()
+            );
+        }
+        if entry_owner(&shims) == EntryOwner::Foreign {
+            bail!(
+                "{} is not an entry {product} made; remove it yourself and run `{bin} init-antigravity` again",
+                entry_path(&shims).display()
+            );
+        }
     }
 
     // 4. Acquire initialization.lock (L2), recheck foreign targets, SingleInit, config & CA.
@@ -2601,96 +2616,112 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
             "Antigravity Broker mode or saved Broker sign-in exists; run `{bin} init-antigravity --base-url <url> --replace` to switch to Gateway mode"
         );
     }
-    check_gateway_token_conflict(&paths, gw.as_ref(), args.replace)?;
+    if install_cli_shims {
+        check_gateway_token_conflict(&paths, gw.as_ref(), args.replace)?;
+    }
 
-    // 6. Install/refresh shims/agy and PATH; always print warnings even in --brief (`N2`).
-    for line in install_entry(&paths)? {
-        if line.starts_with("warning:") {
-            println!("{line}");
-        } else {
-            crate::say!("{line}");
+    // 6. Install/refresh shims/agy and PATH when CLI binary exists; always
+    // print warnings even in --brief (`N2`).
+    if install_cli_shims {
+        for line in install_entry(&paths)? {
+            if line.starts_with("warning:") {
+                println!("{line}");
+            } else {
+                crate::say!("{line}");
+            }
         }
     }
 
     // 7. Recoverable commit + pre-staged external token/session publication (`B5`, `B6`, `B7`)
-    // for BOTH CLI and standalone hub token files.
-    let token_path = paths.agy_token();
-    let session_path = agy_session_path(&token_path);
-    let standalone_path = paths.agy_standalone_token();
-    let standalone_session_path = agy_session_path(&standalone_path);
-    let token_lock = try_lock_token_file(&paths.home)?;
-    let (before_token, before_token_bytes) = read_agy_token_bytes(&token_path);
-    let before_session = read_session(&session_path);
-    let (before_standalone, before_standalone_bytes) = read_agy_token_bytes(&standalone_path);
-    let before_standalone_session = read_session(&standalone_session_path);
-    // Revalidate ownership under token lock for both files.
-    check_gateway_token_conflict(&paths, gw.as_ref(), args.replace)?;
+    // for BOTH CLI and standalone hub token files (skipped in Desktop-only mode
+    // so real `~/.gemini/` is untouched; `desktop antigravity` maintains its
+    // own isolated token under `<root>/desktop/antigravity/home/.gemini/`).
+    let (generation, config_digest) = if install_cli_shims {
+        let token_path = paths.agy_token();
+        let session_path = agy_session_path(&token_path);
+        let standalone_path = paths.agy_standalone_token();
+        let standalone_session_path = agy_session_path(&standalone_path);
+        let token_lock = try_lock_token_file(&paths.home)?;
+        let (before_token, before_token_bytes) = read_agy_token_bytes(&token_path);
+        let before_session = read_session(&session_path);
+        let (before_standalone, before_standalone_bytes) = read_agy_token_bytes(&standalone_path);
+        let before_standalone_session = read_session(&standalone_session_path);
+        // Revalidate ownership under token lock for both files.
+        check_gateway_token_conflict(&paths, gw.as_ref(), args.replace)?;
 
-    let (
-        generation,
-        config_digest,
-        placeholder_refresh,
-        placeholder_access,
-        need_cli_write,
-        need_standalone_write,
-    ) = plan_or_commit_gateway(
-        &paths.root,
-        &base_url,
-        &api_key,
-        before_token_bytes.as_deref(),
-        &before_session,
-        before_standalone_bytes.as_deref(),
-        &before_standalone_session,
-        broker.as_ref(),
-    )?;
-
-    if need_cli_write {
-        publish_gateway_token_atomic(
-            &token_path,
-            &before_token,
+        let (
+            generation,
+            config_digest,
+            placeholder_refresh,
+            placeholder_access,
+            need_cli_write,
+            need_standalone_write,
+        ) = plan_or_commit_gateway(
+            &paths.root,
+            &base_url,
+            &api_key,
             before_token_bytes.as_deref(),
             &before_session,
-            placeholder_refresh.expose(),
-            placeholder_access.expose(),
-        )?;
-    }
-    if need_standalone_write
-        && let Err(err) = publish_gateway_token_atomic(
-            &standalone_path,
-            &before_standalone,
             before_standalone_bytes.as_deref(),
             &before_standalone_session,
-            placeholder_refresh.expose(),
-            placeholder_access.expose(),
-        )
-    {
+            broker.as_ref(),
+        )?;
+
         if need_cli_write {
-            restore_token_snapshot(
+            publish_gateway_token_atomic(
                 &token_path,
                 &before_token,
                 before_token_bytes.as_deref(),
                 &before_session,
-            );
+                placeholder_refresh.expose(),
+                placeholder_access.expose(),
+            )?;
         }
-        return Err(err);
-    }
-
-    // Independent residual Broker cleanup (`B7`) AFTER verified token/session publish.
-    if broker_has_residual_creds(broker.as_ref()) {
-        creds::forget(&store)?;
-    }
-    drop(token_lock);
-
-    // 7b. Install VS Code backend shim at ~/.gemini/bin/agy(.exe) (preserving
-    // any real official binary) and apply antigravity.releaseBaseUrl updater
-    // guard to existing VS Code settings.json files.
-    for line in install_vscode_integration(&paths)? {
-        if line.starts_with("warning:") {
-            println!("{line}");
-        } else {
-            crate::say!("{line}");
+        if need_standalone_write
+            && let Err(err) = publish_gateway_token_atomic(
+                &standalone_path,
+                &before_standalone,
+                before_standalone_bytes.as_deref(),
+                &before_standalone_session,
+                placeholder_refresh.expose(),
+                placeholder_access.expose(),
+            )
+        {
+            if need_cli_write {
+                restore_token_snapshot(
+                    &token_path,
+                    &before_token,
+                    before_token_bytes.as_deref(),
+                    &before_session,
+                );
+            }
+            return Err(err);
         }
-    }
+
+        // Independent residual Broker cleanup (`B7`) AFTER verified token/session publish.
+        if broker_has_residual_creds(broker.as_ref()) {
+            creds::forget(&store)?;
+        }
+        drop(token_lock);
+
+        // 7b. Install VS Code backend shim at ~/.gemini/bin/agy(.exe) (preserving
+        // any real official binary) and apply antigravity.releaseBaseUrl updater
+        // guard to existing VS Code settings.json files.
+        for line in install_vscode_integration(&paths)? {
+            if line.starts_with("warning:") {
+                println!("{line}");
+            } else {
+                crate::say!("{line}");
+            }
+        }
+        (generation, config_digest)
+    } else {
+        let act = crate::agy_gateway::commit_gateway_mode(&paths.root, &base_url, &api_key)?;
+        if broker_has_residual_creds(broker.as_ref()) {
+            creds::forget(&store)?;
+        }
+        (act.generation, act.config_digest)
+    };
 
     // 8. Topology-aware service activation & live readiness (`B3`, `B12`, `N3`).
     let binary_changed = crate::binary_changed_during_initialization(
@@ -2753,7 +2784,13 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
         "{product} configured Antigravity Gateway mode (generation {generation}, host {}).",
         gateway_url_host(&base_url)
     );
-    crate::say!("Run `agy` (new terminals) or `{bin} agy`.");
+    if install_cli_shims {
+        crate::say!("Run `agy` (new terminals) or `{bin} agy`.");
+    } else {
+        crate::say!(
+            "Antigravity Desktop App detected (CLI `agy` not found); run `{bin} desktop antigravity` to launch the desktop app."
+        );
+    }
     Ok(())
 }
 
@@ -4378,14 +4415,26 @@ pub(crate) fn check_antigravity(
         return None;
     };
     let search = std::env::var_os("PATH").unwrap_or_default();
-    check_antigravity_with(report, cfg, &paths, &search)
+    let has_desktop = crate::agy_desktop::has_installed_executable(&paths.home);
+    check_antigravity_with_desktop(report, cfg, &paths, &search, has_desktop)
 }
 
+#[cfg(test)]
 fn check_antigravity_with(
     report: &mut crate::DoctorReport,
     cfg: Option<&crate::AppConfig>,
     paths: &Paths,
     search: &OsStr,
+) -> Option<String> {
+    check_antigravity_with_desktop(report, cfg, paths, search, false)
+}
+
+fn check_antigravity_with_desktop(
+    report: &mut crate::DoctorReport,
+    cfg: Option<&crate::AppConfig>,
+    paths: &Paths,
+    search: &OsStr,
+    has_desktop: bool,
 ) -> Option<String> {
     let listener = match crate::agy_gateway::read_listener_inspect(&paths.root) {
         Ok(l) => l,
@@ -4397,8 +4446,14 @@ fn check_antigravity_with(
             return None;
         }
     };
+    let has_cli = find_real_agy_for_paths(search, paths).is_some();
+    let desktop_only = !has_cli && has_desktop;
     match find_real_agy_for_paths(search, paths) {
         Some(real) => report.ok("official agy", real.display().to_string()),
+        None if desktop_only => report.ok(
+            "official agy",
+            "not found (Antigravity Desktop App detected; CLI checks skipped)",
+        ),
         None => report.warn(
             "official agy",
             "official `agy` binary not found on PATH, ~/.local/bin, or ~/.gemini/bin",
@@ -4408,6 +4463,8 @@ fn check_antigravity_with(
     let entry_current = entry_is_current(&paths.shims());
     if entry_current {
         report.ok("agy shim", entry.display().to_string());
+    } else if desktop_only {
+        report.ok("agy shim", "not installed (Desktop-only mode)");
     } else {
         report.warn(
             "agy shim",
@@ -4450,6 +4507,13 @@ fn check_antigravity_with(
                         {
                             report.ok("agy token", "matches current Gateway placeholder");
                         }
+                        (AgyToken::Missing, _) if desktop_only => report.ok(
+                            "agy token",
+                            format!(
+                                "not used in Desktop-only mode; run `{} desktop antigravity`",
+                                BRAND.binary_name
+                            ),
+                        ),
                         _ => report.error(
                             "agy token",
                             format!(
@@ -4460,6 +4524,9 @@ fn check_antigravity_with(
                     }
                     match read_session(&agy_session_path(&token_path)) {
                         Session::Empty => report.ok("agy session marker", "present"),
+                        Session::Missing if desktop_only => {
+                            report.ok("agy session marker", "not used in Desktop-only mode");
+                        }
                         _ => report.error(
                             "agy session marker",
                             format!(
@@ -4478,6 +4545,13 @@ fn check_antigravity_with(
                                 "matches current Gateway placeholder",
                             );
                         }
+                        (AgyToken::Missing, _) if desktop_only => report.ok(
+                            "agy standalone token",
+                            format!(
+                                "not used in Desktop-only mode; run `{} desktop antigravity`",
+                                BRAND.binary_name
+                            ),
+                        ),
                         _ => report.error(
                             "agy standalone token",
                             format!(
@@ -4489,6 +4563,9 @@ fn check_antigravity_with(
                     }
                     match read_session(&agy_session_path(&standalone_path)) {
                         Session::Empty => report.ok("agy standalone session", "present"),
+                        Session::Missing if desktop_only => {
+                            report.ok("agy standalone session", "not used in Desktop-only mode");
+                        }
                         _ => report.error(
                             "agy standalone session",
                             format!(
@@ -4520,6 +4597,9 @@ fn check_antigravity_with(
                                 BRAND.binary_name
                             ),
                         ),
+                        EntryOwner::Absent if desktop_only => {
+                            report.ok("agy VS Code shim", "not installed (Desktop-only mode)");
+                        }
                         EntryOwner::Absent => report.warn(
                             "agy VS Code shim",
                             format!(

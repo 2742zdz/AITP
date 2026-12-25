@@ -43,6 +43,7 @@ macro_rules! svc_log {
 
 mod agy_cli;
 mod agy_credentials;
+mod agy_desktop;
 mod agy_gateway;
 mod app_config;
 mod brand;
@@ -167,8 +168,8 @@ Usage:
   {brand_binary} claude [-- <claude arguments>]                            # launch Claude with a child-only {brand_product} environment
   {brand_binary} codex [-- <codex arguments>]                              # launch Codex through {brand_product} local proxy
   {brand_binary} vscode                                                    # configure the Codex VSCode extension for {brand_product}
-  {brand_binary} desktop [codex|claude] [-- <Desktop arguments>]         # Claude: Linux Code only
-  {brand_binary} doctor --desktop claude                                  # check Claude Desktop adapter
+  {brand_binary} desktop [codex|claude|antigravity] [-- <Desktop arguments>] # Claude: Linux Code only
+  {brand_binary} doctor --desktop [claude|antigravity]                    # check Desktop adapter
   {brand_binary} uninstall [--yes] [--dry-run] [--forget-unknown-environments]  # remove {brand_product} services, settings, data and program
   {brand_binary} upstream-proxy [system|direct|http://host:port]         # show or set the proxy {brand_product} itself uses
   {brand_binary} init       --base-url <base_url> --api-key <api_key>      # initialize Claude Code
@@ -512,11 +513,21 @@ fn run_with_args(
             Command::Agy(_)
                 | Command::InitAntigravity(_)
                 | Command::Doctor(DoctorTarget::Antigravity)
+                | Command::AntigravityDesktopDoctor
+                | Command::Desktop {
+                    product: DesktopProduct::Antigravity,
+                    ..
+                }
         )
     {
         let name = match command {
             Command::InitAntigravity(_) => "init-antigravity",
             Command::Doctor(DoctorTarget::Antigravity) => "doctor antigravity",
+            Command::AntigravityDesktopDoctor => "doctor --desktop antigravity",
+            Command::Desktop {
+                product: DesktopProduct::Antigravity,
+                ..
+            } => "desktop antigravity",
             _ => "agy",
         };
         bail!(
@@ -591,6 +602,7 @@ fn run_with_args(
         }
         Command::Doctor(target) => run_doctor(target),
         Command::ClaudeDesktopDoctor => claude_desktop::doctor(),
+        Command::AntigravityDesktopDoctor => agy_desktop::doctor(),
         Command::Version => print_version(),
         Command::Init(init) => init_claude(init),
         Command::InitCodex(init) => init_codex(init),
@@ -711,6 +723,7 @@ enum Command {
     Restart,
     Doctor(DoctorTarget),
     ClaudeDesktopDoctor,
+    AntigravityDesktopDoctor,
     Version,
     Init(InitArgs),
     InitCodex(InitArgs),
@@ -829,11 +842,12 @@ fn parse_command(args: &[String]) -> Result<Command> {
         "update" => return parse_no_arg_command("update", &args[1..], Command::Update),
         "restart" => return parse_no_arg_command("restart", &args[1..], Command::Restart),
         "doctor" => {
-            if args.get(1).map(String::as_str) == Some("--desktop")
-                && args.get(2).map(String::as_str) == Some("claude")
-                && args.len() == 3
-            {
-                return Ok(Command::ClaudeDesktopDoctor);
+            if args.get(1).map(String::as_str) == Some("--desktop") && args.len() == 3 {
+                return match args[2].to_ascii_lowercase().as_str() {
+                    "claude" => Ok(Command::ClaudeDesktopDoctor),
+                    "antigravity" | "agy" => Ok(Command::AntigravityDesktopDoctor),
+                    value => bail!("Unexpected Desktop doctor target: {value}\n\n{USAGE}"),
+                };
             }
             return match args.get(1).map(String::as_str) {
                 None => Ok(Command::Doctor(DoctorTarget::All)),
@@ -2017,6 +2031,7 @@ fn refuse_macos_root(command: &Command, euid: u32) -> Result<()> {
             | Command::Logs
             | Command::Doctor(_)
             | Command::ClaudeDesktopDoctor
+            | Command::AntigravityDesktopDoctor
             | Command::Update
             | Command::Uninstall(_)
             | Command::UpstreamProxy(None)
@@ -3196,6 +3211,9 @@ fn codex_auth_expiry_warning(path: &Path) -> Result<Option<String>> {
 fn run_desktop(product: DesktopProduct, args: &[String]) -> Result<()> {
     if product == DesktopProduct::Claude {
         return claude_desktop::run(args);
+    }
+    if product == DesktopProduct::Antigravity {
+        return agy_desktop::run(args);
     }
     if !product.has_adapter() {
         bail!(
@@ -4604,7 +4622,7 @@ fn validate_chatgpt_timezone(value: &str) -> Result<Option<String>> {
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_desktop_nss_ca(home: &Path, ca_cert: &str) -> Result<()> {
+pub(crate) fn ensure_desktop_nss_ca(home: &Path, ca_cert: &str) -> Result<()> {
     // Chromium can use the pinned local-proxy leaf SPKI passed by the Linux
     // launcher. `certutil` is supplied by `libnss3-tools`, which is not part
     // of every ChatGPT Desktop package; absence must not prevent launch.
@@ -4617,7 +4635,7 @@ fn ensure_desktop_nss_ca(home: &Path, ca_cert: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn fallback_linux_xauthority(
+pub(crate) fn fallback_linux_xauthority(
     invoking_home: Option<&Path>,
     has_x11_display: bool,
 ) -> Option<PathBuf> {
@@ -13282,6 +13300,38 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             } if args == vec!["--help".to_string()]
         ));
         assert!(parse_command(&["desktop".to_string(), "unknown".to_string()]).is_err());
+
+        for alias in ["antigravity", "agy"] {
+            let parsed = parse_command(&[
+                "desktop".to_string(),
+                alias.to_string(),
+                "--".to_string(),
+                "--enable-logging".to_string(),
+            ])
+            .unwrap();
+            assert!(matches!(
+                parsed,
+                Command::Desktop {
+                    product: DesktopProduct::Antigravity,
+                    args
+                } if args == vec!["--enable-logging".to_string()]
+            ));
+            let doctor = parse_command(&[
+                "doctor".to_string(),
+                "--desktop".to_string(),
+                alias.to_string(),
+            ])
+            .unwrap();
+            assert!(matches!(doctor, Command::AntigravityDesktopDoctor));
+        }
+        assert!(
+            parse_command(&[
+                "doctor".to_string(),
+                "--desktop".to_string(),
+                "unknown".to_string(),
+            ])
+            .is_err()
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

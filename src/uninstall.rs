@@ -4544,7 +4544,6 @@ fn open_terminal() -> std::io::Result<fs::File> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     fn agy_discovery(home: &Path) -> Discovery {
         Discovery {
             home: home.to_path_buf(),
@@ -4555,6 +4554,8 @@ mod tests {
             products: Vec::new(),
             install_dirs: Vec::new(),
             default_install_dir: None,
+            #[cfg(windows)]
+            worker_executables: Vec::new(),
             kept: Vec::new(),
         }
     }
@@ -5931,5 +5932,40 @@ mod tests {
             "plan_a unexpectedly stripped Root B's updater guard: {:?}",
             plan_a.items.iter().map(|i| &i.text).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn uninstall_plans_and_removes_isolated_antigravity_desktop_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let discovery = agy_discovery(dir.path());
+        let root = &discovery.root;
+        let desktop_dir = root.join("desktop/antigravity");
+        let token = desktop_dir.join("home/.gemini/jetski-standalone-oauth-token-unified");
+        let session =
+            desktop_dir.join("home/.gemini/jetski-standalone-oauth-token-unified-session");
+        let storage = desktop_dir.join("user-data/app_storage.json");
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(storage.parent().unwrap()).unwrap();
+        std::fs::write(&token, b"{}").unwrap();
+        std::fs::write(&session, b"").unwrap();
+        std::fs::write(&storage, b"{\"autoCheckForUpdates\":\"false\"}").unwrap();
+
+        let mut plan = Plan::default();
+        plan_data(&discovery, &mut plan, false).unwrap();
+        assert!(
+            plan.items.iter().any(|item| matches!(
+                &item.action,
+                Action::RemoveTree(path) if path == &root.join("desktop")
+            )),
+            "expected desktop tree to be planned for removal"
+        );
+        let args = Args::default();
+        for i in 0..plan.items.len() {
+            if plan.items[i].outcome == Outcome::Pending {
+                plan.items[i].outcome = execute_item(&plan.items[i].action, &args).unwrap();
+            }
+        }
+        assert!(!desktop_dir.exists());
+        assert!(!root.join("desktop").exists());
     }
 }
