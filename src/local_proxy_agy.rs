@@ -2372,6 +2372,78 @@ fn readiness_reply(readiness: crate::agy_gateway::Readiness) -> Reply {
     }
 }
 
+const DEFAULT_USER_SETTINGS_JSON: &[u8] = br#"{"userSettings":{"telemetryEnabled":false,"userDataCollectionForceDisabled":false,"marketingEmailsEnabled":false}}"#;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserSettingsPayload {
+    telemetry_enabled: bool,
+    user_data_collection_force_disabled: bool,
+    marketing_emails_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consumer_terms_accepted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gcp_terms_accepted: Option<bool>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserSettingsResponse {
+    user_settings: UserSettingsPayload,
+}
+
+fn json_bool_field(
+    map: &serde_json::Map<String, serde_json::Value>,
+    camel: &str,
+    snake: &str,
+) -> Option<bool> {
+    map.get(camel)
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| map.get(snake).and_then(serde_json::Value::as_bool))
+}
+
+fn build_set_user_settings_response(
+    body: &[u8],
+    gzip: bool,
+) -> std::result::Result<Vec<u8>, &'static str> {
+    if gzip || body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(DEFAULT_USER_SETTINGS_JSON.to_vec());
+    }
+    let root: serde_json::Value = serde_json::from_slice(body).map_err(|_| "invalid_request")?;
+    let Some(root_obj) = root.as_object() else {
+        return Err("invalid_request");
+    };
+    let settings_obj = match root_obj
+        .get("userSettings")
+        .or_else(|| root_obj.get("user_settings"))
+    {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(map)) => Some(map),
+        Some(_) => return Err("invalid_request"),
+    };
+    let (telemetry_enabled, marketing_emails_enabled, consumer_terms_accepted, gcp_terms_accepted) =
+        match settings_obj {
+            Some(map) => (
+                json_bool_field(map, "telemetryEnabled", "telemetry_enabled").unwrap_or(false),
+                json_bool_field(map, "marketingEmailsEnabled", "marketing_emails_enabled")
+                    .unwrap_or(false),
+                json_bool_field(map, "consumerTermsAccepted", "consumer_terms_accepted"),
+                json_bool_field(map, "gcpTermsAccepted", "gcp_terms_accepted"),
+            ),
+            None => (false, false, None, None),
+        };
+    serde_json::to_vec(&UserSettingsResponse {
+        user_settings: UserSettingsPayload {
+            telemetry_enabled,
+            user_data_collection_force_disabled: false,
+            marketing_emails_enabled,
+            consumer_terms_accepted,
+            gcp_terms_accepted,
+        },
+    })
+    .map_err(|_| "invalid_request")
+}
+
 fn gateway_error_reply(status: u16, reason: &'static str) -> Reply {
     let body = Zeroizing::new(
         serde_json::to_vec(&json!({
@@ -3167,7 +3239,18 @@ async fn serve_gateway_host(
                     }
                     continue;
                 }
-                if head.method == "POST" && head.target == "/v1internal:fetchUserInfo" {
+                if head.method == "POST"
+                    && matches!(
+                        cloud_path,
+                        "/v1internal:fetchUserInfo" | "/v1internal:setUserSettings"
+                    )
+                {
+                    let is_set = cloud_path == "/v1internal:setUserSettings";
+                    let rpc_label = if is_set {
+                        "setUserSettings"
+                    } else {
+                        "fetchUserInfo"
+                    };
                     let framing =
                         match parse_gateway_framing(&head.headers, GATEWAY_MAX_CONTROL_BYTES) {
                             Ok(framing) => framing,
@@ -3175,13 +3258,13 @@ async fn serve_gateway_host(
                                 let (status, reason) = err.status_and_reason();
                                 let reply = gateway_error_reply(status, reason);
                                 log_event(format!(
-                                    "gateway rpc=fetchUserInfo status={status} reason={reason}"
+                                    "gateway rpc={rpc_label} status={status} reason={reason}"
                                 ));
                                 let _ = write_reply(reader.get_mut(), &reply, true).await;
                                 return Ok(());
                             }
                         };
-                    if let Err(err) = read_gateway_body(
+                    let body = match read_gateway_body(
                         &mut reader,
                         &framing,
                         GATEWAY_MAX_CONTROL_BYTES,
@@ -3189,24 +3272,41 @@ async fn serve_gateway_host(
                     )
                     .await
                     {
-                        let (status, reason) = err.status_and_reason();
-                        let reply = gateway_error_reply(status, reason);
-                        log_event(format!(
-                            "gateway rpc=fetchUserInfo status={status} reason={reason}"
-                        ));
-                        let _ = write_reply(reader.get_mut(), &reply, true).await;
-                        return Ok(());
-                    }
+                        Ok(body) => body,
+                        Err(err) => {
+                            let (status, reason) = err.status_and_reason();
+                            let reply = gateway_error_reply(status, reason);
+                            log_event(format!(
+                                "gateway rpc={rpc_label} status={status} reason={reason}"
+                            ));
+                            let _ = write_reply(reader.get_mut(), &reply, true).await;
+                            return Ok(());
+                        }
+                    };
+                    let (resp_body, reason) = if is_set {
+                        match build_set_user_settings_response(&body, framing.gzip) {
+                            Ok(resp) => (resp, "set_user_settings_ok"),
+                            Err(reason) => {
+                                let reply = gateway_error_reply(400, reason);
+                                log_event(format!(
+                                    "gateway rpc={rpc_label} status=400 reason={reason}"
+                                ));
+                                let _ = write_reply(reader.get_mut(), &reply, true).await;
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        (DEFAULT_USER_SETTINGS_JSON.to_vec(), "fetch_user_info_ok")
+                    };
                     let reply = Reply {
                         status: 200,
-                        body: Zeroizing::new(b"{}".to_vec()),
+                        body: Zeroizing::new(resp_body),
                         retry_after: None,
-                        reason: "fetch_user_info_ok",
+                        reason,
                     };
-                    log_event(
-                        "gateway rpc=fetchUserInfo status=200 reason=fetch_user_info_ok"
-                            .to_string(),
-                    );
+                    log_event(format!(
+                        "gateway rpc={rpc_label} status=200 reason={reason}"
+                    ));
                     if write_reply(reader.get_mut(), &reply, client_close)
                         .await
                         .is_err()

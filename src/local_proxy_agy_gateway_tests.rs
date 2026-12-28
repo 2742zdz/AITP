@@ -502,7 +502,7 @@ async fn gateway_local_token_userinfo_control_and_forwarding_wire_fidelity() {
     assert_eq!(ui["verified_email"], true);
     assert!(ui.get("picture").is_none());
 
-    // fetchUserInfo -> 200 {}, writeTrajectoryAcls -> 501.
+    // fetchUserInfo -> 200 with default userSettings, writeTrajectoryAcls -> 501.
     let mut tls = tls_connect(addr, &ca_pem, CLOUDCODE_HOST).await;
     let (st, _, body) = send_raw(
         &mut tls,
@@ -510,7 +510,7 @@ async fn gateway_local_token_userinfo_control_and_forwarding_wire_fidelity() {
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(body, b"{}");
+    assert_eq!(body, DEFAULT_USER_SETTINGS_JSON);
 
     let mut tls = tls_connect(addr, &ca_pem, CLOUDCODE_HOST).await;
     let (st, _, _) = send_raw(
@@ -2123,6 +2123,129 @@ async fn gateway_cascade_nuxes_returns_empty_ok_with_bearer_only() {
     // POST /v1internal/cascadeNuxes -> 501.
     let req = format!(
         "POST /v1internal/cascadeNuxes HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\nContent-Length: 2\r\n\r\n{{}}"
+    );
+    let (status, _head, _body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 501);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn gateway_set_user_settings_handles_local_privacy_preferences() {
+    let gw = test_gateway_proxy("http://127.0.0.1:9".into());
+    let access = gw.placeholder_access.expose().to_string();
+    let (state, ca_pem, _) = gateway_state(Arc::clone(&gw), "http://127.0.0.1:9");
+    let (proxy_addr, server) = start_agy_server(state).await;
+
+    // Invalid/missing Bearer -> 401.
+    let mut tls = tls_connect(proxy_addr, &ca_pem, CLOUDCODE_HOST).await;
+    let req = format!(
+        "POST /v1internal:setUserSettings HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer wrong-token\r\nContent-Length: 2\r\n\r\n{{}}"
+    );
+    let (status, _head, _body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 401);
+
+    // Valid Bearer camelCase payload with extra/arbitrary fields and force-disabled=true.
+    let mut tls = tls_connect(proxy_addr, &ca_pem, CLOUDCODE_HOST).await;
+    let camel_body = r#"{"userSettings":{"telemetryEnabled":true,"userDataCollectionForceDisabled":true,"marketingEmailsEnabled":true,"consumerTermsAccepted":true,"gcpTermsAccepted":false,"email":"leak@example.com"},"extra":"secret"}"#;
+    let req = format!(
+        "POST /v1internal:setUserSettings HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{camel_body}",
+        camel_body.len()
+    );
+    let (status, _head, body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 200);
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "userSettings": {
+                "telemetryEnabled": true,
+                "userDataCollectionForceDisabled": false,
+                "marketingEmailsEnabled": true,
+                "consumerTermsAccepted": true,
+                "gcpTermsAccepted": false
+            }
+        })
+    );
+    assert!(!String::from_utf8_lossy(&body).contains("leak@example.com"));
+    assert!(!String::from_utf8_lossy(&body).contains("extra"));
+
+    // Snake_case payload (with query string) -> camelCase safe booleans only.
+    let snake_body = r#"{"user_settings":{"telemetry_enabled":false,"user_data_collection_force_disabled":true,"marketing_emails_enabled":true,"consumer_terms_accepted":false,"gcp_terms_accepted":true}}"#;
+    let req = format!(
+        "POST /v1internal:setUserSettings?alt=json HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{snake_body}",
+        snake_body.len()
+    );
+    let (status, _head, body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 200);
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "userSettings": {
+                "telemetryEnabled": false,
+                "userDataCollectionForceDisabled": false,
+                "marketingEmailsEnabled": true,
+                "consumerTermsAccepted": false,
+                "gcpTermsAccepted": true
+            }
+        })
+    );
+
+    // Empty body and `{}` -> default userSettings (optional terms omitted).
+    for payload in ["", "{}"] {
+        let req = format!(
+            "POST /v1internal:setUserSettings HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (status, _head, body) = send_raw(&mut tls, req.as_bytes()).await;
+        assert_eq!(status, 200, "payload={payload:?}");
+        assert_eq!(body, DEFAULT_USER_SETTINGS_JSON);
+    }
+
+    // Gzip body -> graceful fallback to default userSettings (no 400).
+    let fake_gzip = [0x1f_u8, 0x8b, 0x08, 0x00, 0xaa, 0xbb];
+    let mut req = format!(
+        "POST /v1internal:setUserSettings HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        fake_gzip.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&fake_gzip);
+    let (status, _head, body) = send_raw(&mut tls, &req).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, DEFAULT_USER_SETTINGS_JSON);
+
+    // fetchUserInfo with query string -> 200 default userSettings.
+    let req = format!(
+        "POST /v1internal:fetchUserInfo?alt=json HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\nContent-Length: 2\r\n\r\n{{}}"
+    );
+    let (status, _head, body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, DEFAULT_USER_SETTINGS_JSON);
+
+    // Logs must record rpc reason and never leak request body values.
+    let logs = LOG_CAPTURE.lock().unwrap().join("\n");
+    assert!(logs.contains("gateway rpc=setUserSettings status=200 reason=set_user_settings_ok"));
+    assert!(logs.contains("gateway rpc=fetchUserInfo status=200 reason=fetch_user_info_ok"));
+    assert!(!logs.contains("leak@example.com"));
+
+    // Malformed non-gzip JSON / non-object root / non-object userSettings -> 400 invalid_request.
+    for bad in ["not-json", "[1,2,3]", r#"{"userSettings":"bad"}"#] {
+        let mut tls = tls_connect(proxy_addr, &ca_pem, CLOUDCODE_HOST).await;
+        let req = format!(
+            "POST /v1internal:setUserSettings HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad}",
+            bad.len()
+        );
+        let (status, _head, body) = send_raw(&mut tls, req.as_bytes()).await;
+        assert_eq!(status, 400, "bad={bad}");
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"]["message"], "invalid_request");
+    }
+
+    // Wrong method (GET /v1internal:setUserSettings) -> 501.
+    let mut tls = tls_connect(proxy_addr, &ca_pem, CLOUDCODE_HOST).await;
+    let req = format!(
+        "GET /v1internal:setUserSettings HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\n\r\n"
     );
     let (status, _head, _body) = send_raw(&mut tls, req.as_bytes()).await;
     assert_eq!(status, 501);
