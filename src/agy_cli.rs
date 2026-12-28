@@ -3845,10 +3845,6 @@ pub(crate) fn vscode_shim_owned_by_other_root(home: &Path, root: &Path) -> bool 
     }
 }
 
-/// Installs the managed VS Code backend shim at `~/.gemini/bin/agy(.exe)`
-/// (preserving any existing official binary to `<root>/agy-vscode-real/`) and
-/// applies the `antigravity.releaseBaseUrl` updater guard to existing VS Code
-/// `settings.json` files.
 /// Seeds `onboardingComplete` and `consumerOnboardingComplete` in
 /// `<home>/.gemini/antigravity-cli/settings.json` so first-run `agy` CLI
 /// skips the color-scheme and Terms prompts.
@@ -3860,119 +3856,258 @@ pub(crate) fn vscode_shim_owned_by_other_root(home: &Path, root: &Path) -> bool 
 /// - Preserves all existing keys and never overwrites an existing onboarding
 ///   key (even when explicitly `false`).
 /// - Skips rewriting when no keys are missing.
+/// - Uses exclusive creation when the file is absent (retrying with merge on
+///   `AlreadyExists`) and verifies the file snapshot is unchanged before
+///   replacing an existing file (retrying up to 2 times on concurrent edits).
 fn seed_cli_onboarding_settings(home: &Path) -> Vec<String> {
-    let gemini_dir = home.join(".gemini");
-    let cli_dir = gemini_dir.join("antigravity-cli");
-    let settings_path = home.join(CLI_SETTINGS_FILE);
+    seed_cli_onboarding_settings_with_hook(home, |_| {})
+}
 
-    for (path, expect_dir) in [
-        (&gemini_dir, true),
-        (&cli_dir, true),
-        (&settings_path, false),
-    ] {
+fn check_onboarding_path_safety(
+    gemini_dir: &Path,
+    cli_dir: &Path,
+    settings_path: &Path,
+) -> Result<(), String> {
+    for (path, expect_dir) in [(gemini_dir, true), (cli_dir, true), (settings_path, false)] {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return vec![format!(
+                return Err(format!(
                     "warning: skipped seeding {} because {} is a symlink",
                     settings_path.display(),
                     path.display()
-                )];
+                ));
             }
             Ok(meta) if expect_dir && !meta.is_dir() => {
-                return vec![format!(
+                return Err(format!(
                     "warning: skipped seeding {} because {} is not a directory",
                     settings_path.display(),
                     path.display()
-                )];
+                ));
             }
             Ok(meta) if !expect_dir && !meta.is_file() => {
-                return vec![format!(
+                return Err(format!(
                     "warning: skipped seeding {} because it is not a regular file",
                     settings_path.display()
-                )];
+                ));
             }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
-                return vec![format!(
+                return Err(format!(
                     "warning: skipped seeding {} (cannot inspect {}: {err})",
                     settings_path.display(),
                     path.display()
-                )];
+                ));
             }
         }
     }
+    Ok(())
+}
 
-    let existing = match std::fs::read(&settings_path) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return vec![format!(
-                "warning: skipped seeding {} (read failed: {err})",
-                settings_path.display()
-            )];
-        }
-    };
-
-    let (value, changed) = match existing {
-        None => {
-            let mut map = serde_json::Map::new();
-            for key in CLI_ONBOARDING_KEYS {
-                map.insert(key.to_string(), serde_json::Value::Bool(true));
+/// Atomically creates `path` with `bytes` only if it does not already exist.
+/// Returns `Ok(true)` when created, `Ok(false)` when `path` already existed.
+fn create_settings_file_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent directory")
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let temporary = parent.join(format!(
+            ".{}.{}-{}.tmp",
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("settings.json"),
+            BRAND.binary_name,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write_result = (|| -> std::io::Result<bool> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temporary)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            match std::fs::hard_link(&temporary, path) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(err) => Err(err),
             }
-            (serde_json::Value::Object(map), true)
+        })();
+        let _ = std::fs::remove_file(&temporary);
+        if matches!(write_result, Ok(true))
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
         }
-        Some(bytes) => {
-            let mut value: serde_json::Value = match serde_json::from_slice(&bytes) {
-                Ok(value) => value,
-                Err(err) => {
+        write_result
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+        Ok(true)
+    }
+}
+
+fn seed_cli_onboarding_settings_with_hook(
+    home: &Path,
+    mut before_write: impl FnMut(usize),
+) -> Vec<String> {
+    const MAX_ATTEMPTS: usize = 3; // initial attempt + up to 2 retries
+    let gemini_dir = home.join(".gemini");
+    let cli_dir = gemini_dir.join("antigravity-cli");
+    let settings_path = home.join(CLI_SETTINGS_FILE);
+
+    for attempt in 0..MAX_ATTEMPTS {
+        if let Err(warning) = check_onboarding_path_safety(&gemini_dir, &cli_dir, &settings_path) {
+            return vec![warning];
+        }
+
+        let existing = match std::fs::read(&settings_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return vec![format!(
+                    "warning: skipped seeding {} (read failed: {err})",
+                    settings_path.display()
+                )];
+            }
+        };
+
+        let (value, changed) = match &existing {
+            None => {
+                let mut map = serde_json::Map::new();
+                for key in CLI_ONBOARDING_KEYS {
+                    map.insert(key.to_string(), serde_json::Value::Bool(true));
+                }
+                (serde_json::Value::Object(map), true)
+            }
+            Some(bytes) => {
+                let mut value: serde_json::Value = match serde_json::from_slice(bytes) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        return vec![format!(
+                            "warning: skipped seeding {} (invalid JSON: {err}); existing file was left unchanged",
+                            settings_path.display()
+                        )];
+                    }
+                };
+                let Some(map) = value.as_object_mut() else {
                     return vec![format!(
-                        "warning: skipped seeding {} (invalid JSON: {err}); existing file was left unchanged",
+                        "warning: skipped seeding {} (expected a JSON object); existing file was left unchanged",
+                        settings_path.display()
+                    )];
+                };
+                let mut changed = false;
+                for key in CLI_ONBOARDING_KEYS {
+                    if !map.contains_key(key) {
+                        map.insert(key.to_string(), serde_json::Value::Bool(true));
+                        changed = true;
+                    }
+                }
+                (value, changed)
+            }
+        };
+
+        if !changed {
+            return Vec::new();
+        }
+
+        let mut encoded = match serde_json::to_vec_pretty(&value) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return vec![format!(
+                    "warning: skipped seeding {} (encode failed: {err})",
+                    settings_path.display()
+                )];
+            }
+        };
+        encoded.push(b'\n');
+
+        before_write(attempt);
+
+        if let Err(warning) = check_onboarding_path_safety(&gemini_dir, &cli_dir, &settings_path) {
+            return vec![warning];
+        }
+
+        match existing {
+            None => {
+                if let Err(err) = crate::private_file::create_dir_all(&cli_dir) {
+                    return vec![format!(
+                        "warning: failed to seed {} (create dir failed: {err})",
                         settings_path.display()
                     )];
                 }
-            };
-            let Some(map) = value.as_object_mut() else {
-                return vec![format!(
-                    "warning: skipped seeding {} (expected a JSON object); existing file was left unchanged",
-                    settings_path.display()
-                )];
-            };
-            let mut changed = false;
-            for key in CLI_ONBOARDING_KEYS {
-                if !map.contains_key(key) {
-                    map.insert(key.to_string(), serde_json::Value::Bool(true));
-                    changed = true;
+                if let Err(warning) =
+                    check_onboarding_path_safety(&gemini_dir, &cli_dir, &settings_path)
+                {
+                    return vec![warning];
+                }
+                match create_settings_file_exclusive(&settings_path, &encoded) {
+                    Ok(true) => return Vec::new(),
+                    Ok(false) => continue, // appeared concurrently; re-read and merge
+                    Err(err) => {
+                        return vec![format!(
+                            "warning: failed to seed {} ({err})",
+                            settings_path.display()
+                        )];
+                    }
                 }
             }
-            (value, changed)
+            Some(snapshot) => {
+                let current = match std::fs::read(&settings_path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(err) => {
+                        return vec![format!(
+                            "warning: skipped seeding {} (re-read failed: {err})",
+                            settings_path.display()
+                        )];
+                    }
+                };
+                if current.as_deref() != Some(snapshot.as_slice()) {
+                    continue; // modified concurrently; re-read and retry
+                }
+                if let Err(err) = crate::private_file::write(&settings_path, &encoded) {
+                    return vec![format!(
+                        "warning: failed to seed {} ({err:#})",
+                        settings_path.display()
+                    )];
+                }
+                return Vec::new();
+            }
         }
-    };
-
-    if !changed {
-        return Vec::new();
     }
 
-    let mut encoded = match serde_json::to_vec_pretty(&value) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return vec![format!(
-                "warning: skipped seeding {} (encode failed: {err})",
-                settings_path.display()
-            )];
-        }
-    };
-    encoded.push(b'\n');
-
-    if let Err(err) = crate::private_file::write(&settings_path, &encoded) {
-        return vec![format!(
-            "warning: failed to seed {} ({err:#})",
-            settings_path.display()
-        )];
-    }
-    Vec::new()
+    vec![format!(
+        "warning: skipped seeding {} because it changed concurrently; existing file was left unchanged",
+        settings_path.display()
+    )]
 }
 
+/// Installs the managed VS Code backend shim at `~/.gemini/bin/agy(.exe)`
+/// (preserving any existing official binary to `<root>/agy-vscode-real/`) and
+/// applies the `antigravity.releaseBaseUrl` updater guard to existing VS Code
+/// `settings.json` files.
 fn install_vscode_integration(paths: &Paths) -> Result<Vec<String>> {
     let bin = BRAND.binary_name;
     let bin_dir = paths.vscode_bin();

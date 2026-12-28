@@ -608,19 +608,16 @@ fn parse_windows_uninstall_candidate(
     display_icon.and_then(parse_windows_display_icon)
 }
 
-#[cfg(target_os = "windows")]
-fn lookup_windows_uninstall_executable(saw_legacy_ide: &mut bool) -> Option<PathBuf> {
-    use std::io::Read;
-    use std::process::Stdio;
-    let script = r#"
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_UNINSTALL_SCRIPT: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $roots = @(
   'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
   'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
   'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
 )
-foreach ($root in $roots) {
-  Get-ItemProperty -Path $root | Where-Object {
+$roots | ForEach-Object {
+  Get-ItemProperty -Path $_ | Where-Object {
     $_.DisplayName -and $_.DisplayName -match '^Antigravity' -and $_.DisplayName -notmatch 'IDE'
   } | ForEach-Object {
     [PSCustomObject]@{
@@ -631,8 +628,18 @@ foreach ($root in $roots) {
   }
 } | ConvertTo-Json -Compress
 "#;
+
+#[cfg(target_os = "windows")]
+fn lookup_windows_uninstall_executable(saw_legacy_ide: &mut bool) -> Option<PathBuf> {
+    use std::io::Read;
+    use std::process::Stdio;
     let mut child = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            WINDOWS_UNINSTALL_SCRIPT,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1449,6 +1456,13 @@ mod tests {
             Some(hub_exe)
         );
         assert!(saw_legacy);
+    }
+
+    #[test]
+    fn windows_uninstall_script_uses_valid_pipeline() {
+        assert!(!WINDOWS_UNINSTALL_SCRIPT.contains("foreach ($root"));
+        assert!(WINDOWS_UNINSTALL_SCRIPT.contains("$roots | ForEach-Object {"));
+        assert!(WINDOWS_UNINSTALL_SCRIPT.contains("} | ConvertTo-Json -Compress"));
     }
 
     #[test]

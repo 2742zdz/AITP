@@ -2257,4 +2257,70 @@ fn seed_cli_onboarding_creates_merges_preserves_and_guards() {
         );
         assert!(!target_dir.join("antigravity-cli/settings.json").exists());
     }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&settings).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn seed_cli_onboarding_handles_concurrent_create_and_edit() {
+    // 1. Concurrent create while absent -> retries and merges instead of clobbering.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let settings = home.join(CLI_SETTINGS_FILE);
+    let warnings = seed_cli_onboarding_settings_with_hook(&home, |attempt| {
+        if attempt == 0 {
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, r#"{"theme":"solarized"}"#).unwrap();
+        }
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let merged: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(merged["theme"], "solarized");
+    assert_eq!(merged["onboardingComplete"], true);
+    assert_eq!(merged["consumerOnboardingComplete"], true);
+
+    // 2. Concurrent edit on existing file -> retries and merges latest content.
+    let dir2 = tempfile::tempdir().unwrap();
+    let home2 = dir2.path().join("home");
+    let settings2 = home2.join(CLI_SETTINGS_FILE);
+    std::fs::create_dir_all(settings2.parent().unwrap()).unwrap();
+    std::fs::write(&settings2, r#"{"a":1}"#).unwrap();
+    let warnings = seed_cli_onboarding_settings_with_hook(&home2, |attempt| {
+        if attempt == 0 {
+            std::fs::write(&settings2, r#"{"a":2,"onboardingComplete":false}"#).unwrap();
+        }
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let merged2: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings2).unwrap()).unwrap();
+    assert_eq!(merged2["a"], 2);
+    assert_eq!(merged2["onboardingComplete"], false);
+    assert_eq!(merged2["consumerOnboardingComplete"], true);
+
+    // 3. Persistent concurrent edits -> exhausts retries, warns, keeps latest user data.
+    let dir3 = tempfile::tempdir().unwrap();
+    let home3 = dir3.path().join("home");
+    let settings3 = home3.join(CLI_SETTINGS_FILE);
+    std::fs::create_dir_all(settings3.parent().unwrap()).unwrap();
+    std::fs::write(&settings3, r#"{"seq":0}"#).unwrap();
+    let warnings = seed_cli_onboarding_settings_with_hook(&home3, |attempt| {
+        std::fs::write(&settings3, format!(r#"{{"seq":{}}}"#, attempt + 1)).unwrap();
+    });
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("warning:") && warnings[0].contains("concurrently"),
+        "{warnings:?}"
+    );
+    let final_val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings3).unwrap()).unwrap();
+    assert_eq!(final_val["seq"], 3);
+    assert!(final_val.get("onboardingComplete").is_none());
 }
