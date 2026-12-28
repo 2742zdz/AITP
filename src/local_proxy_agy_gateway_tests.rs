@@ -2088,3 +2088,44 @@ async fn gateway_tokeninfo_and_plugins_hub_endpoints() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn gateway_cascade_nuxes_returns_empty_ok_with_bearer_only() {
+    let gw = test_gateway_proxy("http://127.0.0.1:9".into());
+    let access = gw.placeholder_access.expose().to_string();
+    let (state, ca_pem, _) = gateway_state(Arc::clone(&gw), "http://127.0.0.1:9");
+    let (proxy_addr, server) = start_agy_server(state).await;
+
+    // Invalid/missing Bearer -> 401.
+    let mut tls = tls_connect(proxy_addr, &ca_pem, CLOUDCODE_HOST).await;
+    let req = format!(
+        "GET /v1internal/cascadeNuxes?page_size=1000 HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer wrong-token\r\n\r\n"
+    );
+    let (status, _head, _body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 401);
+
+    // Valid Bearer GET (with & without query) -> 200 {}.
+    let mut tls = tls_connect(proxy_addr, &ca_pem, CLOUDCODE_HOST).await;
+    for target in [
+        "/v1internal/cascadeNuxes?page_size=1000",
+        "/v1internal/cascadeNuxes",
+    ] {
+        let req = format!(
+            "GET {target} HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\n\r\n"
+        );
+        let (status, _head, body) = send_raw(&mut tls, req.as_bytes()).await;
+        assert_eq!(status, 200, "target={target}");
+        assert_eq!(body, b"{}");
+    }
+    let logs = LOG_CAPTURE.lock().unwrap().join("\n");
+    assert!(logs.contains("gateway rpc=cascadeNuxes status=200 reason=nuxes_empty_ok"));
+
+    // POST /v1internal/cascadeNuxes -> 501.
+    let req = format!(
+        "POST /v1internal/cascadeNuxes HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {access}\r\nContent-Length: 2\r\n\r\n{{}}"
+    );
+    let (status, _head, _body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 501);
+
+    server.abort();
+}

@@ -3111,22 +3111,28 @@ async fn serve_gateway_host(
                     .target
                     .split_once('?')
                     .map_or(head.target.as_str(), |(p, _)| p);
-                if head.method == "GET" && cloud_path == "/v1internal/buildWithGooglePlugins" {
-                    let framing = match parse_gateway_framing(
-                        &head.headers,
-                        GATEWAY_MAX_CONTROL_BYTES,
-                    ) {
-                        Ok(framing) => framing,
-                        Err(err) => {
-                            let (status, reason) = err.status_and_reason();
-                            let reply = gateway_error_reply(status, reason);
-                            log_event(format!(
-                                "gateway rpc=buildWithGooglePlugins status={status} reason={reason}"
-                            ));
-                            let _ = write_reply(reader.get_mut(), &reply, true).await;
-                            return Ok(());
+                if head.method == "GET"
+                    && let Some((rpc_label, reason)) = match cloud_path {
+                        "/v1internal/buildWithGooglePlugins" => {
+                            Some(("buildWithGooglePlugins", "plugins_empty_ok"))
                         }
-                    };
+                        "/v1internal/cascadeNuxes" => Some(("cascadeNuxes", "nuxes_empty_ok")),
+                        _ => None,
+                    }
+                {
+                    let framing =
+                        match parse_gateway_framing(&head.headers, GATEWAY_MAX_CONTROL_BYTES) {
+                            Ok(framing) => framing,
+                            Err(err) => {
+                                let (status, reason) = err.status_and_reason();
+                                let reply = gateway_error_reply(status, reason);
+                                log_event(format!(
+                                    "gateway rpc={rpc_label} status={status} reason={reason}"
+                                ));
+                                let _ = write_reply(reader.get_mut(), &reply, true).await;
+                                return Ok(());
+                            }
+                        };
                     if let Err(err) = read_gateway_body(
                         &mut reader,
                         &framing,
@@ -3138,7 +3144,7 @@ async fn serve_gateway_host(
                         let (status, reason) = err.status_and_reason();
                         let reply = gateway_error_reply(status, reason);
                         log_event(format!(
-                            "gateway rpc=buildWithGooglePlugins status={status} reason={reason}"
+                            "gateway rpc={rpc_label} status={status} reason={reason}"
                         ));
                         let _ = write_reply(reader.get_mut(), &reply, true).await;
                         return Ok(());
@@ -3147,12 +3153,11 @@ async fn serve_gateway_host(
                         status: 200,
                         body: Zeroizing::new(b"{}".to_vec()),
                         retry_after: None,
-                        reason: "plugins_empty_ok",
+                        reason,
                     };
-                    log_event(
-                        "gateway rpc=buildWithGooglePlugins status=200 reason=plugins_empty_ok"
-                            .to_string(),
-                    );
+                    log_event(format!(
+                        "gateway rpc={rpc_label} status=200 reason={reason}"
+                    ));
                     if write_reply(reader.get_mut(), &reply, client_close)
                         .await
                         .is_err()
