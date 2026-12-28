@@ -106,12 +106,24 @@ fn forwarded_variable() -> String {
     format!("{}_AGY_ENTRY", BRAND.binary_name.to_ascii_uppercase())
 }
 
-fn dir_is_vscode_bin(dir: &Path) -> bool {
-    dir.file_name().is_some_and(|name| name == "bin")
+fn dir_is_vscode_bin_with_case(dir: &Path, ignore_case: bool) -> bool {
+    let eq = |name: &OsStr, expected: &str| {
+        if ignore_case {
+            name.to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+        } else {
+            name == expected
+        }
+    };
+    dir.file_name().is_some_and(|name| eq(name, "bin"))
         && dir
             .parent()
             .and_then(Path::file_name)
-            .is_some_and(|name| name == ".gemini")
+            .is_some_and(|name| eq(name, ".gemini"))
+}
+
+fn dir_is_vscode_bin(dir: &Path) -> bool {
+    dir_is_vscode_bin_with_case(dir, cfg!(windows))
 }
 
 /// Windows: a record the entry `exe` may follow: an absolute program that
@@ -4129,12 +4141,74 @@ fn install_vscode_integration(paths: &Paths) -> Result<Vec<String>> {
     }
 
     let mut backup_written: Option<PathBuf> = None;
+    let owner = entry_owner(&bin_dir);
+    let record_path = bin_dir.join(SHIM_RECORD);
+    // Validate any existing `agy-shim.json` whenever the entry is not already
+    // ours (including `Absent` on Unix, where a dangling record may remain).
+    if owner != EntryOwner::Ours {
+        match std::fs::symlink_metadata(&record_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to inspect {}", record_path.display()));
+            }
+            Ok(meta) if !meta.is_file() => {
+                bail!(
+                    "{} is not a valid {product} shim record; remove it yourself and run `{bin} init-antigravity` again",
+                    record_path.display(),
+                    product = BRAND.product_name,
+                );
+            }
+            Ok(_) => match read_shim_record(&record_path) {
+                Some(record)
+                    if record
+                        .brand
+                        .as_deref()
+                        .is_some_and(|b| !b.eq_ignore_ascii_case(BRAND.binary_name)) =>
+                {
+                    let other_brand = record.brand.as_deref().unwrap_or("another client");
+                    bail!(
+                        "{} is managed by {other_brand} (see {}); sign out of {other_brand} or remove both files and run `{bin} init-antigravity` again",
+                        entry.display(),
+                        record_path.display(),
+                    );
+                }
+                Some(record)
+                    if record.version == 2
+                        && record.brand.as_deref() == Some(BRAND.binary_name)
+                        && record.root.is_absolute() => {}
+                _ => {
+                    bail!(
+                        "{} is not a valid {product} shim record; remove it yourself and run `{bin} init-antigravity` again",
+                        record_path.display(),
+                        product = BRAND.product_name,
+                    );
+                }
+            },
+        }
+    }
     // Preserve any real official binary at `~/.gemini/bin/agy(.exe)` before
     // replacing it with our shim.
-    if entry_owner(&bin_dir) == EntryOwner::Foreign {
-        let own = std::env::current_exe().ok().and_then(|exe| identity(&exe));
-        let meta = std::fs::symlink_metadata(&entry)
-            .with_context(|| format!("failed to inspect {}", entry.display()))?;
+    if owner == EntryOwner::Foreign {
+        let own_exe = std::env::current_exe().ok();
+        let own = own_exe.as_deref().and_then(identity);
+        let meta = match std::fs::symlink_metadata(&entry) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(&record_path).is_ok() {
+                    bail!(
+                        "{} is missing while {} is still present; remove {} and run `{bin} init-antigravity` again",
+                        entry.display(),
+                        record_path.display(),
+                        record_path.display(),
+                    );
+                }
+                return Err(err).with_context(|| format!("failed to inspect {}", entry.display()));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", entry.display()));
+            }
+        };
         if meta.is_dir() {
             bail!(
                 "{} is a directory; remove it yourself and run `{bin} init-antigravity` again",
@@ -4142,16 +4216,26 @@ fn install_vscode_integration(paths: &Paths) -> Result<Vec<String>> {
             );
         }
         if identity(&entry).is_some() && identity(&entry) != own && is_program(&entry) {
-            let backup = vscode_real_backup_path(&paths.root);
-            copy_executable_atomic(&entry, &backup)?;
-            state.real_backup_path = Some(backup.clone());
-            // Persist backup path BEFORE removing the original entry.
-            write_vscode_state(&paths.root, &state)?;
-            backup_written = Some(backup.clone());
-            lines.push(format!(
-                "preserved official VS Code backend binary at {}",
-                backup.display()
-            ));
+            let same_own_sha = cfg!(windows)
+                && meta.is_file()
+                && own_exe
+                    .as_deref()
+                    .and_then(file_sha256)
+                    .is_some_and(|own_sha| {
+                        file_sha256(&entry).is_some_and(|sha| sha.eq_ignore_ascii_case(&own_sha))
+                    });
+            if !same_own_sha {
+                let backup = vscode_real_backup_path(&paths.root);
+                copy_executable_atomic(&entry, &backup)?;
+                state.real_backup_path = Some(backup.clone());
+                // Persist backup path BEFORE removing the original entry.
+                write_vscode_state(&paths.root, &state)?;
+                backup_written = Some(backup.clone());
+                lines.push(format!(
+                    "preserved official VS Code backend binary at {}",
+                    backup.display()
+                ));
+            }
         } else {
             bail!(
                 "{} is not a regular official agy binary or {product} shim; remove it yourself and run `{bin} init-antigravity` again",
@@ -4295,34 +4379,44 @@ fn remove_vscode_integration_with(
     let mut restore_failed = false;
 
     if owned_by_this_root {
-        if let Err(err) = std::fs::remove_file(&entry) {
-            lines.push(format!(
-                "warning: failed to remove {}: {err}",
-                entry.display()
-            ));
-        } else {
-            lines.push(format!("removed VS Code backend shim {}", entry.display()));
-        }
-        let record_path = bin_dir.join(SHIM_RECORD);
-        if std::fs::symlink_metadata(&record_path).is_ok() {
-            let _ = std::fs::remove_file(&record_path);
-        }
-        remove_stale_version_sidecar(&bin_dir);
-        if let Some(backup) = &backup_path {
-            match restore_fn(backup, &entry) {
-                Ok(()) => lines.push(format!(
-                    "restored official VS Code backend binary to {}",
+        let entry_removed = match std::fs::remove_file(&entry) {
+            Ok(()) => {
+                lines.push(format!("removed VS Code backend shim {}", entry.display()));
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(err) => {
+                lines.push(format!(
+                    "warning: failed to remove {}: {err}",
                     entry.display()
-                )),
-                Err(err) => {
-                    restore_failed = true;
-                    lines.push(format!(
-                        "warning: failed to restore {} from {}: {err:#}",
-                        entry.display(),
-                        backup.display()
-                    ));
+                ));
+                false
+            }
+        };
+        if entry_removed {
+            let record_path = bin_dir.join(SHIM_RECORD);
+            if std::fs::symlink_metadata(&record_path).is_ok() {
+                let _ = std::fs::remove_file(&record_path);
+            }
+            remove_stale_version_sidecar(&bin_dir);
+            if let Some(backup) = &backup_path {
+                match restore_fn(backup, &entry) {
+                    Ok(()) => lines.push(format!(
+                        "restored official VS Code backend binary to {}",
+                        entry.display()
+                    )),
+                    Err(err) => {
+                        restore_failed = true;
+                        lines.push(format!(
+                            "warning: failed to restore {} from {}: {err:#}",
+                            entry.display(),
+                            backup.display()
+                        ));
+                    }
                 }
             }
+        } else if backup_path.is_some() {
+            restore_failed = true;
         }
     } else if !owned_by_other_root
         && let Some(backup) = &backup_path
@@ -4414,10 +4508,28 @@ pub(crate) enum EntryOwner {
     Foreign,
 }
 
+/// Validates an orphan Windows v2 `agy-shim.json` when `agy.exe` is absent:
+/// requires version 2, matching brand, absolute root, and either the root's
+/// canonical `shims` directory or `~/.gemini/bin`.
+#[cfg_attr(not(windows), allow(dead_code))] // orphan record classification is Windows only (tested cross-platform)
+fn is_valid_orphan_shim_record(
+    record: &ShimRecord,
+    here: &Path,
+    canonical_shims: Option<&Path>,
+    ignore_case: bool,
+) -> bool {
+    let dir_ok = canonical_shims == Some(here) || dir_is_vscode_bin_with_case(here, ignore_case);
+    record.version == 2
+        && record.brand.as_deref() == Some(BRAND.binary_name)
+        && record.root.is_absolute()
+        && dir_ok
+}
+
 /// Inspects an orphan Windows `agy-shim.json` when `agy.exe` is absent (`B7`).
 /// Returns `Absent` only when both `agy.exe` and `agy-shim.json` are absent,
-/// `Ours` only when a **v2** record parses with matching brand AND canonical
-/// root (brandless v1 orphan records without an executable return `Foreign`).
+/// `Ours` only when a **v2** record parses with matching brand AND either the
+/// canonical root `shims` directory or `~/.gemini/bin` (brandless v1 orphan
+/// records without an executable return `Foreign`).
 #[cfg(windows)]
 fn classify_orphan_shim_record(shims: &Path) -> EntryOwner {
     let record_path = shims.join(SHIM_RECORD);
@@ -4432,11 +4544,8 @@ fn classify_orphan_shim_record(shims: &Path) -> EntryOwner {
             let Some(here) = dunce::canonicalize(shims).ok() else {
                 return EntryOwner::Foreign;
             };
-            let valid_v2 = record.version == 2
-                && record.brand.as_deref() == Some(BRAND.binary_name)
-                && record.root.is_absolute()
-                && dunce::canonicalize(record.root.join(SHIMS_DIR)).ok() == Some(here);
-            if valid_v2 {
+            let canonical_shims = dunce::canonicalize(record.root.join(SHIMS_DIR)).ok();
+            if is_valid_orphan_shim_record(&record, &here, canonical_shims.as_deref(), true) {
                 EntryOwner::Ours
             } else {
                 EntryOwner::Foreign
@@ -4522,6 +4631,39 @@ fn remove_set_aside(shims: &Path) {
     }
 }
 
+/// Whether `record_path` parses as a brand-matching shim record whose
+/// canonical `root` equals canonical `root`.
+#[cfg_attr(not(windows), allow(dead_code))] // refresh_entry is Windows only (tested cross-platform)
+fn shim_record_matches_root(record_path: &Path, root: &Path) -> bool {
+    let canon = |p: &Path| {
+        #[cfg(windows)]
+        {
+            dunce::canonicalize(p).ok()
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::canonicalize(p).ok()
+        }
+    };
+    let Some(expected_root) = canon(root) else {
+        return false;
+    };
+    read_shim_record(record_path).is_some_and(|record| {
+        record.matches_brand()
+            && record.root.is_absolute()
+            && canon(&record.root).as_ref() == Some(&expected_root)
+    })
+}
+
+/// Whether `~/.gemini/bin` currently holds our shim owned specifically by
+/// `root` (preventing `refresh_entry` from hijacking another root's shim).
+#[cfg_attr(not(windows), allow(dead_code))] // refresh_entry is Windows only (tested cross-platform)
+fn vscode_bin_owned_by_root_for_refresh(dir: &Path, root: &Path) -> bool {
+    dir_is_vscode_bin(dir)
+        && entry_owner(dir) == EntryOwner::Ours
+        && shim_record_matches_root(&dir.join(SHIM_RECORD), root)
+}
+
 /// Windows: after an update the entry (a copy of the old program) is
 /// replaced by a copy of this one, best effort (serialized under non-blocking
 /// `agy-command.lock` with a warning logged on failure). Also refreshes
@@ -4532,7 +4674,7 @@ fn refresh_entry(root: &Path) {
     let vscode_bin = read_vscode_state_inspect(root)
         .shim_path
         .and_then(|p| p.parent().map(Path::to_path_buf))
-        .filter(|dir| dir_is_vscode_bin(dir) && entry_owner(dir) == EntryOwner::Ours);
+        .filter(|dir| vscode_bin_owned_by_root_for_refresh(dir, root));
     if !entry_path(&shims).exists() && vscode_bin.is_none() {
         return;
     }

@@ -1565,6 +1565,28 @@ fn windows_orphan_shim_record_requires_v2_brand_and_root() {
     };
     std::fs::write(&record_path, serde_json::to_vec(&v2_ours).unwrap()).unwrap();
     assert_eq!(entry_owner(&shims), EntryOwner::Ours);
+
+    // Valid v2 matching brand + absolute root inside ~/.gemini/bin (mixed case) -> Ours.
+    let gemini_bin = dir.path().join("home").join(".Gemini").join("Bin");
+    std::fs::create_dir_all(&gemini_bin).unwrap();
+    let vscode_record = gemini_bin.join(SHIM_RECORD);
+    std::fs::write(&vscode_record, serde_json::to_vec(&v2_ours).unwrap()).unwrap();
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Ours);
+
+    // When agy.exe is absent and `root` owns agy-shim.json, only `root` matches
+    // for refresh — another root must never hijack it.
+    let other_root = dir.path().join("other-root");
+    std::fs::create_dir_all(&other_root).unwrap();
+    assert!(vscode_bin_owned_by_root_for_refresh(&gemini_bin, &root));
+    assert!(!vscode_bin_owned_by_root_for_refresh(
+        &gemini_bin,
+        &other_root
+    ));
+
+    // Foreign-brand v2 record inside ~/.gemini/bin -> Foreign.
+    std::fs::write(&vscode_record, serde_json::to_vec(&v2_other).unwrap()).unwrap();
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Foreign);
+    assert!(!vscode_bin_owned_by_root_for_refresh(&gemini_bin, &root));
 }
 
 fn write_fake_official_agy(dir: &Path) -> PathBuf {
@@ -2323,4 +2345,341 @@ fn seed_cli_onboarding_handles_concurrent_create_and_edit() {
         serde_json::from_slice(&std::fs::read(&settings3).unwrap()).unwrap();
     assert_eq!(final_val["seq"], 3);
     assert!(final_val.get("onboardingComplete").is_none());
+}
+
+#[test]
+fn orphan_shim_record_validation_handles_shims_vscode_bin_and_rejections() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let shims = root.join(SHIMS_DIR);
+    let vscode_lower = dir.path().join("home").join(".gemini").join("bin");
+    let vscode_mixed = dir.path().join("home").join(".Gemini").join("Bin");
+    let random_dir = dir.path().join("other").join("bin");
+    let v2_ours = ShimRecord {
+        version: 2,
+        brand: Some(BRAND.binary_name.to_string()),
+        program: root.join("bin.exe"),
+        root: root.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    };
+    let v2_other = ShimRecord {
+        brand: Some("other-brand".to_string()),
+        ..v2_ours.clone()
+    };
+    let v1_brandless = ShimRecord {
+        version: 1,
+        brand: None,
+        ..v2_ours.clone()
+    };
+    let v2_relative_root = ShimRecord {
+        root: PathBuf::from("relative/root"),
+        ..v2_ours.clone()
+    };
+
+    // `<root>/shims` accepts matching v2 record.
+    assert!(is_valid_orphan_shim_record(
+        &v2_ours,
+        &shims,
+        Some(&shims),
+        false
+    ));
+    // `<home>/.gemini/bin` accepts matching v2 record even though dir != `<root>/shims`.
+    assert!(is_valid_orphan_shim_record(
+        &v2_ours,
+        &vscode_lower,
+        Some(&shims),
+        false
+    ));
+    // Windows case-insensitive check accepts `.Gemini/Bin`; Unix exact check rejects it.
+    assert!(is_valid_orphan_shim_record(
+        &v2_ours,
+        &vscode_mixed,
+        Some(&shims),
+        true
+    ));
+    assert!(!is_valid_orphan_shim_record(
+        &v2_ours,
+        &vscode_mixed,
+        Some(&shims),
+        false
+    ));
+    assert!(dir_is_vscode_bin_with_case(&vscode_mixed, true));
+    assert!(!dir_is_vscode_bin_with_case(&vscode_mixed, false));
+    // Rejects wrong brand, v1 brandless, relative root, and unrelated dir.
+    assert!(!is_valid_orphan_shim_record(
+        &v2_other,
+        &vscode_lower,
+        Some(&shims),
+        true
+    ));
+    assert!(!is_valid_orphan_shim_record(
+        &v1_brandless,
+        &vscode_lower,
+        Some(&shims),
+        true
+    ));
+    assert!(!is_valid_orphan_shim_record(
+        &v2_relative_root,
+        &vscode_lower,
+        Some(&shims),
+        true
+    ));
+    assert!(!is_valid_orphan_shim_record(
+        &v2_ours,
+        &random_dir,
+        Some(&shims),
+        true
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn install_vscode_refuses_foreign_brand_and_invalid_shim_records() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let gemini_bin = paths.vscode_bin();
+    std::fs::create_dir_all(&gemini_bin).unwrap();
+    let gemini_entry = entry_path(&gemini_bin);
+    let record_path = gemini_bin.join(SHIM_RECORD);
+    let entry_bytes = b"#!/bin/sh\necho some-binary\n";
+    std::fs::write(&gemini_entry, entry_bytes).unwrap();
+    std::fs::set_permissions(&gemini_entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Foreign-brand v2 record: refused cleanly, entry untouched, no backup created.
+    let foreign_rec = ShimRecord {
+        version: 2,
+        brand: Some("other-brand".to_string()),
+        program: paths.root.join("other-brand"),
+        root: paths.root.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    };
+    std::fs::write(&record_path, serde_json::to_vec(&foreign_rec).unwrap()).unwrap();
+    let err = install_vscode_integration(&paths).unwrap_err().to_string();
+    assert!(err.contains("other-brand"), "{err}");
+    assert!(err.contains(SHIM_RECORD), "{err}");
+    assert!(
+        err.contains(gemini_entry.file_name().unwrap().to_str().unwrap()),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&gemini_entry).unwrap(), entry_bytes);
+    assert!(!vscode_real_backup_path(&paths.root).exists());
+
+    // 2. Corrupt/unparseable agy-shim.json: refused cleanly naming agy-shim.json, entry untouched.
+    std::fs::write(&record_path, b"{not json").unwrap();
+    let err = install_vscode_integration(&paths).unwrap_err().to_string();
+    assert!(err.contains(SHIM_RECORD), "{err}");
+    assert!(err.contains("not a valid"), "{err}");
+    assert_eq!(std::fs::read(&gemini_entry).unwrap(), entry_bytes);
+    assert!(!vscode_real_backup_path(&paths.root).exists());
+
+    // 3. Brandless v1 agy-shim.json: refused cleanly naming agy-shim.json, entry untouched.
+    let v1 = serde_json::json!({
+        "version": 1,
+        "program": paths.root.join("old-bin"),
+        "root": paths.root,
+        "sha256": "0".repeat(64),
+    });
+    std::fs::write(&record_path, serde_json::to_vec(&v1).unwrap()).unwrap();
+    let err = install_vscode_integration(&paths).unwrap_err().to_string();
+    assert!(err.contains(SHIM_RECORD), "{err}");
+    assert_eq!(std::fs::read(&gemini_entry).unwrap(), entry_bytes);
+    assert!(!vscode_real_backup_path(&paths.root).exists());
+
+    // 4. Symlink agy-shim.json: refused cleanly naming agy-shim.json, entry untouched.
+    std::fs::remove_file(&record_path).unwrap();
+    let target = dir.path().join("record-target.json");
+    std::fs::write(&target, b"{}").unwrap();
+    std::os::unix::fs::symlink(&target, &record_path).unwrap();
+    let err = install_vscode_integration(&paths).unwrap_err().to_string();
+    assert!(err.contains(SHIM_RECORD), "{err}");
+    assert_eq!(std::fs::read(&gemini_entry).unwrap(), entry_bytes);
+    assert!(!vscode_real_backup_path(&paths.root).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_vscode_backs_up_official_binary_when_our_stale_record_exists() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let gemini_bin = paths.vscode_bin();
+    std::fs::create_dir_all(&gemini_bin).unwrap();
+    let gemini_entry = entry_path(&gemini_bin);
+    let official_bytes = b"#!/bin/sh\necho official-after-vscode-autoupdate\n";
+    std::fs::write(&gemini_entry, official_bytes).unwrap();
+    std::fs::set_permissions(&gemini_entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Simulate VS Code auto-update overwriting `agy` while our own brand's v2
+    // `agy-shim.json` remains beside it.
+    let stale_rec = ShimRecord {
+        version: 2,
+        brand: Some(BRAND.binary_name.to_string()),
+        program: std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap(),
+        root: paths.root.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    };
+    std::fs::write(
+        gemini_bin.join(SHIM_RECORD),
+        serde_json::to_vec(&stale_rec).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Foreign);
+
+    let lines = install_vscode_integration(&paths).unwrap();
+    assert!(
+        lines.iter().any(|l| l.contains("preserved official")),
+        "{lines:?}"
+    );
+    let backup = vscode_real_backup_path(&paths.root);
+    assert_eq!(std::fs::read(&backup).unwrap(), official_bytes);
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Ours);
+
+    let _ = remove_vscode_integration(&paths);
+    assert_eq!(std::fs::read(&gemini_entry).unwrap(), official_bytes);
+    assert!(!gemini_bin.join(SHIM_RECORD).exists());
+    assert!(!backup.exists());
+}
+
+#[test]
+fn shim_record_matches_root_rejects_other_root_and_foreign_brand() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_a = dir.path().join("root-a");
+    let root_b = dir.path().join("root-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let record_path = dir.path().join(SHIM_RECORD);
+
+    let rec_b = ShimRecord {
+        version: 2,
+        brand: Some(BRAND.binary_name.to_string()),
+        program: root_b.join("bin"),
+        root: root_b.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    };
+    std::fs::write(&record_path, serde_json::to_vec(&rec_b).unwrap()).unwrap();
+    assert!(shim_record_matches_root(&record_path, &root_b));
+    assert!(!shim_record_matches_root(&record_path, &root_a));
+
+    let foreign = ShimRecord {
+        brand: Some("other-brand".to_string()),
+        ..rec_b.clone()
+    };
+    std::fs::write(&record_path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+    assert!(!shim_record_matches_root(&record_path, &root_b));
+
+    let rel_root = ShimRecord {
+        root: PathBuf::from("relative/root"),
+        ..rec_b
+    };
+    std::fs::write(&record_path, serde_json::to_vec(&rel_root).unwrap()).unwrap();
+    assert!(!shim_record_matches_root(&record_path, &root_b));
+
+    std::fs::write(&record_path, b"{bad json").unwrap();
+    assert!(!shim_record_matches_root(&record_path, &root_b));
+}
+
+#[cfg(unix)]
+#[test]
+fn refresh_helper_does_not_claim_other_roots_vscode_shim() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let root_a = dir.path().join("root-a");
+    let root_b = dir.path().join("root-b");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let paths_b = Paths {
+        root: root_b.clone(),
+        home: home.clone(),
+    };
+    let _ = install_vscode_integration(&paths_b).unwrap();
+    let gemini_bin = vscode_bin_dir(&home);
+    assert!(vscode_bin_owned_by_root_for_refresh(&gemini_bin, &root_b));
+    assert!(!vscode_bin_owned_by_root_for_refresh(&gemini_bin, &root_a));
+    let _ = remove_vscode_integration(&paths_b);
+}
+
+#[cfg(unix)]
+#[test]
+fn install_vscode_validates_orphan_shim_record_when_entry_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox_paths(dir.path());
+    let gemini_bin = paths.vscode_bin();
+    std::fs::create_dir_all(&gemini_bin).unwrap();
+    let gemini_entry = entry_path(&gemini_bin);
+    let record_path = gemini_bin.join(SHIM_RECORD);
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Absent);
+
+    // 1. Absent entry + foreign-brand agy-shim.json -> refused cleanly.
+    let foreign_raw = serde_json::to_vec(&ShimRecord {
+        version: 2,
+        brand: Some("aitp-other".to_string()),
+        program: paths.root.join("aitp-other"),
+        root: paths.root.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    })
+    .unwrap();
+    std::fs::write(&record_path, &foreign_raw).unwrap();
+    let err = install_vscode_integration(&paths).unwrap_err().to_string();
+    assert!(err.contains("aitp-other"), "{err}");
+    assert!(err.contains(SHIM_RECORD), "{err}");
+    assert!(!gemini_entry.exists());
+    assert_eq!(std::fs::read(&record_path).unwrap(), foreign_raw);
+
+    // 2. Absent entry + corrupt agy-shim.json -> refused cleanly.
+    std::fs::write(&record_path, b"{corrupt").unwrap();
+    let err = install_vscode_integration(&paths).unwrap_err().to_string();
+    assert!(err.contains(SHIM_RECORD), "{err}");
+    assert!(!gemini_entry.exists());
+    assert_eq!(std::fs::read(&record_path).unwrap(), b"{corrupt");
+
+    // 3. Absent entry + brandless v1 agy-shim.json -> refused cleanly.
+    let v1_raw = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "program": paths.root.join("old-bin"),
+        "root": paths.root,
+        "sha256": "0".repeat(64),
+    }))
+    .unwrap();
+    std::fs::write(&record_path, &v1_raw).unwrap();
+    let err = install_vscode_integration(&paths).unwrap_err().to_string();
+    assert!(err.contains(SHIM_RECORD), "{err}");
+    assert!(!gemini_entry.exists());
+    assert_eq!(std::fs::read(&record_path).unwrap(), v1_raw);
+
+    // 4. Absent entry + symlink agy-shim.json -> refused cleanly.
+    std::fs::remove_file(&record_path).unwrap();
+    let target = dir.path().join("orphan-target.json");
+    std::fs::write(&target, b"{}").unwrap();
+    std::os::unix::fs::symlink(&target, &record_path).unwrap();
+    let err = install_vscode_integration(&paths).unwrap_err().to_string();
+    assert!(err.contains(SHIM_RECORD), "{err}");
+    assert!(!gemini_entry.exists());
+    assert!(
+        std::fs::symlink_metadata(&record_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // 5. Absent entry + valid same-brand v2 agy-shim.json -> recovers cleanly.
+    std::fs::remove_file(&record_path).unwrap();
+    let valid_ours = ShimRecord {
+        version: 2,
+        brand: Some(BRAND.binary_name.to_string()),
+        program: std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap(),
+        root: paths.root.clone(),
+        sha256: "0".repeat(64),
+        previous_sha256: None,
+    };
+    std::fs::write(&record_path, serde_json::to_vec(&valid_ours).unwrap()).unwrap();
+    let _ = install_vscode_integration(&paths).unwrap();
+    assert_eq!(entry_owner(&gemini_bin), EntryOwner::Ours);
+    let _ = remove_vscode_integration(&paths);
 }
