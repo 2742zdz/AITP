@@ -428,24 +428,144 @@ fn parse_macos_bundle_executable(bundle: &Path, plist_json: &[u8]) -> Option<Pat
     Some(bundle.join("Contents/MacOS").join(executable))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateKind {
+    DesktopApp,
+    LegacyIde,
+    Other,
+}
+
+fn looks_like_legacy_ide_resources(resources_dir: &Path) -> bool {
+    resources_dir.join("app").join("product.json").is_file()
+        || resources_dir
+            .join("app")
+            .join("extensions")
+            .join("antigravity")
+            .is_dir()
+}
+
+fn legacy_ide_error(env_name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "found legacy Antigravity IDE (VS Code-based) instead of Antigravity Desktop App (2.43+); install the new Antigravity Desktop App or set {env_name}"
+    )
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn classify_linux_desktop_candidate(exe: &Path) -> CandidateKind {
+    if !is_executable_file(exe) {
+        return CandidateKind::Other;
+    }
+    let resolved = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let Some(dir) = resolved.parent() else {
+        return CandidateKind::Other;
+    };
+    if is_executable_file(&dir.join("resources/bin/language_server")) {
+        return CandidateKind::DesktopApp;
+    }
+    if looks_like_legacy_ide_resources(&dir.join("resources")) {
+        return CandidateKind::LegacyIde;
+    }
+    CandidateKind::Other
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn pick_linux_executable(candidates: &[PathBuf], env_name: &str) -> Result<PathBuf> {
+    let mut saw_legacy_ide = false;
+    for path in candidates {
+        match classify_linux_desktop_candidate(path) {
+            CandidateKind::DesktopApp => return Ok(path.clone()),
+            CandidateKind::LegacyIde => saw_legacy_ide = true,
+            CandidateKind::Other => {}
+        }
+    }
+    if saw_legacy_ide {
+        return Err(legacy_ide_error(env_name));
+    }
+    bail!(
+        "Antigravity Desktop was not found (/usr/bin/antigravity-app or /opt/Antigravity/antigravity-app); install Antigravity Desktop or set {env_name}"
+    );
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn classify_macos_bundle_candidate(bundle: &Path) -> CandidateKind {
+    let resources = bundle.join("Contents/Resources");
+    if is_executable_file(&resources.join("bin/language_server")) {
+        return CandidateKind::DesktopApp;
+    }
+    if looks_like_legacy_ide_resources(&resources) {
+        return CandidateKind::LegacyIde;
+    }
+    CandidateKind::Other
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_windows_desktop_candidate(exe: &Path) -> CandidateKind {
+    if !exe.is_file() {
+        return CandidateKind::Other;
+    }
+    let Some(dir) = exe.parent() else {
+        return CandidateKind::Other;
+    };
+    if dir
+        .join("resources")
+        .join("bin")
+        .join("language_server.exe")
+        .is_file()
+    {
+        return CandidateKind::DesktopApp;
+    }
+    if looks_like_legacy_ide_resources(&dir.join("resources")) {
+        return CandidateKind::LegacyIde;
+    }
+    CandidateKind::Other
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn pick_windows_executable(candidates: &[PathBuf], saw_legacy_ide: &mut bool) -> Option<PathBuf> {
+    for path in candidates {
+        match classify_windows_desktop_candidate(path) {
+            CandidateKind::DesktopApp => return Some(path.clone()),
+            CandidateKind::LegacyIde => *saw_legacy_ide = true,
+            CandidateKind::Other => {}
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "macos")]
-fn resolve_macos_bundle_executable(bundle: &Path) -> Option<PathBuf> {
+enum MacosBundleResolution {
+    DesktopApp(PathBuf),
+    LegacyIde,
+    NotFound,
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_bundle_executable(bundle: &Path) -> MacosBundleResolution {
     let plist = bundle.join("Contents/Info.plist");
     if !plist.is_file() {
-        return None;
+        return MacosBundleResolution::NotFound;
     }
-    let output = Command::new("/usr/bin/plutil")
+    let output = match Command::new("/usr/bin/plutil")
         .args(["-convert", "json", "-o", "-"])
         .arg(&plist)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return MacosBundleResolution::NotFound,
+    };
+    let Some(exec) = parse_macos_bundle_executable(bundle, &output.stdout) else {
+        return MacosBundleResolution::NotFound;
+    };
+    if !is_executable_file(&exec) {
+        return MacosBundleResolution::NotFound;
     }
-    let exec = parse_macos_bundle_executable(bundle, &output.stdout)?;
-    is_executable_file(&exec).then_some(exec)
+    match classify_macos_bundle_candidate(bundle) {
+        CandidateKind::DesktopApp => MacosBundleResolution::DesktopApp(exec),
+        CandidateKind::LegacyIde => MacosBundleResolution::LegacyIde,
+        CandidateKind::Other => MacosBundleResolution::NotFound,
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -489,7 +609,7 @@ fn parse_windows_uninstall_candidate(
 }
 
 #[cfg(target_os = "windows")]
-fn lookup_windows_uninstall_executable() -> Option<PathBuf> {
+fn lookup_windows_uninstall_executable(saw_legacy_ide: &mut bool) -> Option<PathBuf> {
     use std::io::Read;
     use std::process::Stdio;
     let script = r#"
@@ -565,10 +685,12 @@ foreach ($root in $roots) {
             .get("InstallLocation")
             .and_then(serde_json::Value::as_str);
         let display_icon = entry.get("DisplayIcon").and_then(serde_json::Value::as_str);
-        if let Some(candidate) = parse_windows_uninstall_candidate(install_location, display_icon)
-            && candidate.is_file()
-        {
-            return Some(candidate);
+        if let Some(candidate) = parse_windows_uninstall_candidate(install_location, display_icon) {
+            match classify_windows_desktop_candidate(&candidate) {
+                CandidateKind::DesktopApp => return Some(candidate),
+                CandidateKind::LegacyIde => *saw_legacy_ide = true,
+                CandidateKind::Other => {}
+            }
         }
     }
     None
@@ -584,29 +706,28 @@ fn resolve_executable(real_home: &Path) -> Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let _ = real_home;
-        for candidate in [
-            "/usr/bin/antigravity-app",
-            "/opt/Antigravity/antigravity-app",
-        ] {
-            let path = PathBuf::from(candidate);
-            if is_executable_file(&path) {
-                return Ok(path);
-            }
-        }
-        bail!(
-            "Antigravity Desktop was not found (/usr/bin/antigravity-app or /opt/Antigravity/antigravity-app); install Antigravity Desktop or set {env_name}"
-        );
+        let candidates = [
+            PathBuf::from("/usr/bin/antigravity-app"),
+            PathBuf::from("/opt/Antigravity/antigravity-app"),
+        ];
+        pick_linux_executable(&candidates, &env_name)
     }
 
     #[cfg(target_os = "macos")]
     {
+        let mut saw_legacy_ide = false;
         for bundle in [
             PathBuf::from("/Applications/Antigravity.app"),
             real_home.join("Applications/Antigravity.app"),
         ] {
-            if let Some(exec) = resolve_macos_bundle_executable(&bundle) {
-                return Ok(exec);
+            match resolve_macos_bundle_executable(&bundle) {
+                MacosBundleResolution::DesktopApp(exec) => return Ok(exec),
+                MacosBundleResolution::LegacyIde => saw_legacy_ide = true,
+                MacosBundleResolution::NotFound => {}
             }
+        }
+        if saw_legacy_ide {
+            return Err(legacy_ide_error(&env_name));
         }
         bail!(
             "Antigravity.app was not found in /Applications or ~/Applications; install Antigravity Desktop or set {env_name}"
@@ -628,13 +749,15 @@ fn resolve_executable(real_home: &Path) -> Result<PathBuf> {
         if let Some(pw64) = std::env::var_os("ProgramW6432").map(PathBuf::from) {
             candidates.push(pw64.join("Antigravity\\Antigravity.exe"));
         }
-        for candidate in candidates {
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-        if let Some(found) = lookup_windows_uninstall_executable() {
+        let mut saw_legacy_ide = false;
+        if let Some(found) = pick_windows_executable(&candidates, &mut saw_legacy_ide) {
             return Ok(found);
+        }
+        if let Some(found) = lookup_windows_uninstall_executable(&mut saw_legacy_ide) {
+            return Ok(found);
+        }
+        if saw_legacy_ide {
+            return Err(legacy_ide_error(&env_name));
         }
         bail!(
             "Antigravity Desktop executable was not found; install Antigravity Desktop or set {env_name}"
@@ -1176,5 +1299,170 @@ mod tests {
         fs::write(&target, b"secret").unwrap();
         std::os::unix::fs::symlink(&target, &desktop.token).unwrap();
         assert!(desktop.reject_symlinks().is_err());
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_desktop_candidate_distinguishes_hub_from_legacy_ide_and_follows_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Legacy IDE (has resources/app/extensions/antigravity, no language_server).
+        let legacy_root = dir.path().join("legacy");
+        let legacy_exe = legacy_root.join("antigravity-app");
+        write_executable(&legacy_exe);
+        fs::create_dir_all(legacy_root.join("resources/app/extensions/antigravity")).unwrap();
+        assert_eq!(
+            classify_linux_desktop_candidate(&legacy_exe),
+            CandidateKind::LegacyIde
+        );
+
+        let err = pick_linux_executable(std::slice::from_ref(&legacy_exe), "TEST_DESKTOP_BIN")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("legacy Antigravity IDE"), "{err}");
+        assert!(err.contains("TEST_DESKTOP_BIN"), "{err}");
+
+        // Legacy IDE detected via product.json alone.
+        let legacy_product = dir.path().join("legacy-product");
+        let legacy_product_exe = legacy_product.join("antigravity-app");
+        write_executable(&legacy_product_exe);
+        fs::create_dir_all(legacy_product.join("resources/app")).unwrap();
+        fs::write(legacy_product.join("resources/app/product.json"), b"{}").unwrap();
+        assert_eq!(
+            classify_linux_desktop_candidate(&legacy_product_exe),
+            CandidateKind::LegacyIde
+        );
+
+        // Hub Desktop App with non-executable language_server is rejected.
+        let non_exec_root = dir.path().join("non-exec-ls");
+        let non_exec_exe = non_exec_root.join("antigravity-app");
+        write_executable(&non_exec_exe);
+        let non_exec_ls = non_exec_root.join("resources/bin/language_server");
+        fs::create_dir_all(non_exec_ls.parent().unwrap()).unwrap();
+        fs::write(&non_exec_ls, b"not-exec").unwrap();
+        assert_eq!(
+            classify_linux_desktop_candidate(&non_exec_exe),
+            CandidateKind::Other
+        );
+
+        // Hub Desktop App referenced via symlink resolves to real dir and is accepted.
+        let hub_root = dir.path().join("hub");
+        let hub_exe = hub_root.join("antigravity-app");
+        write_executable(&hub_exe);
+        write_executable(&hub_root.join("resources/bin/language_server"));
+        let link = bin_dir.join("antigravity-app");
+        std::os::unix::fs::symlink(&hub_exe, &link).unwrap();
+        assert_eq!(
+            classify_linux_desktop_candidate(&link),
+            CandidateKind::DesktopApp
+        );
+        // Legacy candidate first, Hub second -> picks Hub.
+        assert_eq!(
+            pick_linux_executable(&[legacy_exe, link.clone()], "TEST_DESKTOP_BIN").unwrap(),
+            link
+        );
+
+        // No candidates -> generic not-found message.
+        let missing_err = pick_linux_executable(&[dir.path().join("missing")], "TEST_DESKTOP_BIN")
+            .unwrap_err()
+            .to_string();
+        assert!(!missing_err.contains("legacy"), "{missing_err}");
+        assert!(missing_err.contains("TEST_DESKTOP_BIN"), "{missing_err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_bundle_candidate_distinguishes_hub_from_legacy_ide() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let legacy_bundle = dir.path().join("Legacy.app");
+        fs::create_dir_all(legacy_bundle.join("Contents/Resources/app")).unwrap();
+        fs::write(
+            legacy_bundle.join("Contents/Resources/app/product.json"),
+            b"{}",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_macos_bundle_candidate(&legacy_bundle),
+            CandidateKind::LegacyIde
+        );
+
+        let hub_bundle = dir.path().join("Hub.app");
+        write_executable(&hub_bundle.join("Contents/Resources/bin/language_server"));
+        assert_eq!(
+            classify_macos_bundle_candidate(&hub_bundle),
+            CandidateKind::DesktopApp
+        );
+
+        let empty_bundle = dir.path().join("Empty.app");
+        fs::create_dir_all(empty_bundle.join("Contents/Resources")).unwrap();
+        assert_eq!(
+            classify_macos_bundle_candidate(&empty_bundle),
+            CandidateKind::Other
+        );
+    }
+
+    #[test]
+    fn windows_desktop_candidate_distinguishes_hub_from_legacy_ide() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let legacy_root = dir.path().join("legacy");
+        let legacy_exe = legacy_root.join("Antigravity.exe");
+        fs::create_dir_all(legacy_root.join("resources/app/extensions/antigravity")).unwrap();
+        fs::write(&legacy_exe, b"exe").unwrap();
+        assert_eq!(
+            classify_windows_desktop_candidate(&legacy_exe),
+            CandidateKind::LegacyIde
+        );
+        let mut saw_legacy = false;
+        assert_eq!(
+            pick_windows_executable(std::slice::from_ref(&legacy_exe), &mut saw_legacy),
+            None
+        );
+        assert!(saw_legacy);
+
+        let hub_root = dir.path().join("hub");
+        let hub_exe = hub_root.join("Antigravity.exe");
+        let ls = hub_root.join("resources/bin/language_server.exe");
+        fs::create_dir_all(ls.parent().unwrap()).unwrap();
+        fs::write(&hub_exe, b"exe").unwrap();
+        fs::write(&ls, b"ls").unwrap();
+        assert_eq!(
+            classify_windows_desktop_candidate(&hub_exe),
+            CandidateKind::DesktopApp
+        );
+        let mut saw_legacy = false;
+        assert_eq!(
+            pick_windows_executable(&[legacy_exe, hub_exe.clone()], &mut saw_legacy),
+            Some(hub_exe)
+        );
+        assert!(saw_legacy);
+    }
+
+    #[test]
+    fn explicit_override_allows_legacy_ide_or_wrapper_without_language_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("Antigravity");
+        fs::create_dir_all(dir.path().join("resources/app/extensions/antigravity")).unwrap();
+        #[cfg(unix)]
+        write_executable(&wrapper);
+        #[cfg(not(unix))]
+        fs::write(&wrapper, b"wrapper").unwrap();
+        assert_eq!(
+            resolve_override("TEST_DESKTOP_BIN", Some(wrapper.as_os_str())).unwrap(),
+            Some(wrapper)
+        );
     }
 }

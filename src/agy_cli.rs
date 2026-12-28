@@ -24,6 +24,12 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// agy CLI user settings file, relative to the home directory.
+const CLI_SETTINGS_FILE: &str = ".gemini/antigravity-cli/settings.json";
+/// First-run onboarding flags seeded on CLI initialization so `agy` skips
+/// color-scheme and Terms prompts.
+const CLI_ONBOARDING_KEYS: [&str; 2] = ["onboardingComplete", "consumerOnboardingComplete"];
+
 /// agy's own file token store (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`),
 /// relative to the home directory.
 const AGY_TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token-unified";
@@ -2704,6 +2710,12 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
         }
         drop(token_lock);
 
+        // 7a. Seed CLI onboarding flags so first launch skips color-scheme and
+        // Terms prompts (Desktop-only mode leaves real ~/.gemini/ untouched).
+        for line in seed_cli_onboarding_settings(&paths.home) {
+            println!("{line}");
+        }
+
         // 7b. Install VS Code backend shim at ~/.gemini/bin/agy(.exe) (preserving
         // any real official binary) and apply antigravity.releaseBaseUrl updater
         // guard to existing VS Code settings.json files.
@@ -3837,6 +3849,130 @@ pub(crate) fn vscode_shim_owned_by_other_root(home: &Path, root: &Path) -> bool 
 /// (preserving any existing official binary to `<root>/agy-vscode-real/`) and
 /// applies the `antigravity.releaseBaseUrl` updater guard to existing VS Code
 /// `settings.json` files.
+/// Seeds `onboardingComplete` and `consumerOnboardingComplete` in
+/// `<home>/.gemini/antigravity-cli/settings.json` so first-run `agy` CLI
+/// skips the color-scheme and Terms prompts.
+///
+/// Safety guarantees:
+/// - Refuses to write if `.gemini`, `.gemini/antigravity-cli`, or
+///   `settings.json` is a symlink (or has an unexpected file type).
+/// - Leaves invalid or non-object JSON files untouched.
+/// - Preserves all existing keys and never overwrites an existing onboarding
+///   key (even when explicitly `false`).
+/// - Skips rewriting when no keys are missing.
+fn seed_cli_onboarding_settings(home: &Path) -> Vec<String> {
+    let gemini_dir = home.join(".gemini");
+    let cli_dir = gemini_dir.join("antigravity-cli");
+    let settings_path = home.join(CLI_SETTINGS_FILE);
+
+    for (path, expect_dir) in [
+        (&gemini_dir, true),
+        (&cli_dir, true),
+        (&settings_path, false),
+    ] {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return vec![format!(
+                    "warning: skipped seeding {} because {} is a symlink",
+                    settings_path.display(),
+                    path.display()
+                )];
+            }
+            Ok(meta) if expect_dir && !meta.is_dir() => {
+                return vec![format!(
+                    "warning: skipped seeding {} because {} is not a directory",
+                    settings_path.display(),
+                    path.display()
+                )];
+            }
+            Ok(meta) if !expect_dir && !meta.is_file() => {
+                return vec![format!(
+                    "warning: skipped seeding {} because it is not a regular file",
+                    settings_path.display()
+                )];
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return vec![format!(
+                    "warning: skipped seeding {} (cannot inspect {}: {err})",
+                    settings_path.display(),
+                    path.display()
+                )];
+            }
+        }
+    }
+
+    let existing = match std::fs::read(&settings_path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return vec![format!(
+                "warning: skipped seeding {} (read failed: {err})",
+                settings_path.display()
+            )];
+        }
+    };
+
+    let (value, changed) = match existing {
+        None => {
+            let mut map = serde_json::Map::new();
+            for key in CLI_ONBOARDING_KEYS {
+                map.insert(key.to_string(), serde_json::Value::Bool(true));
+            }
+            (serde_json::Value::Object(map), true)
+        }
+        Some(bytes) => {
+            let mut value: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(value) => value,
+                Err(err) => {
+                    return vec![format!(
+                        "warning: skipped seeding {} (invalid JSON: {err}); existing file was left unchanged",
+                        settings_path.display()
+                    )];
+                }
+            };
+            let Some(map) = value.as_object_mut() else {
+                return vec![format!(
+                    "warning: skipped seeding {} (expected a JSON object); existing file was left unchanged",
+                    settings_path.display()
+                )];
+            };
+            let mut changed = false;
+            for key in CLI_ONBOARDING_KEYS {
+                if !map.contains_key(key) {
+                    map.insert(key.to_string(), serde_json::Value::Bool(true));
+                    changed = true;
+                }
+            }
+            (value, changed)
+        }
+    };
+
+    if !changed {
+        return Vec::new();
+    }
+
+    let mut encoded = match serde_json::to_vec_pretty(&value) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return vec![format!(
+                "warning: skipped seeding {} (encode failed: {err})",
+                settings_path.display()
+            )];
+        }
+    };
+    encoded.push(b'\n');
+
+    if let Err(err) = crate::private_file::write(&settings_path, &encoded) {
+        return vec![format!(
+            "warning: failed to seed {} ({err:#})",
+            settings_path.display()
+        )];
+    }
+    Vec::new()
+}
+
 fn install_vscode_integration(paths: &Paths) -> Result<Vec<String>> {
     let bin = BRAND.binary_name;
     let bin_dir = paths.vscode_bin();

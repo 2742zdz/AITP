@@ -2167,3 +2167,94 @@ fn desktop_only_init_target_and_doctor_allow_missing_cli() {
     check_antigravity_with_desktop(&mut report, None, &paths, std::ffi::OsStr::new(""), true);
     assert_eq!(report.counts(), (0, 0));
 }
+
+#[test]
+fn seed_cli_onboarding_creates_merges_preserves_and_guards() {
+    // 1. Creates file when missing.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let settings = home.join(CLI_SETTINGS_FILE);
+    assert!(seed_cli_onboarding_settings(&home).is_empty());
+    let raw = std::fs::read_to_string(&settings).unwrap();
+    assert!(raw.ends_with('\n'));
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["onboardingComplete"], true);
+    assert_eq!(parsed["consumerOnboardingComplete"], true);
+
+    // 2. Preserves existing keys and adds only missing onboarding keys.
+    let dir2 = tempfile::tempdir().unwrap();
+    let home2 = dir2.path().join("home");
+    let settings2 = home2.join(CLI_SETTINGS_FILE);
+    std::fs::create_dir_all(settings2.parent().unwrap()).unwrap();
+    std::fs::write(&settings2, r#"{"theme":"dark","onboardingComplete":false}"#).unwrap();
+    assert!(seed_cli_onboarding_settings(&home2).is_empty());
+    let parsed2: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings2).unwrap()).unwrap();
+    assert_eq!(parsed2["theme"], "dark");
+    // Explicit existing value (even false) is never overwritten.
+    assert_eq!(parsed2["onboardingComplete"], false);
+    assert_eq!(parsed2["consumerOnboardingComplete"], true);
+
+    // 3. Does not rewrite when no keys are missing (preserves exact bytes).
+    let compact = br#"{"onboardingComplete":false,"consumerOnboardingComplete":true,"x":1}"#;
+    std::fs::write(&settings2, compact).unwrap();
+    assert!(seed_cli_onboarding_settings(&home2).is_empty());
+    assert_eq!(std::fs::read(&settings2).unwrap(), compact);
+
+    // 4. Invalid JSON and non-object JSON are left untouched with a warning.
+    for bad in [b"{not-json".as_slice(), b"[1,2,3]".as_slice()] {
+        std::fs::write(&settings2, bad).unwrap();
+        let warnings = seed_cli_onboarding_settings(&home2);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("warning:"), "{warnings:?}");
+        assert_eq!(std::fs::read(&settings2).unwrap(), bad);
+    }
+
+    // 5. Symlinked .gemini, .gemini/antigravity-cli, or settings.json are refused.
+    #[cfg(unix)]
+    {
+        let target_dir = dir2.path().join("outside-dir");
+        let target_file = dir2.path().join("outside.json");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(&target_file, b"{}").unwrap();
+
+        // Symlinked settings.json
+        let sym_home_file = dir2.path().join("sym-file-home");
+        let sym_settings = sym_home_file.join(CLI_SETTINGS_FILE);
+        std::fs::create_dir_all(sym_settings.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target_file, &sym_settings).unwrap();
+        let w = seed_cli_onboarding_settings(&sym_home_file);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with("warning:") && w[0].contains("symlink"),
+            "{w:?}"
+        );
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"{}");
+
+        // Symlinked .gemini/antigravity-cli
+        let sym_home_cli = dir2.path().join("sym-cli-home");
+        std::fs::create_dir_all(sym_home_cli.join(".gemini")).unwrap();
+        std::os::unix::fs::symlink(&target_dir, sym_home_cli.join(".gemini/antigravity-cli"))
+            .unwrap();
+        let w = seed_cli_onboarding_settings(&sym_home_cli);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with("warning:") && w[0].contains("symlink"),
+            "{w:?}"
+        );
+        assert!(!target_dir.join("settings.json").exists());
+
+        // Symlinked .gemini
+        let sym_home_gemini = dir2.path().join("sym-gemini-home");
+        std::fs::create_dir_all(&sym_home_gemini).unwrap();
+        std::os::unix::fs::symlink(&target_dir, sym_home_gemini.join(".gemini")).unwrap();
+        let w = seed_cli_onboarding_settings(&sym_home_gemini);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with("warning:") && w[0].contains("symlink"),
+            "{w:?}"
+        );
+        assert!(!target_dir.join("antigravity-cli/settings.json").exists());
+    }
+}
