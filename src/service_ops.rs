@@ -281,6 +281,7 @@ pub(crate) fn dispatch(
             | Command::Logs
             | Command::Doctor(DoctorTarget::All)
             | Command::Doctor(DoctorTarget::Antigravity)
+            | Command::Doctor(DoctorTarget::Grok)
             | Command::RunProxy { .. }
     );
     #[cfg(target_os = "linux")]
@@ -319,8 +320,11 @@ pub(crate) fn dispatch(
         return Ok(Dispatch::Continue);
     }
     let ctx = Ctx { root, home };
-    let target = if matches!(command, Command::Doctor(DoctorTarget::Antigravity)) {
-        // Resolve the dedicated Antigravity doctor check directly to Default
+    let target = if matches!(
+        command,
+        Command::Doctor(DoctorTarget::Antigravity | DoctorTarget::Grok)
+    ) {
+        // Resolve dedicated default-root doctor checks directly to Default
         // without consulting unrelated product env overrides (`B11`).
         Target::Envs(vec![EnvId::Default])
     } else {
@@ -357,7 +361,7 @@ pub(crate) fn dispatch(
             let failed = doctor_section(&ctx, &target);
             let _ = SERVICE_DOCTOR_FAILED.set(failed);
             // Product checks follow the product variables, as before.
-            if *doc_target != DoctorTarget::Antigravity
+            if !matches!(*doc_target, DoctorTarget::Antigravity | DoctorTarget::Grok)
                 && selector.as_ref().is_some_and(|(_, value)| {
                     !matches!(value.as_str(), "default" | "claude" | "codex")
                 })

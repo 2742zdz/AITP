@@ -1,0 +1,279 @@
+use super::*;
+use crate::grok_gateway::{self as gw_store, XAI_AUTH_SCOPE};
+use std::ffi::OsString;
+
+fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn parse_init_grok_supports_flags_positionals_and_redacts_unknown_flags() {
+    let ok = parse_init_grok(&args(&[
+        "--base-url",
+        "https://gw.example.com/",
+        "--api-key",
+        "sk-secret-123",
+        "--replace",
+        "--brief",
+    ]))
+    .unwrap();
+    assert_eq!(ok.base_url, "https://gw.example.com");
+    assert_eq!(ok.api_key, "sk-secret-123");
+    assert!(ok.replace);
+    assert!(ok.brief);
+
+    let pos = parse_init_grok(&args(&["http://127.0.0.1:8080", "sk-pos-key"])).unwrap();
+    assert_eq!(pos.base_url, "http://127.0.0.1:8080");
+    assert_eq!(pos.api_key, "sk-pos-key");
+
+    let err = parse_init_grok(&args(&[
+        "--unknown=super-secret-value",
+        "--base-url",
+        "https://gw.example.com",
+        "--api-key",
+        "sk-secret-123",
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(!err.contains("super-secret-value"), "{err}");
+    assert!(err.contains("--unknown"), "{err}");
+}
+
+#[test]
+fn parse_grok_subcommands_and_passthrough() {
+    assert_eq!(parse(&args(&["status"])).unwrap(), GrokCommand::Status);
+    assert_eq!(parse(&args(&["logout"])).unwrap(), GrokCommand::Logout);
+    assert_eq!(
+        parse(&args(&["--", "--model", "grok-4"])).unwrap(),
+        GrokCommand::Run(args(&["--model", "grok-4"]))
+    );
+    assert_eq!(
+        parse(&args(&["-p", "hello"])).unwrap(),
+        GrokCommand::Run(args(&["-p", "hello"]))
+    );
+    assert!(parse(&args(&["status", "extra"])).is_err());
+    assert!(parse(&args(&["logout", "extra"])).is_err());
+}
+
+#[test]
+fn child_environment_sets_transparent_proxy_and_clears_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shims = tmp.path().join("shims");
+    let other = tmp.path().join("bin");
+    std::fs::create_dir_all(&shims).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let search = std::env::join_paths([&shims, &other]).unwrap();
+    let endpoint: SocketAddr = "127.0.0.1:43210".parse().unwrap();
+    let ca_path = "/tmp/test-ca.crt";
+
+    let (remove, set) = child_environment(endpoint, ca_path, &search, &shims, 0);
+    for key in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "GROK_EXTRA_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "XAI_API_KEY",
+        "GROK_API_KEY",
+        "CLI_CHAT_PROXY_BASE_URL",
+    ] {
+        assert!(remove.contains(&key), "missing conflicting key {key}");
+    }
+
+    let get = |name: &str| -> Option<OsString> {
+        set.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        get("HTTPS_PROXY"),
+        Some(OsString::from("http://127.0.0.1:43210"))
+    );
+    assert_eq!(
+        get("https_proxy"),
+        Some(OsString::from("http://127.0.0.1:43210"))
+    );
+    assert_eq!(
+        get("HTTP_PROXY"),
+        Some(OsString::from("http://127.0.0.1:43210"))
+    );
+    assert_eq!(
+        get("http_proxy"),
+        Some(OsString::from("http://127.0.0.1:43210"))
+    );
+    assert_eq!(get("NO_PROXY"), Some(OsString::from(GROK_LOCAL_NO_PROXY)));
+    assert_eq!(get("no_proxy"), Some(OsString::from(GROK_LOCAL_NO_PROXY)));
+    assert_eq!(get("GROK_EXTRA_CA_BUNDLE"), Some(OsString::from(ca_path)));
+    assert_eq!(get("SSL_CERT_FILE"), Some(OsString::from(ca_path)));
+    assert_eq!(get("OTEL_TRACES_EXPORTER"), Some(OsString::from("none")));
+
+    let child_path = get("PATH").unwrap();
+    let entries: Vec<PathBuf> = std::env::split_paths(&child_path).collect();
+    assert!(!entries.contains(&shims));
+    assert!(entries.contains(&other));
+}
+
+#[test]
+fn auth_json_placeholder_conflict_backup_replace_and_logout_preserve_unrelated_scopes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let grok_home = tmp.path().join("grok-home");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&grok_home).unwrap();
+    let auth_path = grok_home.join("auth.json");
+    let config_toml = grok_home.join("config.toml");
+    std::fs::write(&config_toml, "theme = \"dark\"\n").unwrap();
+
+    // Seed an existing real xAI login + an unrelated enterprise OIDC scope.
+    let real_auth = serde_json::json!({
+        XAI_AUTH_SCOPE: {
+            "key": "real-xai-jwt-token",
+            "auth_mode": "oidc",
+            "create_time": "2026-01-01T00:00:00Z",
+            "user_id": "real-user",
+            "email": "real@example.com",
+            "refresh_token": "real-xai-refresh-token",
+            "oidc_issuer": "https://auth.x.ai",
+            "oidc_client_id": "b1a00492-073a-47ea-816f-4c329264a828"
+        },
+        "https://corp.okta.example::client-1": {
+            "key": "corp-token",
+            "auth_mode": "oidc",
+            "create_time": "2026-01-01T00:00:00Z",
+            "user_id": "corp-user",
+            "email": "corp@example.com"
+        }
+    });
+    crate::private_file::write(&auth_path, &serde_json::to_vec_pretty(&real_auth).unwrap())
+        .unwrap();
+
+    // Without --replace: refused!
+    let err = check_auth_json_conflict(&auth_path, None, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--replace"), "{err}");
+
+    // With --replace: returns backup bytes and preserves the other scope.
+    let (mut map, backup_raw) = check_auth_json_conflict(&auth_path, None, true).unwrap();
+    let backup = backup_auth_json_once(
+        &auth_path,
+        backup_raw.as_deref().unwrap(),
+        "20261230-000000",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(backup.is_file());
+
+    let act = gw_store::commit_gateway_mode(&root, "https://gw.example.com", "sk-key-1").unwrap();
+    map.insert(
+        XAI_AUTH_SCOPE.to_string(),
+        build_placeholder_auth_entry(
+            act.placeholder_access.expose(),
+            act.placeholder_refresh.expose(),
+        ),
+    );
+    write_auth_map_atomic(&auth_path, &map).unwrap();
+
+    // Verify auth.json parses cleanly and has exact expected fields + preserved corp scope.
+    let gw = gw_store::read_gateway_strict(&root).unwrap().unwrap();
+    let active = gw.active.as_ref().unwrap();
+    match read_auth_file(&auth_path) {
+        AuthFileRead::Map { map, .. } => {
+            assert!(entry_matches_creds(
+                map.get(XAI_AUTH_SCOPE).unwrap(),
+                active
+            ));
+            assert!(map.contains_key("https://corp.okta.example::client-1"));
+        }
+        other => panic!("unexpected read_auth_file: {other:?}"),
+    }
+
+    // Re-running without --replace now succeeds because the entry is ours!
+    let (_, second_backup) = check_auth_json_conflict(&auth_path, Some(&gw), false).unwrap();
+    assert!(second_backup.is_none());
+
+    // Logout removes ONLY our placeholder scope and preserves the unrelated corp scope.
+    let msg = remove_placeholder_from_auth_json(&auth_path, Some(&gw)).unwrap();
+    assert!(msg.contains("kept other scopes"), "{msg}");
+    match read_auth_file(&auth_path) {
+        AuthFileRead::Map { map, .. } => {
+            assert!(!map.contains_key(XAI_AUTH_SCOPE));
+            assert!(map.contains_key("https://corp.okta.example::client-1"));
+        }
+        other => panic!("unexpected auth.json after logout: {other:?}"),
+    }
+
+    // config.toml was NEVER modified!
+    assert_eq!(
+        std::fs::read_to_string(&config_toml).unwrap(),
+        "theme = \"dark\"\n"
+    );
+}
+
+#[test]
+fn doctor_grok_validates_config_auth_shim_and_binary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let root = home.join(".aitp");
+    let grok_home = home.join(".grok");
+    let bin_dir = tmp.path().join("real-bin");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&grok_home).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    // Create a fake official `grok` executable.
+    let fake_grok = bin_dir.join(if cfg!(windows) { "grok.exe" } else { "grok" });
+    std::fs::write(&fake_grok, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let paths = Paths {
+        root: root.clone(),
+        home: home.clone(),
+        grok_home: grok_home.clone(),
+    };
+    let act = gw_store::commit_gateway_mode(&root, "https://gw.example.com", "sk-key-1").unwrap();
+    let mut map = BTreeMap::new();
+    map.insert(
+        XAI_AUTH_SCOPE.to_string(),
+        build_placeholder_auth_entry(
+            act.placeholder_access.expose(),
+            act.placeholder_refresh.expose(),
+        ),
+    );
+    write_auth_map_atomic(&grok_home.join("auth.json"), &map).unwrap();
+    std::fs::create_dir_all(paths.shims()).unwrap();
+    write_entry(&paths.shims(), &root).unwrap();
+
+    let mut report = crate::DoctorReport::new();
+    let url = check_grok_with(&mut report, None, &paths, bin_dir.as_os_str());
+    assert_eq!(url.as_deref(), Some("https://gw.example.com"));
+    assert_eq!(report.counts().0, 0);
+}
+
+#[test]
+fn shell_block_add_and_remove_round_trip() {
+    let shims = Path::new("/tmp/test-root/shims");
+    let block = render_shell_block(shims);
+    assert!(block.contains("grok entry"));
+    let (added, added_nl) = edit_shell_text("export FOO=1", &block, None)
+        .unwrap()
+        .unwrap();
+    assert!(added_nl);
+    assert!(added.starts_with("export FOO=1\n"));
+    assert!(added.contains(&block));
+
+    // Idempotent second edit.
+    assert!(
+        edit_shell_text(&added, &block, Some((&block, true)))
+            .unwrap()
+            .is_none()
+    );
+
+    // Exact removal restores original text byte-for-byte.
+    let removed = remove_shell_block(&added, Some((&block, true)), &block)
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed, "export FOO=1");
+}

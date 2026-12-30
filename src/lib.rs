@@ -71,6 +71,8 @@ mod gateway;
 // The kernel's test Gateway extension (unit-test runtime fallback).
 #[cfg(test)]
 mod gateway_test;
+mod grok_cli;
+mod grok_gateway;
 mod local_proxy;
 mod local_secret;
 // Model mapping: classification, decision, body rewrite, per-request plan.
@@ -435,9 +437,11 @@ fn run_with_args(
     brand::install(distribution)?;
     runtime::install(context)?;
     provider_profiles::install(features)?;
-    // `agy` (the entry `init-antigravity` or `aitp agy login` puts first on
-    // PATH): agy's own arguments, never this program's hidden commands nor selectors.
-    let entry = agy_cli::invoked_as_entry();
+    // `agy` / `grok` (the entries put first on PATH): pass their own
+    // arguments directly, never this program's hidden commands nor selectors.
+    let agy_entry = agy_cli::invoked_as_entry();
+    let grok_entry = !agy_entry && grok_cli::invoked_as_entry();
+    let entry = agy_entry || grok_entry;
     // The single service's own entry (hidden; unknown in a distribution
     // with one service per environment, where it is parsed as before).
     if !entry
@@ -463,11 +467,15 @@ fn run_with_args(
     {
         return service_ops::run_refresh(&args[1..]);
     }
-    let (mut selector, command) = if entry {
+    let (mut selector, command) = if agy_entry {
         // Resolve entry root BEFORE inspecting mode (`B9`).
         // Windows: runs the program the entry records (never returns).
         agy_cli::prepare_entry()?;
         let command = Command::Agy(agy_cli::parse_entry(&args)?);
+        (None, command)
+    } else if grok_entry {
+        grok_cli::prepare_entry()?;
+        let command = Command::Grok(grok_cli::parse_entry(&args)?);
         (None, command)
     } else {
         let selector = environment_scope::parse_selector(&mut args)?;
@@ -507,9 +515,9 @@ fn run_with_args(
             brand_product = BRAND.product_name
         );
     }
-    // Reject explicit selectors for default-root Antigravity commands BEFORE
-    // `service_ops::dispatch` so selectors like `--environment all` are never
-    // silently stripped (`B11`).
+    // Reject explicit selectors for default-root Antigravity and Grok commands
+    // BEFORE `service_ops::dispatch` so selectors like `--environment all` are
+    // never silently stripped (`B11`).
     if selector.is_some()
         && matches!(
             command,
@@ -521,6 +529,9 @@ fn run_with_args(
                     product: DesktopProduct::Antigravity,
                     ..
                 }
+                | Command::Grok(_)
+                | Command::InitGrok(_)
+                | Command::Doctor(DoctorTarget::Grok)
         )
     {
         let name = match command {
@@ -531,6 +542,9 @@ fn run_with_args(
                 product: DesktopProduct::Antigravity,
                 ..
             } => "desktop antigravity",
+            Command::InitGrok(_) => "init-grok",
+            Command::Doctor(DoctorTarget::Grok) => "doctor grok",
+            Command::Grok(_) => "grok",
             _ => "agy",
         };
         bail!(
@@ -585,6 +599,7 @@ fn run_with_args(
                 println!("{}", agy_providers::usage_tail());
             }
             println!("{}", agy_cli::usage_lines());
+            println!("{}", grok_cli::usage_lines());
             Ok(())
         }
         Command::Profiles(command) => provider_cli::run(command),
@@ -614,9 +629,11 @@ fn run_with_args(
         Command::Init(init) => init_claude(init),
         Command::InitCodex(init) => init_codex(init),
         Command::InitAntigravity(init) => agy_cli::init_antigravity(init),
+        Command::InitGrok(init) => grok_cli::init_grok(init),
         Command::Claude(args) => claude_launcher::run(&args),
         Command::Codex(args) => run_codex(&args),
         Command::Agy(command) => agy_cli::run(command),
+        Command::Grok(command) => grok_cli::run(command),
         Command::VSCode => configure_vscode(),
         Command::Desktop { product, args } => run_desktop(product, &args),
         Command::Uninstall(args) => uninstall::run(args),
@@ -710,6 +727,23 @@ fn run_in_each_environment(command: &Command) -> Result<()> {
             Err(error) => failed.push(format!("Antigravity ({error})")),
         }
     }
+    if matches!(command, Command::Doctor(DoctorTarget::All))
+        && let Ok((_, root)) = environment_scope::layout()
+        && grok_gateway::has_active_or_invalid_grok(&root)
+    {
+        println!("== Grok: {} doctor grok ==", BRAND.binary_name);
+        std::io::stdout().flush().ok();
+        let status = ProcessCommand::new(&exe)
+            .args(["doctor", "grok"])
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => failed.push(format!("Grok ({s})")),
+            Err(error) => failed.push(format!("Grok ({error})")),
+        }
+    }
     if !failed.is_empty() {
         bail!("failed in the {} check(s)", failed.join(", "));
     }
@@ -735,6 +769,7 @@ enum Command {
     Init(InitArgs),
     InitCodex(InitArgs),
     InitAntigravity(agy_cli::InitAntigravityArgs),
+    InitGrok(grok_cli::InitGrokArgs),
     Claude(Vec<String>),
     Codex(Vec<String>),
     VSCode,
@@ -762,6 +797,8 @@ enum Command {
     AgyProviders(agy_providers::AgyProviderCommand),
     /// `agy …` (AITP only).
     Agy(agy_cli::AgyCommand),
+    /// `grok …` (transparent local HTTPS proxy launcher & status/logout).
+    Grok(grok_cli::GrokCommand),
     #[cfg(target_os = "linux")]
     RunLinuxBackgroundProxy,
     #[cfg(target_os = "windows")]
@@ -867,6 +904,7 @@ fn parse_command(args: &[String]) -> Result<Command> {
                 Some("antigravity") if args.len() == 2 => {
                     Ok(Command::Doctor(DoctorTarget::Antigravity))
                 }
+                Some("grok") if args.len() == 2 => Ok(Command::Doctor(DoctorTarget::Grok)),
                 Some(value) => bail!("Unexpected doctor target: {value}\n\n{USAGE}"),
             };
         }
@@ -882,6 +920,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
             return Ok(Command::InitAntigravity(agy_cli::parse_init_antigravity(
                 &args[1..],
             )?));
+        }
+        "init-grok" => {
+            return Ok(Command::InitGrok(grok_cli::parse_init_grok(&args[1..])?));
         }
         "claude" => {
             let mut claude_args = args[1..].to_vec();
@@ -913,6 +954,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
         }
         "agy" => {
             return agy_cli::parse(&args[1..]).map(Command::Agy);
+        }
+        "grok" => {
+            return grok_cli::parse(&args[1..]).map(Command::Grok);
         }
         "rotate-secret" if policy().cli == Cli::Multi => {
             return parse_no_arg_command(
@@ -1001,6 +1045,7 @@ enum DoctorTarget {
     Claude,
     Codex,
     Antigravity,
+    Grok,
 }
 
 /// Commands that write provider-profile state (the store, its journal, or
@@ -1014,8 +1059,9 @@ fn private_state_gate(
     strict_private_files: bool,
     windows_build: Option<u32>,
 ) -> Result<()> {
-    let always_private = matches!(command, Command::InitAntigravity(_))
-        || matches!(command, Command::Agy(agy) if agy.writes_private_state());
+    let always_private = matches!(command, Command::InitAntigravity(_) | Command::InitGrok(_))
+        || matches!(command, Command::Agy(agy) if agy.writes_private_state())
+        || matches!(command, Command::Grok(grok) if grok.writes_private_state());
     let writes_private_state = matches!(
         command,
         Command::Init(_)
@@ -2095,7 +2141,7 @@ fn refuse_foreign_targets(command: &Command) -> Result<()> {
             true,
             args.configure_vscode_editor || args.trust_vscode_ca,
         ),
-        Command::InitAntigravity(_) => (false, false, false),
+        Command::InitAntigravity(_) | Command::InitGrok(_) => (false, false, false),
         Command::VSCode => (false, true, true),
         _ => return Ok(()),
     };
@@ -6980,16 +7026,31 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
             .as_ref()
             .zip(root.as_deref())
             .is_some_and(|(c, r)| agy_cli::is_standalone_agy_only(c, r));
+    let standalone_grok = matches!(target, DoctorTarget::All)
+        && !standalone_agy
+        && cfg
+            .as_ref()
+            .zip(root.as_deref())
+            .is_some_and(|(c, r)| grok_cli::is_standalone_grok_only(c, r));
     let only_agy = target == DoctorTarget::Antigravity || standalone_agy;
-    let check_claude = !only_agy && matches!(target, DoctorTarget::All | DoctorTarget::Claude);
-    let check_codex = !only_agy && matches!(target, DoctorTarget::All | DoctorTarget::Codex);
-    // Gate implicit Agy checks in bare `doctor` on authoritative active or
+    let only_grok = target == DoctorTarget::Grok || standalone_grok;
+    let only_sidecar = only_agy || only_grok;
+    let check_claude = !only_sidecar && matches!(target, DoctorTarget::All | DoctorTarget::Claude);
+    let check_codex = !only_sidecar && matches!(target, DoctorTarget::All | DoctorTarget::Codex);
+    // Gate implicit Agy/Grok checks in bare `doctor` on authoritative active or
     // invalid listener state (`B11`).
     let check_agy = target == DoctorTarget::Antigravity
         || (matches!(target, DoctorTarget::All)
+            && !only_grok
             && root
                 .as_deref()
                 .is_some_and(agy_gateway::has_active_or_invalid_agy));
+    let check_grok = target == DoctorTarget::Grok
+        || (matches!(target, DoctorTarget::All)
+            && !only_agy
+            && root
+                .as_deref()
+                .is_some_and(grok_gateway::has_active_or_invalid_grok));
 
     // These checks apply Claude Code's conflict rules; program-managed Codex
     // launchers set their own child-only routing environment.
@@ -7000,9 +7061,11 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
     }
 
     if let Some(cfg) = &cfg {
-        check_app_config_with(&mut report, cfg, !only_agy);
+        check_app_config_with(&mut report, cfg, !only_sidecar);
         if standalone_agy {
             report.ok("default route", "not configured (Antigravity-only mode)");
+        } else if standalone_grok {
+            report.ok("default route", "not configured (Grok-only mode)");
         }
         if check_claude {
             check_provider_route(&mut report, cfg, ProviderKind::Claude);
@@ -7050,6 +7113,11 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
     } else {
         None
     };
+    let grok_gateway_url = if check_grok {
+        grok_cli::check_grok(&mut report, cfg.as_ref())
+    } else {
+        None
+    };
 
     if let Some(cfg) = &cfg {
         match read_runtime_ca(cfg) {
@@ -7086,11 +7154,15 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
         }
         let health_base = if only_agy {
             agy_gateway_url.as_deref()
+        } else if only_grok {
+            grok_gateway_url.as_deref()
         } else {
             Some(match target {
                 DoctorTarget::Claude => provider_route(cfg, ProviderKind::Claude).0,
                 DoctorTarget::Codex => provider_route(cfg, ProviderKind::Codex).0,
-                DoctorTarget::All | DoctorTarget::Antigravity => cfg.base_url.as_str(),
+                DoctorTarget::All | DoctorTarget::Antigravity | DoctorTarget::Grok => {
+                    cfg.base_url.as_str()
+                }
             })
         };
         if let Some(health_base) = health_base.filter(|u| !u.trim().is_empty()) {
@@ -7123,7 +7195,7 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
                 format!("{brand_product} egress", brand_product = BRAND.product_name),
                 health_base,
             )];
-            if !only_agy {
+            if !only_sidecar {
                 egress_checks.push((
                     "Claude downloads egress".to_string(),
                     "https://downloads.claude.ai",
@@ -7142,6 +7214,14 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
                         report.warn("Antigravity Gateway health", msg)
                     }
                     Err(err) => report.error("Antigravity Gateway health", format!("{err:#}")),
+                }
+            } else if only_grok {
+                match runtime.block_on(check_antigravity_gateway_health(health_base, &egress)) {
+                    Ok(AntigravityHealth::Ok(msg)) => report.ok("Grok Gateway health", msg),
+                    Ok(AntigravityHealth::ReachableUnverified(msg)) => {
+                        report.warn("Grok Gateway health", msg)
+                    }
+                    Err(err) => report.error("Grok Gateway health", format!("{err:#}")),
                 }
             } else {
                 match runtime.block_on(check_gateway_health(
@@ -7220,7 +7300,7 @@ pub(crate) struct DoctorReport {
 }
 
 impl DoctorReport {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             errors: 0,
             warnings: 0,

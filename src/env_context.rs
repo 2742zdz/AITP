@@ -261,6 +261,13 @@ impl EnvContext {
         }
     }
 
+    /// Grok transparent proxy files: the default environment's directory;
+    /// `None` in an isolated Claude/Codex environment or when the program
+    /// directory cannot be resolved.
+    pub(crate) fn grok_root(&self) -> Option<PathBuf> {
+        self.agy_root()
+    }
+
     /// The Claude Desktop identity root (Linux only); an error when the
     /// program directory cannot be resolved there.
     pub(crate) fn desktop_config_root(&self) -> Result<Option<PathBuf>> {

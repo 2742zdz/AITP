@@ -374,7 +374,7 @@ fn read_secret_from_tty_file(tty: std::fs::File, prompt: &str) -> Result<String>
     Ok(line)
 }
 
-fn read_secret_from_tty(prompt: &str) -> Result<String> {
+pub(crate) fn read_secret_from_tty(prompt: &str) -> Result<String> {
     let bin = BRAND.binary_name;
     #[cfg(unix)]
     {
@@ -2030,6 +2030,10 @@ fn run_login(
 
 // ------------------------------------------------------------------ init-antigravity
 
+pub(crate) fn is_standalone_base_config(cfg: &crate::AppConfig, root: &Path) -> bool {
+    is_standalone_agy_config(cfg, root)
+}
+
 fn is_standalone_agy_config(cfg: &crate::AppConfig, root: &Path) -> bool {
     let no_default = cfg.base_url.trim().is_empty() && cfg.api_key.trim().is_empty();
     let no_providers = cfg.providers.claude.is_none() && cfg.providers.codex.is_none();
@@ -2071,11 +2075,22 @@ fn prepare_antigravity_config_and_ca(
     paths: &Paths,
     timestamp: &str,
 ) -> Result<(crate::AppConfig, bool)> {
+    prepare_standalone_config_and_ca(
+        &paths.root,
+        timestamp,
+        crate::provider_store::Op::AntigravityInit,
+    )
+}
+
+pub(crate) fn prepare_standalone_config_and_ca(
+    root: &Path,
+    timestamp: &str,
+    op: crate::provider_store::Op,
+) -> Result<(crate::AppConfig, bool)> {
     let config_path = crate::app_config_path()?;
     // Open provider-store writer first when Store routing is enabled (`B4`):
     // this recovers any pending store journal before checking config.json.
-    let writer =
-        crate::provider_cli::ConfigWriter::open(crate::provider_store::Op::AntigravityInit)?;
+    let writer = crate::provider_cli::ConfigWriter::open(op)?;
     let existing = crate::app_config::read_app_config_at_if_present(&config_path)?;
     let (config, ca_changed) = if let Some(mut cfg) = existing {
         // Keep base_url, api_key, providers, listen, upstream_proxy untouched.
@@ -2103,8 +2118,8 @@ fn prepare_antigravity_config_and_ca(
             if !cfg.ca_cert_path.trim().is_empty() {
                 require_absent_or_our_ca(&cert_path)?;
             }
-            let target_cert = paths.root.join(crate::CA_FILENAME.get());
-            let target_key = paths.root.join(crate::CA_KEY_FILENAME.get());
+            let target_cert = root.join(crate::CA_FILENAME.get());
+            let target_key = root.join(crate::CA_KEY_FILENAME.get());
             let changed = ensure_private_installation_ca(&target_cert, &target_key, timestamp)?;
             cfg.ca_cert_path = target_cert.to_string_lossy().into_owned();
             cfg.ca_key_path = target_key.to_string_lossy().into_owned();
@@ -2115,10 +2130,10 @@ fn prepare_antigravity_config_and_ca(
             (cfg, changed)
         }
     } else {
-        crate::private_file::create_state_dir(&paths.root)
-            .with_context(|| format!("failed to create {}", paths.root.display()))?;
-        let target_cert = paths.root.join(crate::CA_FILENAME.get());
-        let target_key = paths.root.join(crate::CA_KEY_FILENAME.get());
+        crate::private_file::create_state_dir(root)
+            .with_context(|| format!("failed to create {}", root.display()))?;
+        let target_cert = root.join(crate::CA_FILENAME.get());
+        let target_key = root.join(crate::CA_KEY_FILENAME.get());
         let _ = ensure_private_installation_ca(&target_cert, &target_key, timestamp)?;
         let listen = crate::app_config::select_local_proxy_listen(None)?;
         let cfg = crate::AppConfig {

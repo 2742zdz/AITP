@@ -184,6 +184,11 @@ pub(crate) mod generation;
 #[path = "local_proxy_agy.rs"]
 pub(crate) mod agy;
 
+/// Grok Transparent Local HTTPS Proxy entry point (declared after the log
+/// macro, which it uses).
+#[path = "local_proxy_grok.rs"]
+pub(crate) mod grok;
+
 #[derive(Clone)]
 pub struct Config {
     pub listen: String,
@@ -286,6 +291,11 @@ struct State {
     /// True when startup depends on the Agy listener because no default,
     /// Claude, or Codex route is configured (B5).
     agy_required: bool,
+    /// Grok transparent proxy runtime, when active in the default environment.
+    grok: Option<Arc<grok::GrokRuntime>>,
+    /// True when startup depends on the Grok listener because no default,
+    /// Claude, Codex, or Agy route is configured.
+    grok_required: bool,
 }
 
 /// Why an upstream route cannot be used for forwarding or enrollment.
@@ -594,6 +604,46 @@ where
     let agy_address = agy_publish
         .as_ref()
         .and_then(|(_, listener, _)| listener.local_addr().ok());
+    let (grok_init, grok_publish) = match grok::prepare_activation(&env) {
+        grok::PreparedGrok::None => (None, None),
+        grok::PreparedGrok::CleanupStale { dir } => {
+            crate::grok_gateway::cleanup_stale_endpoint(&dir, None);
+            (None, None)
+        }
+        grok::PreparedGrok::Active { dir, activation } => {
+            let mut reserved = vec![];
+            if let Ok(main) = cfg.listen.parse::<SocketAddr>() {
+                reserved.push(main.port());
+            }
+            reserved.extend(crate::claude_desktop::preferred_port(
+                cfg.desktop_config_root.as_deref(),
+                &cfg.listen,
+            ));
+            reserved.extend(agy_address.map(|a| a.port()));
+            match grok::bind_listener(&dir, &reserved).await {
+                Ok(listener) => {
+                    if let Some(desired) = grok::desired_endpoint(&activation) {
+                        (
+                            Some((dir.clone(), activation)),
+                            Some((dir, listener, desired)),
+                        )
+                    } else {
+                        crate::grok_gateway::cleanup_stale_endpoint(&dir, None);
+                        (None, None)
+                    }
+                }
+                Err(error) => {
+                    crate::grok_gateway::cleanup_stale_endpoint(&dir, None);
+                    eprintln!("grok listener unavailable: {error:#}");
+                    (None, None)
+                }
+            }
+        }
+    };
+    let grok_address = grok_publish
+        .as_ref()
+        .and_then(|(_, listener, _)| listener.local_addr().ok());
+    let extra_listens: Vec<SocketAddr> = agy_address.into_iter().chain(grok_address).collect();
     let codex_runtime = explicit_codex_runtime.or_else(|| {
         (crate::policy().cli == crate::Cli::Multi)
             .then(|| {
@@ -605,12 +655,13 @@ where
     let track_system = crate::policy().claude_routing == crate::ClaudeRouting::Store
         || codex_runtime.is_some()
         || (crate::policy().cli == crate::Cli::Multi && agy_init.is_some());
-    let mut state = State::build_with_agy_and_system(
+    let mut state = State::build_with_agy_grok_and_system(
         cfg,
         env,
         None,
-        &agy_address.into_iter().collect::<Vec<_>>(),
+        &extra_listens,
         agy_init,
+        grok_init,
         track_system,
     )?;
     state.profiles = profiles.map(Arc::new);
@@ -702,13 +753,38 @@ where
     } else if state.agy_required {
         bail!("agy listener is required because no other usable route is configured");
     }
+    let mut grok_listener = None;
+    let mut grok_lease: Option<grok::EndpointLease> = None;
+    if let Some((dir, listener, desired)) = grok_publish {
+        let address = listener
+            .local_addr()
+            .context("failed to read bound grok listener address")?;
+        if let Some(lease) = grok::publish_or_degrade(
+            &dir,
+            address,
+            &state.listen,
+            &desired,
+            None,
+            state.grok_required,
+        )? {
+            eprintln!("grok listener on http://{address}");
+            grok_listener = Some(listener);
+            grok_lease = Some(lease);
+        }
+    } else if state.grok_required {
+        bail!("grok listener is required because no other usable route is configured");
+    }
     eprintln!(
         "{brand_binary} local proxy listening on http://{}",
         state.listen,
         brand_binary = BRAND.binary_name
     );
     if state.default_route.base_url.is_empty() {
-        eprintln!("running in Antigravity-only mode (no default Claude/OpenAI route)");
+        if state.grok.is_some() && state.agy.is_none() {
+            eprintln!("running in Grok-only mode (no default Claude/OpenAI route)");
+        } else {
+            eprintln!("running in Antigravity-only mode (no default Claude/OpenAI route)");
+        }
     } else {
         eprintln!(
             "forwarding managed Claude/OpenAI traffic to {}",
@@ -784,9 +860,38 @@ where
                     let _ = handle_client_on(state, stream, remote_addr, EntryPoint::Agy).await;
                 });
             }
+            accepted = async {
+                match &grok_listener {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let (stream, remote_addr) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        eprintln!("grok listener stopped after accept error: {error}");
+                        grok_listener = None;
+                        if let Some(mut lease) = grok_lease.take() {
+                            lease.release();
+                        }
+                        if state.grok_required {
+                            return Err(anyhow::Error::new(error)
+                                .context("standalone Grok listener stopped after accept error"));
+                        }
+                        continue;
+                    }
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = handle_client_on(state, stream, remote_addr, EntryPoint::Grok).await;
+                });
+            }
             signal = shutdown() => {
                 signal.context("failed to listen for Ctrl-C")?;
                 if let Some(mut lease) = agy_lease.take() {
+                    lease.release();
+                }
+                if let Some(mut lease) = grok_lease.take() {
                     lease.release();
                 }
                 _agy_poller = None;
@@ -828,6 +933,7 @@ impl State {
         Self::build_with_agy(cfg, env, managed, extra_listens, None)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn build_with_agy(
         cfg: Config,
         env: Arc<EnvContext>,
@@ -835,22 +941,49 @@ impl State {
         extra_listens: &[SocketAddr],
         agy_init: Option<(std::path::PathBuf, crate::agy_gateway::ResolvedActivation)>,
     ) -> Result<Self> {
-        Self::build_with_agy_and_system(
+        Self::build_with_agy_grok_and_system(
             cfg,
             env,
             managed,
             extra_listens,
             agy_init,
+            None,
             crate::policy().claude_routing == crate::ClaudeRouting::Store,
         )
     }
 
-    fn build_with_agy_and_system(
+    fn build_with_agy_and_grok(
         cfg: Config,
         env: Arc<EnvContext>,
         managed: Option<&generation::ManagedSet>,
         extra_listens: &[SocketAddr],
         agy_init: Option<(std::path::PathBuf, crate::agy_gateway::ResolvedActivation)>,
+        grok_init: Option<(
+            std::path::PathBuf,
+            crate::grok_gateway::ResolvedGrokActivation,
+        )>,
+    ) -> Result<Self> {
+        Self::build_with_agy_grok_and_system(
+            cfg,
+            env,
+            managed,
+            extra_listens,
+            agy_init,
+            grok_init,
+            crate::policy().claude_routing == crate::ClaudeRouting::Store,
+        )
+    }
+
+    fn build_with_agy_grok_and_system(
+        cfg: Config,
+        env: Arc<EnvContext>,
+        managed: Option<&generation::ManagedSet>,
+        extra_listens: &[SocketAddr],
+        agy_init: Option<(std::path::PathBuf, crate::agy_gateway::ResolvedActivation)>,
+        grok_init: Option<(
+            std::path::PathBuf,
+            crate::grok_gateway::ResolvedGrokActivation,
+        )>,
         track_system: bool,
     ) -> Result<Self> {
         ensure_rustls_crypto_provider();
@@ -869,7 +1002,8 @@ impl State {
             );
         }
         let has_active_agy = agy_init.is_some();
-        let default_route = if has_active_agy
+        let has_active_grok = grok_init.is_some();
+        let default_route = if (has_active_agy || has_active_grok)
             && cfg.base_url.trim().is_empty()
             && cfg.api_key.trim().is_empty()
         {
@@ -877,7 +1011,7 @@ impl State {
                 base_url: String::new(),
                 api_key: Zeroizing::new(String::new()),
                 unusable: Some(RouteUnusable::NotConfigured(format!(
-                    "default {brand_product} route is not configured in standalone Antigravity-only mode; requests on this route are refused. Run `{bin} init` or `{bin} init-codex` to configure it.",
+                    "default {brand_product} route is not configured in standalone mode; requests on this route are refused. Run `{bin} init` or `{bin} init-codex` to configure it.",
                     brand_product = BRAND.product_name,
                     bin = BRAND.binary_name,
                 ))),
@@ -936,6 +1070,24 @@ impl State {
         // Prewarm active Antigravity Gateway ONLY for https non-loopback
         // destinations (N1).
         if let Some((_, crate::agy_gateway::ResolvedActivation::Gateway { creds, .. })) = &agy_init
+            && let Ok(url) = Url::parse(&creds.base_url)
+            && url.scheme() == "https"
+            && let Some(host) = url.host()
+        {
+            let is_loopback = match host {
+                url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            };
+            if !is_loopback
+                && let (Some(host_str), Some(port)) = (url.host_str(), url.port_or_known_default())
+            {
+                gateways.push((host_str.to_string(), port));
+            }
+        }
+        // Prewarm active Grok Gateway ONLY for https non-loopback destinations.
+        if let Some((_, crate::grok_gateway::ResolvedGrokActivation::Gateway { creds, .. })) =
+            &grok_init
             && let Ok(url) = Url::parse(&creds.base_url)
             && url.scheme() == "https"
             && let Some(host) = url.host()
@@ -1046,6 +1198,15 @@ impl State {
             _ => None,
         });
 
+        let grok = grok_init.and_then(|(_, activation)| match activation {
+            crate::grok_gateway::ResolvedGrokActivation::Gateway {
+                creds,
+                config_digest,
+                ..
+            } => Some(Arc::new(grok::GrokRuntime::new(creds, config_digest))),
+            _ => None,
+        });
+
         let has_usable_independent_route = default_route.unusable.is_none()
             || claude_route
                 .as_ref()
@@ -1053,7 +1214,8 @@ impl State {
             || codex_route
                 .as_ref()
                 .is_some_and(|route| route.unusable.is_none());
-        let agy_required = !has_usable_independent_route;
+        let agy_required = !has_usable_independent_route && grok.is_none();
+        let grok_required = !has_usable_independent_route && agy.is_none() && grok.is_some();
 
         Ok(Self {
             listen: cfg.listen,
@@ -1082,6 +1244,8 @@ impl State {
             desktop_guard: None,
             agy,
             agy_required,
+            grok,
+            grok_required,
         })
     }
 
@@ -1142,6 +1306,9 @@ impl State {
             && let Some(route) = gw.configured_route()
         {
             routes.push(route);
+        }
+        if let Some(grok_rt) = self.grok.as_deref() {
+            routes.push(grok_rt.configured_route());
         }
         let session = self.gateway.start(GatewayStart {
             state_dir: self.gateway_state_dir.clone(),
@@ -1430,6 +1597,9 @@ enum EntryPoint {
     /// AITP only: agy's own listener with its own routing table (see
     /// `local_proxy_agy.rs`); never reaches the main entry's handling.
     Agy,
+    /// Grok transparent proxy listener with its own routing table (see
+    /// `local_proxy_grok.rs`); never reaches the main entry's handling.
+    Grok,
 }
 
 impl EntryPoint {
@@ -1444,6 +1614,7 @@ impl EntryPoint {
             Self::Agy => {
                 host == agy::OAUTH_HOST || host == agy::USERINFO_HOST || host == agy::CLOUDCODE_HOST
             }
+            Self::Grok => host == grok::AUTH_HOST || host == grok::CHAT_PROXY_HOST,
         }
     }
 }
@@ -1477,6 +1648,9 @@ async fn handle_client_on(
 ) -> Result<()> {
     if entry == EntryPoint::Agy {
         return agy::serve_connection(state, stream).await;
+    }
+    if entry == EntryPoint::Grok {
+        return grok::serve_connection(state, stream).await;
     }
     let peer = stream
         .peer_addr()
