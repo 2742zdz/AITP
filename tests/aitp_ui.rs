@@ -409,6 +409,17 @@ impl Ui {
         self.seal_with(self.seal.as_ref().unwrap(), path, baseline, plain)
     }
 
+    /// Field-scoped sealing used by Codex / Antigravity routes (`api_key` vs
+    /// `proxy`) to prevent cross-field ciphertext substitution.
+    fn seal_field(&self, path: &str, baseline: &str, field: &str, plain: &str) -> Value {
+        self.seal_with(
+            self.seal.as_ref().unwrap(),
+            path,
+            &format!("{baseline}\n{field}"),
+            plain,
+        )
+    }
+
     fn seal_with(&self, key: &str, path: &str, baseline: &str, plain: &str) -> Value {
         let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(key)
@@ -2733,4 +2744,964 @@ fn environment_routes_follow_the_layout_after_start() {
         assert_eq!(plain.json()["error"], "layout_unsupported");
         assert_served(&ui);
     }
+}
+
+type HealthSeen = Arc<Mutex<Vec<(String, String, Vec<(String, String)>)>>>;
+
+/// Custom mock HTTP server for Codex / Antigravity `/health` probe tests:
+/// records `(method, path, headers)` and responds with scripted status.
+struct HealthMock {
+    url: String,
+    seen: HealthSeen,
+}
+
+fn health_mock(status: u16, extra_header: Option<(&'static str, &'static str)>) -> HealthMock {
+    let listener = loopback_listener();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            let mut lines = text.split("\r\n");
+            let first = lines.next().unwrap_or_default();
+            let mut parts = first.split(' ');
+            let method = parts.next().unwrap_or_default().to_string();
+            let path = parts.next().unwrap_or_default().to_string();
+            let headers: Vec<(String, String)> = lines
+                .filter_map(|line| line.split_once(':'))
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                .collect();
+            log.lock().unwrap().push((method, path, headers));
+            let body = r#"{"ok":true}"#;
+            let extra = extra_header
+                .map(|(k, v)| format!("{k}: {v}\r\n"))
+                .unwrap_or_default();
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    HealthMock { url, seen }
+}
+
+/// Codex multi-provider WebUI flow:
+/// - strictly read-only snapshot showing `(pending)` before migration without
+///   writing `codex-providers.json`;
+/// - sealed add (AAD bound to full scoped path) with proxy password redaction;
+/// - sealed edit (empty api_key preserves original key, then key + egress edit);
+/// - hot-switch + config.json projection + refusing active deletion;
+/// - non-billable `/health` test (200 ok, 404 lenient, 302 refused, zero creds);
+/// - delete inactive + diagnostics scrubbing.
+#[test]
+fn codex_ui_snapshot_readonly_and_crud_sealed_and_health_test() {
+    const CODEX_KEY_A: &str = "SENTINEL-CODEX-KEY-AAA111";
+    const CODEX_KEY_B: &str = "SENTINEL-CODEX-KEY-BBB222";
+    const CODEX_KEY_B2: &str = "SENTINEL-CODEX-KEY-CCC333";
+
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    let health_ok = health_mock(200, None);
+    let health_404 = health_mock(404, None);
+    let health_302 = health_mock(302, Some(("Location", "http://127.0.0.1:9/elsewhere")));
+
+    sandbox.init(&gw.url, STORED_KEY);
+    sandbox.run(&[
+        "init-codex",
+        "--base-url",
+        &gw.url,
+        "--api-key",
+        CODEX_KEY_A,
+    ]);
+    // Remove codex-providers.json to verify strictly read-only pending view.
+    let codex_store_path = sandbox.aitp_dir().join("codex-providers.json");
+    assert!(codex_store_path.exists());
+    std::fs::remove_file(&codex_store_path).unwrap();
+
+    let mut ui = sandbox.ui();
+    ui.login();
+
+    // 1. Read-only snapshot shows pending migration without writing to disk.
+    let snap = ui.get("/api/env/default/snapshot");
+    assert_eq!(snap.status, 200, "{}", snap.text());
+    assert!(!snap.text().contains(CODEX_KEY_A));
+    let snap_json = snap.json();
+    assert_eq!(snap_json["codex"]["supported"], true);
+    assert_eq!(snap_json["codex"]["configured"], true);
+    assert_eq!(snap_json["codex"]["pending_migration"], true);
+    assert_eq!(snap_json["codex"]["baseline"], "pending");
+    assert!(snap_json["codex"]["active_id"].is_null());
+    assert_eq!(snap_json["codex"]["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(snap_json["codex"]["providers"][0]["id"], "(pending)");
+    assert_eq!(snap_json["codex"]["providers"][0]["credential"], "****A111");
+    assert!(
+        !codex_store_path.exists(),
+        "read-only snapshot must NOT trigger persistent migration"
+    );
+
+    // 2. Wrong AAD path AND cross-field ciphertext substitution (`proxy` -> `api_key`) are rejected.
+    let add_path = "/api/env/default/codex/providers";
+    let bad_aad = ui.post(
+        add_path,
+        &json!({
+            "baseline": "pending",
+            "name": "Codex B",
+            "base_url": health_ok.url,
+            "api_key": ui.seal_field("/api/codex/providers", "pending", "api_key", CODEX_KEY_B),
+            "egress": {"mode": "inherit"},
+            "activate": false,
+        }),
+    );
+    assert_eq!(bad_aad.status, 400, "{}", bad_aad.text());
+    assert_eq!(bad_aad.json()["error"], "credential_sealed");
+
+    let proxy_url = format!("http://puser:{PROXY_PASSWORD}@127.0.0.1:7890");
+    let cross_field = ui.post(
+        add_path,
+        &json!({
+            "baseline": "pending",
+            "name": "Codex CrossField",
+            "base_url": health_ok.url,
+            "api_key": ui.seal_field(add_path, "pending", "proxy", &proxy_url),
+            "egress": {"mode": "inherit"},
+        }),
+    );
+    assert_eq!(cross_field.status, 400, "{}", cross_field.text());
+    assert_eq!(cross_field.json()["error"], "credential_sealed");
+
+    // 2b. Failed mutation while pending MUST NOT persist `codex-providers.json`!
+    let failed_dup_name = snap_json["codex"]["providers"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let failed_add = ui.post(
+        add_path,
+        &json!({
+            "baseline": "pending",
+            "name": failed_dup_name,
+            "base_url": health_ok.url,
+            "api_key": ui.seal_field(add_path, "pending", "api_key", CODEX_KEY_B),
+            "egress": {"mode": "inherit"},
+        }),
+    );
+    assert_eq!(failed_add.status, 400, "{}", failed_add.text());
+    assert_eq!(failed_add.json()["error"], "name_taken");
+    assert!(
+        !codex_store_path.exists(),
+        "failed add while pending must NOT persist codex-providers.json"
+    );
+    let failed_use = ui.post(
+        "/api/env/default/codex/providers/cx_000000000000/use",
+        &json!({"baseline": "pending"}),
+    );
+    assert_eq!(failed_use.status, 404, "{}", failed_use.text());
+    assert!(
+        !codex_store_path.exists(),
+        "404 use while pending must NOT persist codex-providers.json"
+    );
+
+    // 3. Valid sealed add with custom proxy password migrates A and adds B.
+    let added = ui.post(
+        add_path,
+        &json!({
+            "baseline": "pending",
+            "name": "Codex B",
+            "base_url": format!("{}/v1", health_ok.url),
+            "api_key": ui.seal_field(add_path, "pending", "api_key", CODEX_KEY_B),
+            "egress": {"mode": "proxy", "proxy": ui.seal_field(add_path, "pending", "proxy", &proxy_url)},
+            "activate": false,
+        }),
+    );
+    assert_eq!(added.status, 200, "{}", added.text());
+    let added_json = added.json();
+    assert_eq!(added_json["disk"], "committed");
+    let id_b = added_json["id"].as_str().unwrap().to_string();
+    assert!(id_b.starts_with("cx_"), "{id_b}");
+    assert!(codex_store_path.exists());
+
+    // Snapshot now shows migrated store with 2 providers and zero secrets.
+    let snap2 = ui.get("/api/env/default/snapshot");
+    assert_eq!(snap2.status, 200);
+    let snap2_text = snap2.text();
+    for secret in [CODEX_KEY_A, CODEX_KEY_B, PROXY_PASSWORD] {
+        assert!(!snap2_text.contains(secret), "secret leaked in snapshot");
+    }
+    let snap2_json = snap2.json();
+    assert_eq!(snap2_json["codex"]["pending_migration"], false);
+    let baseline = snap2_json["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id_a = snap2_json["codex"]["active_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(id_a.starts_with("cx_"));
+    assert_ne!(id_a, id_b);
+    let prov_b = snap2_json["codex"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id_b)
+        .unwrap();
+    assert_eq!(prov_b["base_url"], health_ok.url);
+    assert_eq!(prov_b["credential"], "****B222");
+    assert_eq!(prov_b["egress"]["mode"], "proxy");
+
+    // 4. Edit with api_key: null preserves CODEX_KEY_B while updating name & egress.
+    let edit_path = format!("/api/env/default/codex/providers/{id_b}/edit");
+    let edited1 = ui.post(
+        &edit_path,
+        &json!({
+            "baseline": baseline,
+            "name": "Codex B Renamed",
+            "api_key": null,
+            "egress": {"mode": "direct"},
+        }),
+    );
+    assert_eq!(edited1.status, 200, "{}", edited1.text());
+    assert_eq!(edited1.json()["disk"], "committed");
+    let on_disk: Value =
+        serde_json::from_slice(&std::fs::read(&codex_store_path).unwrap()).unwrap();
+    let disk_b = on_disk["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id_b)
+        .unwrap();
+    assert_eq!(disk_b["name"], "Codex B Renamed");
+    assert_eq!(disk_b["api_key"], CODEX_KEY_B);
+    assert_eq!(disk_b["egress"]["mode"], "direct");
+
+    // 5. Edit changing origin (host or HTTPS->HTTP downgrade) WITHOUT new api_key MUST be refused!
+    let baseline = ui.snapshot()["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bad_origin_edit = ui.post(
+        &edit_path,
+        &json!({
+            "baseline": baseline,
+            "base_url": "https://other-origin.example",
+            "api_key": null,
+        }),
+    );
+    assert_eq!(bad_origin_edit.status, 400, "{}", bad_origin_edit.text());
+    assert_eq!(bad_origin_edit.json()["error"], "credential_required");
+    // Same-origin HTTPS -> HTTP downgrade without new api_key is also refused.
+    let https_url = health_ok.url.replacen("http://", "https://", 1);
+    let upgrade_with_key = ui.post(
+        &edit_path,
+        &json!({
+            "baseline": baseline,
+            "base_url": https_url,
+            "api_key": ui.seal_field(&edit_path, &baseline, "api_key", CODEX_KEY_B),
+        }),
+    );
+    assert_eq!(upgrade_with_key.status, 200, "{}", upgrade_with_key.text());
+    let baseline = ui.snapshot()["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let downgrade_no_key = ui.post(
+        &edit_path,
+        &json!({
+            "baseline": baseline,
+            "base_url": health_ok.url,
+            "api_key": null,
+        }),
+    );
+    assert_eq!(downgrade_no_key.status, 400, "{}", downgrade_no_key.text());
+    assert_eq!(downgrade_no_key.json()["error"], "credential_required");
+
+    // 5b. Edit with new sealed api_key rotates the key and restores loopback URL.
+    let edited2 = ui.post(
+        &edit_path,
+        &json!({
+            "baseline": baseline,
+            "base_url": health_ok.url,
+            "api_key": ui.seal_field(&edit_path, &baseline, "api_key", CODEX_KEY_B2),
+        }),
+    );
+    assert_eq!(edited2.status, 200, "{}", edited2.text());
+    let on_disk: Value =
+        serde_json::from_slice(&std::fs::read(&codex_store_path).unwrap()).unwrap();
+    let disk_b = on_disk["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id_b)
+        .unwrap();
+    assert_eq!(disk_b["api_key"], CODEX_KEY_B2);
+
+    // 6. Hot-switch to B and verify config.json compatibility projection.
+    let baseline = ui.snapshot()["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let switched = ui.post(
+        &format!("/api/env/default/codex/providers/{id_b}/use"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(switched.status, 200, "{}", switched.text());
+    assert_eq!(switched.json()["active_id"], id_b);
+    let cfg: Value =
+        serde_json::from_slice(&std::fs::read(sandbox.aitp_dir().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(cfg["providers"]["codex"]["base_url"], health_ok.url);
+    assert_eq!(cfg["providers"]["codex"]["api_key"], CODEX_KEY_B2);
+
+    // 7. Refuses deleting active provider B.
+    let baseline = ui.snapshot()["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del_active = ui.post(
+        &format!("/api/env/default/codex/providers/{id_b}/delete"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(del_active.status, 409, "{}", del_active.text());
+    assert_eq!(del_active.json()["error"], "provider_active");
+
+    // 8. Non-billable health test on B (200 -> health, zero credentials sent).
+    let tested = ui.post(
+        &format!("/api/env/default/codex/providers/{id_b}/test"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(tested.status, 200, "{}", tested.text());
+    assert_eq!(tested.json()["ok"], true);
+    assert_eq!(tested.json()["via"], "health");
+    assert_eq!(tested.json()["status"], 200);
+    {
+        let seen = health_ok.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "GET");
+        assert_eq!(seen[0].1, "/health");
+        assert!(
+            !seen[0]
+                .2
+                .iter()
+                .any(|(k, _)| k == "authorization" || k == "x-api-key")
+        );
+    }
+
+    // Add a 404 server and verify Health::Lenient accepts 404 as reachable.
+    let add_404 = ui.post(
+        add_path,
+        &json!({
+            "baseline": baseline,
+            "name": "Codex 404",
+            "base_url": health_404.url,
+            "api_key": ui.seal_field(add_path, &baseline, "api_key", "sk-codex-404-key"),
+            "egress": {"mode": "direct"},
+        }),
+    );
+    assert_eq!(add_404.status, 200, "{}", add_404.text());
+    let id_404 = add_404.json()["id"].as_str().unwrap().to_string();
+    let baseline = ui.snapshot()["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let test_404 = ui.post(
+        &format!("/api/env/default/codex/providers/{id_404}/test"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(test_404.status, 200, "{}", test_404.text());
+    assert_eq!(test_404.json()["ok"], true);
+    assert_eq!(test_404.json()["via"], "health_lenient");
+    assert_eq!(test_404.json()["status"], 404);
+
+    // Add a 302 redirect server and verify redirect is NOT followed.
+    let add_302 = ui.post(
+        add_path,
+        &json!({
+            "baseline": baseline,
+            "name": "Codex 302",
+            "base_url": health_302.url,
+            "api_key": ui.seal_field(add_path, &baseline, "api_key", "sk-codex-302-key"),
+            "egress": {"mode": "direct"},
+        }),
+    );
+    assert_eq!(add_302.status, 200, "{}", add_302.text());
+    let id_302 = add_302.json()["id"].as_str().unwrap().to_string();
+    let baseline = ui.snapshot()["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let test_302 = ui.post(
+        &format!("/api/env/default/codex/providers/{id_302}/test"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(test_302.status, 200, "{}", test_302.text());
+    assert_eq!(test_302.json()["ok"], false);
+    assert_eq!(test_302.json()["stage"], "http");
+    assert_eq!(test_302.json()["status"], 302);
+
+    // 9. Delete inactive provider A succeeds.
+    let del_a = ui.post(
+        &format!("/api/env/default/codex/providers/{id_a}/delete"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(del_a.status, 200, "{}", del_a.text());
+    assert_eq!(del_a.json()["disk"], "committed");
+
+    // 10. Diagnostics includes Codex summary and scrubs every secret.
+    let diag = ui.get("/api/env/default/diagnostics").text();
+    assert!(diag.contains("Codex 服务商"), "{diag}");
+    for secret in [CODEX_KEY_A, CODEX_KEY_B, CODEX_KEY_B2, PROXY_PASSWORD] {
+        assert!(!diag.contains(secret), "secret leaked in diagnostics");
+    }
+}
+
+/// Codex hot-switch through `aitp ui` against a live background proxy:
+/// confirms the running proxy picks up the switch and publishes an
+/// authenticated receipt (`proxy: "applied"`).
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_ui_hot_switch_applies_on_running_proxy() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    let _background = Background(&sandbox);
+    let (code, text) = sandbox.managed(&["init", "--base-url", &gw.url, "--api-key", STORED_KEY]);
+    assert_eq!(code, Some(0), "{text}");
+    let (code, text) = sandbox.managed(&[
+        "init-codex",
+        "--base-url",
+        &gw.url,
+        "--api-key",
+        "sk-codex-live-a",
+    ]);
+    assert_eq!(code, Some(0), "{text}");
+
+    let mut ui = sandbox.ui();
+    ui.login();
+    let baseline = ui.snapshot()["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let add_path = "/api/env/default/codex/providers";
+    let added = ui.post(
+        add_path,
+        &json!({
+            "baseline": baseline,
+            "name": "Codex Live B",
+            "base_url": gw.url,
+            "api_key": ui.seal_field(add_path, &baseline, "api_key", "sk-codex-live-b"),
+            "egress": {"mode": "direct"},
+            "activate": false,
+        }),
+    );
+    assert_eq!(added.status, 200, "{}", added.text());
+    let id_b = added.json()["id"].as_str().unwrap().to_string();
+
+    let baseline = ui.snapshot()["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let switched = ui.post(
+        &format!("/api/env/default/codex/providers/{id_b}/use"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(switched.status, 200, "{}", switched.text());
+    assert_eq!(switched.json()["proxy"], "applied", "{}", switched.text());
+    let snap = ui.snapshot();
+    assert_eq!(snap["codex"]["active_id"], id_b);
+    assert_eq!(snap["codex"]["receipt"]["status"], "applied", "{snap}");
+}
+
+/// Antigravity multi-provider WebUI flow:
+/// - strictly read-only snapshot showing `(pending)` before migration;
+/// - sealed add / edit (empty api_key keeps key, egress update);
+/// - zero-relogin hot-switch preserving `placeholder_refresh` and
+///   `placeholder_access` verbatim in `agy-gateway.json`;
+/// - refusing active deletion + non-billable `/health` test + diagnostics scrubbing.
+#[test]
+fn agy_ui_snapshot_readonly_crud_zero_relogin_and_health_test() {
+    const AGY_KEY_A: &str = "SENTINEL-AGY-KEY-AAA111";
+    const AGY_KEY_B: &str = "SENTINEL-AGY-KEY-BBB222";
+
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    let health_ok = health_mock(200, None);
+    let fake_agy = sandbox.bin.join("agy");
+    std::fs::write(&fake_agy, "#!/bin/sh\necho '1.5.32'\n").unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sandbox.init(&gw.url, STORED_KEY);
+    sandbox.run(&[
+        "init-antigravity",
+        "--base-url",
+        &gw.url,
+        "--api-key",
+        AGY_KEY_A,
+    ]);
+
+    let agy_gw_path = sandbox.aitp_dir().join("agy-gateway.json");
+    let agy_store_path = sandbox.aitp_dir().join("agy-providers.json");
+    assert!(agy_gw_path.exists());
+    assert!(agy_store_path.exists());
+    let initial_gw: Value = serde_json::from_slice(&std::fs::read(&agy_gw_path).unwrap()).unwrap();
+    let orig_refresh = initial_gw["active"]["placeholder_refresh"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_access = initial_gw["active"]["placeholder_access"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_gen = initial_gw["active"]["generation"].as_u64().unwrap();
+
+    // Remove agy-providers.json to verify strictly read-only pending view.
+    std::fs::remove_file(&agy_store_path).unwrap();
+
+    let mut ui = sandbox.ui();
+    ui.login();
+
+    // 1. Read-only snapshot shows pending migration without writing agy-providers.json.
+    let snap = ui.get("/api/env/default/snapshot");
+    assert_eq!(snap.status, 200, "{}", snap.text());
+    assert!(!snap.text().contains(AGY_KEY_A));
+    assert!(!snap.text().contains(&orig_refresh));
+    let snap_json = snap.json();
+    assert_eq!(snap_json["antigravity"]["supported"], true);
+    assert_eq!(snap_json["antigravity"]["configured"], true);
+    assert_eq!(snap_json["antigravity"]["pending_migration"], true);
+    assert_eq!(snap_json["antigravity"]["baseline"], "pending");
+    assert_eq!(snap_json["antigravity"]["providers"][0]["id"], "(pending)");
+    assert!(
+        !agy_store_path.exists(),
+        "read-only snapshot must NOT create agy-providers.json"
+    );
+
+    // 2. Rejects remote plain http:// URL for Antigravity, AND failed pending writes
+    //    must NOT persist agy-providers.json!
+    let add_path = "/api/env/default/agy/providers";
+    let bad_url = ui.post(
+        add_path,
+        &json!({
+            "baseline": "pending",
+            "name": "Bad Remote HTTP",
+            "base_url": "http://remote.example",
+            "api_key": ui.seal_field(add_path, "pending", "api_key", AGY_KEY_B),
+            "egress": {"mode": "inherit"},
+        }),
+    );
+    assert_eq!(bad_url.status, 400, "{}", bad_url.text());
+    assert_eq!(bad_url.json()["error"], "base_url_invalid");
+    assert!(!agy_store_path.exists());
+
+    let agy_dup_name = snap_json["antigravity"]["providers"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let failed_agy_add = ui.post(
+        add_path,
+        &json!({
+            "baseline": "pending",
+            "name": agy_dup_name,
+            "base_url": health_ok.url,
+            "api_key": ui.seal_field(add_path, "pending", "api_key", AGY_KEY_B),
+            "egress": {"mode": "inherit"},
+        }),
+    );
+    assert_eq!(failed_agy_add.status, 400, "{}", failed_agy_add.text());
+    assert_eq!(failed_agy_add.json()["error"], "name_taken");
+    assert!(
+        !agy_store_path.exists(),
+        "failed add while pending must NOT persist agy-providers.json"
+    );
+
+    // 3. Valid sealed add (loopback http allowed for Antigravity) with proxy password.
+    let proxy_url = format!("http://puser:{PROXY_PASSWORD}@127.0.0.1:7891");
+    let added = ui.post(
+        add_path,
+        &json!({
+            "baseline": "pending",
+            "name": "Agy B",
+            "base_url": health_ok.url,
+            "api_key": ui.seal_field(add_path, "pending", "api_key", AGY_KEY_B),
+            "egress": {"mode": "proxy", "proxy": ui.seal_field(add_path, "pending", "proxy", &proxy_url)},
+            "activate": false,
+        }),
+    );
+    assert_eq!(added.status, 200, "{}", added.text());
+    let id_b = added.json()["id"].as_str().unwrap().to_string();
+    assert!(id_b.starts_with("ag_"), "{id_b}");
+    assert!(agy_store_path.exists());
+
+    // 4. Edit with api_key: null preserves AGY_KEY_B and updates egress to direct.
+    let snap2 = ui.snapshot();
+    let baseline = snap2["antigravity"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id_a = snap2["antigravity"]["active_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(id_a.starts_with("ag_"));
+    let edit_path = format!("/api/env/default/agy/providers/{id_b}/edit");
+    let edited = ui.post(
+        &edit_path,
+        &json!({
+            "baseline": baseline,
+            "name": "Agy B Direct",
+            "api_key": null,
+            "egress": {"mode": "direct"},
+        }),
+    );
+    assert_eq!(edited.status, 200, "{}", edited.text());
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(&agy_store_path).unwrap()).unwrap();
+    let disk_b = on_disk["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id_b)
+        .unwrap();
+    assert_eq!(disk_b["name"], "Agy B Direct");
+    assert_eq!(disk_b["api_key"], AGY_KEY_B);
+
+    // 4b. Changing origin without new api_key is refused on Antigravity too!
+    let baseline_after_edit = ui.snapshot()["antigravity"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bad_agy_origin = ui.post(
+        &edit_path,
+        &json!({
+            "baseline": baseline_after_edit,
+            "base_url": "https://other-agy-origin.example",
+            "api_key": null,
+        }),
+    );
+    assert_eq!(bad_agy_origin.status, 400, "{}", bad_agy_origin.text());
+    assert_eq!(bad_agy_origin.json()["error"], "credential_required");
+
+    // 5. Zero-relogin hot-switch to B: projects base_url + api_key into
+    //    agy-gateway.json while keeping placeholder_refresh & placeholder_access IDENTICAL!
+    let baseline = ui.snapshot()["antigravity"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let switched = ui.post(
+        &format!("/api/env/default/agy/providers/{id_b}/use"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(switched.status, 200, "{}", switched.text());
+    assert_eq!(switched.json()["active_id"], id_b);
+
+    let updated_gw: Value = serde_json::from_slice(&std::fs::read(&agy_gw_path).unwrap()).unwrap();
+    assert_eq!(updated_gw["active"]["base_url"], health_ok.url);
+    assert_eq!(updated_gw["active"]["api_key"], AGY_KEY_B);
+    assert!(updated_gw["active"]["generation"].as_u64().unwrap() > orig_gen);
+    assert_eq!(
+        updated_gw["active"]["placeholder_refresh"], orig_refresh,
+        "placeholder_refresh must be preserved verbatim for zero-relogin"
+    );
+    assert_eq!(
+        updated_gw["active"]["placeholder_access"], orig_access,
+        "placeholder_access must be preserved verbatim for zero-relogin"
+    );
+
+    // 6. Refuses deleting active provider B.
+    let baseline = ui.snapshot()["antigravity"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del_active = ui.post(
+        &format!("/api/env/default/agy/providers/{id_b}/delete"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(del_active.status, 409, "{}", del_active.text());
+    assert_eq!(del_active.json()["error"], "provider_active");
+
+    // 7. Non-billable health test on B (GET /health, zero credentials).
+    let tested = ui.post(
+        &format!("/api/env/default/agy/providers/{id_b}/test"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(tested.status, 200, "{}", tested.text());
+    assert_eq!(tested.json()["ok"], true);
+    assert_eq!(tested.json()["via"], "health");
+    {
+        let seen = health_ok.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, "/health");
+        assert!(
+            !seen[0]
+                .2
+                .iter()
+                .any(|(k, _)| k == "authorization" || k == "x-api-key")
+        );
+    }
+
+    // 8. Delete inactive provider A succeeds.
+    let del_a = ui.post(
+        &format!("/api/env/default/agy/providers/{id_a}/delete"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(del_a.status, 200, "{}", del_a.text());
+
+    // 9. Diagnostics includes Antigravity summary and scrubs every secret.
+    let diag = ui.get("/api/env/default/diagnostics").text();
+    assert!(diag.contains("Antigravity 服务商"), "{diag}");
+    for secret in [
+        AGY_KEY_A,
+        AGY_KEY_B,
+        PROXY_PASSWORD,
+        &orig_refresh,
+        &orig_access,
+    ] {
+        assert!(!diag.contains(secret), "secret leaked in diagnostics");
+    }
+}
+
+/// Security & edge-case regressions for PR-3 review findings:
+/// - P1 #2: group-writable Claude `providers.json` blocks Codex writes without
+///   re-permissioning `providers.json`;
+/// - P1 #3: legacy layout `AITP_HOME=.../environments/codex-*` is recognized as
+///   `codex-*` (refusing Antigravity 409 and Claude 404);
+/// - P1 #4: non-loopback `config.listen` blocks Codex/Antigravity writes and tests;
+/// - P2 #5: GET snapshot/diagnostics NEVER chmods `agy-endpoint.json`;
+/// - P2 #7: corrupt `config.json` refuses health tests (`409 config_unreadable`);
+/// - P2 #8: hand-edited remote `http://` in `agy-providers.json` triggers repair
+///   in snapshot and refuses health test with 0 upstream requests.
+#[test]
+fn codex_and_agy_ui_security_hardening_regressions() {
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    let health_ok = health_mock(200, None);
+    let fake_agy = sandbox.bin.join("agy");
+    std::fs::write(&fake_agy, "#!/bin/sh\necho '1.5.32'\n").unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    sandbox.init(&gw.url, STORED_KEY);
+    sandbox.run(&[
+        "init-codex",
+        "--base-url",
+        &gw.url,
+        "--api-key",
+        "sk-cx-sec-1",
+    ]);
+    sandbox.run(&[
+        "init-antigravity",
+        "--base-url",
+        &health_ok.url,
+        "--api-key",
+        "sk-ag-sec-1",
+    ]);
+
+    let mut ui = sandbox.ui();
+    ui.login();
+
+    // P2 #5: GET snapshot / diagnostics must NEVER chmod agy-endpoint.json.
+    let endpoint_path = sandbox.aitp_dir().join("agy-endpoint.json");
+    std::fs::write(
+        &endpoint_path,
+        r#"{"version":2,"listen":"127.0.0.1:19999","main_listen":"127.0.0.1:19908","mode":"gateway","generation":1,"config_digest":"abcd"}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&endpoint_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(ui.get("/api/env/default/snapshot").status, 200);
+    assert_eq!(ui.get("/api/env/default/diagnostics").status, 200);
+    assert_eq!(
+        std::fs::metadata(&endpoint_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644,
+        "GET snapshot/diagnostics must never chmod agy-endpoint.json"
+    );
+    std::fs::remove_file(&endpoint_path).unwrap();
+
+    // P1 #2: group-writable Claude providers.json blocks Codex writes and stays 0o660.
+    let claude_store = sandbox.aitp_dir().join("providers.json");
+    let cx_baseline = ui.snapshot()["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::set_permissions(&claude_store, std::fs::Permissions::from_mode(0o660)).unwrap();
+    let add_path = "/api/env/default/codex/providers";
+    let refused_cx = ui.post(
+        add_path,
+        &json!({
+            "baseline": cx_baseline,
+            "name": "BlockedByClaudePerm",
+            "base_url": health_ok.url,
+            "api_key": ui.seal_field(add_path, &cx_baseline, "api_key", "sk-cx-blocked"),
+            "egress": {"mode": "direct"},
+        }),
+    );
+    assert_eq!(refused_cx.status, 409, "{}", refused_cx.text());
+    assert_eq!(refused_cx.json()["error"], "repair");
+    assert_eq!(
+        std::fs::metadata(&claude_store)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o660,
+        "Codex write preflight must NOT chmod providers.json"
+    );
+    std::fs::set_permissions(&claude_store, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // P2 #8: hand-edited remote http:// in agy-providers.json puts Antigravity
+    // into repair in snapshot AND blocks health probe with 0 requests sent.
+    let agy_store_path = sandbox.aitp_dir().join("agy-providers.json");
+    let orig_agy_bytes = std::fs::read(&agy_store_path).unwrap();
+    let mut agy_json: Value = serde_json::from_slice(&orig_agy_bytes).unwrap();
+    let agy_id = agy_json["providers"][0]["id"].as_str().unwrap().to_string();
+    agy_json["providers"][0]["base_url"] = json!("http://remote.example");
+    let tampered = serde_json::to_vec_pretty(&agy_json).unwrap();
+    std::fs::write(&agy_store_path, &tampered).unwrap();
+    let tampered_snap = ui.snapshot();
+    assert!(
+        !tampered_snap["antigravity"]["repair"].is_null(),
+        "hand-edited remote HTTP must put Antigravity snapshot in repair: {tampered_snap}"
+    );
+    // Compute exact baseline of the tampered store and attempt a direct test POST.
+    let tampered_rev = agy_json["revision"].as_u64().unwrap();
+    let tampered_digest = {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(&tampered);
+        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let tampered_baseline = {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(format!("{tampered_rev}\n{tampered_digest}").as_bytes());
+        d.iter().map(|b| format!("{b:02x}")).collect::<String>()[..32].to_string()
+    };
+    let bad_agy_test = ui.post(
+        &format!("/api/env/default/agy/providers/{agy_id}/test"),
+        &json!({"baseline": tampered_baseline}),
+    );
+    assert_eq!(bad_agy_test.status, 400, "{}", bad_agy_test.text());
+    assert_eq!(bad_agy_test.json()["error"], "base_url_invalid");
+    assert_eq!(health_ok.seen.lock().unwrap().len(), 0);
+    std::fs::write(&agy_store_path, &orig_agy_bytes).unwrap();
+
+    // P1 #4: non-loopback config.listen blocks Codex & Antigravity writes and tests.
+    let cfg_path = sandbox.aitp_dir().join("config.json");
+    let orig_cfg = std::fs::read(&cfg_path).unwrap();
+    let mut cfg_json: Value = serde_json::from_slice(&orig_cfg).unwrap();
+    cfg_json["listen"] = json!("192.0.2.1:19908");
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json).unwrap()).unwrap();
+    let cx_refused_listen = ui.post(
+        add_path,
+        &json!({
+            "baseline": cx_baseline,
+            "name": "BadListen",
+            "base_url": health_ok.url,
+            "api_key": ui.seal_field(add_path, &cx_baseline, "api_key", "sk-cx-badlisten"),
+            "egress": {"mode": "direct"},
+        }),
+    );
+    assert_eq!(
+        cx_refused_listen.status,
+        409,
+        "{}",
+        cx_refused_listen.text()
+    );
+    let agy_baseline = ui.snapshot()["antigravity"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let agy_add_path = "/api/env/default/agy/providers";
+    let agy_refused_listen = ui.post(
+        agy_add_path,
+        &json!({
+            "baseline": agy_baseline,
+            "name": "BadListenAgy",
+            "base_url": health_ok.url,
+            "api_key": ui.seal_field(agy_add_path, &agy_baseline, "api_key", "sk-ag-badlisten"),
+            "egress": {"mode": "direct"},
+        }),
+    );
+    assert_eq!(
+        agy_refused_listen.status,
+        409,
+        "{}",
+        agy_refused_listen.text()
+    );
+
+    // P2 #7: corrupt config.json refuses health tests with 409 config_unreadable.
+    std::fs::write(&cfg_path, b"{not valid json").unwrap();
+    let corrupt_agy_test = ui.post(
+        &format!("/api/env/default/agy/providers/{agy_id}/test"),
+        &json!({"baseline": agy_baseline}),
+    );
+    assert_eq!(corrupt_agy_test.status, 409, "{}", corrupt_agy_test.text());
+    assert_eq!(corrupt_agy_test.json()["error"], "config_unreadable");
+    assert_eq!(health_ok.seen.lock().unwrap().len(), 0);
+    std::fs::write(&cfg_path, &orig_cfg).unwrap();
+
+    // P1 #3: legacy layout UI launched on a real `environments/codex-<24hex>`
+    // (via `CODEX_HOME`) is classified as `codex-*`, NEVER `default` (refuses
+    // Antigravity 409 & Claude 404).
+    let custom_codex = sandbox.root.join("custom-codex");
+    std::fs::create_dir_all(&custom_codex).unwrap();
+    let init_custom_codex = retry_busy(|| {
+        sandbox
+            .command(&[
+                "init-codex",
+                "--base-url",
+                &gw.url,
+                "--api-key",
+                "sk-cx-custom-legacy",
+            ])
+            .env("CODEX_HOME", &custom_codex)
+            .output()
+    });
+    assert!(
+        init_custom_codex.status.success(),
+        "custom init-codex failed:\n{}{}",
+        String::from_utf8_lossy(&init_custom_codex.stdout),
+        String::from_utf8_lossy(&init_custom_codex.stderr)
+    );
+    let legacy_codex_dir = std::fs::read_dir(sandbox.aitp_dir().join("environments"))
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("codex-"))
+        })
+        .expect("init-codex with custom CODEX_HOME must create environments/codex-*");
+    let expected_codex_id = legacy_codex_dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mut legacy_codex_ui =
+        sandbox.ui_with(&[("AITP_HOME", legacy_codex_dir.display().to_string())]);
+    legacy_codex_ui.login();
+    let envs = legacy_codex_ui.get("/api/environments").json();
+    assert_eq!(envs["current"], expected_codex_id, "{envs}");
+    assert_eq!(envs["environments"][0]["kind"], "codex", "{envs}");
+    assert_eq!(envs["environments"][0]["providers"], false, "{envs}");
+    assert_eq!(envs["environments"][0]["codex_providers"], true, "{envs}");
+    let legacy_snap = legacy_codex_ui.get("/api/snapshot").json();
+    assert_eq!(legacy_snap["codex"]["supported"], true);
+    assert_eq!(legacy_snap["antigravity"]["supported"], false);
+    let agy_refused = legacy_codex_ui.post("/api/agy/providers", &json!({}));
+    assert_eq!(agy_refused.status, 409, "{}", agy_refused.text());
+    assert_eq!(agy_refused.json()["error"], "not_applicable");
+    let claude_refused = legacy_codex_ui.post("/api/providers", &json!({}));
+    assert_eq!(claude_refused.status, 404, "{}", claude_refused.text());
+    assert_eq!(claude_refused.json()["error"], "not_applicable");
 }

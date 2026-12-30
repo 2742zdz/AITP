@@ -110,6 +110,77 @@ pub(crate) fn baseline_shape(baseline: &str) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
+/// A baseline for simple Codex / Antigravity stores: `absent`, `pending`,
+/// or 32 lowercase hex.
+pub(crate) fn simple_baseline_shape(baseline: &str) -> bool {
+    baseline == "pending" || baseline_shape(baseline)
+}
+
+/// Whether `code` is a directory/ownership/path-level security repair that
+/// must block ALL products in this environment (never expose any store data).
+pub(crate) fn is_security_repair(code: &str) -> bool {
+    matches!(
+        code,
+        "symlink"
+            | "foreign_owner"
+            | "root_owned"
+            | "permissions"
+            | "permissions_unknown"
+            | "path_unresolved"
+            | "path_replaceable"
+    )
+}
+
+/// Inspect-only ownership, symlink, writable-by-others, and path-walk check
+/// for `dir` plus extra files inside `dir` (used by Codex / Antigravity
+/// endpoints so they obey the exact same safety boundary as Claude).
+pub(crate) fn check_dir_and_files(
+    dir: &std::path::Path,
+    files: &[&std::path::Path],
+) -> Option<Repair> {
+    let mut found: Vec<Repair> = std::iter::once((dir, true, false))
+        .chain(files.iter().map(|path| (*path, false, true)))
+        .filter_map(|(path, directory, within)| untrusted_writers(path, directory, within))
+        .collect();
+    if !found.is_empty() {
+        let at = if found.iter().any(|repair| repair.code == "symlink") {
+            0
+        } else {
+            found
+                .iter()
+                .position(|repair| repair.code == "foreign_owner")
+                .unwrap_or(0)
+        };
+        return Some(found.swap_remove(at));
+    }
+    if present(dir) {
+        match super::launch::verify_state_path(dir) {
+            Ok(verified) if verified == dir => {}
+            Ok(_) => {
+                return Some(repair(
+                    "path_unresolved",
+                    "AITP 数据目录是本次 aitp ui 启动后才出现的，路径里有符号链接；重新运行 aitp ui",
+                    command("ui"),
+                ));
+            }
+            Err(error) => {
+                return Some(fix(
+                    "path_replaceable",
+                    "AITP 数据目录所在路径上有其他用户能改名或替换的目录",
+                    None,
+                    || {
+                        format!(
+                            "{}。路径上每一级目录只能由你自己或 root（Windows：SYSTEM、Administrators）修改；其他用户可写的上级目录必须带粘滞位",
+                            printable(&format!("{error:#}"))
+                        )
+                    },
+                ));
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn baseline_of(store: &Store, digest: &str) -> String {
     let hash =
         store::sha256_hex(format!("{}\n{}\n{digest}", store.store_id, store.revision).as_bytes());

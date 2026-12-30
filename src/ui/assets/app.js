@@ -124,6 +124,7 @@
     appliedSeq: 0,
     snap: null,
     snapSig: null,
+    product: "claude",
     view: "profiles",
     selected: null,
     // 写令牌：counter 只增不减，held 是持有者的编号（0 = 空闲）。
@@ -134,6 +135,10 @@
     net: new Map(),
     netSeq: 0,
     notice: null,
+    // Codex / Antigravity 面板状态（绑定环境与页面代次）。
+    simpleNet: new Map(),
+    simpleNotice: null,
+    simpleSwitching: null,
     unconfirmed: false,
     // POST 返回时的请求序号；之后发出的快照才能确认这次写入（null = 无待确认）。
     writeReturnedSeq: null,
@@ -326,14 +331,15 @@
     }
   }
 
-  /** 凭证在浏览器内加密：AAD = 方法 + 路径 + 基线。明文缓冲区用后清零。 */
-  async function seal(path, baseline, plain) {
+  /** 凭证在浏览器内加密：AAD = 方法 + 路径 + 基线（+ 可选字段用途）。明文缓冲区用后清零。 */
+  async function seal(path, baseline, plain, field) {
     const nonce = crypto.getRandomValues(new Uint8Array(12));
     const data = new TextEncoder().encode(plain);
+    const aad = field ? `POST\n${path}\n${baseline}\n${field}` : `POST\n${path}\n${baseline}`;
     try {
       const ct = new Uint8Array(
         await crypto.subtle.encrypt(
-          { name: "AES-GCM", iv: nonce, additionalData: new TextEncoder().encode(`POST\n${path}\n${baseline}`) },
+          { name: "AES-GCM", iv: nonce, additionalData: new TextEncoder().encode(aad) },
           S.key,
           data,
         ),
@@ -513,7 +519,7 @@
       }
       const ok = await refresh();
       // 第一次读取失败：已登录，显示“未确认”的错误状态（不是登录表单），轮询会继续重试。
-      if (!ok && !S.snap && !S.dead && claudeView()) render();
+      if (!ok && !S.snap && !S.dead && snapshotView()) render();
       return;
     }
     if (!latest()) return;
@@ -545,9 +551,9 @@
     await Promise.all([refreshEnvs(), refresh()]);
   }
 
-  /** 读取所选环境的快照；返回是否得到了一份有效快照。Codex 环境没有快照。 */
+  /** 读取所选环境的快照；返回是否得到了一份有效快照。 */
   async function refresh() {
-    if (!claudeView()) return false;
+    if (!snapshotView()) return false;
     let result;
     try {
       result = await call("GET", envPath("snapshot"));
@@ -586,8 +592,14 @@
       S.unconfirmed = false;
       waiting = S.afterValidSnapshot.splice(0);
     }
-    // 修复模式：先清空凭证再关掉本环境的所有对话框。
-    if (snap.mode === "repair") closeAllDialogs(true);
+    // 目录/所有者安全修复：全产品锁死并关闭本环境所有对话框。
+    if (snap.mode === "repair" && isSecurityRepair(snap.repair)) {
+      S.product = claudeView() ? "claude" : "codex";
+      closeAllDialogs(true);
+    } else if (snap.mode === "repair" && S.product === "claude") {
+      // Claude 修复模式：先清空凭证再关掉本环境的对话框。
+      closeAllDialogs(true);
+    }
     // 一次写入（不论结果）之后，旧的连通结果作废：即使快照没有变化，也要重画所有连通标记。
     let dropped = false;
     for (const [key, slot] of S.net) {
@@ -596,10 +608,72 @@
         dropped = true;
       }
     }
+    for (const [key, slot] of S.simpleNet) {
+      const sec = simpleSection(slot.product);
+      if (!sec || slot.baseline !== sec.baseline || slot.gen !== S.writeCounter) {
+        S.simpleNet.delete(key);
+        dropped = true;
+      }
+    }
     if (changed || dropped || waiting.length) render();
     for (const dialog of S.dialogs) dialog.onSnapshot(snap);
     for (const run of waiting) run();
     return true;
+  }
+
+  const SECURITY_REPAIRS = ["symlink", "foreign_owner", "root_owned", "permissions", "permissions_unknown", "path_unresolved", "path_replaceable"];
+  const isSecurityRepair = (repair) => Boolean(repair && SECURITY_REPAIRS.includes(repair.code));
+
+  function validSimpleRepair(repair) {
+    if (repair === null) return true;
+    return Boolean(repair && isStr(repair.code) && isStr(repair.message) && strOrNull(repair.command) && strOrNull(repair.manual));
+  }
+
+  function validSimpleProvider(p) {
+    return Boolean(
+      p &&
+        isStr(p.id) &&
+        isStr(p.name) &&
+        isStr(p.base_url) &&
+        isStr(p.credential) &&
+        isStr(p.source) &&
+        isBool(p.active) &&
+        isBool(p.plain_http_remote) &&
+        p.egress &&
+        isStr(p.egress.mode) &&
+        strOrNull(p.egress.proxy),
+    );
+  }
+
+  function validSimpleReceipt(r) {
+    return Boolean(r && isStr(r.status) && strOrNull(r.applied_active) && numOrNull(r.applied_revision) && strOrNull(r.error));
+  }
+
+  function validCodexSection(c) {
+    return Boolean(
+      c &&
+        isBool(c.supported) &&
+        isBool(c.configured) &&
+        isBool(c.pending_migration) &&
+        strOrNull(c.baseline) &&
+        numOrNull(c.revision) &&
+        strOrNull(c.active_id) &&
+        Array.isArray(c.providers) &&
+        c.providers.every(validSimpleProvider) &&
+        validSimpleReceipt(c.receipt) &&
+        validSimpleRepair(c.repair),
+    );
+  }
+
+  function validAgySection(a) {
+    return Boolean(
+      validCodexSection(a) &&
+        a.listener_status &&
+        isStr(a.listener_status.status) &&
+        strOrNull(a.listener_status.mode) &&
+        strOrNull(a.listener_status.listen) &&
+        isBool(a.listener_status.readiness_ok),
+    );
   }
 
   /**
@@ -635,6 +709,8 @@
       if (!p || !isStr(p.id) || !isStr(p.name) || !isStr(p.provider_id) || !isBool(p.active)) return false;
       if (!strOrNull(p.model) || !isBool(p.passthrough) || !isBool(p.cross_provider) || !validTiers(p.tiers) || !validPreview(p.preview)) return false;
     }
+    if (has(data, "codex") && !validCodexSection(data.codex)) return false;
+    if (has(data, "antigravity") && !validAgySection(data.antigravity)) return false;
     return true;
   }
 
@@ -678,6 +754,22 @@
     const env = currentEnv();
     return Boolean(env && env.providers);
   };
+  /** 所选环境有快照可读（Claude 或支持 Codex 服务商的 Codex 环境）。 */
+  const snapshotView = () => {
+    const env = currentEnv();
+    return Boolean(env && (env.providers || env.codex_providers === true));
+  };
+  const simpleSection = (product) => {
+    if (!S.snap) return null;
+    if (product === "codex") return S.snap.codex || null;
+    if (product === "antigravity") return S.snap.antigravity || null;
+    return null;
+  };
+  /** 当前实际展示的产品（rail 与 main 共用；仅 Claude 不可用且选中 Claude 时回落到 Codex）。 */
+  function activeProduct() {
+    if (!claudeView() && S.product === "claude") return "codex";
+    return S.product;
+  }
   /** 所选环境的接口路径；调用时取值，响应按发出时的代次核对。 */
   const envPath = (sub) => `/api/env/${S.envId}/${sub}`;
 
@@ -694,6 +786,7 @@
       if (!IDENTITY.includes(e.identity) || !(e.enabled === null || isBool(e.enabled))) return false;
       if (!(e.state === null || ENV_STATES.includes(e.state)) || !strOrNull(e.reason) || !strOrNull(e.listen) || !isStr(e.probe)) return false;
       if (!isBool(e.providers) || !isBool(e.service)) return false;
+      if (has(e, "codex_providers") && !isBool(e.codex_providers)) return false;
     }
     return true;
   }
@@ -724,7 +817,11 @@
     S.envs = result.data;
     S.envsSig = sig;
     // 第一次：选中 aitp ui 启动时所在的环境。之后所选环境不在列表里也不自动换（页面标出来）。
-    if (S.envId === null) S.envId = S.envs.current;
+    if (S.envId === null) {
+      S.envId = S.envs.current;
+      const cur = currentEnv();
+      S.product = cur && !cur.providers ? "codex" : "claude";
+    }
     if (first || changed) render();
     // 只通知发出读取时就已打开、仍属于当前代次的对话框（切换后本环境的对话框已关闭）。
     for (const dialog of S.dialogs) if (dialog.onEnvs && (dialog.global || result.gen === S.envGen)) dialog.onEnvs();
@@ -735,7 +832,7 @@
    * 切换环境：新代次；本环境的对话框（含其中的凭证与未完成的确认）、连通结果、结论、
    * 待确认的写入一律清掉；之后到达的旧代次响应都被丢弃。写令牌被持有时不切换。
    */
-  function switchEnv(id) {
+  function switchEnv(id, nextProduct) {
     if (S.dead || writeHeld() || !ENV_ID.test(id) || id === S.envId) return false;
     closeAllDialogs(true);
     S.envGen += 1;
@@ -744,14 +841,19 @@
     S.snapSig = null;
     S.snapError = false;
     S.net.clear();
+    S.simpleNet.clear();
     S.notice = null;
+    S.simpleNotice = null;
     S.envNotice = null;
     S.unconfirmed = false;
     S.writeReturnedSeq = null;
     S.afterValidSnapshot = [];
     S.switching = null;
+    S.simpleSwitching = null;
     S.selected = null;
     S.view = "profiles";
+    const target = envById(id);
+    S.product = nextProduct || (target && !target.providers ? "codex" : "claude");
     clearToast();
     render();
     refresh().catch(() => {});
@@ -1118,7 +1220,7 @@
         icon("plus"),
       ),
     );
-    if (claudeView() && snap)
+    if (snapshotView() && snap)
       strip.append(
         el("button", { class: "icon-btn", "data-key": "diagnostics", "aria-label": "复制诊断信息", title: "复制诊断信息（已脱敏）", on: { click: copyDiagnostics } }, icon("doc")),
       );
@@ -1193,8 +1295,8 @@
 
   function renderRail() {
     const rail = clear($("rail"));
-    if (!claudeView() || !S.snap) {
-      // Codex 环境（或还在读取）：侧栏列出所有环境，点一下切换。
+    if (!snapshotView() || !S.snap) {
+      // 不支持快照的 Codex 环境（或还在读取）：侧栏列出所有环境，点一下切换。
       rail.append(el("div", { class: "rail-head" }, el("span", { text: "环境" })));
       const list = el("ul", { class: "rail-list", id: "env-list" });
       for (const env of envList()) {
@@ -1215,7 +1317,96 @@
       rail.append(list);
       return;
     }
-    const repair = S.snap.mode === "repair";
+    const snap = S.snap;
+    const securityLocked = snap.mode === "repair" && isSecurityRepair(snap.repair);
+    const hasCodexSec = Boolean(snap.codex);
+    const hasAgySec = Boolean(snap.antigravity);
+    const currentProd = activeProduct();
+    if (hasCodexSec || hasAgySec) {
+      const prodTabs = el("div", { class: "product-tabs", role: "tablist", "aria-label": "产品切换" });
+      const items = [
+        ["claude", "Claude", claudeView() ? providers().length : null, !claudeView() || securityLocked],
+        ["codex", "Codex", snap.codex && snap.codex.supported ? snap.codex.providers.length : null, securityLocked],
+        ["antigravity", "Antigravity", snap.antigravity && snap.antigravity.supported ? snap.antigravity.providers.length : null, securityLocked],
+      ];
+      for (const [prod, label, count, disabled] of items) {
+        prodTabs.append(
+          el(
+            "button",
+            {
+              class: "prod-tab",
+              role: "tab",
+              "data-key": `prod:${prod}`,
+              "data-product": prod,
+              "aria-selected": String(currentProd === prod),
+              disabled,
+              on: {
+                click: () => {
+                  if (S.product === prod) return;
+                  S.product = prod;
+                  render();
+                },
+              },
+            },
+            label,
+            isNum(count) && count > 0 ? el("span", { class: "prod-count", text: String(count) }) : null,
+          ),
+        );
+      }
+      rail.append(prodTabs);
+    }
+
+    if (currentProd === "codex" || currentProd === "antigravity") {
+      const prod = currentProd;
+      const sec = simpleSection(prod);
+      const canAdd = Boolean(sec && sec.supported && !sec.repair && !securityLocked);
+      rail.append(
+        el(
+          "div",
+          { class: "rail-head" },
+          el("span", { text: prod === "codex" ? "Codex 服务商" : "Antigravity 服务商" }),
+          canAdd
+            ? writeButton(
+                { class: "icon-btn", "data-key": `${prod}-rail-add`, "aria-label": `新增 ${prod === "codex" ? "Codex" : "Antigravity"} 服务商`, on: { click: (event) => openSimpleProvider(prod, null, event.currentTarget) } },
+                icon("plus", "sm"),
+              )
+            : null,
+        ),
+      );
+      const list = el("ul", { class: "rail-list", id: `${prod}-rail-list` });
+      rail.append(list);
+      if (securityLocked || !sec || !sec.supported || sec.repair) return;
+      if (!sec.providers.length) {
+        list.append(el("li", { class: "hint", text: "还没有服务商" }));
+        return;
+      }
+      for (const provider of sec.providers) {
+        const [dot, label] = simpleHealthOf(prod, provider.id);
+        const switching = S.simpleSwitching && S.simpleSwitching.product === prod && S.simpleSwitching.id === provider.id;
+        list.append(
+          el(
+            "li",
+            {},
+            el(
+              "button",
+              {
+                class: "rail-item",
+                "data-key": `${prod}-provider:${provider.id}`,
+                "aria-current": String(provider.active),
+                disabled: sec.pending_migration,
+                on: { click: (event) => !sec.pending_migration && openSimpleProvider(prod, provider, event.currentTarget) },
+              },
+              el("span", { class: switching ? "dot busy" : `dot ${dot}`, title: label }),
+              el("span", {}, el("span", { class: "name", text: provider.name }), el("span", { class: "sub mono", text: provider.base_url.replace(/^https?:\/\//, "") })),
+              provider.active ? el("span", { class: "tag", text: "当前" }) : null,
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    const repair = snap.mode === "repair";
     const tabs = el("div", { class: "tabs", role: "tablist" });
     for (const [view, label] of [
       ["profiles", "配置"],
@@ -1364,8 +1555,8 @@
   function renderMain() {
     const main = clear($("main"));
     const snap = S.snap;
-    // 主区域显示的是什么：codex（只有状态）、pending（还没有有效快照）、claude（快照视图）。
-    if (!claudeView()) {
+    // 主区域显示的是什么：codex / antigravity / pending / claude。
+    if (!snapshotView()) {
       main.dataset.view = "codex";
       main.append(renderCodexEnv());
       return;
@@ -1373,6 +1564,28 @@
     if (!snap) {
       main.dataset.view = "pending";
       main.append(renderEnvPending());
+      return;
+    }
+    if (snap.mode === "repair" && isSecurityRepair(snap.repair)) {
+      main.dataset.view = claudeView() ? "claude" : "codex";
+      const page = renderRepair(snap.repair);
+      page.prepend(...envHead().filter(Boolean));
+      main.append(page);
+      return;
+    }
+    const prod = activeProduct();
+    if (prod === "codex") {
+      main.dataset.view = "codex";
+      const page = renderSimpleProduct("codex");
+      page.prepend(...envHead().filter(Boolean));
+      main.append(page);
+      return;
+    }
+    if (prod === "antigravity") {
+      main.dataset.view = "antigravity";
+      const page = renderSimpleProduct("antigravity");
+      page.prepend(...envHead().filter(Boolean));
+      main.append(page);
       return;
     }
     main.dataset.view = "claude";
@@ -2918,6 +3131,938 @@
     node.showModal();
   }
 
+
+  // ---------------------------------------------------------------- Codex & Antigravity
+  const SIMPLE_META = {
+    codex: {
+      title: "Codex 服务商",
+      short: "Codex",
+      prefix: "codex/providers",
+      initCmd: "aitp init-codex --base-url <地址> --api-key-stdin",
+      subtitle: "一键热切换，不改动 ~/.codex/，不重启 Codex CLI / VS Code / Desktop App，新请求与新 WebSocket 立即走新服务商。",
+      urlPlaceholder: "https://api.example.com",
+      urlHint: "填 Codex 网关地址（末尾的 /v1 会自动规范化），不能带账号、查询参数或 #。",
+      unsupportedTitle: "当前环境不支持 Codex 服务商",
+      unsupportedBody: "纯 Claude 隔离环境不包含 Codex 路由。请切换到默认环境或 Codex 隔离环境管理 Codex 服务商。",
+      switchSuffix: "热切换",
+    },
+    antigravity: {
+      title: "Antigravity 服务商",
+      short: "Antigravity",
+      prefix: "agy/providers",
+      initCmd: "aitp init-antigravity --base-url <地址>",
+      subtitle: "零重登热切换：切换网关或 Key 时保持本地占位凭证不变，无需重启 agy CLI / VS Code 插件 / Desktop App。",
+      urlPlaceholder: "https://gw.example.com",
+      urlHint: "Antigravity 仅支持 https:// 或本机回环 http://，且不能带路径、账号、查询参数或 #。",
+      unsupportedTitle: "Antigravity 仅绑定默认环境",
+      unsupportedBody: "Antigravity（agy）的网关与占位凭证全局绑定在默认环境（default）。切换到默认环境即可查看与热切换 Antigravity 服务商。",
+      switchSuffix: "零重登热切换",
+    },
+  };
+
+  const SIMPLE_RECEIPT_TEXT = {
+    applied: ["ok", "代理已热重载生效"],
+    pending: ["busy", "等待代理热重载应用"],
+    refused: ["bad", "代理拒绝了本次重载"],
+    mismatch: ["warn", "与已提交网关配置不一致"],
+    broken: ["bad", "配置无法加载"],
+    not_running: ["idle", "代理未运行，启动后自动生效"],
+    not_gateway: ["warn", "Antigravity 未处于网关模式"],
+    stale: ["warn", "回执属于旧代理实例"],
+    missing: ["idle", "尚无代理回执"],
+    corrupt: ["warn", "回执文件损坏"],
+    foreign: ["bad", "端口被其他程序占用"],
+    unsupported: ["warn", "代理版本过旧"],
+    unconfirmed: ["idle", "代理状态未确认"],
+  };
+
+  const AGY_LISTENER_TEXT = {
+    running: ["ok", "监听运行中"],
+    not_running: ["idle", "未运行"],
+    broker: ["warn", "当前为 Broker 模式"],
+    disabled: ["idle", "已停用"],
+    mismatch: ["warn", "监听配置待同步"],
+    unconfirmed: ["warn", "监听状态未确认"],
+    unknown: ["idle", "未知"],
+  };
+
+  const SIMPLE_WRITE_PROXY_RESULTS = ["applied", "not_running", "not_gateway", "superseded", "refused", "timed_out", "foreign", "unconfirmed", "not_waited"];
+
+  function validSimpleWrite(data) {
+    return Boolean(
+      data &&
+        data.ok === true &&
+        ["committed", "already_selected", "unchanged"].includes(data.disk) &&
+        isStr(data.id) &&
+        isNum(data.revision) &&
+        isStr(data.active_id) &&
+        SIMPLE_WRITE_PROXY_RESULTS.includes(data.proxy) &&
+        has(data, "observed_revision") &&
+        numOrNull(data.observed_revision) &&
+        (!has(data, "detail") || strOrNull(data.detail)),
+    );
+  }
+
+  function simpleWriteProxyLine(product, data) {
+    const label = product === "antigravity" ? "agy 监听器" : "代理";
+    const detail = data.detail ? `（${data.detail}）` : "";
+    switch (data.proxy) {
+      case "applied":
+        return product === "antigravity" ? `${label}已热重载（r${data.revision}，零重登生效）` : `${label}已热重载（r${data.revision}）`;
+      case "not_running":
+        return `${label}未运行，启动后生效`;
+      case "not_gateway":
+        return `Antigravity 尚未启用网关模式；运行 aitp init-antigravity --base-url <地址> 后生效`;
+      case "superseded":
+        return `r${data.revision} 已被后续操作取代（当前 ${revText(data.observed_revision)}）`;
+      case "refused":
+        return `${label}拒绝了本次重载${detail}`;
+      case "timed_out":
+        return `已落盘，但 ${label} 在时限内未确认生效${detail}`;
+      case "foreign":
+        return `端口被其他程序占用${detail}`;
+      case "unconfirmed":
+        return `无法确认 ${label} 是否已生效${detail}`;
+      case "not_waited":
+        return "非当前激活项，无需热重载";
+      default:
+        return `${label}状态未知`;
+    }
+  }
+
+  function simpleNoticeFor(product, label, result) {
+    const data = result.data;
+    if (result.status === 200 && validSimpleWrite(data)) {
+      if (data.disk === "unchanged") return { kind: "ok", text: `${label}：内容没有变化，未写入。` };
+      const good = data.proxy === "applied" || data.proxy === "not_running" || data.proxy === "not_waited";
+      return {
+        kind: good ? "ok" : "warn",
+        text: `${label}：${data.disk === "already_selected" ? "已是当前激活服务商" : "已保存"}（r${data.revision}）；${simpleWriteProxyLine(product, data)}。`,
+      };
+    }
+    if (result.status === 200) return { kind: "bad", text: `${label}：结果未知（响应不完整）；以当前快照为准。` };
+    return { kind: "bad", text: `${label}：${errorText(result)}` };
+  }
+
+  function simpleHealthOf(product, id) {
+    const sec = simpleSection(product);
+    const slot = S.simpleNet.get(`${product}|${id}|test`);
+    if (!sec || !slot || slot.baseline !== sec.baseline || slot.gen !== S.writeCounter) return ["idle", "未测试", null];
+    if (slot.busy) return ["busy", "测试中", null];
+    if (!slot.result) return ["idle", "未知", null];
+    if (slot.result.ok === true) {
+      const label = slot.result.via === "health_lenient" ? `可达 (HTTP ${slot.result.status})` : `正常 (HTTP ${slot.result.status})`;
+      return ["ok", label, slot.result.millis];
+    }
+    if (slot.result.ok === false) return ["bad", "异常", null];
+    return ["idle", "结果未知", null];
+  }
+
+  function readSimpleTest(result) {
+    const data = result.data;
+    if (result.status !== 200 || !data || !isBool(data.ok)) return { ok: null, error: errorText(result, "未执行") };
+    if (data.ok === false) {
+      return isStr(data.stage)
+        ? { ok: false, failure: { stage: data.stage, status: isNum(data.status) ? data.status : null } }
+        : { ok: null, error: "结果未知（响应不完整）" };
+    }
+    if (data.action === "test" && (data.via === "health" || data.via === "health_lenient") && isNum(data.status) && isNum(data.millis)) {
+      return { ok: true, via: data.via, status: data.status, millis: data.millis };
+    }
+    return { ok: null, error: "结果未知（响应不完整）" };
+  }
+
+  function simpleNoticeBanner(product) {
+    const n = S.simpleNotice;
+    if (!n || n.env !== S.envId || n.gen !== S.envGen || n.product !== product) return null;
+    const dismiss = el("button", {
+      class: "btn ghost",
+      "data-key": `${product}-notice-close`,
+      text: "知道了",
+      on: {
+        click: () => {
+          S.simpleNotice = null;
+          render();
+        },
+      },
+    });
+    return el("div", { class: `banner ${n.kind}`, id: `${product}-notice` }, icon(n.kind === "ok" ? "check" : "alert"), el("span", { class: "grow", text: n.text }), dismiss);
+  }
+
+  function renderSimpleRepair(repair) {
+    if (repair.code === "foreign_owner") return renderRepair(repair);
+    return el(
+      "div",
+      { class: "repair-card" },
+      el("h1", { text: "需要先在终端修复" }),
+      el("p", { text: repair.message }),
+      ...(isStr(repair.command)
+        ? [el("p", { text: "网页不会替你恢复或修改。请在终端运行：" }), el("div", { class: "cmd" }, el("code", { text: repair.command }), copyButton(repair.command, "simple-repair-copy"))]
+        : isStr(repair.manual)
+          ? [el("p", { text: "请手动处理：" }), el("p", { class: "manual", text: repair.manual })]
+          : []),
+    );
+  }
+
+  function renderSimpleProduct(product) {
+    const meta = SIMPLE_META[product];
+    const sec = simpleSection(product);
+    const page = el("div", { class: "page", id: `panel-${product}` });
+    const notice = simpleNoticeBanner(product);
+    if (notice) page.append(notice);
+
+    if (!sec) {
+      page.append(banner("warn", "alert", `当前快照未包含 ${meta.short} 数据；请升级 aitp。`));
+      return page;
+    }
+
+    if (!sec.supported) {
+      const hasDefault = Boolean(envById("default"));
+      page.append(
+        el(
+          "div",
+          { class: "simple-unsupported", id: `${product}-unsupported` },
+          el("h2", { text: meta.unsupportedTitle }),
+          el("p", { text: meta.unsupportedBody }),
+          hasDefault
+            ? el(
+                "div",
+                { class: "row-gap" },
+                writeButton(
+                  {
+                    class: "btn primary",
+                    "data-key": `${product}-goto-default`,
+                    on: { click: () => switchEnv("default", product) },
+                  },
+                  icon("switch", "sm"),
+                  "切换到默认环境",
+                ),
+              )
+            : null,
+        ),
+      );
+      return page;
+    }
+
+    if (sec.repair) {
+      page.append(renderSimpleRepair(sec.repair));
+      return page;
+    }
+
+    page.append(
+      el(
+        "div",
+        { class: "page-head" },
+        el("div", {}, el("h1", { text: meta.title }), el("p", { text: meta.subtitle })),
+        el(
+          "div",
+          { class: "actions" },
+          writeButton(
+            {
+              class: "btn primary",
+              id: `${product}-add-btn`,
+              "data-key": `${product}-add`,
+              on: { click: (event) => openSimpleProvider(product, null, event.currentTarget) },
+            },
+            icon("plus", "sm"),
+            `新增 ${meta.short} 服务商`,
+          ),
+        ),
+      ),
+    );
+
+    // 状态与回执条
+    const activeProvider = sec.providers.find((p) => p.active) || null;
+    const [rDot, rText] = SIMPLE_RECEIPT_TEXT[sec.receipt.status] || ["idle", `回执状态：${sec.receipt.status}`];
+    const statusStrip = el("div", { class: "simple-status", id: `${product}-status` });
+    statusStrip.append(
+      el("span", { class: "kv" }, "当前激活 ", el("strong", { text: activeProvider ? activeProvider.name : "无" })),
+      el("span", { class: "kv" }, "已保存 ", mono(sec.pending_migration ? "待迁移" : sec.revision === null ? "—" : `r${sec.revision}`)),
+      el(
+        "span",
+        { class: "kv" },
+        el("span", { class: `dot ${rDot}` }),
+        rText,
+        sec.receipt.applied_revision !== null ? mono(` (r${sec.receipt.applied_revision})`) : null,
+      ),
+    );
+    if (product === "antigravity" && sec.listener_status) {
+      const ls = sec.listener_status;
+      const [lDot, lText] = AGY_LISTENER_TEXT[ls.status] || ["idle", ls.status];
+      statusStrip.append(
+        el(
+          "span",
+          { class: "kv", id: "agy-listener-status" },
+          el("span", { class: `dot ${lDot}` }),
+          `agy 监听器：${lText}`,
+          ls.listen ? mono(` ${ls.listen}`) : null,
+          ls.readiness_ok ? el("span", { class: "chip ok", text: "就绪校验通过" }) : null,
+        ),
+      );
+    }
+    page.append(statusStrip);
+
+    if (sec.receipt.error) {
+      page.append(banner("warn", "alert", `代理回执告警：${sec.receipt.error}`));
+    }
+    if (sec.pending_migration) {
+      page.append(
+        banner(
+          "info",
+          "alert",
+          `当前展示的是旧配置中的 ${meta.short} 路由（尚未写入独立多服务商文件）。新增一个服务商或重启代理后将自动迁移。`,
+        ),
+      );
+    }
+
+    if (!sec.providers.length) {
+      page.append(
+        el(
+          "div",
+          { class: "empty", id: `${product}-empty` },
+          el("h1", { text: `还没有 ${meta.short} 服务商` }),
+          el("p", { text: `可以先在终端初始化 ${meta.short}，或直接点上方「新增 ${meta.short} 服务商」保存多套地址与 Key：` }),
+          el("div", { class: "cmd" }, el("code", {}, el("span", { class: "prompt", text: "$ " }), meta.initCmd), copyButton(meta.initCmd, `${product}-init-copy`)),
+          el(
+            "div",
+            { class: "empty-actions" },
+            writeButton(
+              {
+                class: "btn primary",
+                "data-key": `${product}-empty-add`,
+                on: { click: (event) => openSimpleProvider(product, null, event.currentTarget) },
+              },
+              icon("plus", "sm"),
+              `新增 ${meta.short} 服务商`,
+            ),
+          ),
+        ),
+      );
+      return page;
+    }
+
+    const list = el("div", { class: "simple-list", id: `${product}-list` });
+    for (const provider of sec.providers) {
+      const pendingRow = sec.pending_migration || provider.id === "(pending)";
+      const [hDot, hLabel, hMillis] = simpleHealthOf(product, provider.id);
+      const switching = S.simpleSwitching && S.simpleSwitching.product === product && S.simpleSwitching.id === provider.id;
+      const slot = S.simpleNet.get(`${product}|${provider.id}|test`);
+      const showTestFailure = slot && !slot.busy && slot.baseline === sec.baseline && slot.gen === S.writeCounter && slot.result && slot.result.ok !== true;
+
+      const actions = el("div", { class: "simple-card-actions" });
+      if (provider.active) {
+        actions.append(el("button", { class: "btn", disabled: true }, icon("check", "sm"), "正在使用"));
+      } else {
+        actions.append(
+          writeButton(
+            {
+              class: "btn primary",
+              "data-key": `${product}-use:${provider.id}`,
+              disabled: pendingRow || Boolean(S.simpleSwitching),
+              on: { click: () => doSimpleUse(product, provider) },
+            },
+            icon("switch", "sm"),
+            switching ? "切换中…" : "设为当前",
+          ),
+        );
+      }
+      actions.append(
+        writeButton(
+          {
+            class: "btn",
+            "data-key": `${product}-test:${provider.id}`,
+            disabled: pendingRow,
+            title: "非计费 /health 可达性检测（不发模型请求）",
+            on: { click: () => tableSimpleTest(product, provider) },
+          },
+          icon("test", "sm"),
+          "测试连接",
+        ),
+        writeButton(
+          {
+            class: "btn ghost",
+            "data-key": `${product}-edit:${provider.id}`,
+            disabled: pendingRow,
+            on: { click: (event) => openSimpleProvider(product, provider, event.currentTarget) },
+          },
+          icon("edit", "sm"),
+          "编辑",
+        ),
+        !provider.active
+          ? writeButton(
+              {
+                class: "btn ghost danger",
+                "data-key": `${product}-del:${provider.id}`,
+                disabled: pendingRow,
+                on: { click: () => doSimpleDelete(product, provider) },
+              },
+              icon("trash", "sm"),
+              "删除",
+            )
+          : null,
+      );
+
+      list.append(
+        el(
+          "article",
+          { class: provider.active ? "simple-card active" : "simple-card", "data-provider-id": provider.id },
+          el(
+            "div",
+            { class: "simple-card-main" },
+            el(
+              "div",
+              { class: "simple-card-title" },
+              el("span", { class: switching ? "dot busy" : `dot ${hDot}`, title: hLabel }),
+              el("span", { class: "prov-name", text: provider.name }),
+              provider.active ? el("span", { class: "chip ok", text: "当前" }) : null,
+              pendingRow ? el("span", { class: "chip warn", text: "待迁移" }) : null,
+              provider.source === "init" ? el("span", { class: "chip accent", text: "初始化" }) : provider.source === "migration" ? el("span", { class: "chip", text: "迁移" }) : null,
+            ),
+            el(
+              "div",
+              { class: "simple-card-meta" },
+              mono(provider.base_url),
+              el("span", {}, "Key: ", mono(provider.credential)),
+              el("span", {}, `出口: ${egressText(provider)}`),
+              el("span", { class: "state" }, el("span", { class: `dot ${hDot}` }), hLabel, hMillis !== null ? mono(` ${hMillis} ms`) : null),
+            ),
+            showTestFailure
+              ? el(
+                  "div",
+                  { class: "inline-error" },
+                  icon("alert", "sm"),
+                  el("span", { text: slot.result.failure ? stageText(slot.result.failure) : slot.result.error }),
+                )
+              : null,
+          ),
+          actions,
+        ),
+      );
+    }
+    page.append(list);
+    page.append(
+      el("p", {
+        class: "hint mt",
+        text: "测试连接仅请求非计费 /health 接口（不携带凭证、不发任何模型请求），按该服务商自身的出口代理探测可达性。",
+      }),
+    );
+    return page;
+  }
+
+  async function runSimpleTest(product, provider) {
+    const sec = simpleSection(product);
+    if (S.dead || writeHeld() || !sec || !sec.supported || sec.repair || !sec.baseline) return null;
+    const key = `${product}|${provider.id}|test`;
+    const baseline = sec.baseline;
+    const gen = S.writeCounter;
+    const seq = ++S.netSeq;
+    S.simpleNet.set(key, { product, seq, baseline, gen, busy: true, result: null });
+    render();
+    let result;
+    try {
+      result = await call("POST", envPath(`${SIMPLE_META[product].prefix}/${provider.id}/test`), { baseline });
+    } catch (error) {
+      if (error instanceof Dead) return null;
+      throw error;
+    }
+    const slot = S.simpleNet.get(key);
+    if (result.gen !== S.envGen || !slot || slot.seq !== seq || S.dead) return null;
+    const fresh = simpleSection(product);
+    if (!fresh || fresh.baseline !== baseline || S.writeCounter !== gen) {
+      S.simpleNet.delete(key);
+      render();
+      return null;
+    }
+    slot.busy = false;
+    slot.result = readSimpleTest(result);
+    render();
+    return { seq, result: slot.result };
+  }
+
+  async function tableSimpleTest(product, provider) {
+    if (!confirmPlain(provider, "test")) return;
+    const done = await runSimpleTest(product, provider);
+    if (!done) return;
+    const r = done.result;
+    if (r.ok === true) {
+      const hint = r.via === "health_lenient" ? `HTTP ${r.status} 可达` : `HTTP ${r.status} 正常`;
+      toast(`「${provider.name}」${hint}（${r.millis} ms）`, "ok");
+    } else {
+      toast(`「${provider.name}」测试失败：${r.failure ? stageText(r.failure) : r.error}`, "bad");
+    }
+  }
+
+  async function doSimpleUse(product, provider) {
+    const sec = simpleSection(product);
+    if (S.dead || writeHeld() || !sec || !sec.supported || sec.repair || !sec.baseline) return;
+    const gen = S.envGen;
+    const envId = S.envId;
+    const token = takeWrite();
+    if (!token) return;
+    S.simpleSwitching = { product, id: provider.id };
+    S.simpleNotice = null;
+    render();
+    const label = `${SIMPLE_META[product].switchSuffix}到「${provider.name}」`;
+    try {
+      const done = await postWrite(envPath(`${SIMPLE_META[product].prefix}/${provider.id}/use`), { baseline: sec.baseline });
+      if (!done || S.dead || gen !== S.envGen) return;
+      S.simpleNotice = Object.assign({ env: envId, gen, product }, simpleNoticeFor(product, label, done.result));
+    } finally {
+      S.simpleSwitching = null;
+      releaseWrite(token);
+      if (!S.dead && gen === S.envGen) render();
+    }
+  }
+
+  async function doSimpleDelete(product, provider) {
+    const sec = simpleSection(product);
+    if (S.dead || writeHeld() || !sec || !sec.supported || sec.repair || !sec.baseline) return;
+    if (provider.active) return;
+    if (!confirm(`确定删除 ${SIMPLE_META[product].short} 服务商「${provider.name}」？`)) return;
+    const gen = S.envGen;
+    const envId = S.envId;
+    const token = takeWrite();
+    if (!token) return;
+    S.simpleNotice = null;
+    const label = `删除「${provider.name}」`;
+    try {
+      const done = await postWrite(envPath(`${SIMPLE_META[product].prefix}/${provider.id}/delete`), { baseline: sec.baseline });
+      if (!done || S.dead || gen !== S.envGen) return;
+      S.simpleNotice = Object.assign({ env: envId, gen, product }, simpleNoticeFor(product, label, done.result));
+    } finally {
+      releaseWrite(token);
+      if (!S.dead && gen === S.envGen) render();
+    }
+  }
+
+  const simpleDtoFields = (provider) => ({
+    name: provider.name,
+    url: provider.base_url,
+    mode: provider.egress.mode,
+    keepProxy: provider.egress.mode === "proxy" && Boolean(provider.egress.proxy),
+  });
+
+  /** 新增 / 编辑 Codex 或 Antigravity 服务商对话框（使用 WebCrypto seal 加密提交）。 */
+  function openSimpleProvider(product, provider, trigger) {
+    const sec = simpleSection(product);
+    if (writeHeld() || S.dead || !sec || !sec.supported || sec.repair || !sec.baseline) return;
+    const meta = SIMPLE_META[product];
+    const node = clear($("dlg-simple-provider"));
+    const editing = Boolean(provider);
+    const providerId = editing ? provider.id : null;
+    let current = provider;
+    let baseline = sec.baseline;
+    let changes = [];
+    let requireKey = false;
+    let instance = 0;
+    let saving = 0;
+    let stale = false;
+    let secrets = [];
+    const dialog = {
+      sync: () => {},
+      onSnapshot: () => {},
+      close() {
+        if (node.open) node.close();
+      },
+      retire() {
+        clearSecrets(secrets);
+        secrets = [];
+        instance += 1;
+      },
+    };
+    ownDialog(node, dialog);
+    node.onclose = () => {
+      if (node.open) return;
+      dialog.retire();
+      S.dialogs.delete(dialog);
+      clear(node);
+      restoreFocus(trigger);
+    };
+
+    const draw = (draft) => {
+      clearSecrets(secrets);
+      clear(node);
+      const my = ++instance;
+      const errorBox = el("div", { class: "form-error", role: "alert", hidden: true });
+      const showError = (text, action) => {
+        clear(errorBox);
+        errorBox.append(icon("alert", "sm"), el("span", { text }), action || null);
+        errorBox.hidden = false;
+      };
+      const staleBox = el("div", { class: "form-error", role: "status", hidden: true });
+
+      const name = el("input", {
+        class: "input",
+        id: "s-name",
+        value: draft ? draft.name : editing ? current.name : "",
+        placeholder: editing ? "" : "留空则按域名自动命名",
+        maxlength: "64",
+        autocomplete: "off",
+      });
+      const url = el("input", {
+        class: "input mono",
+        id: "s-url",
+        value: draft ? draft.url : editing ? current.base_url : "",
+        placeholder: meta.urlPlaceholder,
+        autocomplete: "off",
+        spellcheck: "false",
+      });
+      const apiKey = el("input", {
+        class: "input mono",
+        id: "s-key",
+        type: "password",
+        autocomplete: "off",
+        spellcheck: "false",
+        placeholder: editing ? `已保存 ${current.credential}；留空表示保留原 Key` : "sk-…",
+      });
+      const proxyInput = el("input", {
+        class: "input mono",
+        id: "s-proxy",
+        type: "password",
+        "aria-label": "代理地址（可能含账号和密码）",
+        placeholder: "http://127.0.0.1:7890",
+        autocomplete: "off",
+        spellcheck: "false",
+      });
+      if (draft) {
+        apiKey.value = draft.apiKey;
+        proxyInput.value = draft.proxy;
+        draft.apiKey = "";
+        draft.proxy = "";
+      }
+      secrets = [apiKey, proxyInput];
+
+      const egressMode = draft ? draft.mode : editing ? current.egress.mode : "inherit";
+      const egressRadios = el(
+        "div",
+        { class: "radios", id: "s-egress" },
+        ...[
+          ["inherit", "继承"],
+          ["system", "跟随系统"],
+          ["proxy", "指定地址"],
+          ["direct", "直连"],
+        ].map(([value, label]) => radio("s-egress", value, label, value === egressMode, false)),
+      );
+      const egressExtra = el("div", { class: "egress-extra" });
+      const hasSavedProxy = editing && current.egress.mode === "proxy" && Boolean(current.egress.proxy);
+      const keepProxy = el("input", { type: "checkbox", id: "s-keep-proxy", checked: draft ? draft.keepProxy && hasSavedProxy : hasSavedProxy });
+      const activateBox = !editing ? el("input", { type: "checkbox", id: "s-activate", checked: draft ? draft.activate : false }) : null;
+
+      const syncEgress = () => {
+        clear(egressExtra);
+        const checked = node.querySelector('input[name="s-egress"]:checked');
+        const value = checked ? checked.value : "inherit";
+        if (value === "proxy") {
+          if (hasSavedProxy) {
+            egressExtra.append(el("label", { class: "check" }, keepProxy, "保留已保存的代理 ", mono(current.egress.proxy)));
+            proxyInput.disabled = keepProxy.checked;
+          }
+          egressExtra.append(proxyInput);
+        } else {
+          proxyInput.value = "";
+          if (value === "inherit") egressExtra.append(el("span", { class: "hint", text: "使用 aitp upstream-proxy 的全局设置。" }));
+        }
+      };
+      keepProxy.addEventListener("change", syncEgress);
+      for (const input of egressRadios.querySelectorAll("input")) input.addEventListener("change", syncEgress);
+
+      const testSlot = el("div", { class: "test-results" });
+      const saveButton = el("button", { class: "btn primary", type: "submit", id: "s-save", text: "保存" });
+      const testButton = editing ? el("button", { type: "button", class: "btn", id: "s-btn-test" }, icon("test", "sm"), "测试连接") : null;
+      const deleteButton = editing && !current.active ? el("button", { type: "button", class: "btn ghost danger", id: "s-btn-delete" }, icon("trash", "sm"), "删除") : null;
+      let testBusy = false;
+
+      const readDraft = () => {
+        const checked = node.querySelector('input[name="s-egress"]:checked');
+        return {
+          name: name.value.trim(),
+          url: url.value.trim(),
+          apiKey: apiKey.value,
+          mode: checked ? checked.value : "inherit",
+          proxy: proxyInput.value.trim(),
+          keepProxy: Boolean(hasSavedProxy && keepProxy.checked),
+          activate: Boolean(activateBox && activateBox.checked),
+        };
+      };
+
+      const adoptButton = () =>
+        el("button", {
+          type: "button",
+          class: "btn ghost",
+          text: "按最新数据继续",
+          "data-adopt": "1",
+          on: {
+            click: () => {
+              if (my !== instance || S.dead || writeHeld() || saving !== 0) return;
+              const freshSec = simpleSection(product);
+              if (!freshSec || !freshSec.supported || freshSec.repair || !freshSec.baseline) return;
+              const kept = readDraft();
+              if (editing) {
+                const latest = freshSec.providers.find((p) => p.id === providerId);
+                if (!latest) {
+                  showError("这个服务商已被删除；请关闭对话框。");
+                  return;
+                }
+                const before = current;
+                const shown = simpleDtoFields(before);
+                const fresh = simpleDtoFields(latest);
+                if (kept.name === shown.name) kept.name = fresh.name;
+                if (kept.url === shown.url) kept.url = fresh.url;
+                // 出口（方式、保留代理、新代理）作为整体合并：未改过则跟随最新数据。
+                const egressEdited = kept.mode !== shown.mode || (kept.mode === "proxy" && (kept.keepProxy !== shown.keepProxy || kept.proxy !== ""));
+                if (!egressEdited) {
+                  kept.mode = fresh.mode;
+                  kept.keepProxy = fresh.keepProxy;
+                  kept.proxy = "";
+                } else if (kept.keepProxy && before.egress.proxy !== latest.egress.proxy) {
+                  kept.keepProxy = false;
+                }
+                changes = [];
+                if (before.base_url !== latest.base_url) changes.push(`地址：${before.base_url} → ${latest.base_url}`);
+                if (before.egress.mode !== latest.egress.mode || before.egress.proxy !== latest.egress.proxy)
+                  changes.push(`出口：${egressText(before)} → ${egressText(latest)}`);
+                if (before.name !== latest.name) changes.push(`名称：${before.name} → ${latest.name}`);
+                const destinationChanged = originOf(before.base_url) !== originOf(latest.base_url);
+                requireKey = requireKey || destinationChanged;
+                if (destinationChanged) kept.apiKey = "";
+                current = latest;
+              }
+              baseline = freshSec.baseline;
+              stale = false;
+              draw(kept);
+            },
+          },
+        });
+
+      dialog.sync = () => {
+        if (my !== instance) return;
+        const blocked = writeHeld() || S.dead || stale || saving !== 0;
+        saveButton.disabled = writeHeld() || S.dead || saving !== 0;
+        if (testButton) testButton.disabled = blocked || testBusy;
+        if (deleteButton) deleteButton.disabled = blocked;
+        for (const adopt of node.querySelectorAll("[data-adopt]")) adopt.disabled = writeHeld() || S.dead || saving !== 0;
+      };
+      dialog.onSnapshot = () => {
+        if (my !== instance || !node.open) return;
+        const freshSec = simpleSection(product);
+        if (!freshSec || freshSec.repair) {
+          dialog.close();
+          return;
+        }
+        stale = freshSec.baseline !== baseline;
+        clear(staleBox);
+        staleBox.hidden = !stale;
+        if (stale) {
+          staleBox.append(icon("alert", "sm"), el("span", { text: "数据已被其他操作改变；保存会被拒绝。核对后可按最新数据继续。" }), adoptButton());
+          clear(testSlot);
+        }
+        dialog.sync();
+      };
+
+      if (testButton) {
+        testButton.addEventListener("click", async () => {
+          if (my !== instance || stale) return;
+          if (!confirmPlain(current, "test")) return;
+          testBusy = true;
+          dialog.sync();
+          clear(testSlot);
+          testSlot.append(el("div", { class: "test-result" }, el("span", { class: "dot busy" }), el("span", { text: "正在测试 /health 可达性…" })));
+          const done = await runSimpleTest(product, current);
+          if (my !== instance) return;
+          testBusy = false;
+          dialog.sync();
+          clear(testSlot);
+          if (!done) return;
+          const r = done.result;
+          if (r.ok === true) {
+            const detail = r.via === "health_lenient" ? `HTTP ${r.status} 可达（/health 未校验认证）` : `HTTP ${r.status} 健康检查通过`;
+            testSlot.append(el("div", { class: "test-result ok" }, icon("check", "sm"), el("div", {}, el("div", { text: `${detail} · ${r.millis} ms` }))));
+          } else {
+            testSlot.append(el("div", { class: "test-result bad" }, icon("x", "sm"), el("div", {}, el("div", { text: r.failure ? stageText(r.failure) : r.error }))));
+          }
+        });
+      }
+
+      if (deleteButton) {
+        deleteButton.addEventListener("click", async () => {
+          if (my !== instance || stale || current.active) return;
+          if (!confirm(`确定删除 ${meta.short} 服务商「${current.name}」？`)) return;
+          const gen = S.envGen;
+          const envId = S.envId;
+          const token = takeWrite();
+          if (!token) return;
+          saving = token;
+          dialog.sync();
+          const label = `删除「${current.name}」`;
+          const done = await postWrite(envPath(`${meta.prefix}/${current.id}/delete`), { baseline });
+          saving = 0;
+          releaseWrite(token);
+          if (!done || my !== instance || gen !== S.envGen) return;
+          if (done.result.status === 200 && validSimpleWrite(done.result.data)) {
+            S.simpleNotice = Object.assign({ env: envId, gen, product }, simpleNoticeFor(product, label, done.result));
+            dialog.close();
+            render();
+          } else {
+            const conflict = done.result.data && done.result.data.error === "baseline";
+            showError(errorText(done.result), conflict ? adoptButton() : null);
+          }
+        });
+      }
+
+      async function save() {
+        if (my !== instance || S.dead) return;
+        errorBox.hidden = true;
+        if (stale) {
+          showError("数据已被其他操作改变；先按最新数据继续。", adoptButton());
+          return;
+        }
+        const gen = S.envGen;
+        const envId = S.envId;
+        const draft = readDraft();
+        if (!draft.url) {
+          showError("请填写服务商地址");
+          return;
+        }
+        if (!editing && !draft.apiKey) {
+          showError("请填写 API Key");
+          return;
+        }
+        if (editing && !draft.name) {
+          showError("名称不能为空");
+          return;
+        }
+        if (editing) {
+          const originChanged = originOf(draft.url) !== originOf(current.base_url);
+          if ((requireKey || originChanged) && !draft.apiKey) {
+            showError("地址的域名、端口或协议已改变：请重新填写 API Key。");
+            return;
+          }
+        }
+        if (draft.mode === "proxy" && !draft.keepProxy && !draft.proxy) {
+          showError("请填写代理地址，或选择其他出口");
+          return;
+        }
+        const path = editing ? envPath(`${meta.prefix}/${current.id}/edit`) : envPath(meta.prefix);
+        const token = takeWrite();
+        if (!token) return;
+        saving = token;
+        dialog.sync();
+        const payload = { baseline };
+        try {
+          if (!editing) {
+            if (draft.name) payload.name = draft.name;
+            payload.base_url = draft.url;
+            payload.api_key = await seal(path, baseline, draft.apiKey, "api_key");
+            payload.egress = draft.mode === "proxy" ? { mode: "proxy", proxy: await seal(path, baseline, draft.proxy, "proxy") } : { mode: draft.mode };
+            payload.activate = draft.activate;
+          } else {
+            if (draft.name !== current.name) payload.name = draft.name;
+            if (draft.url !== current.base_url) payload.base_url = draft.url;
+            payload.api_key = draft.apiKey ? await seal(path, baseline, draft.apiKey, "api_key") : null;
+            if (draft.mode === "proxy") {
+              if (draft.keepProxy) {
+                if (current.egress.mode !== "proxy") payload.egress = { mode: "proxy", keep: true };
+              } else {
+                payload.egress = { mode: "proxy", proxy: await seal(path, baseline, draft.proxy, "proxy") };
+              }
+            } else if (draft.mode !== current.egress.mode) {
+              payload.egress = { mode: draft.mode };
+            }
+          }
+        } catch (_) {
+          saving = 0;
+          releaseWrite(token);
+          showError("加密凭证失败；请重新运行 aitp ui");
+          return;
+        } finally {
+          draft.apiKey = "";
+          draft.proxy = "";
+        }
+        const label = editing ? `保存「${draft.name || current.name}」` : `新增 ${meta.short} 服务商「${draft.name || "（自动命名）"}」`;
+        const done = await postWrite(path, payload);
+        saving = 0;
+        releaseWrite(token);
+        if (!done || my !== instance || gen !== S.envGen) return;
+        const result = done.result;
+        if (result.status === 200 && validSimpleWrite(result.data)) {
+          clearSecrets(secrets);
+          S.simpleNotice = Object.assign({ env: envId, gen, product }, simpleNoticeFor(product, label, result));
+          dialog.close();
+          render();
+          return;
+        }
+        const conflict = result.data && result.data.error === "baseline";
+        showError(errorText(result), conflict ? adoptButton() : null);
+      }
+
+      const footLeft = editing ? el("div", { class: "row-gap" }, testButton, deleteButton) : el("span", { class: "hint", text: "凭证在浏览器端加密后提交。" });
+      node.append(
+        el(
+          "form",
+          {
+            method: "dialog",
+            novalidate: true,
+            on: {
+              submit: (event) => {
+                event.preventDefault();
+                save();
+              },
+            },
+          },
+          el(
+            "div",
+            { class: "dlg-head" },
+            el("h3", { id: "dlg-simple-title", text: editing ? `编辑 ${meta.short}「${current.name}」` : `新增 ${meta.short} 服务商` }),
+            el("p", { text: editing ? "留空 API Key 表示保留已保存的凭证。修改当前激活项会自动热重载。" : "支持同一地址保存多个账号（使用不同名称区分），随时一键热切换。" }),
+          ),
+          el(
+            "div",
+            { class: "dlg-body" },
+            changes.length
+              ? el(
+                  "div",
+                  { class: "banner warn" },
+                  icon("alert"),
+                  el(
+                    "div",
+                    { class: "grow" },
+                    el("div", { text: "这个服务商已被其他操作修改（以下为最新数据）：" }),
+                    ...changes.map((line) => el("div", { class: "mono", text: line })),
+                    requireKey ? el("div", { text: "地址的域名、端口或协议已改变：请重新填写 API Key。" }) : null,
+                  ),
+                )
+              : null,
+            el("div", { class: "two" }, el("div", { class: "field" }, el("label", { for: "s-name", text: "名称" }), name), el("div", { class: "field" }, el("label", { for: "s-url", text: "地址" }), url)),
+            el("p", { class: "hint", text: meta.urlHint }),
+            el(
+              "div",
+              { class: "field" },
+              el("label", { for: "s-key" }, "API Key", editing && !requireKey ? null : el("span", { class: "req", text: " *" })),
+              apiKey,
+              editing ? el("span", { class: "hint", text: "修改地址的域名、端口或协议时必须重新填写 API Key。" }) : null,
+            ),
+            el("div", { class: "field" }, el("span", { class: "label", text: "出口代理" }), egressRadios, egressExtra),
+            activateBox ? el("label", { class: "check" }, activateBox, "保存后立即设为当前服务商") : null,
+            testSlot,
+            staleBox,
+            errorBox,
+          ),
+          el(
+            "div",
+            { class: "dlg-foot" },
+            footLeft,
+            el("div", { class: "right" }, el("button", { type: "button", class: "btn ghost", text: "取消", on: { click: () => dialog.close() } }), saveButton),
+          ),
+        ),
+      );
+      syncEgress();
+      dialog.sync();
+    };
+    draw(null);
+    node.showModal();
+    const first = node.querySelector("#s-name");
+    if (first) first.focus();
+  }
 
   // ---------------------------------------------------------------- 添加目录
   const ADD_OUTCOMES = ["done", "unconfirmed", "overridden", "timed_out", "failed"];

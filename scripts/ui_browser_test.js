@@ -1201,6 +1201,107 @@ async function newLayoutSession(page, ws, results, gateway) {
                 assert.equal((await refused.json()).error, 'default_product_dir');
                 return `default: ${env.state}/${env.reason}`;
             });
+            await check(results, 'chrome', 'codex & antigravity UI tabs: sealed add, empty-key edit, switch, health test, delete', async () => {
+                const codexKey1 = `sk-cx-browser-1-${Date.now()}-a1b2`;
+                const codexKey2 = `sk-cx-browser-2-${Date.now()}-c3d4`;
+                const agyKey = `sk-ag-browser-1-${Date.now()}-e5f6`;
+                const codexStorePath = path.join(fresh.home, '.aitp', 'codex-providers.json');
+                const agyStorePath = path.join(fresh.home, '.aitp', 'agy-providers.json');
+
+                // Switch to Codex product tab and add Codex provider 1 via sealed dialog.
+                const bodies = [];
+                const capture = await page.intercept([{urlPattern: '*/api/env/*/codex/providers', requestStage: 'Request'}], (params) => {
+                    if (params.request.method === 'POST') bodies.push(params.request.postData || '');
+                    return 'continue';
+                });
+                await page.evaluate(click('document.querySelector(".prod-tab[data-product=codex]")'));
+                await waitFor('codex panel', () => page.evaluate('Boolean(document.getElementById("panel-codex"))'));
+                await page.evaluate(click('document.getElementById("codex-add-btn")'));
+                await waitFor('simple provider dialog', () => page.evaluate('document.getElementById("dlg-simple-provider").open'));
+                await page.evaluate(`(() => {
+                    document.getElementById('s-name').value = 'Codex Alpha';
+                    document.getElementById('s-url').value = ${JSON.stringify(gateway.url)};
+                    document.getElementById('s-key').value = ${JSON.stringify(codexKey1)};
+                    document.querySelector('#dlg-simple-provider form').requestSubmit();
+                    return true;
+                })()`);
+                await waitFor('simple dialog closed', async () => !(await page.evaluate('document.getElementById("dlg-simple-provider").open')));
+                await capture.stop();
+                assert.equal(bodies.length, 1);
+                const sent = JSON.parse(bodies[0]);
+                assert.ok(sent.api_key && sent.api_key.ct && sent.api_key.nonce, bodies[0]);
+                assert.ok(!bodies[0].includes(codexKey1), 'plaintext codex key on wire');
+                assert.ok(await page.evaluate(INPUTS_EMPTY), 'inputs cleared after codex save');
+                await waitFor('Codex Alpha card', () => page.evaluate('document.getElementById("panel-codex").innerText.includes("Codex Alpha")'));
+                assert.ok(!(await page.evaluate('document.body.innerText')).includes(codexKey1));
+
+                // Edit Codex Alpha with empty API key (same origin): preserves original key on disk.
+                const id1 = JSON.parse(fs.readFileSync(codexStorePath, 'utf8')).providers[0].id;
+                await page.evaluate(click(`document.querySelector('[data-key="codex-edit:${id1}"]')`));
+                await waitFor('simple edit dialog', () => page.evaluate('document.getElementById("dlg-simple-provider").open'));
+                // Changing URL origin without a new API key is refused by the dialog.
+                await page.evaluate(`(() => {
+                    document.getElementById('s-url').value = 'https://other-origin.example';
+                    document.querySelector('#dlg-simple-provider form').requestSubmit();
+                    return true;
+                })()`);
+                await waitFor('origin-change key requirement', () => page.evaluate('document.getElementById("dlg-simple-provider").innerText.includes("重新填写 API Key")'));
+                await page.evaluate(`(() => {
+                    document.getElementById('s-name').value = 'Codex Alpha Edited';
+                    document.getElementById('s-url').value = ${JSON.stringify(gateway.url)};
+                    document.querySelector('#dlg-simple-provider form').requestSubmit();
+                    return true;
+                })()`);
+                await waitFor('simple edit closed', async () => !(await page.evaluate('document.getElementById("dlg-simple-provider").open')));
+                const afterEdit = JSON.parse(fs.readFileSync(codexStorePath, 'utf8'));
+                assert.equal(afterEdit.providers[0].name, 'Codex Alpha Edited');
+                assert.equal(afterEdit.providers[0].api_key, codexKey1, 'empty api_key preserved original key');
+
+                // Add Codex Beta, switch to it, run non-billable test, then delete Alpha.
+                await page.evaluate(click('document.getElementById("codex-add-btn")'));
+                await waitFor('simple add dialog 2', () => page.evaluate('document.getElementById("dlg-simple-provider").open'));
+                await page.evaluate(`(() => {
+                    document.getElementById('s-name').value = 'Codex Beta';
+                    document.getElementById('s-url').value = ${JSON.stringify(gateway.url)};
+                    document.getElementById('s-key').value = ${JSON.stringify(codexKey2)};
+                    document.querySelector('#dlg-simple-provider form').requestSubmit();
+                    return true;
+                })()`);
+                await waitFor('simple add dialog 2 closed', async () => !(await page.evaluate('document.getElementById("dlg-simple-provider").open')));
+                const id2 = JSON.parse(fs.readFileSync(codexStorePath, 'utf8')).providers.find((p) => p.name === 'Codex Beta').id;
+                await waitFor('use button for Beta', () => page.evaluate(`Boolean(document.querySelector('[data-key="codex-use:${id2}"]'))`));
+                await page.evaluate(click(`document.querySelector('[data-key="codex-use:${id2}"]')`));
+                await waitFor('Beta active on disk', () => JSON.parse(fs.readFileSync(codexStorePath, 'utf8')).active_id === id2);
+                await page.evaluate(click(`document.querySelector('[data-key="codex-test:${id2}"]')`));
+                await waitFor('health test result', () => page.evaluate('document.getElementById("panel-codex").innerText.includes("HTTP 404") || document.getElementById("panel-codex").innerText.includes("HTTP 200")'));
+                await page.evaluate(click(`document.querySelector('[data-key="codex-del:${id1}"]')`));
+                await waitFor('Alpha deleted on disk', () => JSON.parse(fs.readFileSync(codexStorePath, 'utf8')).providers.length === 1);
+
+                // Switch to Antigravity product tab and add an Antigravity provider via sealed dialog.
+                const agyBodies = [];
+                const agyCapture = await page.intercept([{urlPattern: '*/api/env/*/agy/providers', requestStage: 'Request'}], (params) => {
+                    if (params.request.method === 'POST') agyBodies.push(params.request.postData || '');
+                    return 'continue';
+                });
+                await page.evaluate(click('document.querySelector(".prod-tab[data-product=antigravity]")'));
+                await waitFor('antigravity panel', () => page.evaluate('Boolean(document.getElementById("panel-antigravity"))'));
+                await page.evaluate(click('document.getElementById("antigravity-add-btn")'));
+                await waitFor('agy dialog open', () => page.evaluate('document.getElementById("dlg-simple-provider").open'));
+                await page.evaluate(`(() => {
+                    document.getElementById('s-name').value = 'Agy Main';
+                    document.getElementById('s-url').value = ${JSON.stringify(gateway.url.replace(/\/gw$/, ''))};
+                    document.getElementById('s-key').value = ${JSON.stringify(agyKey)};
+                    document.querySelector('#dlg-simple-provider form').requestSubmit();
+                    return true;
+                })()`);
+                await waitFor('agy dialog closed', async () => !(await page.evaluate('document.getElementById("dlg-simple-provider").open')));
+                await agyCapture.stop();
+                assert.equal(agyBodies.length, 1);
+                assert.ok(!agyBodies[0].includes(agyKey), 'plaintext agy key on wire');
+                assert.equal(JSON.parse(fs.readFileSync(agyStorePath, 'utf8')).providers[0].api_key, agyKey);
+                await waitFor('Agy Main card', () => page.evaluate('document.getElementById("panel-antigravity").innerText.includes("Agy Main")'));
+                assert.ok(!(await page.evaluate('document.body.innerText')).includes(agyKey));
+            });
         } finally {
             await fresh.stopUi(ui);
         }

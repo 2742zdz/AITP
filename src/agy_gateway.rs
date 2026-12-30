@@ -1874,14 +1874,11 @@ pub(crate) fn endpoint_v2_bytes(
 
 /// Reads either a v2 `agy-endpoint.json` or a legacy v1 file (represented as
 /// `mode: Broker, generation: 0, config_digest: None, owner_id: None`).
-pub(crate) fn read_endpoint_v2(dir: &Path) -> Option<EndpointV2> {
-    let bytes = read_private_bounded(&dir.join(creds::ENDPOINT_FILE), MAX_ENDPOINT_BYTES)
-        .ok()
-        .flatten()?;
-    let probe: VersionProbe = parse_strict_json(&bytes).ok()?;
+fn parse_endpoint_v2(bytes: &[u8]) -> Option<EndpointV2> {
+    let probe: VersionProbe = parse_strict_json(bytes).ok()?;
     match probe.version {
         ENDPOINT_VERSION_V1 => {
-            let v1: EndpointV1 = parse_strict_json(&bytes).ok()?;
+            let v1: EndpointV1 = parse_strict_json(bytes).ok()?;
             if v1.version != ENDPOINT_VERSION_V1 {
                 return None;
             }
@@ -1896,7 +1893,7 @@ pub(crate) fn read_endpoint_v2(dir: &Path) -> Option<EndpointV2> {
             })
         }
         ENDPOINT_VERSION_V2 => {
-            let v2: EndpointV2 = parse_strict_json(&bytes).ok()?;
+            let v2: EndpointV2 = parse_strict_json(bytes).ok()?;
             if v2.version != ENDPOINT_VERSION_V2 {
                 return None;
             }
@@ -1904,6 +1901,32 @@ pub(crate) fn read_endpoint_v2(dir: &Path) -> Option<EndpointV2> {
         }
         _ => None,
     }
+}
+
+pub(crate) fn read_endpoint_v2(dir: &Path) -> Option<EndpointV2> {
+    let bytes = read_private_bounded(&dir.join(creds::ENDPOINT_FILE), MAX_ENDPOINT_BYTES)
+        .ok()
+        .flatten()?;
+    parse_endpoint_v2(&bytes)
+}
+
+/// Strictly inspect-only endpoint reader for WebUI / read-only observation:
+/// never repairs permissions (`Repair::Inspect`).
+#[cfg(feature = "ui")]
+pub(crate) fn read_endpoint_v2_inspect(dir: &Path) -> Option<EndpointV2> {
+    let bytes = match crate::private_file::read_with(
+        &dir.join(creds::ENDPOINT_FILE),
+        MAX_ENDPOINT_BYTES,
+        crate::private_file::Repair::Inspect,
+    ) {
+        crate::private_file::PrivateRead::Bytes { bytes, .. }
+            if bytes.len() <= MAX_ENDPOINT_BYTES =>
+        {
+            bytes
+        }
+        _ => return None,
+    };
+    parse_endpoint_v2(&bytes)
 }
 
 fn with_optional_guard<T>(

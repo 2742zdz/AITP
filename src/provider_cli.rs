@@ -1991,6 +1991,12 @@ fn probe_local_path(config: &AppConfig, deadline: std::time::Instant, path: &str
     let Ok(address) = config.listen.parse::<SocketAddr>() else {
         return Raw::Error(format!("invalid proxy address {}", config.listen));
     };
+    if !address.ip().is_loopback() {
+        return Raw::Error(format!(
+            "refusing non-loopback proxy address {}",
+            config.listen
+        ));
+    }
     let bound =
         |step: Duration| step.min(deadline.saturating_duration_since(std::time::Instant::now()));
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -3562,5 +3568,31 @@ mod tests {
                 bin()
             )
         );
+    }
+
+    #[test]
+    fn probe_state_until_refuses_non_loopback_listen_address() {
+        for listen in ["192.0.2.1:19908", "0.0.0.0:19908", "[2001:db8::1]:19908"] {
+            let cfg = AppConfig {
+                version: crate::CONFIG_VERSION.get(),
+                base_url: "https://example.test".to_string(),
+                api_key: "sk-test".to_string(),
+                listen: listen.to_string(),
+                ca_cert_path: "/nonexistent/ca.crt".to_string(),
+                ca_key_path: "/nonexistent/ca.key".to_string(),
+                chatgpt_chat_passthrough: true,
+                desktop_browser_use: true,
+                upstream_proxy: None,
+                providers: Default::default(),
+            };
+            let result = probe_state_until(
+                &cfg,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+            assert!(
+                matches!(result, Probe::Error(ref msg) if msg.contains("non-loopback")),
+                "listen={listen}: {result:?}"
+            );
+        }
     }
 }

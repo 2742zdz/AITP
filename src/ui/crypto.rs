@@ -27,6 +27,13 @@ pub(crate) fn aad(method: &str, path: &str, baseline: &str) -> String {
     format!("{method}\n{path}\n{baseline}")
 }
 
+/// The additional data a field-scoped credential is bound to (`api_key` vs
+/// `proxy` on Codex/Antigravity routes), preventing cross-field ciphertext
+/// substitution within the same request.
+pub(crate) fn aad_field(method: &str, path: &str, baseline: &str, field: &str) -> String {
+    format!("{method}\n{path}\n{baseline}\n{field}")
+}
+
 fn key(session: &[u8; 32]) -> aead::LessSafeKey {
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(session);
     let okm = prk

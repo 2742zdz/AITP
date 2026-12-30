@@ -2269,6 +2269,930 @@ fn run_rm(reference: &str) -> Result<()> {
     Ok(())
 }
 
+// ------------------------------------------------------------------ WebUI bridge
+
+#[cfg(feature = "ui")]
+pub(crate) struct AgyUiRepair {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) command: Option<String>,
+}
+
+#[cfg(feature = "ui")]
+pub(crate) struct AgyUiReceipt {
+    pub(crate) status: &'static str,
+    pub(crate) applied_active: Option<String>,
+    pub(crate) applied_revision: Option<u64>,
+    pub(crate) error: Option<String>,
+}
+
+#[cfg(feature = "ui")]
+pub(crate) struct AgyUiListenerStatus {
+    pub(crate) status: &'static str,
+    pub(crate) mode: Option<&'static str>,
+    pub(crate) listen: Option<String>,
+    pub(crate) readiness_ok: bool,
+}
+
+#[cfg(feature = "ui")]
+pub(crate) struct AgyUiInspect {
+    pub(crate) configured: bool,
+    pub(crate) pending_migration: bool,
+    pub(crate) baseline: Option<String>,
+    pub(crate) store: Option<SimpleProviderStore>,
+    pub(crate) receipt: AgyUiReceipt,
+    pub(crate) listener_status: AgyUiListenerStatus,
+    pub(crate) repair: Option<AgyUiRepair>,
+}
+
+#[cfg(feature = "ui")]
+pub(crate) struct AgyUiWriteResult {
+    pub(crate) disk: &'static str,
+    pub(crate) id: String,
+    pub(crate) revision: u64,
+    pub(crate) active_id: String,
+    pub(crate) proxy: &'static str,
+    pub(crate) observed_revision: Option<u64>,
+    pub(crate) detail: Option<String>,
+}
+
+#[cfg(feature = "ui")]
+pub(crate) enum AgyUiWriteError {
+    BaselineConflict,
+    StoreRepair(AgyUiRepair),
+    NotFound(String),
+    ActiveProvider(String),
+    InvalidInput(&'static str, String),
+    LockUnavailable(String),
+    Unknown,
+}
+
+#[cfg(feature = "ui")]
+fn mode_label(mode: AgyMode) -> &'static str {
+    match mode {
+        AgyMode::Gateway => "gateway",
+        AgyMode::Broker => "broker",
+        AgyMode::Disabled => "disabled",
+    }
+}
+
+#[cfg(feature = "ui")]
+fn classify_load_repair(loaded: &SimpleLoadResult) -> Option<AgyUiRepair> {
+    let bin = BRAND.binary_name;
+    match loaded {
+        SimpleLoadResult::Unreadable(reason) => Some(AgyUiRepair {
+            code: "agy_store_unreadable",
+            message: format!(
+                "{} 无法读取（{reason}）；请检查权限或所有者",
+                SPEC.store_file
+            ),
+            command: Some(format!("{bin} doctor antigravity")),
+        }),
+        SimpleLoadResult::FutureSchema(version) => Some(AgyUiRepair {
+            code: "agy_store_future",
+            message: format!(
+                "{} 由更新的版本写入（schema_version {version}）",
+                SPEC.store_file
+            ),
+            command: Some(format!("{bin} update")),
+        }),
+        SimpleLoadResult::Oversized => Some(AgyUiRepair {
+            code: "agy_store_oversized",
+            message: format!(
+                "{} 超过最大体积限制（{} 字节）",
+                SPEC.store_file, MAX_STORE_BYTES
+            ),
+            command: None,
+        }),
+        SimpleLoadResult::Corrupt(reason) => Some(AgyUiRepair {
+            code: "agy_store_corrupt",
+            message: format!("{} 已损坏（{reason}）", SPEC.store_file),
+            command: Some(format!("{bin} {} --base-url <地址>", SPEC.init_command)),
+        }),
+        SimpleLoadResult::Missing | SimpleLoadResult::Ok(..) => None,
+    }
+}
+
+#[cfg(feature = "ui")]
+fn inspect_listener_and_receipt(
+    dir: &Path,
+    config: Option<&AppConfig>,
+    probe: Option<&Probe>,
+    listener: &ListenerRead,
+    saved: Option<(&SimpleProviderStore, &str)>,
+) -> (AgyUiListenerStatus, AgyUiReceipt) {
+    let configured_mode = match listener {
+        ListenerRead::V2(cfg) => Some(mode_label(cfg.mode)),
+        _ => None,
+    };
+    let endpoint = gw::read_endpoint_v2_inspect(dir);
+    let listener_status = match &endpoint {
+        None => AgyUiListenerStatus {
+            status: "not_running",
+            mode: configured_mode,
+            listen: None,
+            readiness_ok: false,
+        },
+        Some(ep) if ep.mode == AgyMode::Broker => AgyUiListenerStatus {
+            status: "broker",
+            mode: Some("broker"),
+            listen: Some(ep.listen.to_string()),
+            readiness_ok: false,
+        },
+        Some(ep) if ep.mode == AgyMode::Disabled => AgyUiListenerStatus {
+            status: "disabled",
+            mode: Some("disabled"),
+            listen: None,
+            readiness_ok: false,
+        },
+        Some(ep) => {
+            let listen_text = Some(ep.listen.to_string());
+            if !agy_listener_accepting(ep.listen) {
+                AgyUiListenerStatus {
+                    status: "not_running",
+                    mode: configured_mode.or(Some("gateway")),
+                    listen: listen_text,
+                    readiness_ok: false,
+                }
+            } else if let Some((ca_pem, ca_key_pem)) = read_ca_pair(config) {
+                match gw::probe_readiness(ep.listen, &ca_pem, &ca_key_pem) {
+                    Ok(readiness) if readiness.mode == AgyMode::Gateway => {
+                        let matches = match listener {
+                            ListenerRead::V2(expected) if expected.mode == AgyMode::Gateway => {
+                                expected.matches_endpoint(ep)
+                                    && expected.matches_readiness(&readiness)
+                            }
+                            _ => false,
+                        };
+                        AgyUiListenerStatus {
+                            status: if matches { "running" } else { "mismatch" },
+                            mode: Some("gateway"),
+                            listen: listen_text,
+                            readiness_ok: matches,
+                        }
+                    }
+                    Ok(other) => AgyUiListenerStatus {
+                        status: match other.mode {
+                            AgyMode::Broker => "broker",
+                            AgyMode::Disabled => "disabled",
+                            AgyMode::Gateway => "mismatch",
+                        },
+                        mode: Some(mode_label(other.mode)),
+                        listen: listen_text,
+                        readiness_ok: false,
+                    },
+                    Err(_) => AgyUiListenerStatus {
+                        status: "unconfirmed",
+                        mode: configured_mode.or(Some("gateway")),
+                        listen: listen_text,
+                        readiness_ok: false,
+                    },
+                }
+            } else {
+                AgyUiListenerStatus {
+                    status: "unconfirmed",
+                    mode: configured_mode.or(Some("gateway")),
+                    listen: listen_text,
+                    readiness_ok: false,
+                }
+            }
+        }
+    };
+
+    let receipt = match simple::read_receipt(&SPEC, dir) {
+        Err(_) => AgyUiReceipt {
+            status: "corrupt",
+            applied_active: None,
+            applied_revision: None,
+            error: None,
+        },
+        Ok(None) => {
+            let status = match listener_status.status {
+                "not_running" => "not_running",
+                "broker" | "disabled" => "not_gateway",
+                _ => "missing",
+            };
+            AgyUiReceipt {
+                status,
+                applied_active: None,
+                applied_revision: None,
+                error: None,
+            }
+        }
+        Ok(Some(receipt)) => {
+            let applied_active = receipt.applied_active.clone();
+            let applied_revision = Some(receipt.applied_revision);
+            let error = receipt.error.clone();
+            let status = if listener_status.status == "not_running" {
+                "not_running"
+            } else if matches!(listener_status.status, "broker" | "disabled") {
+                "not_gateway"
+            } else {
+                match (probe, endpoint.as_ref()) {
+                    (Some(Probe::State(state)), Some(ep)) => {
+                        let listen_text = ep.listen.to_string();
+                        if receipt.listen.as_deref() != Some(listen_text.as_str())
+                            || receipt.run_id.as_deref() != Some(state.run_id.as_str())
+                        {
+                            "stale"
+                        } else if let Some((store, digest)) = saved {
+                            match evaluate_receipt(
+                                &receipt,
+                                &listen_text,
+                                Some(&state.run_id),
+                                store.revision,
+                                &store.active_id,
+                                digest,
+                            ) {
+                                Some(AgyWaitOutcome::Applied) => {
+                                    if listener_status.readiness_ok {
+                                        "applied"
+                                    } else {
+                                        "pending"
+                                    }
+                                }
+                                Some(AgyWaitOutcome::Refused(_)) => "refused",
+                                Some(AgyWaitOutcome::Superseded { .. }) => "pending",
+                                _ if receipt.status == "mismatch" => "mismatch",
+                                _ if receipt.status == "broken" => "broken",
+                                _ => "pending",
+                            }
+                        } else if receipt.status == "active" {
+                            "applied"
+                        } else if receipt.status == "mismatch" {
+                            "mismatch"
+                        } else if receipt.status == "broken" {
+                            "broken"
+                        } else {
+                            "pending"
+                        }
+                    }
+                    (Some(Probe::Foreign(_)), _) => "foreign",
+                    (Some(Probe::Unsupported), _) => "unsupported",
+                    _ => "unconfirmed",
+                }
+            };
+            AgyUiReceipt {
+                status,
+                applied_active,
+                applied_revision,
+                error,
+            }
+        }
+    };
+    (listener_status, receipt)
+}
+
+/// Strictly read-only Antigravity provider inspection for WebUI snapshots:
+/// never acquires write locks, never creates directories, and never triggers
+/// persistent migration to `agy-providers.json`.
+#[cfg(feature = "ui")]
+pub(crate) fn inspect_for_ui(
+    dir: &Path,
+    config: Option<&AppConfig>,
+    probe: Option<&Probe>,
+) -> AgyUiInspect {
+    let listen = listen_of(config).filter(|addr| addr.ip().is_loopback());
+    let ep_listen = gw::read_endpoint_v2_inspect(dir)
+        .map(|ep| ep.listen)
+        .filter(|addr| addr.ip().is_loopback());
+    let listener = gw::read_listener_inspect(dir).unwrap_or(ListenerRead::Missing);
+    let loaded = simple::load(&SPEC, dir, listen, Repair::Inspect);
+    match loaded {
+        SimpleLoadResult::Ok(store, digest) => {
+            // Enforce Antigravity-specific URL and dual-listener egress invariants
+            // so a hand-edited store with remote HTTP, non-root path, or self-loop
+            // egress is classified as repair rather than exposed/probed.
+            let agy_valid =
+                validate_agy_store(&store, listen, false).and_then(|()| match ep_listen {
+                    Some(ep_addr) => validate_agy_store(&store, Some(ep_addr), false),
+                    None => Ok(()),
+                });
+            if let Err(error) = agy_valid {
+                let (listener_status, receipt) =
+                    inspect_listener_and_receipt(dir, config, probe, &listener, None);
+                return AgyUiInspect {
+                    configured: false,
+                    pending_migration: false,
+                    baseline: None,
+                    store: None,
+                    receipt,
+                    listener_status,
+                    repair: Some(AgyUiRepair {
+                        code: "agy_store_corrupt",
+                        message: format!(
+                            "{} 包含无效的 Antigravity 配置（{error:#}）",
+                            SPEC.store_file
+                        ),
+                        command: Some(format!(
+                            "{} {} --base-url <地址>",
+                            BRAND.binary_name, SPEC.init_command
+                        )),
+                    }),
+                };
+            }
+            let baseline = Some(simple::baseline_of(store.revision, &digest));
+            let (listener_status, receipt) = inspect_listener_and_receipt(
+                dir,
+                config,
+                probe,
+                &listener,
+                Some((&store, &digest)),
+            );
+            let configured = !store.providers.is_empty();
+            AgyUiInspect {
+                configured,
+                pending_migration: false,
+                baseline,
+                store: Some(store),
+                receipt,
+                listener_status,
+                repair: None,
+            }
+        }
+        SimpleLoadResult::Missing => {
+            let gw_store = gw::read_gateway_inspect(dir).ok().flatten();
+            if let Some((base_url, api_key)) =
+                extract_legacy_agy_route_from(&listener, gw_store.as_ref())
+                && let Ok(store) = build_migrated_store(base_url, api_key, listen)
+            {
+                let (listener_status, receipt) =
+                    inspect_listener_and_receipt(dir, config, probe, &listener, None);
+                return AgyUiInspect {
+                    configured: true,
+                    pending_migration: true,
+                    baseline: Some("pending".to_string()),
+                    store: Some(store),
+                    receipt,
+                    listener_status,
+                    repair: None,
+                };
+            }
+            let (listener_status, receipt) =
+                inspect_listener_and_receipt(dir, config, probe, &listener, None);
+            AgyUiInspect {
+                configured: false,
+                pending_migration: false,
+                baseline: Some("absent".to_string()),
+                store: None,
+                receipt,
+                listener_status,
+                repair: None,
+            }
+        }
+        other => {
+            let repair = classify_load_repair(&other);
+            let (listener_status, receipt) =
+                inspect_listener_and_receipt(dir, config, probe, &listener, None);
+            AgyUiInspect {
+                configured: false,
+                pending_migration: false,
+                baseline: None,
+                store: None,
+                receipt,
+                listener_status,
+                repair,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ui")]
+fn map_wait_outcome(
+    outcome: &AgyWaitOutcome,
+    revision: u64,
+) -> (&'static str, Option<u64>, Option<String>) {
+    match outcome {
+        AgyWaitOutcome::Applied => ("applied", Some(revision), None),
+        AgyWaitOutcome::NotRunning => ("not_running", None, None),
+        AgyWaitOutcome::NotGatewayMode => ("not_gateway", None, None),
+        AgyWaitOutcome::Superseded { revision } => ("superseded", Some(*revision), None),
+        AgyWaitOutcome::Refused(reason) => ("refused", None, Some(reason.clone())),
+        AgyWaitOutcome::Unconfirmed(reason) => ("unconfirmed", None, Some(reason.clone())),
+        AgyWaitOutcome::TimedOut => ("timed_out", None, None),
+    }
+}
+
+#[cfg(feature = "ui")]
+fn map_store_error(error: anyhow::Error) -> AgyUiWriteError {
+    let text = format!("{error:#}");
+    if text.contains("already exists") {
+        return AgyUiWriteError::InvalidInput("name_taken", "已有同名的 Antigravity 服务商".into());
+    }
+    if text.contains("provider name must be") {
+        return AgyUiWriteError::InvalidInput(
+            "name_invalid",
+            "名称需为 1–64 个字符，不含控制字符，首尾不能有空格".into(),
+        );
+    }
+    if text.contains("local secret") {
+        return AgyUiWriteError::InvalidInput(
+            "credential_is_local_secret",
+            "这是本机代理密钥，不是上游服务商的 API Key".into(),
+        );
+    }
+    if text.contains("placeholder") {
+        return AgyUiWriteError::InvalidInput(
+            "credential_invalid",
+            "不能将 Antigravity 本地占位凭证作为上游 API Key".into(),
+        );
+    }
+    if text.contains("API key") || text.contains("api_key") {
+        return AgyUiWriteError::InvalidInput(
+            "credential_invalid",
+            "API Key 无效：必须是一行非空文本，首尾不能有空格，且不能超长".into(),
+        );
+    }
+    if text.contains("cannot remove the active") {
+        return AgyUiWriteError::ActiveProvider(
+            "当前正在使用这个 Antigravity 服务商，不能删除；请先切换到其他服务商".into(),
+        );
+    }
+    if text.contains("no Antigravity provider with id") {
+        return AgyUiWriteError::NotFound("Antigravity 服务商不存在（可能已被删除）".into());
+    }
+    if text.contains("proxy") || text.contains("egress") || text.contains("own listen") {
+        return AgyUiWriteError::InvalidInput(
+            "egress_invalid",
+            "出口代理无效：只支持 http:// 代理，且不能指向 AITP 自己".into(),
+        );
+    }
+    if text.contains("URL")
+        || text.contains("url")
+        || text.contains("https")
+        || text.contains("scheme")
+        || text.contains("host")
+        || text.contains("path")
+    {
+        return AgyUiWriteError::InvalidInput(
+            "base_url_invalid",
+            "地址无效：Antigravity 仅支持 https:// 或本机回环 http://，且不能带路径、账号、查询参数或 #".into(),
+        );
+    }
+    AgyUiWriteError::InvalidInput("invalid", "保存被拒绝：配置无效".into())
+}
+
+#[cfg(feature = "ui")]
+impl WriteContext {
+    /// Opens the Antigravity write context with strict canonical lock order
+    /// (`agy-command.lock` -> `agy-mode.lock` -> `agy-gateway.lock` ->
+    /// `agy-providers.lock`) and verifies `expected_baseline` BEFORE any lazy
+    /// migration or mutation touches disk.
+    fn open_checked(
+        dir: PathBuf,
+        expected_baseline: &str,
+        require_existing_store: bool,
+    ) -> std::result::Result<Self, AgyUiWriteError> {
+        let cmd_lock = crate::agy_cli::lock_command(&dir)
+            .map_err(|_| AgyUiWriteError::LockUnavailable("无法锁定 agy-command.lock".into()))?;
+        let mode_lock = gw::lock_mode(&dir)
+            .map_err(|_| AgyUiWriteError::LockUnavailable("无法锁定 agy-mode.lock".into()))?;
+        let gw_lock = gw::lock_gateway(&dir)
+            .map_err(|_| AgyUiWriteError::LockUnavailable("无法锁定 agy-gateway.lock".into()))?;
+        let providers_lock = simple::lock(&SPEC, &dir)
+            .map_err(|_| AgyUiWriteError::LockUnavailable("无法锁定 agy-providers.lock".into()))?;
+
+        let config = read_app_config_at_if_present(&dir.join(crate::CONFIG_FILENAME.get()))
+            .map_err(|_| AgyUiWriteError::Unknown)?;
+        // Enforce loopback listen address when config.json exists before allowing
+        // mutation or wait_applied probing.
+        let listen = match config.as_ref() {
+            Some(cfg) => match cfg.listen.parse::<SocketAddr>() {
+                Ok(addr) if addr.ip().is_loopback() => Some(addr),
+                _ => {
+                    return Err(AgyUiWriteError::StoreRepair(AgyUiRepair {
+                        code: "listen_invalid",
+                        message: "config.json 里的代理监听地址无效（必须是本机回环地址）".into(),
+                        command: Some(format!(
+                            "{} {} --base-url <地址>",
+                            BRAND.binary_name, SPEC.init_command
+                        )),
+                    }));
+                }
+            },
+            None => None,
+        };
+        let listener = gw::read_listener_strict(&dir).map_err(|_| AgyUiWriteError::Unknown)?;
+        let gw_store = gw::read_gateway_strict(&dir).map_err(|_| AgyUiWriteError::Unknown)?;
+        let gateway_listener = match &listener {
+            ListenerRead::V2(cfg) if cfg.mode == AgyMode::Gateway => Some(cfg.clone()),
+            _ => None,
+        };
+
+        // Capture the ORIGINAL on-disk bytes BEFORE any migration or mutation so
+        // rollback accurately restores the absent-file state if commit fails.
+        let previous_store_bytes =
+            read_store_snapshot(&dir, Repair::Inspect).map_err(|_| AgyUiWriteError::Unknown)?;
+
+        // Check baseline BEFORE any lazy migration.
+        let loaded = simple::load(&SPEC, &dir, listen, Repair::Inspect);
+        let (current_baseline, existing_store) = match loaded {
+            SimpleLoadResult::Ok(store, digest) => {
+                (simple::baseline_of(store.revision, &digest), Some(store))
+            }
+            SimpleLoadResult::Missing => {
+                let has_legacy =
+                    extract_legacy_agy_route_from(&listener, gw_store.as_ref()).is_some();
+                (
+                    if has_legacy {
+                        "pending".to_string()
+                    } else {
+                        "absent".to_string()
+                    },
+                    None,
+                )
+            }
+            other => {
+                let repair = classify_load_repair(&other).unwrap_or(AgyUiRepair {
+                    code: "agy_store_corrupt",
+                    message: format!("{} 无法读取", SPEC.store_file),
+                    command: Some(format!("{} {}", BRAND.binary_name, SPEC.init_command)),
+                });
+                return Err(AgyUiWriteError::StoreRepair(repair));
+            }
+        };
+        if current_baseline != expected_baseline {
+            return Err(AgyUiWriteError::BaselineConflict);
+        }
+
+        // Synthesize any pending migration strictly IN MEMORY — never persist
+        // before the requested mutation is validated and applied.
+        let store = match existing_store {
+            Some(store) => store,
+            None => match extract_legacy_agy_route_from(&listener, gw_store.as_ref()) {
+                Some((base_url, api_key)) => {
+                    build_migrated_store(base_url, api_key, listen).map_err(map_store_error)?
+                }
+                None if !require_existing_store => SimpleProviderStore::new_empty(),
+                None => {
+                    return Err(AgyUiWriteError::NotFound(
+                        "当前还没有保存任何 Antigravity 服务商".into(),
+                    ));
+                }
+            },
+        };
+
+        Ok(Self {
+            dir,
+            config,
+            gateway_listener,
+            store,
+            previous_store_bytes,
+            providers_lock,
+            gw_lock,
+            mode_lock,
+            _cmd_lock: cmd_lock,
+        })
+    }
+}
+
+#[cfg(feature = "ui")]
+pub(crate) fn ui_add(
+    dir: PathBuf,
+    expected_baseline: &str,
+    name: Option<String>,
+    raw_base_url: &str,
+    api_key: Secret,
+    egress: EgressSetting,
+    activate: bool,
+) -> std::result::Result<AgyUiWriteResult, AgyUiWriteError> {
+    let base_url = normalize_agy_base_url(raw_base_url).map_err(|_| {
+        AgyUiWriteError::InvalidInput(
+            "base_url_invalid",
+            "地址无效：Antigravity 仅支持 https:// 或本机回环 http://，且不能带路径、账号、查询参数或 #".into(),
+        )
+    })?;
+    validate_agy_api_key(api_key.expose()).map_err(map_store_error)?;
+    let mut ctx = WriteContext::open_checked(dir.clone(), expected_baseline, false)?;
+    let listen = ctx.listen();
+    let id = ctx
+        .store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: name.filter(|s| !s.is_empty()),
+                base_url,
+                api_key,
+                egress,
+                source: "manual".to_string(),
+            },
+            activate,
+            listen,
+        )
+        .map_err(map_store_error)?;
+    let is_active = ctx.store.active_id == id;
+    let active_id = ctx.store.active_id.clone();
+    let revision = ctx.store.revision;
+    let CommitOutcome {
+        digest,
+        config,
+        target_listener,
+        ..
+    } = ctx.commit().map_err(|error| {
+        let text = format!("{error:#}");
+        if text.contains("exceeds maximum size")
+            || text.contains("proxy")
+            || text.contains("egress")
+            || text.contains("loop")
+            || text.contains("base_url")
+            || text.contains("API key")
+        {
+            map_store_error(error)
+        } else {
+            AgyUiWriteError::Unknown
+        }
+    })?;
+
+    let (proxy, observed_revision, detail) = if is_active {
+        if let Some(target_listener) = target_listener.as_ref() {
+            let waited = wait_applied(
+                &dir,
+                config.as_ref(),
+                Some(target_listener),
+                revision,
+                &active_id,
+                &digest,
+                WAIT_BUDGET,
+            );
+            map_wait_outcome(&waited, revision)
+        } else {
+            ("not_gateway", None, None)
+        }
+    } else {
+        ("not_waited", None, None)
+    };
+    Ok(AgyUiWriteResult {
+        disk: "committed",
+        id,
+        revision,
+        active_id,
+        proxy,
+        observed_revision,
+        detail,
+    })
+}
+
+#[cfg(feature = "ui")]
+pub(crate) fn ui_edit(
+    dir: PathBuf,
+    expected_baseline: &str,
+    id: &str,
+    name: Option<String>,
+    raw_base_url: Option<String>,
+    api_key: Option<Secret>,
+    egress: Option<simple::SimpleEgressEdit>,
+) -> std::result::Result<AgyUiWriteResult, AgyUiWriteError> {
+    let base_url = raw_base_url
+        .as_deref()
+        .map(normalize_agy_base_url)
+        .transpose()
+        .map_err(|_| {
+            AgyUiWriteError::InvalidInput(
+                "base_url_invalid",
+                "地址无效：Antigravity 仅支持 https:// 或本机回环 http://，且不能带路径、账号、查询参数或 #".into(),
+            )
+        })?;
+    if let Some(key) = &api_key {
+        validate_agy_api_key(key.expose()).map_err(map_store_error)?;
+    }
+    let mut ctx = WriteContext::open_checked(dir.clone(), expected_baseline, true)?;
+    let existing = ctx
+        .store
+        .find_by_id(id)
+        .ok_or_else(|| {
+            AgyUiWriteError::NotFound("Antigravity 服务商不存在（可能已被删除）".into())
+        })?
+        .clone();
+    let resolved_egress = match egress {
+        None => None,
+        Some(simple::SimpleEgressEdit::Mode(mode)) => {
+            let parsed = EgressSetting::parse(&mode).map_err(map_store_error)?;
+            if parsed.mode == "proxy" {
+                return Err(AgyUiWriteError::InvalidInput(
+                    "egress_invalid",
+                    "出口代理无效".into(),
+                ));
+            }
+            (parsed != existing.egress).then_some(parsed)
+        }
+        Some(simple::SimpleEgressEdit::ProxyKeep) => {
+            if existing.egress.mode != "proxy" || existing.egress.url.is_none() {
+                return Err(AgyUiWriteError::InvalidInput(
+                    "egress_keep_invalid",
+                    "没有已保存的代理地址，请填写新地址".into(),
+                ));
+            }
+            None
+        }
+        Some(simple::SimpleEgressEdit::ProxyReplace(url)) => {
+            let parsed = EgressSetting::parse(url.expose()).map_err(map_store_error)?;
+            if parsed.mode != "proxy" {
+                return Err(AgyUiWriteError::InvalidInput(
+                    "egress_invalid",
+                    "出口代理地址无效：只支持 http:// 代理".into(),
+                ));
+            }
+            (parsed != existing.egress).then_some(parsed)
+        }
+    };
+    let patch_name = name.filter(|next| next != &existing.name);
+    let patch_url = base_url.filter(|next| next != &existing.base_url);
+    // Changing scheme, host, or port requires re-entering a new API key.
+    if let Some(next_url) = patch_url.as_deref() {
+        let same_origin = simple::url_origin(next_url).is_some()
+            && simple::url_origin(next_url) == simple::url_origin(&existing.base_url);
+        if !same_origin && api_key.is_none() {
+            return Err(AgyUiWriteError::InvalidInput(
+                "credential_required",
+                "地址的域名、端口或协议已改变，需要重新填写 API Key".into(),
+            ));
+        }
+    }
+    let patch_key = api_key.filter(|next| next.expose() != existing.api_key.expose());
+    if patch_name.is_none()
+        && patch_url.is_none()
+        && patch_key.is_none()
+        && resolved_egress.is_none()
+    {
+        let revision = ctx.store.revision;
+        let active_id = ctx.store.active_id.clone();
+        return Ok(AgyUiWriteResult {
+            disk: "unchanged",
+            id: id.to_string(),
+            revision,
+            active_id,
+            proxy: "not_waited",
+            observed_revision: None,
+            detail: None,
+        });
+    }
+    let listen = ctx.listen();
+    let is_active = ctx
+        .store
+        .edit(
+            &SPEC,
+            id,
+            SimpleProviderPatch {
+                name: patch_name,
+                base_url: patch_url,
+                api_key: patch_key,
+                egress: resolved_egress,
+            },
+            listen,
+        )
+        .map_err(map_store_error)?;
+    let revision = ctx.store.revision;
+    let active_id = ctx.store.active_id.clone();
+    let CommitOutcome {
+        digest,
+        config,
+        target_listener,
+        ..
+    } = ctx.commit().map_err(|error| {
+        let text = format!("{error:#}");
+        if text.contains("exceeds maximum size")
+            || text.contains("proxy")
+            || text.contains("egress")
+            || text.contains("loop")
+            || text.contains("base_url")
+            || text.contains("API key")
+        {
+            map_store_error(error)
+        } else {
+            AgyUiWriteError::Unknown
+        }
+    })?;
+
+    let (proxy, observed_revision, detail) = if is_active {
+        if let Some(target_listener) = target_listener.as_ref() {
+            let waited = wait_applied(
+                &dir,
+                config.as_ref(),
+                Some(target_listener),
+                revision,
+                &active_id,
+                &digest,
+                WAIT_BUDGET,
+            );
+            map_wait_outcome(&waited, revision)
+        } else {
+            ("not_gateway", None, None)
+        }
+    } else {
+        ("not_waited", None, None)
+    };
+    Ok(AgyUiWriteResult {
+        disk: "committed",
+        id: id.to_string(),
+        revision,
+        active_id,
+        proxy,
+        observed_revision,
+        detail,
+    })
+}
+
+#[cfg(feature = "ui")]
+pub(crate) fn ui_use(
+    dir: PathBuf,
+    expected_baseline: &str,
+    id: &str,
+) -> std::result::Result<AgyUiWriteResult, AgyUiWriteError> {
+    let mut ctx = WriteContext::open_checked(dir.clone(), expected_baseline, true)?;
+    if ctx.store.find_by_id(id).is_none() {
+        return Err(AgyUiWriteError::NotFound(
+            "Antigravity 服务商不存在（可能已被删除）".into(),
+        ));
+    }
+    let already = ctx.store.active_id == id;
+    let (disk, revision, active_id, digest, config, target_listener) = if already {
+        let rev = ctx.store.revision;
+        let active_id = ctx.store.active_id.clone();
+        let digest = match ctx.previous_store_bytes.as_deref() {
+            Some(bytes) => sha256_hex(bytes),
+            None => {
+                let bytes = ctx.store.to_checked_bytes(&SPEC).map_err(map_store_error)?;
+                sha256_hex(&bytes)
+            }
+        };
+        let config = ctx.config.clone();
+        let target_listener = ctx.gateway_listener.clone();
+        drop(ctx);
+        (
+            "already_selected",
+            rev,
+            active_id,
+            digest,
+            config,
+            target_listener,
+        )
+    } else {
+        let listen = ctx.listen();
+        ctx.store
+            .use_provider(&SPEC, id, listen)
+            .map_err(map_store_error)?;
+        let rev = ctx.store.revision;
+        let active_id = ctx.store.active_id.clone();
+        let CommitOutcome {
+            digest,
+            config,
+            target_listener,
+            ..
+        } = ctx.commit().map_err(|_| AgyUiWriteError::Unknown)?;
+        ("committed", rev, active_id, digest, config, target_listener)
+    };
+
+    let (proxy, observed_revision, detail) = if let Some(target_listener) = target_listener.as_ref()
+    {
+        let waited = wait_applied(
+            &dir,
+            config.as_ref(),
+            Some(target_listener),
+            revision,
+            &active_id,
+            &digest,
+            WAIT_BUDGET,
+        );
+        map_wait_outcome(&waited, revision)
+    } else {
+        ("not_gateway", None, None)
+    };
+    Ok(AgyUiWriteResult {
+        disk,
+        id: id.to_string(),
+        revision,
+        active_id,
+        proxy,
+        observed_revision,
+        detail,
+    })
+}
+
+#[cfg(feature = "ui")]
+pub(crate) fn ui_delete(
+    dir: PathBuf,
+    expected_baseline: &str,
+    id: &str,
+) -> std::result::Result<AgyUiWriteResult, AgyUiWriteError> {
+    let mut ctx = WriteContext::open_checked(dir, expected_baseline, true)?;
+    let listen = ctx.listen();
+    ctx.store
+        .remove(&SPEC, id, listen)
+        .map_err(map_store_error)?;
+    let revision = ctx.store.revision;
+    let active_id = ctx.store.active_id.clone();
+    let _ = ctx.commit().map_err(|_| AgyUiWriteError::Unknown)?;
+    Ok(AgyUiWriteResult {
+        disk: "committed",
+        id: id.to_string(),
+        revision,
+        active_id,
+        proxy: "not_waited",
+        observed_revision: None,
+        detail: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

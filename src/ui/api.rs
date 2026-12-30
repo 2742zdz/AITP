@@ -17,10 +17,14 @@ use super::http::{self, Head, Response};
 use super::net;
 use super::state::{self, Classified, Settings, StoreView};
 use super::{Scoped, Ui, dto, envs, single};
+use crate::agy_gateway;
+use crate::agy_providers;
+use crate::codex_providers;
 use crate::provider_cli::{self, Target, Waited};
 use crate::provider_store::{self as store, Op, Secret, SettingsStep};
 use crate::provider_tx::{self as tx, TxError};
-use crate::upstream_proxy::{HttpClients, UpstreamProxy};
+use crate::simple_provider_store::{self as simple, SimpleEgressEdit};
+use crate::upstream_proxy::{HttpClients, Listen, UpstreamProxy};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -169,6 +173,18 @@ enum Action {
     AddEnvironment,
     /// `POST /api/env/<id>/service/start|stop` (`true`: start).
     Service(bool),
+    /// Codex multi-provider routes (`cx_<12 hex>`).
+    CodexAdd,
+    CodexEdit(String),
+    CodexUse(String),
+    CodexDelete(String),
+    CodexTest(String),
+    /// Antigravity multi-provider routes (`ag_<12 hex>`, default env only).
+    AgyAdd,
+    AgyEdit(String),
+    AgyUse(String),
+    AgyDelete(String),
+    AgyTest(String),
 }
 
 fn post_action(path: &str) -> Option<Action> {
@@ -188,6 +204,22 @@ fn post_action(path: &str) -> Option<Action> {
             Some(Action::Use(id.to_string()))
         }
         ["", "api", "profiles", id] if valid_id(id, "c_") => Some(Action::Mapping(id.to_string())),
+        ["", "api", "codex", "providers"] => Some(Action::CodexAdd),
+        ["", "api", "codex", "providers", id, action] if valid_id(id, "cx_") => match *action {
+            "edit" => Some(Action::CodexEdit(id.to_string())),
+            "use" => Some(Action::CodexUse(id.to_string())),
+            "delete" => Some(Action::CodexDelete(id.to_string())),
+            "test" => Some(Action::CodexTest(id.to_string())),
+            _ => None,
+        },
+        ["", "api", "agy", "providers"] => Some(Action::AgyAdd),
+        ["", "api", "agy", "providers", id, action] if valid_id(id, "ag_") => match *action {
+            "edit" => Some(Action::AgyEdit(id.to_string())),
+            "use" => Some(Action::AgyUse(id.to_string())),
+            "delete" => Some(Action::AgyDelete(id.to_string())),
+            "test" => Some(Action::AgyTest(id.to_string())),
+            _ => None,
+        },
         ["", "api", "environments"] | ["", "api", "environments", "preflight"] => {
             Some(Action::AddEnvironment)
         }
@@ -374,6 +406,50 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                     Err(response) => return response,
                 },
             };
+            // Product-family capability gate BEFORE reading body:
+            // - Claude routes on a Codex-only env -> 404 not_applicable.
+            // - Codex routes on a Claude-only env -> 409 not_applicable.
+            // - Antigravity routes on any non-default env -> 409 not_applicable.
+            match &action {
+                Action::AddProvider
+                | Action::Edit(_)
+                | Action::Delete(_)
+                | Action::Use(_)
+                | Action::Mapping(_)
+                | Action::Test(_)
+                | Action::Models(_)
+                    if !scope.supports_claude() =>
+                {
+                    return error(404, "not_applicable", "Codex 环境没有 Claude 服务商和配置");
+                }
+                Action::CodexAdd
+                | Action::CodexEdit(_)
+                | Action::CodexUse(_)
+                | Action::CodexDelete(_)
+                | Action::CodexTest(_)
+                    if !scope.supports_codex() =>
+                {
+                    return error(
+                        409,
+                        "not_applicable",
+                        "纯 Claude 环境不支持 Codex 服务商；请切换到默认环境或 Codex 环境",
+                    );
+                }
+                Action::AgyAdd
+                | Action::AgyEdit(_)
+                | Action::AgyUse(_)
+                | Action::AgyDelete(_)
+                | Action::AgyTest(_)
+                    if !scope.supports_agy() =>
+                {
+                    return error(
+                        409,
+                        "not_applicable",
+                        "Antigravity 仅绑定默认环境；请切换到默认环境",
+                    );
+                }
+                _ => {}
+            }
             let Some(body) = http::read_body(stream, started, length).await else {
                 return Response::status(400);
             };
@@ -396,6 +472,18 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                 Action::Mapping(id) => mapping(ui, scope, &id, &body).await,
                 Action::Test(id) => network(ui, scope, &id, &body, false).await,
                 Action::Models(id) => network(ui, scope, &id, &body, true).await,
+                Action::CodexAdd => codex_add(ui, scope, &path, &seal, &body).await,
+                Action::CodexEdit(id) => codex_edit(ui, scope, &path, &seal, &id, &body).await,
+                Action::CodexUse(id) => codex_use(ui, scope, &id, &body).await,
+                Action::CodexDelete(id) => codex_delete(ui, scope, &id, &body).await,
+                Action::CodexTest(id) => {
+                    simple_test(ui, scope, &id, &body, SimpleKind::Codex).await
+                }
+                Action::AgyAdd => agy_add(ui, scope, &path, &seal, &body).await,
+                Action::AgyEdit(id) => agy_edit(ui, scope, &path, &seal, &id, &body).await,
+                Action::AgyUse(id) => agy_use(ui, scope, &id, &body).await,
+                Action::AgyDelete(id) => agy_delete(ui, scope, &id, &body).await,
+                Action::AgyTest(id) => simple_test(ui, scope, &id, &body, SimpleKind::Agy).await,
             }
         }
         _ => Response::status(405),
@@ -503,16 +591,22 @@ fn now_text() -> String {
 
 /// One inspect-only read, the settings status and the proxy observation.
 /// What one observation read: the classified state, the settings status
-/// and the settings `env` (one read of the settings file), the proxy.
-type Observed = (
-    Classified,
-    Settings,
-    Option<serde_json::Map<String, serde_json::Value>>,
-    dto::ProxyDto,
-);
+/// and the settings `env` (one read of the settings file), the proxy,
+/// and strictly read-only Codex / Antigravity inspections.
+struct Observed {
+    classified: Classified,
+    settings: Settings,
+    env: Option<serde_json::Map<String, serde_json::Value>>,
+    proxy: dto::ProxyDto,
+    codex_inspect: Option<codex_providers::CodexUiInspect>,
+    codex_dto: dto::CodexSnapshotDto,
+    agy_inspect: Option<agy_providers::AgyUiInspect>,
+    agy_dto: dto::AntigravitySnapshotDto,
+}
 
-fn observe(paths: &store::StoreCtx) -> Observed {
-    let classified = state::classify(paths);
+fn observe(scope: &Scoped) -> Observed {
+    let paths = scope.paths();
+    let classified = state::classify(&paths);
     let (settings, env) = state::settings_read(&classified);
     // Only an address that passes the loopback rule is ever connected to
     // (an invalid listen address is a repair state, never probed).
@@ -524,7 +618,65 @@ fn observe(paths: &store::StoreCtx) -> Observed {
             provider_cli::probe_state_until(config, Instant::now() + Duration::from_secs(3))
         });
     let proxy = dto::proxy(probe.as_ref(), &classified, now_text());
-    (classified, settings, env, proxy)
+
+    let dir_security_repair = classified
+        .repair
+        .as_ref()
+        .filter(|r| state::is_security_repair(r.code));
+
+    let (codex_inspect, codex_dto) = if !scope.supports_codex() {
+        (None, dto::codex_snapshot(false, None, None))
+    } else if let Some(sec) = dir_security_repair {
+        (None, dto::codex_snapshot(true, None, Some(sec)))
+    } else {
+        let store_path = codex_providers::SPEC.store_path(&paths.dir);
+        if let Some(sec) = state::check_dir_and_files(&paths.dir, &[&paths.config, &store_path]) {
+            (None, dto::codex_snapshot(true, None, Some(&sec)))
+        } else {
+            let inspect = codex_providers::inspect_for_ui(
+                &paths.dir,
+                classified.config.as_ref(),
+                probe.as_ref(),
+            );
+            let dto = dto::codex_snapshot(true, Some(&inspect), None);
+            (Some(inspect), dto)
+        }
+    };
+
+    let (agy_inspect, agy_dto) = if !scope.supports_agy() {
+        (None, dto::antigravity_snapshot(false, None, None))
+    } else if let Some(sec) = dir_security_repair {
+        (None, dto::antigravity_snapshot(true, None, Some(sec)))
+    } else {
+        let store_path = agy_providers::SPEC.store_path(&paths.dir);
+        let gw_path = paths.dir.join(agy_gateway::GATEWAY_FILE);
+        let listener_path = paths.dir.join(crate::agy_credentials::ENABLED_FILE);
+        if let Some(sec) = state::check_dir_and_files(
+            &paths.dir,
+            &[&paths.config, &store_path, &gw_path, &listener_path],
+        ) {
+            (None, dto::antigravity_snapshot(true, None, Some(&sec)))
+        } else {
+            let inspect = agy_providers::inspect_for_ui(
+                &paths.dir,
+                classified.config.as_ref(),
+                probe.as_ref(),
+            );
+            let dto = dto::antigravity_snapshot(true, Some(&inspect), None);
+            (Some(inspect), dto)
+        }
+    };
+
+    Observed {
+        classified,
+        settings,
+        env,
+        proxy,
+        codex_inspect,
+        codex_dto,
+        agy_inspect,
+        agy_dto,
+    }
 }
 
 /// `GET /api/environments`. The old layout: the current environment only,
@@ -536,15 +688,16 @@ async fn environments(ui: &Arc<Ui>) -> Response {
         envs::Layout::Ready => return single::environments(ui).await,
         envs::Layout::Unsupported => return environments_refused(ui),
     }
-    let paths = ui.process_scope().paths();
+    let scope = ui.process_scope();
     let ui = Arc::clone(ui);
     let Some(value) = blocking(move || {
-        let (classified, _, _, proxy) = observe(&paths);
-        let listen = classified
+        let obs = observe(&scope);
+        let listen = obs
+            .classified
             .config
             .as_ref()
             .map(|config| config.listen.clone());
-        serde_json::to_value(envs::legacy_list(&ui.current, proxy.state, listen))
+        serde_json::to_value(envs::legacy_list(&ui.current, obs.proxy.state, listen))
     })
     .await
     else {
@@ -560,10 +713,16 @@ async fn environments(ui: &Arc<Ui>) -> Response {
 }
 
 async fn snapshot(scope: Scoped) -> Response {
-    let paths = scope.paths();
     let Some(value) = blocking(move || {
-        let (classified, settings, env, proxy) = observe(&paths);
-        serde_json::to_value(dto::snapshot(&classified, settings, env.as_ref(), proxy))
+        let obs = observe(&scope);
+        serde_json::to_value(dto::snapshot(
+            &obs.classified,
+            obs.settings,
+            obs.env.as_ref(),
+            obs.proxy,
+            obs.codex_dto,
+            obs.agy_dto,
+        ))
     })
     .await
     else {
@@ -578,8 +737,21 @@ async fn snapshot(scope: Scoped) -> Response {
     }
 }
 
+fn scrub_egress(scrubber: &mut crate::redact::Scrubber, egress: &store::EgressSetting) {
+    if let Some(url) = &egress.url {
+        scrubber.add(url.expose());
+        if let Ok(parsed) = url::Url::parse(url.expose())
+            && let Some(password) = parsed.password()
+        {
+            scrubber.add(password);
+            if let Ok(decoded) = percent_encoding_decode(password) {
+                scrubber.add(&decoded);
+            }
+        }
+    }
+}
+
 async fn diagnostics(ui: &Arc<Ui>, scope: Scoped) -> Response {
-    let paths = scope.paths();
     let failure = ui
         .last_failure
         .lock()
@@ -594,34 +766,42 @@ async fn diagnostics(ui: &Arc<Ui>, scope: Scoped) -> Response {
         .session()
         .map(|session| session.header_value().to_string());
     let Some(text) = blocking(move || {
-        let (classified, settings, env, proxy) = observe(&paths);
+        let obs = observe(&scope);
         let mut scrubber = crate::redact::Scrubber::default();
         scrubber.add(&code);
         scrubber.add(&code.replace('-', ""));
         if let Some(session) = &session {
             scrubber.add(session);
         }
-        if let Some((store, _)) = classified.current() {
+        if let Some((store, _)) = obs.classified.current() {
             if let Some(secret) = &store.local_secret {
                 scrubber.add(secret.expose());
             }
             for provider in &store.providers {
                 scrubber.add(provider.credential.expose());
-                if let Some(url) = &provider.egress.url {
-                    scrubber.add(url.expose());
-                    // The password alone, as written and decoded.
-                    if let Ok(parsed) = url::Url::parse(url.expose())
-                        && let Some(password) = parsed.password()
-                    {
-                        scrubber.add(password);
-                        if let Ok(decoded) = percent_encoding_decode(password) {
-                            scrubber.add(&decoded);
-                        }
-                    }
-                }
+                scrub_egress(&mut scrubber, &provider.egress);
             }
         }
-        let snapshot = dto::snapshot(&classified, settings, env.as_ref(), proxy);
+        if let Some(store) = obs.codex_inspect.as_ref().and_then(|c| c.store.as_ref()) {
+            for provider in &store.providers {
+                scrubber.add(provider.api_key.expose());
+                scrub_egress(&mut scrubber, &provider.egress);
+            }
+        }
+        if let Some(store) = obs.agy_inspect.as_ref().and_then(|a| a.store.as_ref()) {
+            for provider in &store.providers {
+                scrubber.add(provider.api_key.expose());
+                scrub_egress(&mut scrubber, &provider.egress);
+            }
+        }
+        let snapshot = dto::snapshot(
+            &obs.classified,
+            obs.settings,
+            obs.env.as_ref(),
+            obs.proxy,
+            obs.codex_dto,
+            obs.agy_dto,
+        );
         scrubber.scrub(&diagnostics_text(&snapshot, failure))
     })
     .await
@@ -740,6 +920,61 @@ fn diagnostics_text(
             provider.source,
             if provider.active { " (当前)" } else { "" }
         ));
+    }
+    if snapshot.codex.supported {
+        lines.push(format!(
+            "Codex 服务商（{} 个；已配置={}；待迁移={}；回执={}）:",
+            snapshot.codex.providers.len(),
+            snapshot.codex.configured,
+            snapshot.codex.pending_migration,
+            snapshot.codex.receipt.status
+        ));
+        for provider in &snapshot.codex.providers {
+            lines.push(format!(
+                "  - {} {} {} 凭证={} 出口={}{} 来源={}{}",
+                provider.id,
+                provider.name,
+                provider.base_url,
+                provider.credential,
+                provider.egress.mode,
+                provider
+                    .egress
+                    .proxy
+                    .as_ref()
+                    .map(|proxy| format!(" {proxy}"))
+                    .unwrap_or_default(),
+                provider.source,
+                if provider.active { " (当前)" } else { "" }
+            ));
+        }
+    }
+    if snapshot.antigravity.supported {
+        lines.push(format!(
+            "Antigravity 服务商（{} 个；已配置={}；待迁移={}；监听={}；回执={}）:",
+            snapshot.antigravity.providers.len(),
+            snapshot.antigravity.configured,
+            snapshot.antigravity.pending_migration,
+            snapshot.antigravity.listener_status.status,
+            snapshot.antigravity.receipt.status
+        ));
+        for provider in &snapshot.antigravity.providers {
+            lines.push(format!(
+                "  - {} {} {} 凭证={} 出口={}{} 来源={}{}",
+                provider.id,
+                provider.name,
+                provider.base_url,
+                provider.credential,
+                provider.egress.mode,
+                provider
+                    .egress
+                    .proxy
+                    .as_ref()
+                    .map(|proxy| format!(" {proxy}"))
+                    .unwrap_or_default(),
+                provider.source,
+                if provider.active { " (当前)" } else { "" }
+            ));
+        }
     }
     match failure {
         Some((action, stage, status)) => lines.push(format!(
@@ -1854,6 +2089,748 @@ async fn network(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8], models: boo
     }
 }
 
+// ------------------------------------------------------------------ Codex & Antigravity endpoints
+
+#[derive(Clone, Copy)]
+enum SimpleKind {
+    Codex,
+    Agy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimpleAddBody {
+    baseline: String,
+    #[serde(default)]
+    name: Option<String>,
+    base_url: String,
+    api_key: Sealed,
+    egress: EgressBody,
+    #[serde(default)]
+    activate: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimpleEditBody {
+    baseline: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<Sealed>,
+    #[serde(default)]
+    egress: Option<EgressBody>,
+}
+
+fn parse_simple<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    baseline: impl Fn(&T) -> &str,
+) -> Result<T, Response> {
+    let parsed: T = parse_object(body).map_err(|_| Response::status(400))?;
+    if !state::simple_baseline_shape(baseline(&parsed)) {
+        return Err(Response::status(400));
+    }
+    Ok(parsed)
+}
+
+/// Opens a sealed credential bound to this request and a specific field
+/// purpose (`api_key` vs `proxy`) to prevent cross-field ciphertext replay.
+fn unseal_field(
+    seal: &[u8; 32],
+    path: &str,
+    baseline: &str,
+    field: &str,
+    sealed: &Sealed,
+) -> Result<Secret, Response> {
+    crypto::open(
+        seal,
+        &crypto::aad_field("POST", path, baseline, field),
+        sealed,
+    )
+    .ok_or_else(|| {
+        error(
+            400,
+            "credential_sealed",
+            "凭证必须在页面内加密后提交；重新运行 aitp ui",
+        )
+    })
+}
+
+fn parse_simple_egress_add(
+    seal: &[u8; 32],
+    path: &str,
+    baseline: &str,
+    egress: &EgressBody,
+) -> Result<store::EgressSetting, Response> {
+    match (egress.mode.as_str(), egress.keep, &egress.proxy) {
+        ("proxy", false, Some(sealed)) => {
+            let url = unseal_field(seal, path, baseline, "proxy", sealed)?;
+            let parsed = store::EgressSetting::parse(url.expose()).map_err(|_| {
+                error(
+                    400,
+                    "egress_invalid",
+                    "出口代理地址无效：只支持 http:// 代理",
+                )
+            })?;
+            if parsed.mode != "proxy" {
+                return Err(error(
+                    400,
+                    "egress_invalid",
+                    "出口代理地址无效：只支持 http:// 代理",
+                ));
+            }
+            Ok(parsed)
+        }
+        ("inherit" | "system" | "direct", false, None) => store::EgressSetting::parse(&egress.mode)
+            .map_err(|_| error(400, "egress_invalid", "出口代理无效")),
+        _ => Err(error(
+            400,
+            "egress_invalid",
+            "出口代理地址无效：只支持 http:// 代理",
+        )),
+    }
+}
+
+fn parse_simple_egress_edit(
+    seal: &[u8; 32],
+    path: &str,
+    baseline: &str,
+    egress: Option<&EgressBody>,
+) -> Result<Option<SimpleEgressEdit>, Response> {
+    let Some(egress) = egress else {
+        return Ok(None);
+    };
+    match (egress.mode.as_str(), egress.keep, &egress.proxy) {
+        ("proxy", true, None) => Ok(Some(SimpleEgressEdit::ProxyKeep)),
+        ("proxy", false, Some(sealed)) => {
+            let url = unseal_field(seal, path, baseline, "proxy", sealed)?;
+            Ok(Some(SimpleEgressEdit::ProxyReplace(url)))
+        }
+        ("inherit" | "system" | "direct", false, None) => {
+            Ok(Some(SimpleEgressEdit::Mode(egress.mode.clone())))
+        }
+        _ => Err(error(
+            400,
+            "egress_invalid",
+            "出口代理地址无效：只支持 http:// 代理",
+        )),
+    }
+}
+
+fn codex_write_error(err: codex_providers::CodexUiWriteError) -> Response {
+    match err {
+        codex_providers::CodexUiWriteError::BaselineConflict => baseline_conflict(),
+        codex_providers::CodexUiWriteError::NotInitialized(msg) => {
+            error(409, "not_initialized", &msg)
+        }
+        codex_providers::CodexUiWriteError::SecurityRepair(repair) => repair_response(&repair),
+        codex_providers::CodexUiWriteError::StoreRepair(repair) => Response::json(
+            409,
+            &json!({
+                "ok": false,
+                "error": "repair",
+                "message": format!("未写入：{}", repair.message),
+                "repair": dto::codex_repair(&repair),
+            }),
+        ),
+        codex_providers::CodexUiWriteError::NotFound(msg) => error(404, "provider_missing", &msg),
+        codex_providers::CodexUiWriteError::ActiveProvider(msg) => {
+            error(409, "provider_active", &msg)
+        }
+        codex_providers::CodexUiWriteError::InvalidInput(code, msg) => error(400, code, &msg),
+        codex_providers::CodexUiWriteError::LockUnavailable(msg) => {
+            error(409, "lock_unavailable", &format!("未写入：{msg}"))
+        }
+        codex_providers::CodexUiWriteError::Unknown => unknown_result(),
+    }
+}
+
+fn codex_write_ok(res: codex_providers::CodexUiWriteResult) -> Response {
+    Response::json(
+        200,
+        &json!({
+            "ok": true,
+            "disk": res.disk,
+            "id": res.id,
+            "revision": res.revision,
+            "active_id": res.active_id,
+            "proxy": res.proxy,
+            "observed_revision": res.observed_revision,
+            "detail": res.detail,
+        }),
+    )
+}
+
+fn agy_write_error(err: agy_providers::AgyUiWriteError) -> Response {
+    match err {
+        agy_providers::AgyUiWriteError::BaselineConflict => baseline_conflict(),
+        agy_providers::AgyUiWriteError::StoreRepair(repair) => Response::json(
+            409,
+            &json!({
+                "ok": false,
+                "error": "repair",
+                "message": format!("未写入：{}", repair.message),
+                "repair": dto::agy_repair(&repair),
+            }),
+        ),
+        agy_providers::AgyUiWriteError::NotFound(msg) => error(404, "provider_missing", &msg),
+        agy_providers::AgyUiWriteError::ActiveProvider(msg) => error(409, "provider_active", &msg),
+        agy_providers::AgyUiWriteError::InvalidInput(code, msg) => error(400, code, &msg),
+        agy_providers::AgyUiWriteError::LockUnavailable(msg) => {
+            error(409, "lock_unavailable", &format!("未写入：{msg}"))
+        }
+        agy_providers::AgyUiWriteError::Unknown => unknown_result(),
+    }
+}
+
+fn agy_write_ok(res: agy_providers::AgyUiWriteResult) -> Response {
+    Response::json(
+        200,
+        &json!({
+            "ok": true,
+            "disk": res.disk,
+            "id": res.id,
+            "revision": res.revision,
+            "active_id": res.active_id,
+            "proxy": res.proxy,
+            "observed_revision": res.observed_revision,
+            "detail": res.detail,
+        }),
+    )
+}
+
+fn check_codex_safety(paths: &store::StoreCtx) -> Result<(), Response> {
+    let store_path = codex_providers::SPEC.store_path(&paths.dir);
+    if let Some(repair) =
+        state::check_dir_and_files(&paths.dir, &[&paths.config, &store_path, &paths.store])
+    {
+        return Err(repair_response(&repair));
+    }
+    Ok(())
+}
+
+fn check_agy_safety(paths: &store::StoreCtx) -> Result<(), Response> {
+    let store_path = agy_providers::SPEC.store_path(&paths.dir);
+    let gw_path = paths.dir.join(agy_gateway::GATEWAY_FILE);
+    let listener_path = paths.dir.join(crate::agy_credentials::ENABLED_FILE);
+    if let Some(repair) = state::check_dir_and_files(
+        &paths.dir,
+        &[&paths.config, &store_path, &gw_path, &listener_path],
+    ) {
+        return Err(repair_response(&repair));
+    }
+    Ok(())
+}
+
+async fn codex_add(
+    ui: &Arc<Ui>,
+    scope: Scoped,
+    path: &str,
+    seal: &[u8; 32],
+    body: &[u8],
+) -> Response {
+    let body: SimpleAddBody = match parse_simple(body, |b: &SimpleAddBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    let api_key = match unseal_field(seal, path, &body.baseline, "api_key", &body.api_key) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let egress = match parse_simple_egress_add(seal, path, &body.baseline, &body.egress) {
+        Ok(egress) => egress,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    blocking(move || {
+        if let Err(response) = check_codex_safety(&paths) {
+            return response;
+        }
+        match codex_providers::ui_add(
+            paths,
+            &body.baseline,
+            body.name,
+            &body.base_url,
+            api_key,
+            egress,
+            body.activate,
+        ) {
+            Ok(res) => codex_write_ok(res),
+            Err(err) => codex_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+async fn codex_edit(
+    ui: &Arc<Ui>,
+    scope: Scoped,
+    path: &str,
+    seal: &[u8; 32],
+    id: &str,
+    body: &[u8],
+) -> Response {
+    let body: SimpleEditBody = match parse_simple(body, |b: &SimpleEditBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    let api_key = match &body.api_key {
+        None => None,
+        Some(sealed) => match unseal_field(seal, path, &body.baseline, "api_key", sealed) {
+            Ok(key) => Some(key),
+            Err(response) => return response,
+        },
+    };
+    let egress = match parse_simple_egress_edit(seal, path, &body.baseline, body.egress.as_ref()) {
+        Ok(egress) => egress,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    let id = id.to_string();
+    blocking(move || {
+        if let Err(response) = check_codex_safety(&paths) {
+            return response;
+        }
+        match codex_providers::ui_edit(
+            paths,
+            &body.baseline,
+            &id,
+            body.name,
+            body.base_url,
+            api_key,
+            egress,
+        ) {
+            Ok(res) => codex_write_ok(res),
+            Err(err) => codex_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+async fn codex_use(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8]) -> Response {
+    let body: BaselineBody = match parse_simple(body, |b: &BaselineBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    let id = id.to_string();
+    blocking(move || {
+        if let Err(response) = check_codex_safety(&paths) {
+            return response;
+        }
+        match codex_providers::ui_use(paths, &body.baseline, &id) {
+            Ok(res) => codex_write_ok(res),
+            Err(err) => codex_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+async fn codex_delete(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8]) -> Response {
+    let body: BaselineBody = match parse_simple(body, |b: &BaselineBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    let id = id.to_string();
+    blocking(move || {
+        if let Err(response) = check_codex_safety(&paths) {
+            return response;
+        }
+        match codex_providers::ui_delete(paths, &body.baseline, &id) {
+            Ok(res) => codex_write_ok(res),
+            Err(err) => codex_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+async fn agy_add(
+    ui: &Arc<Ui>,
+    scope: Scoped,
+    path: &str,
+    seal: &[u8; 32],
+    body: &[u8],
+) -> Response {
+    let body: SimpleAddBody = match parse_simple(body, |b: &SimpleAddBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    let api_key = match unseal_field(seal, path, &body.baseline, "api_key", &body.api_key) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let egress = match parse_simple_egress_add(seal, path, &body.baseline, &body.egress) {
+        Ok(egress) => egress,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    blocking(move || {
+        if let Err(response) = check_agy_safety(&paths) {
+            return response;
+        }
+        match agy_providers::ui_add(
+            paths.dir.clone(),
+            &body.baseline,
+            body.name,
+            &body.base_url,
+            api_key,
+            egress,
+            body.activate,
+        ) {
+            Ok(res) => agy_write_ok(res),
+            Err(err) => agy_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+async fn agy_edit(
+    ui: &Arc<Ui>,
+    scope: Scoped,
+    path: &str,
+    seal: &[u8; 32],
+    id: &str,
+    body: &[u8],
+) -> Response {
+    let body: SimpleEditBody = match parse_simple(body, |b: &SimpleEditBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    let api_key = match &body.api_key {
+        None => None,
+        Some(sealed) => match unseal_field(seal, path, &body.baseline, "api_key", sealed) {
+            Ok(key) => Some(key),
+            Err(response) => return response,
+        },
+    };
+    let egress = match parse_simple_egress_edit(seal, path, &body.baseline, body.egress.as_ref()) {
+        Ok(egress) => egress,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    let id = id.to_string();
+    blocking(move || {
+        if let Err(response) = check_agy_safety(&paths) {
+            return response;
+        }
+        match agy_providers::ui_edit(
+            paths.dir.clone(),
+            &body.baseline,
+            &id,
+            body.name,
+            body.base_url,
+            api_key,
+            egress,
+        ) {
+            Ok(res) => agy_write_ok(res),
+            Err(err) => agy_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+async fn agy_use(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8]) -> Response {
+    let body: BaselineBody = match parse_simple(body, |b: &BaselineBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    let id = id.to_string();
+    blocking(move || {
+        if let Err(response) = check_agy_safety(&paths) {
+            return response;
+        }
+        match agy_providers::ui_use(paths.dir.clone(), &body.baseline, &id) {
+            Ok(res) => agy_write_ok(res),
+            Err(err) => agy_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+async fn agy_delete(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8]) -> Response {
+    let body: BaselineBody = match parse_simple(body, |b: &BaselineBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    let id = id.to_string();
+    blocking(move || {
+        if let Err(response) = check_agy_safety(&paths) {
+            return response;
+        }
+        match agy_providers::ui_delete(paths.dir.clone(), &body.baseline, &id) {
+            Ok(res) => agy_write_ok(res),
+            Err(err) => agy_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+/// Non-billable HTTP/TLS reachability test (`GET <base_url>/health`,
+/// `Health::Lenient`, zero credentials, zero model requests) for a saved
+/// Codex or Antigravity provider using its own saved `egress`.
+async fn simple_test(
+    ui: &Arc<Ui>,
+    scope: Scoped,
+    id: &str,
+    body: &[u8],
+    kind: SimpleKind,
+) -> Response {
+    let body: BaselineBody = match parse_simple(body, |b: &BaselineBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let action: &'static str = match kind {
+        SimpleKind::Codex => "codex_test",
+        SimpleKind::Agy => "agy_test",
+    };
+    let failure_key = scope.dir.clone();
+    let deadline = Instant::now() + net::BUDGET_TIME;
+    let over_budget = |ui: &Arc<Ui>| {
+        let failure = net::Failure {
+            stage: net::Stage::Budget,
+            status: None,
+        };
+        let response = failure_response(&failure);
+        ui.last_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(failure_key.clone(), (action, failure));
+        response
+    };
+    let paths = scope.paths();
+    let id = id.to_string();
+    type Prepared = (
+        net::HealthTarget,
+        Option<String>,
+        Option<std::net::SocketAddr>,
+        Vec<std::net::SocketAddr>,
+        String,
+    );
+    let prepared = tokio::time::timeout_at(
+        deadline.into(),
+        blocking(move || -> Result<Prepared, Response> {
+            match kind {
+                SimpleKind::Codex => check_codex_safety(&paths)?,
+                SimpleKind::Agy => check_agy_safety(&paths)?,
+            }
+            // Distinguish missing config.json from unreadable/corrupt config.json
+            // so we NEVER silently bypass an `inherit` upstream_proxy setting.
+            let config = match crate::read_app_config_at_if_present(&paths.config) {
+                Ok(cfg) => cfg,
+                Err(_) => {
+                    return Err(error(
+                        409,
+                        "config_unreadable",
+                        "未执行：config.json 无法读取或格式损坏，已拒绝测试以避免绕过上游代理设置",
+                    ));
+                }
+            };
+            let main_listen = match config.as_ref() {
+                Some(cfg) => match cfg.listen.parse::<std::net::SocketAddr>() {
+                    Ok(addr) if addr.ip().is_loopback() => Some(addr),
+                    _ => {
+                        return Err(error(
+                            409,
+                            "listen_invalid",
+                            "未执行：config.json 里的代理监听地址无效（必须是本机回环地址）",
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let agy_listen = matches!(kind, SimpleKind::Agy)
+                .then(|| agy_gateway::read_endpoint_v2_inspect(&paths.dir).map(|ep| ep.listen))
+                .flatten()
+                .filter(|addr| addr.ip().is_loopback());
+            let (spec, expected_prefix) = match kind {
+                SimpleKind::Codex => (&codex_providers::SPEC, "cx_"),
+                SimpleKind::Agy => (&agy_providers::SPEC, "ag_"),
+            };
+            if !valid_id(&id, expected_prefix) {
+                return Err(error(404, "provider_missing", "服务商不存在"));
+            }
+            let (store, digest) = match simple::load(
+                spec,
+                &paths.dir,
+                main_listen,
+                crate::private_file::Repair::Inspect,
+            ) {
+                simple::SimpleLoadResult::Ok(store, digest) => (store, digest),
+                simple::SimpleLoadResult::Missing => {
+                    return Err(error(
+                        404,
+                        "provider_missing",
+                        "服务商不存在（可能尚未迁移或已被删除）",
+                    ));
+                }
+                _ => {
+                    return Err(error(
+                        409,
+                        "repair",
+                        "未执行：服务商配置文件无法读取，请先在终端修复",
+                    ));
+                }
+            };
+            let current_baseline = simple::baseline_of(store.revision, &digest);
+            if current_baseline != body.baseline {
+                return Err(baseline_conflict());
+            }
+            let provider = store
+                .find_by_id(&id)
+                .ok_or_else(|| error(404, "provider_missing", "服务商不存在（可能已被删除）"))?;
+            if let Some(refusal) = tx::local_secret_error(provider.api_key.expose()) {
+                return Err(tx_error(&refusal));
+            }
+            if matches!(kind, SimpleKind::Agy) {
+                if agy_providers::normalize_agy_base_url(&provider.base_url)
+                    .ok()
+                    .as_deref()
+                    != Some(provider.base_url.as_str())
+                {
+                    return Err(error(
+                        400,
+                        "base_url_invalid",
+                        "已保存的 Antigravity 地址无效（仅支持 https:// 或本机回环 http:// 且无路径）",
+                    ));
+                }
+                if agy_providers::validate_agy_api_key(provider.api_key.expose()).is_err() {
+                    return Err(error(
+                        400,
+                        "credential_invalid",
+                        "已保存的 Antigravity API Key 无效",
+                    ));
+                }
+                if provider.egress.validate(main_listen).is_err()
+                    || provider.egress.validate(agy_listen).is_err()
+                {
+                    return Err(error(
+                        400,
+                        "egress_invalid",
+                        "出口代理无效：不能指向本机代理监听地址",
+                    ));
+                }
+            } else if provider.egress.validate(main_listen).is_err() {
+                return Err(error(
+                    400,
+                    "egress_invalid",
+                    "出口代理无效：不能指向本机代理监听地址",
+                ));
+            }
+            let egress = provider
+                .egress
+                .choice()
+                .map_err(|_| error(400, "egress_invalid", "出口代理无效"))?;
+            let ca = config
+                .as_ref()
+                .and_then(|c| {
+                    provider_cli::ca_file_ok(std::path::Path::new(&c.ca_cert_path))
+                        .ok()
+                        .and_then(|()| std::fs::read_to_string(&c.ca_cert_path).ok())
+                })
+                .unwrap_or_default();
+            let extra_listens: Vec<std::net::SocketAddr> = agy_listen.into_iter().collect();
+            Ok((
+                net::HealthTarget {
+                    base_url: provider.base_url.clone(),
+                    egress,
+                },
+                config.and_then(|c| c.upstream_proxy),
+                main_listen,
+                extra_listens,
+                ca,
+            ))
+        }),
+    )
+    .await;
+    let (target, setting, main_listen, extra_listens, ca) = match prepared {
+        Err(_) => return over_budget(ui),
+        Ok(Some(Ok(prepared))) => prepared,
+        Ok(Some(Err(response))) => return response,
+        Ok(None) => return network_stopped(),
+    };
+    let clients = tokio::time::timeout_at(
+        deadline.into(),
+        blocking(move || {
+            let upstream = UpstreamProxy::new_with(
+                setting.as_deref(),
+                Listen::managed(main_listen, extra_listens, true),
+                Vec::new(),
+                None,
+            )
+            .track_system();
+            HttpClients::new(Arc::new(upstream), move || {
+                crate::upstream_tls::upstream_http_client_builder(&ca)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(net::BUDGET_TIME)
+            })
+        }),
+    )
+    .await;
+    let clients = match clients {
+        Err(_) => return over_budget(ui),
+        Ok(Some(clients)) => clients,
+        Ok(None) => return network_stopped(),
+    };
+    let result = net::test_health(&clients, deadline, &target)
+        .await
+        .map(|tested| match tested {
+            net::HealthTested::Ok { status, millis } => {
+                json!({"ok": true, "action": "test", "via": "health", "status": status, "millis": millis})
+            }
+            net::HealthTested::Lenient { status, millis } => {
+                json!({"ok": true, "action": "test", "via": "health_lenient", "status": status, "millis": millis})
+            }
+        });
+    let result = match result {
+        Ok(_) if Instant::now() > deadline => Err(net::Failure {
+            stage: net::Stage::Budget,
+            status: None,
+        }),
+        other => other,
+    };
+    match result {
+        Ok(value) => Response::json(200, &value),
+        Err(failure) => {
+            let response = failure_response(&failure);
+            ui.last_failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(failure_key, (action, failure));
+            response
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1908,6 +2885,66 @@ mod tests {
             post_action("/api/environments/preflight"),
             Some(Action::AddEnvironment)
         ));
+        // Codex routes (`cx_<12 hex>` only)
+        assert!(matches!(
+            post_action("/api/codex/providers"),
+            Some(Action::CodexAdd)
+        ));
+        assert!(matches!(
+            post_action("/api/codex/providers/cx_0123456789ab/edit"),
+            Some(Action::CodexEdit(id)) if id == "cx_0123456789ab"
+        ));
+        assert!(matches!(
+            post_action("/api/codex/providers/cx_0123456789ab/use"),
+            Some(Action::CodexUse(id)) if id == "cx_0123456789ab"
+        ));
+        assert!(matches!(
+            post_action("/api/codex/providers/cx_0123456789ab/delete"),
+            Some(Action::CodexDelete(id)) if id == "cx_0123456789ab"
+        ));
+        assert!(matches!(
+            post_action("/api/codex/providers/cx_0123456789ab/test"),
+            Some(Action::CodexTest(id)) if id == "cx_0123456789ab"
+        ));
+        for bad in [
+            "/api/codex/providers/p_0123456789ab/use",
+            "/api/codex/providers/ag_0123456789ab/use",
+            "/api/codex/providers/cx_0123/use",
+            "/api/codex/providers/cx_0123456789AB/use",
+            "/api/codex/providers/cx_0123456789ab/models",
+        ] {
+            assert!(post_action(bad).is_none(), "{bad}");
+        }
+        // Antigravity routes (`ag_<12 hex>` only)
+        assert!(matches!(
+            post_action("/api/agy/providers"),
+            Some(Action::AgyAdd)
+        ));
+        assert!(matches!(
+            post_action("/api/agy/providers/ag_0123456789ab/edit"),
+            Some(Action::AgyEdit(id)) if id == "ag_0123456789ab"
+        ));
+        assert!(matches!(
+            post_action("/api/agy/providers/ag_0123456789ab/use"),
+            Some(Action::AgyUse(id)) if id == "ag_0123456789ab"
+        ));
+        assert!(matches!(
+            post_action("/api/agy/providers/ag_0123456789ab/delete"),
+            Some(Action::AgyDelete(id)) if id == "ag_0123456789ab"
+        ));
+        assert!(matches!(
+            post_action("/api/agy/providers/ag_0123456789ab/test"),
+            Some(Action::AgyTest(id)) if id == "ag_0123456789ab"
+        ));
+        for bad in [
+            "/api/agy/providers/p_0123456789ab/use",
+            "/api/agy/providers/cx_0123456789ab/use",
+            "/api/agy/providers/ag_0123/use",
+            "/api/agy/providers/ag_0123456789AB/use",
+            "/api/agy/providers/ag_0123456789ab/models",
+        ] {
+            assert!(post_action(bad).is_none(), "{bad}");
+        }
     }
 
     /// `/api/env/<id>/…` takes exactly the unprefixed actions plus start /
@@ -1915,6 +2952,7 @@ mod tests {
     #[test]
     fn environment_routes_mirror_the_unprefixed_ones() {
         const NAME: &str = "claude-0123456789abcdef01234567";
+        const CODEX: &str = "codex-0123456789abcdef01234567";
         let scoped =
             |path: &str| env_post_action(path).map(|(id, action)| (id.to_string(), action));
         assert!(matches!(
@@ -1928,6 +2966,22 @@ mod tests {
         assert!(matches!(
             scoped("/api/env/default/profiles/c_0123456789ab/use"),
             Some((_, Action::Use(_)))
+        ));
+        assert!(matches!(
+            scoped("/api/env/default/codex/providers"),
+            Some((id, Action::CodexAdd)) if id == "default"
+        ));
+        assert!(matches!(
+            scoped(&format!("/api/env/{CODEX}/codex/providers/cx_0123456789ab/use")),
+            Some((id, Action::CodexUse(p))) if id == CODEX && p == "cx_0123456789ab"
+        ));
+        assert!(matches!(
+            scoped("/api/env/default/agy/providers"),
+            Some((id, Action::AgyAdd)) if id == "default"
+        ));
+        assert!(matches!(
+            scoped("/api/env/default/agy/providers/ag_0123456789ab/edit"),
+            Some((id, Action::AgyEdit(p))) if id == "default" && p == "ag_0123456789ab"
         ));
         assert!(matches!(
             scoped("/api/env/default/service/start"),
@@ -1947,8 +3001,96 @@ mod tests {
             "/api/env/claude-1/providers",
             "/api/env/Default/providers",
             "/api/env//providers",
+            "/api/env/default/codex/providers/ag_0123456789ab/edit",
+            "/api/env/default/agy/providers/cx_0123456789ab/edit",
         ] {
             assert!(scoped(refused).is_none(), "{refused}");
         }
+    }
+
+    #[test]
+    fn codex_and_agy_sealed_credentials_bind_full_scoped_path_and_field() {
+        let session = [9_u8; 32];
+        let path_codex_default = "/api/env/default/codex/providers";
+        let path_codex_isolated = "/api/env/codex-0123456789abcdef01234567/codex/providers";
+        let path_agy = "/api/env/default/agy/providers";
+        let baseline = "absent";
+        let sealed_key_json = crypto::seal(
+            &session,
+            &crypto::aad_field("POST", path_codex_default, baseline, "api_key"),
+            "sk-codex-secret-1234",
+        );
+        let sealed_proxy_json = crypto::seal(
+            &session,
+            &crypto::aad_field("POST", path_codex_default, baseline, "proxy"),
+            "http://u:pw@127.0.0.1:7890",
+        );
+        let sealed_key: Sealed = serde_json::from_value(sealed_key_json).unwrap();
+        let sealed_proxy: Sealed = serde_json::from_value(sealed_proxy_json).unwrap();
+
+        assert_eq!(
+            unseal_field(
+                &session,
+                path_codex_default,
+                baseline,
+                "api_key",
+                &sealed_key
+            )
+            .ok()
+            .unwrap()
+            .expose(),
+            "sk-codex-secret-1234"
+        );
+        assert_eq!(
+            unseal_field(
+                &session,
+                path_codex_default,
+                baseline,
+                "proxy",
+                &sealed_proxy
+            )
+            .ok()
+            .unwrap()
+            .expose(),
+            "http://u:pw@127.0.0.1:7890"
+        );
+        // Cross-environment / cross-product / wrong baseline rejected.
+        assert!(
+            unseal_field(
+                &session,
+                path_codex_isolated,
+                baseline,
+                "api_key",
+                &sealed_key
+            )
+            .is_err()
+        );
+        assert!(unseal_field(&session, path_agy, baseline, "api_key", &sealed_key).is_err());
+        assert!(
+            unseal_field(
+                &session,
+                path_codex_default,
+                "pending",
+                "api_key",
+                &sealed_key
+            )
+            .is_err()
+        );
+        // Cross-field ciphertext substitution (`proxy` <-> `api_key`) rejected!
+        assert!(
+            unseal_field(
+                &session,
+                path_codex_default,
+                baseline,
+                "api_key",
+                &sealed_proxy
+            )
+            .is_err()
+        );
+        assert!(
+            unseal_field(&session, path_codex_default, baseline, "proxy", &sealed_key).is_err()
+        );
+        // Legacy field-less AAD cannot open a field-scoped secret either.
+        assert!(unseal(&session, path_codex_default, baseline, &sealed_key).is_err());
     }
 }
