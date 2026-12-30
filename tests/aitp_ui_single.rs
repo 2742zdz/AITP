@@ -435,6 +435,10 @@ impl Ui {
         json!({"nonce": encode(&nonce), "ct": encode(&buffer)})
     }
 
+    fn seal_field(&self, path: &str, baseline: &str, field: &str, plain: &str) -> Value {
+        self.seal(path, &format!("{baseline}\n{field}"), plain)
+    }
+
     fn environments(&self) -> Value {
         let reply = self.get("/api/environments");
         assert_eq!(reply.status, 200, "{}", reply.text());
@@ -576,11 +580,19 @@ fn the_new_layout_lists_serves_and_starts_environments() {
         .len();
     assert_eq!(providers, 2);
 
-    // A Codex environment has no provider or profile routes.
-    assert_eq!(ui.get(&format!("/api/env/{codex}/snapshot")).status, 404);
-    assert_eq!(ui.get(&format!("/api/env/{codex}/diagnostics")).status, 404);
+    // A Codex environment has no Claude provider/profile routes (404),
+    // supports Codex snapshot/diagnostics (200), and refuses Antigravity (409).
+    let codex_snap = ui.get(&format!("/api/env/{codex}/snapshot"));
+    assert_eq!(codex_snap.status, 200, "{}", codex_snap.text());
+    assert_eq!(codex_snap.json()["codex"]["supported"], true);
+    assert_eq!(codex_snap.json()["codex"]["configured"], true);
+    assert_eq!(codex_snap.json()["antigravity"]["supported"], false);
+    assert_eq!(ui.get(&format!("/api/env/{codex}/diagnostics")).status, 200);
     let reply = ui.post(&format!("/api/env/{codex}/providers"), &json!({}));
     assert_eq!(reply.status, 404, "{}", reply.text());
+    let agy_on_codex = ui.post(&format!("/api/env/{codex}/agy/providers"), &json!({}));
+    assert_eq!(agy_on_codex.status, 409, "{}", agy_on_codex.text());
+    assert_eq!(agy_on_codex.json()["error"], "not_applicable");
     // An unknown id: 404, for reads, writes and start / stop alike.
     for reply in [
         ui.get(&format!("/api/env/{UNKNOWN}/snapshot")),
@@ -1019,4 +1031,99 @@ fn a_ui_whose_service_root_cannot_be_resolved_stops_first() {
     assert!(text.contains("not confirmed"), "{text}");
     assert!(!text.contains("http://127.0.0.1:"), "{text}");
     assert!(!opened.exists(), "a launch file was opened");
+}
+
+/// Multi-environment scope rules & live hot-switch for Codex and Antigravity:
+/// - pure `claude-*` environment refuses BOTH Codex and Antigravity writes with 409;
+/// - `codex-*` environment refuses Antigravity writes with 409, enforces full-path
+///   AAD binding, and hot-switches Codex on the running single-service supervisor.
+#[test]
+fn codex_and_agy_environment_scope_and_hot_switch_in_single_layout() {
+    let sandbox = Sandbox::new();
+    sandbox.init_default();
+    let codex = sandbox.init_codex("project-codex");
+    let ui = sandbox.ui(&[]);
+
+    // Add an isolated Claude environment via the UI preflight + add flow.
+    std::fs::create_dir_all(sandbox.base.join("work").join("cl")).unwrap();
+    let claude_dir = sandbox.base.join("work").join("cl").join(".claude");
+    let pre = ui.preflight(&claude_dir.display().to_string());
+    assert_eq!(pre.status, 200, "{}", pre.text());
+    let pre_json = pre.json();
+    let claude_id = pre_json["id"].as_str().unwrap().to_string();
+    let added_env = ui.add(&pre_json, &sandbox.gateway, NEW_KEY);
+    assert_eq!(added_env.status, 200, "{}", added_env.text());
+
+    // Pure `claude-*` environment: codex.supported=false, antigravity.supported=false,
+    // and both Codex and Antigravity POST endpoints return 409 not_applicable.
+    let cl_snap = ui.get(&format!("/api/env/{claude_id}/snapshot"));
+    assert_eq!(cl_snap.status, 200, "{}", cl_snap.text());
+    assert_eq!(cl_snap.json()["codex"]["supported"], false);
+    assert_eq!(cl_snap.json()["antigravity"]["supported"], false);
+    for refused in [
+        format!("/api/env/{claude_id}/codex/providers"),
+        format!("/api/env/{claude_id}/codex/providers/cx_0123456789ab/use"),
+        format!("/api/env/{claude_id}/agy/providers"),
+        format!("/api/env/{claude_id}/agy/providers/ag_0123456789ab/use"),
+    ] {
+        let reply = ui.post(&refused, &json!({"baseline": "absent"}));
+        assert_eq!(reply.status, 409, "{refused}: {}", reply.text());
+        assert_eq!(reply.json()["error"], "not_applicable", "{refused}");
+    }
+
+    // Wait for the Codex environment to be running under the supervisor.
+    wait_for("codex env running", || {
+        let env = ui.env(&codex);
+        env["state"] == "running" && env["probe"] == "running"
+    });
+    let cx_snap = ui.get(&format!("/api/env/{codex}/snapshot")).json();
+    assert_eq!(cx_snap["codex"]["supported"], true);
+    assert_eq!(cx_snap["codex"]["configured"], true);
+    assert_eq!(cx_snap["antigravity"]["supported"], false);
+    let baseline = cx_snap["codex"]["baseline"].as_str().unwrap().to_string();
+
+    // Cross-environment AAD binding: credential sealed for default is rejected on codex-*.
+    let cx_add_path = format!("/api/env/{codex}/codex/providers");
+    let wrong_env_seal = ui.post(
+        &cx_add_path,
+        &json!({
+            "baseline": baseline,
+            "name": "Cross Env",
+            "base_url": sandbox.gateway,
+            "api_key": ui.seal_field("/api/env/default/codex/providers", &baseline, "api_key", "sk-codex-second"),
+            "egress": {"mode": "direct"},
+        }),
+    );
+    assert_eq!(wrong_env_seal.status, 400, "{}", wrong_env_seal.text());
+    assert_eq!(wrong_env_seal.json()["error"], "credential_sealed");
+
+    // Valid sealed add + live hot-switch on the isolated Codex environment.
+    let added = ui.post(
+        &cx_add_path,
+        &json!({
+            "baseline": baseline,
+            "name": "Codex Isolated B",
+            "base_url": sandbox.gateway,
+            "api_key": ui.seal_field(&cx_add_path, &baseline, "api_key", "sk-codex-isolated-b"),
+            "egress": {"mode": "direct"},
+            "activate": false,
+        }),
+    );
+    assert_eq!(added.status, 200, "{}", added.text());
+    let id_b = added.json()["id"].as_str().unwrap().to_string();
+    assert!(id_b.starts_with("cx_"));
+
+    let baseline = ui.get(&format!("/api/env/{codex}/snapshot")).json()["codex"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let switched = ui.post(
+        &format!("/api/env/{codex}/codex/providers/{id_b}/use"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(switched.status, 200, "{}", switched.text());
+    assert_eq!(switched.json()["proxy"], "applied", "{}", switched.text());
+    let after = ui.get(&format!("/api/env/{codex}/snapshot")).json();
+    assert_eq!(after["codex"]["active_id"], id_b);
+    assert_eq!(after["codex"]["receipt"]["status"], "applied", "{after}");
 }

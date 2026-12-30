@@ -1689,6 +1689,824 @@ fn run_rm(reference: &str) -> Result<()> {
     Ok(())
 }
 
+// ------------------------------------------------------------------ WebUI bridge
+
+#[cfg(feature = "ui")]
+pub(crate) struct CodexUiRepair {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) command: Option<String>,
+}
+
+#[cfg(feature = "ui")]
+pub(crate) struct CodexUiReceipt {
+    pub(crate) status: &'static str,
+    pub(crate) applied_active: Option<String>,
+    pub(crate) applied_revision: Option<u64>,
+    pub(crate) error: Option<String>,
+}
+
+#[cfg(feature = "ui")]
+pub(crate) struct CodexUiInspect {
+    pub(crate) configured: bool,
+    pub(crate) pending_migration: bool,
+    pub(crate) baseline: Option<String>,
+    pub(crate) store: Option<SimpleProviderStore>,
+    pub(crate) receipt: CodexUiReceipt,
+    pub(crate) repair: Option<CodexUiRepair>,
+}
+
+#[cfg(feature = "ui")]
+pub(crate) struct CodexUiWriteResult {
+    pub(crate) disk: &'static str,
+    pub(crate) id: String,
+    pub(crate) revision: u64,
+    pub(crate) active_id: String,
+    pub(crate) proxy: &'static str,
+    pub(crate) observed_revision: Option<u64>,
+    pub(crate) detail: Option<String>,
+}
+
+#[cfg(feature = "ui")]
+pub(crate) enum CodexUiWriteError {
+    BaselineConflict,
+    NotInitialized(String),
+    SecurityRepair(crate::ui::state::Repair),
+    StoreRepair(CodexUiRepair),
+    NotFound(String),
+    ActiveProvider(String),
+    InvalidInput(&'static str, String),
+    LockUnavailable(String),
+    Unknown,
+}
+
+#[cfg(feature = "ui")]
+fn classify_load_repair(loaded: &SimpleLoadResult) -> Option<CodexUiRepair> {
+    let bin = BRAND.binary_name;
+    match loaded {
+        SimpleLoadResult::Unreadable(reason) => Some(CodexUiRepair {
+            code: "codex_store_unreadable",
+            message: format!(
+                "{} 无法读取（{reason}）；请检查权限或所有者",
+                SPEC.store_file
+            ),
+            command: Some(format!("{bin} doctor codex")),
+        }),
+        SimpleLoadResult::FutureSchema(version) => Some(CodexUiRepair {
+            code: "codex_store_future",
+            message: format!(
+                "{} 由更新的版本写入（schema_version {version}）",
+                SPEC.store_file
+            ),
+            command: Some(format!("{bin} update")),
+        }),
+        SimpleLoadResult::Oversized => Some(CodexUiRepair {
+            code: "codex_store_oversized",
+            message: format!(
+                "{} 超过最大体积限制（{} 字节）",
+                SPEC.store_file, MAX_STORE_BYTES
+            ),
+            command: None,
+        }),
+        SimpleLoadResult::Corrupt(reason) => Some(CodexUiRepair {
+            code: "codex_store_corrupt",
+            message: format!("{} 已损坏（{reason}）", SPEC.store_file),
+            command: Some(format!("{bin} {} --base-url <地址>", SPEC.init_command)),
+        }),
+        SimpleLoadResult::Missing | SimpleLoadResult::Ok(..) => None,
+    }
+}
+
+#[cfg(feature = "ui")]
+fn inspect_receipt_for_ui(
+    dir: &Path,
+    config: Option<&AppConfig>,
+    probe: Option<&Probe>,
+    saved: Option<(&SimpleProviderStore, &str)>,
+) -> CodexUiReceipt {
+    let receipt = match simple::read_receipt(&SPEC, dir) {
+        Ok(Some(receipt)) => receipt,
+        Ok(None) => {
+            let status = match probe {
+                Some(Probe::NotRunning) => "not_running",
+                Some(Probe::Foreign(_)) => "foreign",
+                Some(Probe::Unsupported) => "unsupported",
+                _ => "missing",
+            };
+            return CodexUiReceipt {
+                status,
+                applied_active: None,
+                applied_revision: None,
+                error: None,
+            };
+        }
+        Err(_) => {
+            return CodexUiReceipt {
+                status: "corrupt",
+                applied_active: None,
+                applied_revision: None,
+                error: None,
+            };
+        }
+    };
+    let applied_active = receipt.applied_active.clone();
+    let applied_revision = Some(receipt.applied_revision);
+    let error = receipt.error.clone();
+    let status = match probe {
+        Some(Probe::NotRunning) => "not_running",
+        Some(Probe::Foreign(_)) => "foreign",
+        Some(Probe::Unsupported) => "unsupported",
+        Some(Probe::State(state)) => {
+            let expected_listen = config.map(|c| c.listen.as_str());
+            if receipt.listen.as_deref() != expected_listen
+                || receipt.run_id.as_deref() != Some(state.run_id.as_str())
+            {
+                "stale"
+            } else if let Some((store, digest)) = saved {
+                match evaluate_receipt(
+                    &receipt,
+                    expected_listen.unwrap_or_default(),
+                    Some(&state.run_id),
+                    store.revision,
+                    &store.active_id,
+                    digest,
+                ) {
+                    Some(CodexWaitOutcome::Applied) => "applied",
+                    Some(CodexWaitOutcome::Refused(_)) => "refused",
+                    Some(CodexWaitOutcome::Superseded { .. }) => "pending",
+                    _ if receipt.status == "broken" => "broken",
+                    _ => "pending",
+                }
+            } else if receipt.status == "active" {
+                "applied"
+            } else if receipt.status == "broken" {
+                "broken"
+            } else {
+                "pending"
+            }
+        }
+        None | Some(Probe::Error(_)) => "unconfirmed",
+    };
+    CodexUiReceipt {
+        status,
+        applied_active,
+        applied_revision,
+        error,
+    }
+}
+
+/// Strictly read-only Codex provider inspection for WebUI snapshots:
+/// never acquires write locks, never creates directories, and never triggers
+/// persistent migration to `codex-providers.json`.
+#[cfg(feature = "ui")]
+pub(crate) fn inspect_for_ui(
+    dir: &Path,
+    config: Option<&AppConfig>,
+    probe: Option<&Probe>,
+) -> CodexUiInspect {
+    let listen = listen_of(config);
+    let loaded = simple::load(&SPEC, dir, listen, Repair::Inspect);
+    match loaded {
+        SimpleLoadResult::Ok(store, digest) => {
+            let baseline = Some(simple::baseline_of(store.revision, &digest));
+            let receipt = inspect_receipt_for_ui(dir, config, probe, Some((&store, &digest)));
+            let configured = !store.providers.is_empty();
+            CodexUiInspect {
+                configured,
+                pending_migration: false,
+                baseline,
+                store: Some(store),
+                receipt,
+                repair: None,
+            }
+        }
+        SimpleLoadResult::Missing => {
+            if let Some((base_url, api_key)) = config.and_then(extract_legacy_codex_route)
+                && let Ok(store) = build_migrated_store(base_url, api_key, listen)
+            {
+                let receipt = inspect_receipt_for_ui(dir, config, probe, None);
+                return CodexUiInspect {
+                    configured: true,
+                    pending_migration: true,
+                    baseline: Some("pending".to_string()),
+                    store: Some(store),
+                    receipt,
+                    repair: None,
+                };
+            }
+            let receipt = inspect_receipt_for_ui(dir, config, probe, None);
+            CodexUiInspect {
+                configured: false,
+                pending_migration: false,
+                baseline: Some("absent".to_string()),
+                store: None,
+                receipt,
+                repair: None,
+            }
+        }
+        other => {
+            let repair = classify_load_repair(&other);
+            let receipt = inspect_receipt_for_ui(dir, config, probe, None);
+            CodexUiInspect {
+                configured: false,
+                pending_migration: false,
+                baseline: None,
+                store: None,
+                receipt,
+                repair,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ui")]
+fn map_wait_outcome(
+    outcome: &CodexWaitOutcome,
+    revision: u64,
+) -> (&'static str, Option<u64>, Option<String>) {
+    match outcome {
+        CodexWaitOutcome::Applied => ("applied", Some(revision), None),
+        CodexWaitOutcome::NotRunning => ("not_running", None, None),
+        CodexWaitOutcome::Foreign(detail) => ("foreign", None, Some(detail.clone())),
+        CodexWaitOutcome::Superseded { revision } => ("superseded", Some(*revision), None),
+        CodexWaitOutcome::Refused(reason) => ("refused", None, Some(reason.clone())),
+        CodexWaitOutcome::Unconfirmed(reason) => ("unconfirmed", None, Some(reason.clone())),
+        CodexWaitOutcome::TimedOut => ("timed_out", None, None),
+    }
+}
+
+#[cfg(feature = "ui")]
+fn map_store_error(error: anyhow::Error) -> CodexUiWriteError {
+    let text = format!("{error:#}");
+    if text.contains("already exists") {
+        return CodexUiWriteError::InvalidInput("name_taken", "已有同名的 Codex 服务商".into());
+    }
+    if text.contains("provider name must be") {
+        return CodexUiWriteError::InvalidInput(
+            "name_invalid",
+            "名称需为 1–64 个字符，不含控制字符，首尾不能有空格".into(),
+        );
+    }
+    if text.contains("local secret") {
+        return CodexUiWriteError::InvalidInput(
+            "credential_is_local_secret",
+            "这是本机代理密钥，不是上游服务商的 API Key".into(),
+        );
+    }
+    if text.contains("API key") || text.contains("api_key") {
+        return CodexUiWriteError::InvalidInput(
+            "credential_invalid",
+            "API Key 无效：必须是一行非空文本，首尾不能有空格，且不能超长".into(),
+        );
+    }
+    if text.contains("cannot remove the active") {
+        return CodexUiWriteError::ActiveProvider(
+            "当前正在使用这个 Codex 服务商，不能删除；请先切换到其他服务商".into(),
+        );
+    }
+    if text.contains("no Codex provider with id") {
+        return CodexUiWriteError::NotFound("Codex 服务商不存在（可能已被删除）".into());
+    }
+    if text.contains("proxy") || text.contains("egress") || text.contains("own listen") {
+        return CodexUiWriteError::InvalidInput(
+            "egress_invalid",
+            "出口代理无效：只支持 http:// 代理，且不能指向 AITP 自己".into(),
+        );
+    }
+    if text.contains("URL")
+        || text.contains("url")
+        || text.contains("scheme")
+        || text.contains("host")
+    {
+        return CodexUiWriteError::InvalidInput(
+            "base_url_invalid",
+            "地址无效：需以 http:// 或 https:// 开头，不能带账号、查询参数或 #".into(),
+        );
+    }
+    CodexUiWriteError::InvalidInput("invalid", "保存被拒绝：配置无效".into())
+}
+
+#[cfg(feature = "ui")]
+struct UiCodexWriteCtx {
+    paths: crate::provider_store::StoreCtx,
+    config: AppConfig,
+    store: SimpleProviderStore,
+    current_digest: Option<String>,
+    _codex_lock: fs::File,
+    _providers_lock: Option<fs::File>,
+    _init_lock: fs::File,
+}
+
+#[cfg(feature = "ui")]
+impl UiCodexWriteCtx {
+    fn open(
+        paths: crate::provider_store::StoreCtx,
+        expected_baseline: &str,
+        require_existing_store: bool,
+    ) -> std::result::Result<Self, CodexUiWriteError> {
+        let init_lock = paths
+            .env()
+            .lock_initialization()
+            .map_err(|_| CodexUiWriteError::LockUnavailable("无法锁定初始化锁".into()))?;
+        let has_claude_files = paths.store.exists()
+            || paths.journal.exists()
+            || paths
+                .dir
+                .join(crate::provider_store::RECONCILE_FILE)
+                .exists();
+        let providers_lock = if has_claude_files {
+            let lock = crate::provider_store::lock_providers_inspect(&paths).map_err(|_| {
+                CodexUiWriteError::LockUnavailable("无法锁定 Claude 服务商存储".into())
+            })?;
+            if paths.journal.exists()
+                || paths
+                    .dir
+                    .join(crate::provider_store::RECONCILE_FILE)
+                    .exists()
+            {
+                return Err(CodexUiWriteError::StoreRepair(CodexUiRepair {
+                    code: "claude_journal_pending",
+                    message: "Claude 存储有未完成的操作，暂不能修改 config.json；请先在终端修复"
+                        .into(),
+                    command: Some(format!("{} doctor", BRAND.binary_name)),
+                }));
+            }
+            Some(lock)
+        } else {
+            None
+        };
+        let codex_lock = simple::lock(&SPEC, &paths.dir).map_err(|_| {
+            CodexUiWriteError::LockUnavailable("无法锁定 codex-providers.lock".into())
+        })?;
+
+        // Re-check directory + config + Codex store + Claude store security
+        // strictly UNDER the writer locks before reading or projecting anything.
+        if let Some(repair) = crate::ui::state::check_dir_and_files(
+            &paths.dir,
+            &[&paths.config, &SPEC.store_path(&paths.dir), &paths.store],
+        ) {
+            return Err(CodexUiWriteError::SecurityRepair(repair));
+        }
+
+        let config = read_app_config_at_if_present(&paths.config)
+            .map_err(|_| CodexUiWriteError::Unknown)?
+            .ok_or_else(|| {
+                CodexUiWriteError::NotInitialized(format!(
+                    "当前环境尚未初始化；请先在终端运行 `{} {} --base-url <地址>`",
+                    BRAND.binary_name, SPEC.init_command
+                ))
+            })?;
+        // Enforce loopback listen address before allowing mutation or wait_applied probe.
+        let listen = match config.listen.parse::<SocketAddr>() {
+            Ok(addr) if addr.ip().is_loopback() => Some(addr),
+            _ => {
+                return Err(CodexUiWriteError::StoreRepair(CodexUiRepair {
+                    code: "listen_invalid",
+                    message: "config.json 里的代理监听地址无效（必须是本机回环地址）".into(),
+                    command: Some(format!(
+                        "{} {} --base-url <地址>",
+                        BRAND.binary_name, SPEC.init_command
+                    )),
+                }));
+            }
+        };
+
+        // Verify baseline BEFORE any lazy migration.
+        let loaded = simple::load(&SPEC, &paths.dir, listen, Repair::Inspect);
+        let (current_baseline, existing_store, current_digest) = match loaded {
+            SimpleLoadResult::Ok(store, digest) => (
+                simple::baseline_of(store.revision, &digest),
+                Some(store),
+                Some(digest),
+            ),
+            SimpleLoadResult::Missing => {
+                let has_legacy = extract_legacy_codex_route(&config).is_some();
+                (
+                    if has_legacy {
+                        "pending".to_string()
+                    } else {
+                        "absent".to_string()
+                    },
+                    None,
+                    None,
+                )
+            }
+            other => {
+                let repair = classify_load_repair(&other).unwrap_or(CodexUiRepair {
+                    code: "codex_store_corrupt",
+                    message: format!("{} 无法读取", SPEC.store_file),
+                    command: Some(format!("{} {}", BRAND.binary_name, SPEC.init_command)),
+                });
+                return Err(CodexUiWriteError::StoreRepair(repair));
+            }
+        };
+        if current_baseline != expected_baseline {
+            return Err(CodexUiWriteError::BaselineConflict);
+        }
+
+        // Synthesize any pending migration strictly IN MEMORY — never persist
+        // before the requested mutation is validated and applied.
+        let (store, current_digest) = match existing_store {
+            Some(store) => (store, current_digest),
+            None => match extract_legacy_codex_route(&config) {
+                Some((base_url, api_key)) => {
+                    let migrated =
+                        build_migrated_store(base_url, api_key, listen).map_err(map_store_error)?;
+                    (migrated, None)
+                }
+                None if !require_existing_store => (SimpleProviderStore::new_empty(), None),
+                None => {
+                    return Err(CodexUiWriteError::NotFound(
+                        "当前还没有保存任何 Codex 服务商".into(),
+                    ));
+                }
+            },
+        };
+
+        Ok(Self {
+            paths,
+            config,
+            store,
+            current_digest,
+            _codex_lock: codex_lock,
+            _providers_lock: providers_lock,
+            _init_lock: init_lock,
+        })
+    }
+
+    fn listen(&self) -> Option<SocketAddr> {
+        listen_of(Some(&self.config))
+    }
+
+    fn save_and_project(&self) -> std::result::Result<String, CodexUiWriteError> {
+        let paths = &self.paths;
+        // Re-verify Claude store safety with inspect-only semantics BEFORE projecting
+        // into `config.json`. Never call `provider_store::load` (`Repair::Fix`) from UI.
+        if let Some(repair) = crate::ui::state::check_dir_and_files(
+            &paths.dir,
+            &[&paths.config, &SPEC.store_path(&paths.dir), &paths.store],
+        ) {
+            return Err(CodexUiWriteError::SecurityRepair(repair));
+        }
+        let claude_store_state = if paths.store.exists() {
+            match crate::provider_store::inspect(&paths.store, self.listen()) {
+                crate::provider_store::Loaded::Ok(store, digest) => Some((store, digest)),
+                crate::provider_store::Loaded::Missing => None,
+                crate::provider_store::Loaded::Unreadable(_) => {
+                    return Err(CodexUiWriteError::StoreRepair(CodexUiRepair {
+                        code: "store_unreadable",
+                        message: "Claude 的 providers.json 无法读取，已拒绝投影到 config.json"
+                            .into(),
+                        command: Some(format!("{} doctor claude", BRAND.binary_name)),
+                    }));
+                }
+                crate::provider_store::Loaded::FutureSchema(_) => {
+                    return Err(CodexUiWriteError::StoreRepair(CodexUiRepair {
+                        code: "store_future",
+                        message:
+                            "Claude 的 providers.json 由更新版本写入，已拒绝投影到 config.json"
+                                .into(),
+                        command: Some(format!("{} update", BRAND.binary_name)),
+                    }));
+                }
+                crate::provider_store::Loaded::Corrupt(_) => {
+                    return Err(CodexUiWriteError::StoreRepair(CodexUiRepair {
+                        code: "store_corrupt",
+                        message: "Claude 的 providers.json 已损坏，已拒绝投影到 config.json".into(),
+                        command: Some(format!("{} init --base-url <地址>", BRAND.binary_name)),
+                    }));
+                }
+            }
+        } else {
+            None
+        };
+        let write_config = |path: &Path, cfg: &AppConfig| -> Result<()> {
+            if path != paths.config {
+                return write_app_config_at(path, cfg);
+            }
+            let Some((claude_store, digest)) = claude_store_state.as_ref() else {
+                return write_app_config_at(path, cfg);
+            };
+            let mut next = cfg.clone();
+            if claude_store.local_secret.is_some()
+                && !paths
+                    .dir
+                    .join(crate::provider_store::RECONCILE_FILE)
+                    .exists()
+                && crate::provider_store::restored_kind(paths, claude_store, digest).is_none()
+            {
+                next.providers.claude = claude_store.projection();
+            }
+            crate::provider_store::write_config_journaled(
+                paths,
+                Some((claude_store.as_ref(), digest.as_str())),
+                crate::provider_store::Op::CodexInit,
+                &next,
+            )
+        };
+        commit_store_and_projection(&self.paths.dir, &self.store, self.listen(), &write_config)
+            .map_err(|error| {
+                let text = format!("{error:#}");
+                if text.contains("exceeds maximum size") {
+                    CodexUiWriteError::InvalidInput(
+                        "invalid",
+                        "保存被拒绝：codex-providers.json 超过 1 MiB 限制".into(),
+                    )
+                } else {
+                    CodexUiWriteError::Unknown
+                }
+            })
+    }
+}
+
+#[cfg(feature = "ui")]
+pub(crate) fn ui_add(
+    paths: crate::provider_store::StoreCtx,
+    expected_baseline: &str,
+    name: Option<String>,
+    raw_base_url: &str,
+    api_key: Secret,
+    egress: EgressSetting,
+    activate: bool,
+) -> std::result::Result<CodexUiWriteResult, CodexUiWriteError> {
+    let base_url = normalize_codex_base_url(raw_base_url).map_err(|_| {
+        CodexUiWriteError::InvalidInput(
+            "base_url_invalid",
+            "地址无效：需以 http:// 或 https:// 开头，不能带账号、查询参数或 #".into(),
+        )
+    })?;
+    validate_provider_api_key(api_key.expose()).map_err(map_store_error)?;
+    let mut ctx = UiCodexWriteCtx::open(paths, expected_baseline, false)?;
+    let listen = ctx.listen();
+    let id = ctx
+        .store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: name.filter(|s| !s.is_empty()),
+                base_url,
+                api_key,
+                egress,
+                source: "manual".to_string(),
+            },
+            activate,
+            listen,
+        )
+        .map_err(map_store_error)?;
+    let is_active = ctx.store.active_id == id;
+    let active_id = ctx.store.active_id.clone();
+    let revision = ctx.store.revision;
+    let digest = ctx.save_and_project()?;
+    let dir = ctx.paths.dir.clone();
+    let config = ctx.config.clone();
+    drop(ctx);
+
+    let (proxy, observed_revision, detail) = if is_active {
+        let waited = wait_applied(
+            &dir,
+            Some(&config),
+            revision,
+            &active_id,
+            &digest,
+            WAIT_BUDGET,
+        );
+        map_wait_outcome(&waited, revision)
+    } else {
+        ("not_waited", None, None)
+    };
+    Ok(CodexUiWriteResult {
+        disk: "committed",
+        id,
+        revision,
+        active_id,
+        proxy,
+        observed_revision,
+        detail,
+    })
+}
+
+#[cfg(feature = "ui")]
+pub(crate) fn ui_edit(
+    paths: crate::provider_store::StoreCtx,
+    expected_baseline: &str,
+    id: &str,
+    name: Option<String>,
+    raw_base_url: Option<String>,
+    api_key: Option<Secret>,
+    egress: Option<simple::SimpleEgressEdit>,
+) -> std::result::Result<CodexUiWriteResult, CodexUiWriteError> {
+    let base_url = raw_base_url
+        .as_deref()
+        .map(normalize_codex_base_url)
+        .transpose()
+        .map_err(|_| {
+            CodexUiWriteError::InvalidInput(
+                "base_url_invalid",
+                "地址无效：需以 http:// 或 https:// 开头，不能带账号、查询参数或 #".into(),
+            )
+        })?;
+    if let Some(key) = &api_key {
+        validate_provider_api_key(key.expose()).map_err(map_store_error)?;
+    }
+    let mut ctx = UiCodexWriteCtx::open(paths, expected_baseline, true)?;
+    let existing = ctx
+        .store
+        .find_by_id(id)
+        .ok_or_else(|| CodexUiWriteError::NotFound("Codex 服务商不存在（可能已被删除）".into()))?
+        .clone();
+    let resolved_egress = match egress {
+        None => None,
+        Some(simple::SimpleEgressEdit::Mode(mode)) => {
+            let parsed = EgressSetting::parse(&mode).map_err(map_store_error)?;
+            if parsed.mode == "proxy" {
+                return Err(CodexUiWriteError::InvalidInput(
+                    "egress_invalid",
+                    "出口代理无效".into(),
+                ));
+            }
+            (parsed != existing.egress).then_some(parsed)
+        }
+        Some(simple::SimpleEgressEdit::ProxyKeep) => {
+            if existing.egress.mode != "proxy" || existing.egress.url.is_none() {
+                return Err(CodexUiWriteError::InvalidInput(
+                    "egress_keep_invalid",
+                    "没有已保存的代理地址，请填写新地址".into(),
+                ));
+            }
+            None
+        }
+        Some(simple::SimpleEgressEdit::ProxyReplace(url)) => {
+            let parsed = EgressSetting::parse(url.expose()).map_err(map_store_error)?;
+            if parsed.mode != "proxy" {
+                return Err(CodexUiWriteError::InvalidInput(
+                    "egress_invalid",
+                    "出口代理地址无效：只支持 http:// 代理".into(),
+                ));
+            }
+            (parsed != existing.egress).then_some(parsed)
+        }
+    };
+    let patch_name = name.filter(|next| next != &existing.name);
+    let patch_url = base_url.filter(|next| next != &existing.base_url);
+    // Changing scheme (e.g. HTTPS -> HTTP), host, or port requires re-entering a new API key.
+    if let Some(next_url) = patch_url.as_deref() {
+        let same_origin = simple::url_origin(next_url).is_some()
+            && simple::url_origin(next_url) == simple::url_origin(&existing.base_url);
+        if !same_origin && api_key.is_none() {
+            return Err(CodexUiWriteError::InvalidInput(
+                "credential_required",
+                "地址的域名、端口或协议已改变，需要重新填写 API Key".into(),
+            ));
+        }
+    }
+    let patch_key = api_key.filter(|next| next.expose() != existing.api_key.expose());
+    if patch_name.is_none()
+        && patch_url.is_none()
+        && patch_key.is_none()
+        && resolved_egress.is_none()
+    {
+        let revision = ctx.store.revision;
+        let active_id = ctx.store.active_id.clone();
+        return Ok(CodexUiWriteResult {
+            disk: "unchanged",
+            id: id.to_string(),
+            revision,
+            active_id,
+            proxy: "not_waited",
+            observed_revision: None,
+            detail: None,
+        });
+    }
+    let listen = ctx.listen();
+    let is_active = ctx
+        .store
+        .edit(
+            &SPEC,
+            id,
+            SimpleProviderPatch {
+                name: patch_name,
+                base_url: patch_url,
+                api_key: patch_key,
+                egress: resolved_egress,
+            },
+            listen,
+        )
+        .map_err(map_store_error)?;
+    let revision = ctx.store.revision;
+    let active_id = ctx.store.active_id.clone();
+    let digest = ctx.save_and_project()?;
+    let dir = ctx.paths.dir.clone();
+    let config = ctx.config.clone();
+    drop(ctx);
+
+    let (proxy, observed_revision, detail) = if is_active {
+        let waited = wait_applied(
+            &dir,
+            Some(&config),
+            revision,
+            &active_id,
+            &digest,
+            WAIT_BUDGET,
+        );
+        map_wait_outcome(&waited, revision)
+    } else {
+        ("not_waited", None, None)
+    };
+    Ok(CodexUiWriteResult {
+        disk: "committed",
+        id: id.to_string(),
+        revision,
+        active_id,
+        proxy,
+        observed_revision,
+        detail,
+    })
+}
+
+#[cfg(feature = "ui")]
+pub(crate) fn ui_use(
+    paths: crate::provider_store::StoreCtx,
+    expected_baseline: &str,
+    id: &str,
+) -> std::result::Result<CodexUiWriteResult, CodexUiWriteError> {
+    let mut ctx = UiCodexWriteCtx::open(paths, expected_baseline, true)?;
+    if ctx.store.find_by_id(id).is_none() {
+        return Err(CodexUiWriteError::NotFound(
+            "Codex 服务商不存在（可能已被删除）".into(),
+        ));
+    }
+    let already = ctx.store.active_id == id;
+    let (disk, revision, digest) = if already {
+        let rev = ctx.store.revision;
+        let digest = match ctx.current_digest.clone() {
+            Some(d) => d,
+            None => {
+                let bytes = ctx.store.to_checked_bytes(&SPEC).map_err(map_store_error)?;
+                crate::provider_store::sha256_hex(&bytes)
+            }
+        };
+        ("already_selected", rev, digest)
+    } else {
+        let listen = ctx.listen();
+        ctx.store
+            .use_provider(&SPEC, id, listen)
+            .map_err(map_store_error)?;
+        let rev = ctx.store.revision;
+        let digest = ctx.save_and_project()?;
+        ("committed", rev, digest)
+    };
+    let active_id = ctx.store.active_id.clone();
+    let dir = ctx.paths.dir.clone();
+    let config = ctx.config.clone();
+    drop(ctx);
+
+    let waited = wait_applied(
+        &dir,
+        Some(&config),
+        revision,
+        &active_id,
+        &digest,
+        WAIT_BUDGET,
+    );
+    let (proxy, observed_revision, detail) = map_wait_outcome(&waited, revision);
+    Ok(CodexUiWriteResult {
+        disk,
+        id: id.to_string(),
+        revision,
+        active_id,
+        proxy,
+        observed_revision,
+        detail,
+    })
+}
+
+#[cfg(feature = "ui")]
+pub(crate) fn ui_delete(
+    paths: crate::provider_store::StoreCtx,
+    expected_baseline: &str,
+    id: &str,
+) -> std::result::Result<CodexUiWriteResult, CodexUiWriteError> {
+    let mut ctx = UiCodexWriteCtx::open(paths, expected_baseline, true)?;
+    let listen = ctx.listen();
+    ctx.store
+        .remove(&SPEC, id, listen)
+        .map_err(map_store_error)?;
+    let revision = ctx.store.revision;
+    let active_id = ctx.store.active_id.clone();
+    let _ = ctx.save_and_project()?;
+    drop(ctx);
+
+    Ok(CodexUiWriteResult {
+        disk: "committed",
+        id: id.to_string(),
+        revision,
+        active_id,
+        proxy: "not_waited",
+        observed_revision: None,
+        detail: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

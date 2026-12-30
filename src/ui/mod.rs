@@ -15,7 +15,7 @@ mod http;
 mod launch;
 mod net;
 mod single;
-mod state;
+pub(crate) mod state;
 
 use crate::env_context::EnvContext;
 use crate::provider_profiles::bin;
@@ -67,6 +67,26 @@ pub(crate) struct Ui {
     pub(crate) shutdown: tokio::sync::Notify,
 }
 
+/// Product capability family of a scoped environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnvKind {
+    Default,
+    Claude,
+    Codex,
+}
+
+impl EnvKind {
+    pub(crate) fn from_id(id: &str) -> Self {
+        if id == "default" {
+            Self::Default
+        } else if id.starts_with("codex-") {
+            Self::Codex
+        } else {
+            Self::Claude
+        }
+    }
+}
+
 /// The environment one request reads and writes: this process's (the
 /// unprefixed routes; the old layout) or a registered one (the new layout,
 /// `/api/env/<id>/…`).
@@ -74,11 +94,24 @@ pub(crate) struct Ui {
 pub(crate) struct Scoped {
     pub(crate) env: Arc<EnvContext>,
     pub(crate) dir: PathBuf,
+    pub(crate) kind: EnvKind,
 }
 
 impl Scoped {
     pub(crate) fn paths(&self) -> StoreCtx {
         StoreCtx::at(Arc::clone(&self.env), StorePaths::for_dir(&self.dir))
+    }
+
+    pub(crate) fn supports_claude(&self) -> bool {
+        matches!(self.kind, EnvKind::Default | EnvKind::Claude)
+    }
+
+    pub(crate) fn supports_codex(&self) -> bool {
+        matches!(self.kind, EnvKind::Default | EnvKind::Codex)
+    }
+
+    pub(crate) fn supports_agy(&self) -> bool {
+        self.kind == EnvKind::Default
     }
 }
 
@@ -88,6 +121,7 @@ impl Ui {
         Scoped {
             env: Arc::clone(&self.env),
             dir: self.state_dir.clone(),
+            kind: EnvKind::from_id(&self.current.id),
         }
     }
 

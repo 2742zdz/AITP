@@ -363,6 +363,7 @@ fn list(current: &Current) -> Result<EnvironmentsDto, Response> {
                         probe: probe(config.as_ref(), listen.as_deref(), until),
                         listen,
                         providers: kind != "codex",
+                        codex_providers: kind != "claude",
                         service: true,
                     }
                 })
@@ -415,13 +416,6 @@ pub(super) fn scope(current: &Current, id: &str) -> Result<Scoped, Response> {
     if !registered && id != current.id {
         return Err(unknown_environment(id));
     }
-    if kind(env) == Some("codex") {
-        return Err(error(
-            404,
-            "not_applicable",
-            "Codex 环境没有服务商和配置；在管理页只能查看状态和启停",
-        ));
-    }
     let identity = EnvIdentity::verify(root, &home()?, env);
     if identity.verified != Verified::Confirmed {
         return Err(error(
@@ -437,6 +431,7 @@ pub(super) fn scope(current: &Current, id: &str) -> Result<Scoped, Response> {
     Ok(Scoped {
         dir: identity.dir.clone(),
         env: EnvContext::registered(root.clone(), identity),
+        kind: super::EnvKind::from_id(id),
     })
 }
 

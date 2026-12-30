@@ -406,6 +406,96 @@ pub(crate) async fn test(
     }
 }
 
+/// Non-billable health reachability target for Codex / Antigravity providers.
+/// Never sends credentials or model requests.
+pub(crate) struct HealthTarget {
+    pub(crate) base_url: String,
+    pub(crate) egress: EgressChoice,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HealthTested {
+    /// `GET <base_url>/health` answered 2xx.
+    Ok { status: u16, millis: u64 },
+    /// `GET <base_url>/health` answered 401/403/404 (`Health::Lenient`):
+    /// host is reachable over HTTP/TLS, but `/health` is unverified.
+    Lenient { status: u16, millis: u64 },
+}
+
+fn health_url_for(base: &str) -> Result<Url, Failure> {
+    let base_url = Url::parse(base).map_err(|_| fail(Stage::Parse, None))?;
+    if !matches!(base_url.scheme(), "http" | "https")
+        || !base_url.username().is_empty()
+        || base_url.password().is_some()
+        || base_url.query().is_some()
+        || base_url.fragment().is_some()
+    {
+        return Err(fail(Stage::Parse, None));
+    }
+    let joined = format!("{}/health", base.trim().trim_end_matches('/'));
+    let parsed = Url::parse(&joined).map_err(|_| fail(Stage::Parse, None))?;
+    if parsed.origin() != base_url.origin() {
+        return Err(fail(Stage::Parse, None));
+    }
+    Ok(parsed)
+}
+
+/// Non-billable HTTP/TLS reachability check (`GET <base_url>/health`,
+/// `Health::Lenient`: 2xx or 401/403/404 treated as reachable; redirects
+/// are never followed; no credentials and no model requests are ever sent).
+pub(crate) async fn test_health(
+    clients: &HttpClients,
+    deadline: Instant,
+    target: &HealthTarget,
+) -> Result<HealthTested, Failure> {
+    let started = Instant::now();
+    let budget = Budget::until(deadline);
+    let url = health_url_for(&target.base_url)?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost")
+        }
+        None => false,
+    };
+    let via_proxy = matches!(target.egress, EgressChoice::Proxy(_)) && !loopback;
+    let remaining = budget.remaining();
+    if remaining.is_zero() {
+        return Err(fail(Stage::Budget, None));
+    }
+    let client = tokio::time::timeout(
+        remaining,
+        clients.for_url_with(url.as_str(), &target.egress),
+    )
+    .await
+    .map_err(|_| fail(Stage::Budget, None))?
+    .map_err(|_| fail(Stage::Proxy, None))?;
+    let remaining = budget.remaining();
+    if remaining.is_zero() {
+        return Err(fail(Stage::Budget, None));
+    }
+    let response = tokio::time::timeout(
+        remaining,
+        client
+            .request(reqwest::Method::GET, url)
+            .header("accept-encoding", "identity")
+            .timeout(remaining)
+            .send(),
+    )
+    .await
+    .map_err(|_| fail(Stage::Budget, None))?
+    .map_err(|error| classify(error, via_proxy))?;
+    let status = response.status().as_u16();
+    let millis = started.elapsed().as_millis() as u64;
+    match status {
+        200..=299 => Ok(HealthTested::Ok { status, millis }),
+        401 | 403 | 404 => Ok(HealthTested::Lenient { status, millis }),
+        other => Err(fail(Stage::Http, Some(other))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,5 +869,84 @@ mod tests {
             &target(&url, AuthStyle::Bearer),
         ));
         assert_eq!(result.unwrap_err().stage, Stage::Connect);
+    }
+
+    #[test]
+    fn health_probe_is_lenient_credential_free_and_never_follows_redirects() {
+        // 200 OK -> Ok, with no authorization or x-api-key header sent.
+        let (url, seen) = mock(vec![ok(r#"{"status":"ok"}"#)]);
+        let base = format!("{url}/tenant");
+        let got = runtime()
+            .block_on(test_health(
+                &clients(),
+                deadline(),
+                &HealthTarget {
+                    base_url: base,
+                    egress: EgressChoice::Direct,
+                },
+            ))
+            .unwrap();
+        assert!(matches!(got, HealthTested::Ok { status: 200, .. }));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].0, "/tenant/health");
+        assert!(
+            !seen[0]
+                .1
+                .iter()
+                .any(|(k, _)| k == "authorization" || k == "x-api-key")
+        );
+
+        // 401/403/404 -> Lenient reachable.
+        for status in [401, 403, 404] {
+            let (url, _) = mock(vec![(status, String::new(), Vec::new(), Duration::ZERO)]);
+            let got = runtime()
+                .block_on(test_health(
+                    &clients(),
+                    deadline(),
+                    &HealthTarget {
+                        base_url: url,
+                        egress: EgressChoice::Direct,
+                    },
+                ))
+                .unwrap();
+            assert!(
+                matches!(got, HealthTested::Lenient { status: s, .. } if s == status),
+                "status {status}: {got:?}"
+            );
+        }
+
+        // 302 redirect is NOT followed and returns Stage::Http.
+        let (url, seen) = mock(vec![(
+            302,
+            String::new(),
+            vec![("Location", "http://127.0.0.1:9/elsewhere".to_string())],
+            Duration::ZERO,
+        )]);
+        let err = runtime()
+            .block_on(test_health(
+                &clients(),
+                deadline(),
+                &HealthTarget {
+                    base_url: url,
+                    egress: EgressChoice::Direct,
+                },
+            ))
+            .unwrap_err();
+        assert_eq!(err, fail(Stage::Http, Some(302)));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // 500 -> Stage::Http.
+        let (url, _) = mock(vec![(500, "err".into(), Vec::new(), Duration::ZERO)]);
+        let err = runtime()
+            .block_on(test_health(
+                &clients(),
+                deadline(),
+                &HealthTarget {
+                    base_url: url,
+                    egress: EgressChoice::Direct,
+                },
+            ))
+            .unwrap_err();
+        assert_eq!(err, fail(Stage::Http, Some(500)));
     }
 }

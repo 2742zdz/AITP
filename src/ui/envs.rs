@@ -47,10 +47,13 @@ pub(crate) fn id_for(root: &Path, dir: &Path) -> (String, PathBuf) {
         && let Some(service_root) = parent.parent()
         && (root == dir || root == service_root)
         && let Some(name) = dir.file_name().and_then(|name| name.to_str())
-        // `ui` is a Claude command: only a `claude-…` directory is a named
-        // environment here; any other one (`codex-…` included) stays its
-        // own default environment.
-        && environment_scope::environment_product(name) == Some("claude")
+        // Recognize both Claude and Codex named environments so a legacy UI
+        // launched directly inside `environments/codex-*` is never misclassified
+        // as `default` (which would falsely unlock Antigravity and Claude routes).
+        && matches!(
+            environment_scope::environment_product(name),
+            Some("claude" | "codex")
+        )
     {
         return (name.to_string(), service_root.to_path_buf());
     }
@@ -149,6 +152,8 @@ pub(crate) struct EnvironmentDto {
     pub(crate) probe: &'static str,
     /// Provider / profile routes exist for it (Claude-capable).
     pub(crate) providers: bool,
+    /// Codex multi-provider routes exist for it (`default` and `codex-*`).
+    pub(crate) codex_providers: bool,
     /// Start / stop through the page.
     pub(crate) service: bool,
 }
@@ -253,8 +258,9 @@ pub(crate) fn legacy_list(
             reason: None,
             listen,
             probe,
-            // The page has always managed this environment's providers.
-            providers: true,
+            // Advertised capabilities match the resolved environment kind.
+            providers: kind != "codex",
+            codex_providers: kind != "claude",
             service: false,
         }],
     }
@@ -319,13 +325,19 @@ mod tests {
         // (`AITP_HOME=<R>/environments/claude-…`): still that environment
         // of `R`, never a default environment of its own.
         assert_eq!(id_for(&named, &named), (NAME.into(), root.to_path_buf()));
-        // A Codex environment directory is not a Claude environment: its own
-        // default environment, whether reached from `R` or named directly.
+        // A Codex environment directory is recognized as that Codex environment
+        // (never `default`), whether reached from `R` or named directly.
         let codex = root
             .join("environments")
             .join("codex-0123456789abcdef01234567");
-        assert_eq!(id_for(root, &codex), ("default".into(), codex.clone()));
-        assert_eq!(id_for(&codex, &codex), ("default".into(), codex.clone()));
+        assert_eq!(
+            id_for(root, &codex),
+            ("codex-0123456789abcdef01234567".into(), root.to_path_buf())
+        );
+        assert_eq!(
+            id_for(&codex, &codex),
+            ("codex-0123456789abcdef01234567".into(), root.to_path_buf())
+        );
         // A directory merely called `environments` elsewhere, under an
         // unrelated root, is not one.
         let unrelated = Path::new("/srv/x/environments").join(NAME);
@@ -440,5 +452,24 @@ mod tests {
     #[test]
     fn the_hint_names_migrate() {
         assert!(legacy_hint().contains("migrate` 后可管理多个环境"));
+    }
+
+    #[test]
+    fn the_old_layout_codex_directory_advertises_codex_only_not_claude() {
+        const CODEX: &str = "codex-0123456789abcdef01234567";
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("environments").join(CODEX);
+        std::fs::create_dir_all(&env).unwrap();
+        let current = Current {
+            id: CODEX.into(),
+            service_root: dir.path().to_path_buf(),
+            dir: env,
+        };
+        let list = legacy_list(&current, "not_running", Some("127.0.0.1:1".into()));
+        let value = serde_json::to_value(&list).unwrap();
+        assert_eq!(value["current"], CODEX);
+        assert_eq!(value["environments"][0]["kind"], "codex");
+        assert_eq!(value["environments"][0]["providers"], false);
+        assert_eq!(value["environments"][0]["codex_providers"], true);
     }
 }

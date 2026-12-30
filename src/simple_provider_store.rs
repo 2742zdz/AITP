@@ -177,6 +177,31 @@ pub(crate) struct SimpleProviderPatch {
     pub(crate) egress: Option<EgressSetting>,
 }
 
+/// Egress update sent by the WebUI for Codex or Antigravity providers.
+#[cfg(feature = "ui")]
+pub(crate) enum SimpleEgressEdit {
+    Mode(String),
+    ProxyKeep,
+    ProxyReplace(Secret),
+}
+
+/// Computes the 32-char lowercase hex baseline token for a persisted store.
+#[cfg(feature = "ui")]
+pub(crate) fn baseline_of(revision: u64, digest: &str) -> String {
+    let hash = sha256_hex(format!("{revision}\n{digest}").as_bytes());
+    hash[..32].to_string()
+}
+
+/// Origin `(scheme, lowercase_host, effective_port)` of a URL; `None` if unparseable.
+/// Changing scheme (e.g. HTTPS -> HTTP), host, or port changes the origin.
+#[cfg(feature = "ui")]
+pub(crate) fn url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_string(), host, port))
+}
+
 fn now_rfc3339() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
