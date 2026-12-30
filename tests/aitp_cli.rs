@@ -5915,3 +5915,112 @@ fn agy_commands_use_the_default_environment() {
         assert_eq!(foreign_name_in(text), None, "{text}");
     }
 }
+
+/// `aitp codex-provider`: help text, `init-codex` integration, multi-account
+/// on the same `base_url`, masked `list --json`, `edit`, `use` projection to
+/// `config.json`, active-removal refusal, `rm`, and `uninstall --yes` cleanup.
+#[test]
+fn codex_provider_cli_lifecycle_and_uninstall_cleanup() {
+    let sandbox = Sandbox::new();
+    let help = sandbox.run(&["--help"]);
+    assert!(help.contains("aitp codex-provider list"), "{help}");
+    assert!(help.contains("aitp codex-provider use"), "{help}");
+
+    // Initialize Codex via init-codex (with trailing /v1 normalized away).
+    sandbox.run(&[
+        "init-codex",
+        "--base-url",
+        "http://127.0.0.1:9/codex-a/v1",
+        "--api-key",
+        "TEST_ONLY_CODEX_KEY_A1",
+    ]);
+    let aitp_dir = sandbox.home.join(".aitp");
+    let store_path = aitp_dir.join("codex-providers.json");
+    assert!(
+        store_path.exists(),
+        "init-codex must create codex-providers.json"
+    );
+    let store = read_json(&store_path);
+    assert_eq!(store["schema_version"], 1);
+    assert_eq!(store["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        store["providers"][0]["base_url"],
+        "http://127.0.0.1:9/codex-a"
+    );
+    let first_id = store["providers"][0]["id"].as_str().unwrap().to_string();
+    assert!(first_id.starts_with("cx_"), "{first_id}");
+
+    // Add a second account on the SAME base_url with custom egress.
+    sandbox.run(&[
+        "codex-provider",
+        "add",
+        "--base-url",
+        "http://127.0.0.1:9/codex-a",
+        "--api-key",
+        "TEST_ONLY_CODEX_KEY_A2",
+        "--name",
+        "Account 2",
+        "--egress",
+        "direct",
+    ]);
+
+    // `list --json` masks keys and never echoes plaintext secrets.
+    let list_json = sandbox.run(&["codex-provider", "list", "--json"]);
+    assert!(!list_json.contains("TEST_ONLY_CODEX_KEY_A1"), "{list_json}");
+    assert!(!list_json.contains("TEST_ONLY_CODEX_KEY_A2"), "{list_json}");
+    let listed: serde_json::Value = serde_json::from_str(&list_json).unwrap();
+    let providers = listed["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0]["key"], "****Y_A1");
+    assert_eq!(providers[0]["active"], true);
+    assert_eq!(providers[1]["name"], "Account 2");
+    assert_eq!(providers[1]["egress"], "direct");
+    assert_eq!(providers[1]["key"], "****Y_A2");
+    assert_eq!(providers[1]["active"], false);
+
+    // Edit Account 2's name and egress.
+    sandbox.run(&[
+        "codex-provider",
+        "edit",
+        "Account 2",
+        "--name",
+        "Account Two",
+        "--egress",
+        "http://127.0.0.1:7890",
+    ]);
+
+    // Switch active to Account Two and verify compatibility projection in config.json.
+    sandbox.run(&["codex-provider", "use", "Account Two"]);
+    let config = read_json(&aitp_dir.join("config.json"));
+    assert_eq!(
+        config["providers"]["codex"]["base_url"],
+        "http://127.0.0.1:9/codex-a"
+    );
+    assert_eq!(
+        config["providers"]["codex"]["api_key"],
+        "TEST_ONLY_CODEX_KEY_A2"
+    );
+
+    // Removing the active provider must fail.
+    let (ok, err_text) =
+        sandbox.output(&mut sandbox.command(&["codex-provider", "rm", "Account Two"]));
+    assert!(!ok, "{err_text}");
+    assert!(err_text.contains("cannot remove the active"), "{err_text}");
+
+    // Removing the inactive first provider succeeds.
+    sandbox.run(&["codex-provider", "rm", &first_id]);
+    let store_after = read_json(&store_path);
+    assert_eq!(store_after["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(store_after["providers"][0]["name"], "Account Two");
+
+    // Uninstall cleans up codex-providers.* files completely.
+    sandbox.run(&["uninstall", "--yes"]);
+    assert!(
+        !store_path.exists(),
+        "uninstall must remove codex-providers.json"
+    );
+    assert!(
+        !aitp_dir.join("codex-providers.lock").exists(),
+        "uninstall must remove codex-providers.lock"
+    );
+}

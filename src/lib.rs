@@ -56,6 +56,7 @@ mod claude_launcher;
 mod claude_settings;
 mod codex_daemon;
 mod codex_diagnostics;
+mod codex_providers;
 mod coexistence;
 #[cfg(any(test, feature = "contract"))]
 #[doc(hidden)]
@@ -89,6 +90,7 @@ mod service_ops;
 // The single service's definitions with the operating system.
 mod service_platform;
 mod service_registry;
+mod simple_provider_store;
 // The local management page (`ui`, provider profiles only; feature `ui`).
 #[cfg(feature = "ui")]
 mod ui;
@@ -578,11 +580,13 @@ fn run_with_args(
             println!("{USAGE}");
             if policy().cli == Cli::Multi {
                 println!("{}", provider_cli::usage_tail());
+                println!("{}", codex_providers::usage_tail());
             }
             println!("{}", agy_cli::usage_lines());
             Ok(())
         }
         Command::Profiles(command) => provider_cli::run(command),
+        Command::CodexProviders(command) => codex_providers::run(command),
         Command::RunProxy { verbose } => run_local_proxy(verbose, !pinned),
         Command::Start => {
             recover_store_before_managed_start();
@@ -749,6 +753,8 @@ enum Command {
     UpstreamProxy(Option<String>),
     /// `provider …` / `profile …` (provider profiles only).
     Profiles(provider_cli::ProfileCommand),
+    /// `codex-provider …` (`Cli::Multi` only).
+    CodexProviders(codex_providers::CodexProviderCommand),
     /// `agy …` (AITP only).
     Agy(agy_cli::AgyCommand),
     #[cfg(target_os = "linux")]
@@ -890,6 +896,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
         group @ ("provider" | "profile") if policy().cli == Cli::Multi => {
             return provider_cli::parse(group, &args[1..]).map(Command::Profiles);
         }
+        "codex-provider" if policy().cli == Cli::Multi => {
+            return codex_providers::parse(&args[1..]).map(Command::CodexProviders);
+        }
         #[cfg(feature = "ui")]
         "ui" if policy().cli == Cli::Multi => {
             return provider_cli::parse_ui(&args[1..]).map(Command::Profiles);
@@ -1004,6 +1013,7 @@ fn private_state_gate(
         Command::Init(_)
             | Command::InitCodex(_)
             | Command::Profiles(_)
+            | Command::CodexProviders(_)
             | Command::UpstreamProxy(Some(_))
             | Command::Restart
             | Command::Migrate(_)
@@ -1158,7 +1168,7 @@ fn parse_named_args(command: &str, args: &[String]) -> Result<InitArgs> {
 
 /// `--api-key-stdin`: at most 4 KiB of UTF-8 up to the end of input, one
 /// line (one trailing newline removed).
-fn read_api_key_stdin(mut input: impl std::io::Read) -> Result<String> {
+pub(crate) fn read_api_key_stdin(mut input: impl std::io::Read) -> Result<String> {
     const CAP: u64 = 4096;
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(&mut input, CAP + 1), &mut bytes)
@@ -1198,7 +1208,7 @@ pub(crate) fn normalize_base_url(raw: &str) -> Result<String> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
-fn validate_api_key(api_key: &str) -> Result<()> {
+pub(crate) fn validate_api_key(api_key: &str) -> Result<()> {
     if api_key.trim().is_empty() {
         bail!("The API key must not be empty");
     }
@@ -1243,7 +1253,7 @@ fn check_route_key(report: &mut DoctorReport, label: &str, route: &str, api_key:
 /// refused when it is a local secret of any local proxy program, this one
 /// included: it only opens a loopback proxy, and as a key it would be sent
 /// upstream. The message never repeats the value.
-fn local_secret_key_refusal(api_key: &str) -> Option<String> {
+pub(crate) fn local_secret_key_refusal(api_key: &str) -> Option<String> {
     let name = local_secret::issuer(api_key.trim())?;
     Some(if name == BRAND.binary_name {
         format!("that is {name}'s local secret (from Claude settings), not a provider key")
@@ -2039,6 +2049,7 @@ fn refuse_macos_root(command: &Command, euid: u32) -> Result<()> {
                 provider_cli::ProfileCommand::ProviderList { .. }
                     | provider_cli::ProfileCommand::ProfileList { .. }
             )
+            | Command::CodexProviders(codex_providers::CodexProviderCommand::List { .. })
     ) {
         return Ok(());
     }
@@ -2163,9 +2174,17 @@ fn init_codex(args: InitArgs) -> Result<()> {
     // Provider profiles: config.json is written under the providers lock,
     // journaled, keeping the Claude projection.
     let config_writer = provider_cli::ConfigWriter::open(provider_store::Op::CodexInit)?;
+    let config_dir = app_config_dir()?;
+    // Lock and pre-validate the Codex multi-provider store BEFORE touching
+    // config.json, normalizing raw `args.base_url` exactly once.
+    let codex_session = (policy().cli == Cli::Multi)
+        .then(|| {
+            codex_providers::InitCodexSession::prepare(&config_dir, &args.base_url, &args.api_key)
+        })
+        .transpose()?;
     let proxy_init = match &config_writer {
         Some(writer) => initialize_codex_local_proxy_at_with(
-            &app_config_dir()?,
+            &config_dir,
             &args,
             &timestamp,
             &ConfigIo {
@@ -2175,6 +2194,14 @@ fn init_codex(args: InitArgs) -> Result<()> {
         )?,
         None => initialize_codex_local_proxy(&args, &timestamp)?,
     };
+    if let Some(session) = codex_session {
+        let listen = proxy_init.listen.parse().ok();
+        let writer = config_writer.as_ref();
+        session.commit(listen, &|path, config| match writer {
+            Some(w) => w.write(path, config),
+            None => write_app_config_at(path, config),
+        })?;
+    }
     drop(config_writer);
     let oauth_init = configure_codex_oauth_local_proxy(&codex_dir, &proxy_init)?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -2417,7 +2444,7 @@ fn initialize_codex_local_proxy_at_with(
     })
 }
 
-fn codex_proxy_gateway_root(base_url: &str) -> Result<String> {
+pub(crate) fn codex_proxy_gateway_root(base_url: &str) -> Result<String> {
     let mut url = Url::parse(base_url).context("failed to parse Codex Gateway base URL")?;
     let path = url.path().trim_end_matches('/');
     let root_path = path.strip_suffix("/v1").unwrap_or(path).to_string();

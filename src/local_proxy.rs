@@ -268,6 +268,8 @@ struct State {
     gateway_session: std::sync::OnceLock<Arc<dyn GatewaySession>>,
     /// Provider profiles (`None` unless the distribution turned them on).
     profiles: Option<Arc<crate::provider_profiles::ProfileRuntime>>,
+    /// Hot-reloadable Codex route runtime (`None` in `Cli::Single`).
+    codex_runtime: Option<Arc<crate::codex_providers::CodexRouteRuntime>>,
     /// The environment this proxy serves (the saved Chat preference, the
     /// Desktop account fallback).
     env: Arc<EnvContext>,
@@ -291,6 +293,7 @@ struct State {
 enum RouteUnusable {
     LocalSecret(String),
     NotConfigured(String),
+    StoreBroken(String),
 }
 
 impl RouteUnusable {
@@ -298,16 +301,20 @@ impl RouteUnusable {
         match self {
             Self::LocalSecret(_) => "route_key_is_local_secret",
             Self::NotConfigured(_) => "route_not_configured",
+            Self::StoreBroken(_) => "codex_provider_store_broken",
         }
     }
 
     fn message(&self) -> &str {
         match self {
-            Self::LocalSecret(message) | Self::NotConfigured(message) => message,
+            Self::LocalSecret(message)
+            | Self::NotConfigured(message)
+            | Self::StoreBroken(message) => message,
         }
     }
 }
 
+#[derive(Clone)]
 struct UpstreamRoute {
     base_url: String,
     api_key: Zeroizing<String>,
@@ -528,6 +535,19 @@ pub(crate) async fn run_with_profiles<F>(
     cfg: Config,
     profiles: Option<crate::provider_profiles::ProfileRuntime>,
     env: Arc<EnvContext>,
+    shutdown: impl FnMut() -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    run_with_runtimes(cfg, profiles, None, env, shutdown).await
+}
+
+async fn run_with_runtimes<F>(
+    cfg: Config,
+    profiles: Option<crate::provider_profiles::ProfileRuntime>,
+    explicit_codex_runtime: Option<crate::codex_providers::CodexRouteRuntime>,
+    env: Arc<EnvContext>,
     mut shutdown: impl FnMut() -> F,
 ) -> Result<()>
 where
@@ -574,14 +594,26 @@ where
     let agy_address = agy_publish
         .as_ref()
         .and_then(|(_, listener, _)| listener.local_addr().ok());
-    let mut state = State::build_with_agy(
+    let codex_runtime = explicit_codex_runtime.or_else(|| {
+        (crate::policy().cli == crate::Cli::Multi)
+            .then(|| {
+                crate::codex_providers::CodexRouteRuntime::for_env(&env, cfg.listen.parse().ok())
+                    .ok()
+            })
+            .flatten()
+    });
+    let track_system =
+        crate::policy().claude_routing == crate::ClaudeRouting::Store || codex_runtime.is_some();
+    let mut state = State::build_with_agy_and_system(
         cfg,
         env,
         None,
         &agy_address.into_iter().collect::<Vec<_>>(),
         agy_init,
+        track_system,
     )?;
     state.profiles = profiles.map(Arc::new);
+    state.codex_runtime = codex_runtime.map(Arc::new);
     let state = Arc::new(state);
     eprintln!(
         "upstream proxy: {}",
@@ -592,18 +624,32 @@ where
     let listener = TcpListener::bind(&state.listen)
         .await
         .with_context(|| format!("failed to bind local proxy on {}", state.listen))?;
+    let bound = listener
+        .local_addr()
+        .map(|address| address.to_string())
+        .unwrap_or_else(|_| state.listen.clone());
     // Provider profiles: the receipt is written only after a successful
     // bind, then the read-only poller applies saved changes. Nothing of this
     // exists with profiles off.
     let _poller = match &state.profiles {
         Some(profiles) => {
-            let bound = listener
-                .local_addr()
-                .map(|address| address.to_string())
-                .unwrap_or_else(|_| state.listen.clone());
             let first = Arc::clone(profiles);
+            let bound = bound.clone();
             let _ = tokio::task::spawn_blocking(move || first.bound(&bound)).await;
             profiles.spawn_poller().map(AbortOnDrop)
+        }
+        None => None,
+    };
+    // Codex multi-provider hot-reload (`Cli::Multi` only).
+    let _codex_poller = match &state.codex_runtime {
+        Some(codex_rt) => {
+            if let Some(profiles) = &state.profiles {
+                codex_rt.set_run_id(profiles.run_id().to_string());
+            }
+            let first = Arc::clone(codex_rt);
+            let bound = bound.clone();
+            let _ = tokio::task::spawn_blocking(move || first.bound(&bound)).await;
+            Some(AbortOnDrop(codex_rt.spawn_poller()))
         }
         None => None,
     };
@@ -761,6 +807,24 @@ impl State {
         extra_listens: &[SocketAddr],
         agy_init: Option<(std::path::PathBuf, crate::agy_gateway::ResolvedActivation)>,
     ) -> Result<Self> {
+        Self::build_with_agy_and_system(
+            cfg,
+            env,
+            managed,
+            extra_listens,
+            agy_init,
+            crate::policy().claude_routing == crate::ClaudeRouting::Store,
+        )
+    }
+
+    fn build_with_agy_and_system(
+        cfg: Config,
+        env: Arc<EnvContext>,
+        managed: Option<&generation::ManagedSet>,
+        extra_listens: &[SocketAddr],
+        agy_init: Option<(std::path::PathBuf, crate::agy_gateway::ResolvedActivation)>,
+        track_system: bool,
+    ) -> Result<Self> {
         ensure_rustls_crypto_provider();
 
         if cfg.listen.trim().is_empty() {
@@ -885,13 +949,11 @@ impl State {
             ),
         };
         // Providers whose egress is `system` need the system policy too.
-        let upstream = Arc::new(
-            if crate::policy().claude_routing == crate::ClaudeRouting::Store {
-                upstream.track_system()
-            } else {
-                upstream
-            },
-        );
+        let upstream = Arc::new(if track_system {
+            upstream.track_system()
+        } else {
+            upstream
+        });
         let installation_ca = match managed {
             None => cfg.ca_cert_pem.clone(),
             Some(managed) => managed.excluded_ca_pem(&cfg.ca_cert_pem),
@@ -974,6 +1036,7 @@ impl State {
             gateway: crate::runtime::gateway(),
             gateway_session: std::sync::OnceLock::new(),
             profiles: None,
+            codex_runtime: None,
             env,
             claude_desktop: claude_desktop::DesktopCaches::default(),
             retire: None,
@@ -1112,6 +1175,49 @@ impl State {
                 self.codex_route.as_ref().unwrap_or(&self.default_route)
             }
             _ => &self.default_route,
+        }
+    }
+
+    /// Snapshot of the effective Codex upstream route and its per-provider
+    /// egress. In `Cli::Single`, returns the static `codex_route` with
+    /// `EgressChoice::Inherit`.
+    fn effective_codex_route(&self) -> (UpstreamRoute, crate::upstream_proxy::EgressChoice) {
+        let Some(runtime) = &self.codex_runtime else {
+            return (
+                self.route_for_host(OPENAI_HOST).clone(),
+                crate::upstream_proxy::EgressChoice::Inherit,
+            );
+        };
+        match runtime.snapshot() {
+            crate::codex_providers::CodexResolvedRoute::Active(active) => {
+                let unusable = active.local_secret_issuer.as_ref().map(|issuer| {
+                    RouteUnusable::LocalSecret(format!(
+                        "Codex {brand_product} API key is a local secret of {issuer}, not a provider key; requests on this route are refused. {}",
+                        crate::route_key_fix("Codex"),
+                        brand_product = BRAND.product_name,
+                    ))
+                });
+                (
+                    UpstreamRoute {
+                        base_url: active.base_url.clone(),
+                        api_key: active.api_key.clone(),
+                        unusable,
+                    },
+                    active.egress.clone(),
+                )
+            }
+            crate::codex_providers::CodexResolvedRoute::Broken(reason) => (
+                UpstreamRoute {
+                    base_url: String::new(),
+                    api_key: Zeroizing::new(String::new()),
+                    unusable: Some(RouteUnusable::StoreBroken(reason)),
+                },
+                crate::upstream_proxy::EgressChoice::Inherit,
+            ),
+            crate::codex_providers::CodexResolvedRoute::Fallback => (
+                self.route_for_host(OPENAI_HOST).clone(),
+                crate::upstream_proxy::EgressChoice::Inherit,
+            ),
         }
     }
 
@@ -2157,7 +2263,14 @@ async fn serve_openai_websocket(
 ) -> Result<()> {
     let sec_key = header_value(&request.headers, "sec-websocket-key")
         .context("OpenAI WebSocket request did not include Sec-WebSocket-Key")?;
-    let route = state.route_for_host(CHATGPT_HOST);
+    // Subscribe BEFORE resolving the route so a hot-switch during the handshake
+    // is still observed immediately when the relay loop begins.
+    let route_watch = state
+        .codex_runtime
+        .as_ref()
+        .map(|rt| rt.subscribe_route_changes());
+    let (codex_route, codex_egress) = state.effective_codex_route();
+    let route = &codex_route;
     if let Some(body) = route.refusal_body() {
         // Refused before any upgrade: the handshake gets a plain answer
         // (`x-should-retry` as on HTTP; Codex does not read it).
@@ -2202,12 +2315,11 @@ async fn serve_openai_websocket(
         .context("Gateway WebSocket URL has no port")?;
     let upstream_tcp = match state
         .http
-        .upstream()
-        .snapshot()
-        .connect(
+        .connect_with(
             upstream_url.scheme() == "wss",
             &websocket_host,
             websocket_port,
+            &codex_egress,
         )
         .await
     {
@@ -2259,15 +2371,29 @@ async fn serve_openai_websocket(
 
     let client_ws = WebSocketStream::from_raw_socket(client_stream, Role::Server, None).await;
     let redactor = TraceRedactor::from_headers(&request.headers);
-    relay_openai_websocket(client_ws, upstream_ws, |direction, message| {
+    relay_openai_websocket_until(client_ws, upstream_ws, route_watch, |direction, message| {
         state.trace_openai_frame(direction, message, &redactor)
     })
     .await
 }
 
+#[cfg(test)]
 async fn relay_openai_websocket<C, U>(
     client_ws: WebSocketStream<C>,
     upstream_ws: WebSocketStream<U>,
+    trace: impl Fn(&str, &Message),
+) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_openai_websocket_until(client_ws, upstream_ws, None, trace).await
+}
+
+async fn relay_openai_websocket_until<C, U>(
+    client_ws: WebSocketStream<C>,
+    upstream_ws: WebSocketStream<U>,
+    mut route_watch: Option<tokio::sync::watch::Receiver<u64>>,
     trace: impl Fn(&str, &Message),
 ) -> Result<()>
 where
@@ -2279,6 +2405,28 @@ where
 
     loop {
         tokio::select! {
+            biased;
+            changed = async {
+                match route_watch.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_ok() {
+                    // Effective Codex provider/key/egress switched: close both
+                    // sides gracefully so Codex reconnects on the new route.
+                    let close = Message::Close(Some(tungstenite::protocol::CloseFrame {
+                        code: tungstenite::protocol::frame::coding::CloseCode::Restart,
+                        reason: "codex provider switched".into(),
+                    }));
+                    let _ = tokio::join!(
+                        timeout(WEBSOCKET_CLOSE_TIMEOUT, client_sink.send(close.clone())),
+                        timeout(WEBSOCKET_CLOSE_TIMEOUT, upstream_sink.send(close)),
+                    );
+                    return Ok(());
+                }
+                route_watch = None;
+            }
             client_message = client_source.next() => {
                 match client_message {
                     Some(Ok(message)) => {
@@ -2685,10 +2833,18 @@ where
         )
         .await;
     }
-    let route = state.route_for_host(match gateway {
-        GatewayRoute::Anthropic => ANTHROPIC_HOST,
-        GatewayRoute::OpenAI => OPENAI_HOST,
-    });
+    let owned_codex;
+    let (route, egress) = match gateway {
+        GatewayRoute::Anthropic => (
+            state.route_for_host(ANTHROPIC_HOST),
+            crate::upstream_proxy::EgressChoice::Inherit,
+        ),
+        GatewayRoute::OpenAI => {
+            let (codex_route, codex_egress) = state.effective_codex_route();
+            owned_codex = codex_route;
+            (&owned_codex, codex_egress)
+        }
+    };
     if let Some(body) = route.refusal_body() {
         if state.verbose {
             let reason = route
@@ -2714,7 +2870,10 @@ where
     let upstream_url = state.upstream_url(&request.target, route)?;
     let method = Method::from_bytes(request.method.as_bytes())
         .with_context(|| format!("unsupported HTTP method {}", request.method))?;
-    let client = state.http.for_url(upstream_url.as_str()).await?;
+    let client = state
+        .http
+        .for_url_with(upstream_url.as_str(), &egress)
+        .await?;
     let mut builder = client.request(method, &upstream_url);
 
     let mut has_authorization = false;

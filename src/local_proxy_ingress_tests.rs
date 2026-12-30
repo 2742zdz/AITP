@@ -2341,3 +2341,385 @@ async fn main_preserve_unchanged_rows_are_pinned_on_the_wire() {
         assert_eq!(request.body, b"{}");
     }
 }
+
+/// End-to-end Codex hot-switch without restarting the proxy:
+/// 1. Codex HTTP request hits Mock Gateway A with Key A1.
+/// 2. `codex-providers.json` switches to Provider B (non-loopback URL + custom
+///    per-provider HTTP egress proxy + Key B2); the background poller picks it
+///    up and publishes `codex-providers.applied.json`.
+/// 3. Next Codex HTTP request on the exact same running `State` routes through
+///    the new egress proxy with Key B2.
+/// 4. Switching to a second account on Gateway A's same `base_url` (Key A2)
+///    immediately delivers Key A2 to Gateway A.
+#[tokio::test]
+async fn codex_hot_switch_updates_upstream_key_and_egress_without_restart() {
+    use crate::codex_providers::{CodexRouteRuntime, SPEC};
+    use crate::provider_store::{EgressSetting, Secret};
+    use crate::simple_provider_store::{self as simple, SimpleProviderInput, SimpleProviderStore};
+
+    // Mock Gateway A accepts 2 requests (initial Key A1, then multi-account Key A2).
+    let (url_a, server_a) = capture_gateway_requests(2, 0).await;
+    // Mock HTTP egress proxy for Provider B accepts 1 proxied request for http://gateway-b.test/v1/responses.
+    let (egress_proxy_b_url, server_proxy_b) = capture_gateway_requests(1, 0).await;
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let mut store = SimpleProviderStore::new_empty();
+    let id_a1 = store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: Some("Gateway A Main".to_string()),
+                base_url: url_a.clone(),
+                api_key: Secret::new("sk-codex-MOCK_A1_1111"),
+                egress: EgressSetting::parse("direct").unwrap(),
+                source: "manual".to_string(),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    let digest1 = simple::save(&SPEC, store_dir.path(), &store, None).unwrap();
+
+    let (mut state, _root) = proof_test_state(&url_a);
+    let codex_rt = Arc::new(CodexRouteRuntime::for_dir(
+        store_dir.path().to_path_buf(),
+        None,
+    ));
+    codex_rt.bound("127.0.0.1:19908");
+    let poller = codex_rt.spawn_poller();
+    state.codex_runtime = Some(Arc::clone(&codex_rt));
+    let state = Arc::new(state);
+
+    // Receipt for revision 1 is already written by bound().
+    let receipt1 = simple::read_receipt(&SPEC, store_dir.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt1.applied_revision, 1);
+    assert_eq!(receipt1.applied_active.as_deref(), Some(id_a1.as_str()));
+    assert_eq!(receipt1.store_sha256.as_deref(), Some(digest1.as_str()));
+
+    let codex_http_req = b"POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer MOCK_PLACEHOLDER_JWT\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+
+    // Request 1 -> Gateway A with Key A1.
+    let resp1 = tls_request(
+        Arc::clone(&state),
+        EntryPoint::Main,
+        OPENAI_HOST,
+        codex_http_req,
+    )
+    .await;
+    assert!(
+        resp1.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&resp1)
+    );
+
+    // Hot-switch on disk to Provider B (non-loopback URL via custom egress proxy + Key B2).
+    let id_b = store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: Some("Gateway B Proxy".to_string()),
+                base_url: "http://gateway-b.test".to_string(),
+                api_key: Secret::new("sk-codex-MOCK_B2_2222"),
+                egress: EgressSetting::parse(&egress_proxy_b_url).unwrap(),
+                source: "manual".to_string(),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    let digest2 = simple::save(&SPEC, store_dir.path(), &store, None).unwrap();
+
+    // Wait for background poller to publish receipt for revision 2 (no restart!).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(r)) = simple::read_receipt(&SPEC, store_dir.path())
+            && r.applied_revision == 2
+            && r.applied_active.as_deref() == Some(id_b.as_str())
+            && r.store_sha256.as_deref() == Some(digest2.as_str())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Codex hot-reload receipt for revision 2"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Request 2 on the EXACT SAME running proxy -> routed through egress proxy B with Key B2!
+    let resp2 = tls_request(
+        Arc::clone(&state),
+        EntryPoint::Main,
+        OPENAI_HOST,
+        codex_http_req,
+    )
+    .await;
+    assert!(
+        resp2.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&resp2)
+    );
+
+    // Hot-switch to a SECOND account on Gateway A's SAME base_url with Key A2!
+    let id_a2 = store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: Some("Gateway A Backup".to_string()),
+                base_url: url_a.clone(),
+                api_key: Secret::new("sk-codex-MOCK_A2_3333"),
+                egress: EgressSetting::parse("direct").unwrap(),
+                source: "manual".to_string(),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    let digest3 = simple::save(&SPEC, store_dir.path(), &store, None).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(r)) = simple::read_receipt(&SPEC, store_dir.path())
+            && r.applied_revision == 3
+            && r.applied_active.as_deref() == Some(id_a2.as_str())
+            && r.store_sha256.as_deref() == Some(digest3.as_str())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Codex hot-reload receipt for revision 3"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Request 3 -> back to Gateway A, now carrying Key A2!
+    let resp3 = tls_request(
+        Arc::clone(&state),
+        EntryPoint::Main,
+        OPENAI_HOST,
+        codex_http_req,
+    )
+    .await;
+    assert!(
+        resp3.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&resp3)
+    );
+
+    poller.abort();
+    codex_rt.retire();
+
+    let (captured_a, _) = server_a.await.unwrap();
+    assert_eq!(captured_a.len(), 2);
+    assert_eq!(captured_a[0].target, "/v1/responses");
+    assert_eq!(
+        header_value(&captured_a[0].headers, "authorization"),
+        Some("Bearer sk-codex-MOCK_A1_1111")
+    );
+    assert_eq!(captured_a[1].target, "/v1/responses");
+    assert_eq!(
+        header_value(&captured_a[1].headers, "authorization"),
+        Some("Bearer sk-codex-MOCK_A2_3333")
+    );
+
+    let (captured_b, _) = server_proxy_b.await.unwrap();
+    assert_eq!(captured_b.len(), 1);
+    assert_eq!(captured_b[0].target, "http://gateway-b.test/v1/responses");
+    assert_eq!(
+        header_value(&captured_b[0].headers, "authorization"),
+        Some("Bearer sk-codex-MOCK_B2_2222")
+    );
+}
+
+/// Regression test for P1 #1:
+/// - Editing an INACTIVE Codex provider must NOT close an open WebSocket relay.
+/// - Switching the ACTIVE Codex provider MUST gracefully close the open
+///   WebSocket relay so Codex reconnects with the new credentials/egress.
+#[tokio::test]
+async fn codex_websocket_relay_closes_on_active_switch_but_not_inactive_edit() {
+    use crate::codex_providers::{CodexRouteRuntime, SPEC};
+    use crate::provider_store::{EgressSetting, Secret};
+    use crate::simple_provider_store::{
+        self as simple, SimpleProviderInput, SimpleProviderPatch, SimpleProviderStore,
+    };
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let mut store = SimpleProviderStore::new_empty();
+    let _id_a = store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: Some("WS A".to_string()),
+                base_url: "https://a.example.test".to_string(),
+                api_key: Secret::new("sk-ws-a-1111"),
+                egress: EgressSetting::parse("direct").unwrap(),
+                source: "manual".to_string(),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    let id_b = store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: Some("WS B".to_string()),
+                base_url: "https://b.example.test".to_string(),
+                api_key: Secret::new("sk-ws-b-2222"),
+                egress: EgressSetting::parse("direct").unwrap(),
+                source: "manual".to_string(),
+            },
+            false,
+            None,
+        )
+        .unwrap();
+    simple::save(&SPEC, store_dir.path(), &store, None).unwrap();
+
+    let codex_rt = Arc::new(CodexRouteRuntime::for_dir(
+        store_dir.path().to_path_buf(),
+        None,
+    ));
+    codex_rt.bound("127.0.0.1:19908");
+    let route_watch = codex_rt.subscribe_route_changes();
+
+    let (codex_io, proxy_codex_io) = tokio::io::duplex(8192);
+    let (proxy_gateway_io, gateway_io) = tokio::io::duplex(8192);
+    let mut codex_ws = WebSocketStream::from_raw_socket(codex_io, Role::Client, None).await;
+    let proxy_codex_ws = WebSocketStream::from_raw_socket(proxy_codex_io, Role::Server, None).await;
+    let proxy_gateway_ws =
+        WebSocketStream::from_raw_socket(proxy_gateway_io, Role::Client, None).await;
+    let mut gateway_ws = WebSocketStream::from_raw_socket(gateway_io, Role::Server, None).await;
+
+    let relay = tokio::spawn(relay_openai_websocket_until(
+        proxy_codex_ws,
+        proxy_gateway_ws,
+        Some(route_watch),
+        |_, _| {},
+    ));
+
+    // Edit INACTIVE provider B -> reload -> WS must remain open and keep relaying!
+    store
+        .edit(
+            &SPEC,
+            &id_b,
+            SimpleProviderPatch {
+                name: None,
+                base_url: None,
+                api_key: Some(Secret::new("sk-ws-b-updated")),
+                egress: None,
+            },
+            None,
+        )
+        .unwrap();
+    simple::save(&SPEC, store_dir.path(), &store, None).unwrap();
+    codex_rt.poll_once();
+
+    codex_ws
+        .send(Message::Text("ping-still-open".into()))
+        .await
+        .unwrap();
+    let forwarded = timeout(Duration::from_secs(2), gateway_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(forwarded, Message::Text("ping-still-open".into()));
+
+    // Switch ACTIVE provider to B -> reload -> WS MUST receive graceful Close and end!
+    store.use_provider(&SPEC, &id_b, None).unwrap();
+    simple::save(&SPEC, store_dir.path(), &store, None).unwrap();
+    codex_rt.poll_once();
+
+    let client_close = timeout(Duration::from_secs(2), codex_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let gateway_close = timeout(Duration::from_secs(2), gateway_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(client_close, Message::Close(Some(_))),
+        "{client_close:?}"
+    );
+    assert!(
+        matches!(gateway_close, Message::Close(Some(_))),
+        "{gateway_close:?}"
+    );
+    timeout(Duration::from_secs(2), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    codex_rt.retire();
+}
+
+/// Regression test for P1 #2:
+/// Even when `codex-providers.applied.lock` is held by another process, the
+/// proxy MUST still load `codex-providers.json` and honor its custom egress
+/// proxy (never falling back to startup `Fallback` with inherited egress).
+#[tokio::test]
+async fn codex_proxy_honors_store_egress_when_receipt_lock_is_held() {
+    use crate::codex_providers::{CodexRouteRuntime, SPEC};
+    use crate::provider_store::{EgressSetting, Secret};
+    use crate::simple_provider_store::{self as simple, SimpleProviderInput, SimpleProviderStore};
+
+    let (fallback_url, _fallback_server) = capture_gateway_requests(0, 0).await;
+    let (egress_proxy_url, proxy_server) = capture_gateway_requests(1, 0).await;
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let mut store = SimpleProviderStore::new_empty();
+    store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: Some("Proxied B".to_string()),
+                base_url: "http://locked-egress-target.test".to_string(),
+                api_key: Secret::new("sk-codex-LOCKED_EGRESS_1"),
+                egress: EgressSetting::parse(&egress_proxy_url).unwrap(),
+                source: "manual".to_string(),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    simple::save(&SPEC, store_dir.path(), &store, None).unwrap();
+
+    // Hold `codex-providers.applied.lock` exclusively from an external handle.
+    let _external_lock = simple::try_lock_applied(&SPEC, store_dir.path())
+        .unwrap()
+        .expect("external handle must acquire applied lock");
+
+    let (mut state, _root) = proof_test_state(&fallback_url);
+    let codex_rt = Arc::new(CodexRouteRuntime::for_dir(
+        store_dir.path().to_path_buf(),
+        None,
+    ));
+    codex_rt.bound("127.0.0.1:19908");
+    state.codex_runtime = Some(Arc::clone(&codex_rt));
+    let state = Arc::new(state);
+
+    let req = b"POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer PLACEHOLDER\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+    let resp = tls_request(Arc::clone(&state), EntryPoint::Main, OPENAI_HOST, req).await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&resp)
+    );
+
+    let (captured, _) = proxy_server.await.unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].target,
+        "http://locked-egress-target.test/v1/responses"
+    );
+    assert_eq!(
+        header_value(&captured[0].headers, "authorization"),
+        Some("Bearer sk-codex-LOCKED_EGRESS_1")
+    );
+}

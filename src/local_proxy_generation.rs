@@ -505,6 +505,7 @@ pub(crate) fn failure_reason(error: &anyhow::Error) -> &'static str {
 struct Tasks {
     refresh: Option<tokio::task::JoinHandle<()>>,
     poller: Option<tokio::task::JoinHandle<std::result::Result<(), String>>>,
+    codex_poller: Option<tokio::task::JoinHandle<std::result::Result<(), String>>>,
     connections: tokio::task::JoinSet<()>,
 }
 
@@ -602,12 +603,26 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         let retire = Arc::clone(&retire);
         profiles.watch_retirement(move || retire.is_retired());
     }
+    if crate::policy().cli == crate::Cli::Multi
+        && let Ok(codex_rt) = crate::codex_providers::CodexRouteRuntime::for_env(
+            &state.env,
+            state.listen.parse().ok(),
+        )
+    {
+        if let Some(profiles) = &state.profiles {
+            codex_rt.set_run_id(profiles.run_id().to_string());
+        }
+        let retire = Arc::clone(&retire);
+        codex_rt.watch_retirement(move || retire.is_retired());
+        state.codex_runtime = Some(Arc::new(codex_rt));
+    }
     state.retire = Some(Arc::clone(&retire));
     state.desktop_guard = Some(desktop_guard);
     let state = Arc::new(state);
     let mut tasks = Tasks {
         refresh: None,
         poller: None,
+        codex_poller: None,
         connections: tokio::task::JoinSet::new(),
     };
     let outcome = run(
@@ -631,35 +646,48 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
     // its lock (the ledger lock may be held by a tick doing file I/O: off
     // the async workers). 4: no Desktop write commits after this.
     let profiles = state.profiles.clone();
+    let codex_runtime = state.codex_runtime.clone();
     let barrier = Arc::clone(&shared);
-    let mut retired = spawn_blocking_env(move || {
+    let mut retired = Some(spawn_blocking_env(move || {
         if let Some(profiles) = profiles {
             profiles.retire();
         }
+        if let Some(codex_rt) = codex_runtime {
+            codex_rt.retire();
+        }
         barrier.desktop_barrier();
-    });
+    }));
     // 2, 3, 5 in parallel, all bounded by the same deadline: dispatched
-    // requests, the poller's last tick, the refresh task.
+    // requests, the pollers' last tick, the refresh task.
     let mut poller = tasks.poller.take();
+    let mut codex_poller = tasks.codex_poller.take();
     let refresh = tasks.refresh.take();
     let mut connections = std::mem::take(&mut tasks.connections);
-    let (barrier_done, poller_done, (), ()) = tokio::join!(
-        wait_by(deadline, Some(&mut retired)),
-        wait_by(deadline, poller.as_mut()),
+    let (barrier_done, poller_done, codex_poller_done, (), ()) = tokio::join!(
+        wait_by(deadline, &mut retired),
+        wait_by(deadline, &mut poller),
+        wait_by(deadline, &mut codex_poller),
         finish_by(deadline, refresh),
         drain(deadline, &mut connections),
     );
     // Blocking work cannot be stopped: the lock it may hold and a Desktop
     // write under way are waited out, however long; the slot meanwhile
-    // reports the generation as stuck and starts none.
-    if !(barrier_done && poller_done) {
+    // reports the generation as stuck and starts none. `wait_by` already
+    // cleared every handle that finished before the deadline, so nothing is
+    // ever awaited twice.
+    if !(barrier_done && poller_done && codex_poller_done) {
         eprintln!(
             "generation {generation} is still finishing blocking work after its grace; no new generation starts until it ends"
         );
         update(&status, |status| status.stuck = true);
-        let _ = retired.await;
+        if let Some(retired) = retired {
+            let _ = retired.await;
+        }
         if let Some(poller) = poller {
             let _ = poller.await;
+        }
+        if let Some(codex_poller) = codex_poller {
+            let _ = codex_poller.await;
         }
         update(&status, |status| status.stuck = false);
     }
@@ -680,14 +708,21 @@ async fn finish_by<T>(deadline: tokio::time::Instant, task: Option<tokio::task::
     }
 }
 
-/// Waits for `task` until `deadline` (never aborting it); whether it ended.
+/// Waits for `task` until `deadline` (never aborting it), clearing `task` once
+/// it completes so a later recovery branch never awaits a completed handle
+/// twice. Returns whether it ended before `deadline`.
 async fn wait_by<T>(
     deadline: tokio::time::Instant,
-    task: Option<&mut tokio::task::JoinHandle<T>>,
+    task: &mut Option<tokio::task::JoinHandle<T>>,
 ) -> bool {
-    match task {
-        None => true,
-        Some(task) => tokio::time::timeout_at(deadline, task).await.is_ok(),
+    let Some(handle) = task.as_mut() else {
+        return true;
+    };
+    if tokio::time::timeout_at(deadline, handle).await.is_ok() {
+        *task = None;
+        true
+    } else {
+        false
     }
 }
 
@@ -827,6 +862,25 @@ async fn run(
     tasks.poller = state.profiles.as_ref().and_then(|profiles| {
         profiles.spawn_poller_until(retire.receiver(), Arc::clone(&shared.blocking))
     });
+    if let Some(codex_rt) = &state.codex_runtime {
+        let permit = Arc::clone(&shared.blocking).acquire_owned().await?;
+        let first = Arc::clone(codex_rt);
+        let retire_check = Arc::clone(retire);
+        let bound_copy = bound.clone();
+        spawn_blocking_env(move || {
+            let _permit = permit;
+            if !retire_check.is_retired() {
+                first.bound(&bound_copy);
+            }
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("the first codex store apply failed: {error}"))?;
+        if retire.is_retired() {
+            return Ok(());
+        }
+        tasks.codex_poller =
+            Some(codex_rt.spawn_poller_until(retire.receiver(), Arc::clone(&shared.blocking)));
+    }
     if retire.is_retired() {
         return Ok(());
     }
@@ -1004,6 +1058,19 @@ async fn run(
                 });
             }
             ended = async {
+                match tasks.codex_poller.as_mut() {
+                    Some(poller) => poller.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                tasks.codex_poller = None;
+                return Err(match ended {
+                    Ok(Ok(())) => anyhow::anyhow!("the codex provider store poller stopped"),
+                    Ok(Err(error)) => anyhow::anyhow!(error),
+                    Err(error) => anyhow::anyhow!("the codex provider store poller failed: {error}"),
+                });
+            }
+            ended = async {
                 match tasks.refresh.as_mut() {
                     Some(refresh) => refresh.await,
                     None => std::future::pending().await,
@@ -1178,5 +1245,31 @@ mod tests {
             .await
             .unwrap();
         assert!(retire.is_retired());
+    }
+
+    #[tokio::test]
+    async fn wait_by_clears_completed_handles_so_timeout_recovery_never_double_awaits() {
+        let mut fast = Some(tokio::spawn(async { 1u32 }));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut slow = Some(tokio::spawn(async move {
+            let _ = rx.await;
+            2u32
+        }));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let (fast_done, slow_done) =
+            tokio::join!(wait_by(deadline, &mut fast), wait_by(deadline, &mut slow),);
+        assert!(fast_done);
+        assert!(!slow_done);
+        assert!(fast.is_none());
+        assert!(slow.is_some());
+
+        // Release the slow task and run the exact recovery pattern from serve().
+        let _ = tx.send(());
+        if let Some(handle) = fast {
+            let _ = handle.await;
+        }
+        if let Some(handle) = slow {
+            assert_eq!(handle.await.unwrap(), 2);
+        }
     }
 }
