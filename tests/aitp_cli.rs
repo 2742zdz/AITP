@@ -291,10 +291,9 @@ impl Sandbox {
                     // The receipt lock is empty and held by a running proxy
                     // (Windows byte-range locks refuse reads): nothing to
                     // check in it.
-                    if path
-                        .file_name()
-                        .is_some_and(|name| name == "providers.applied.lock")
-                    {
+                    if path.file_name().is_some_and(|name| {
+                        name == "providers.applied.lock" || name == "codex-providers.applied.lock"
+                    }) {
                         continue;
                     }
                     files += 1;
