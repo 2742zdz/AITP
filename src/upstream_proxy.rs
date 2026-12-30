@@ -1175,6 +1175,38 @@ impl HttpClients {
         }
     }
 
+    /// Opens a TCP connection to `host:port` honoring a provider's own egress
+    /// choice (used for WebSocket handshakes and other raw-TCP upstream routes).
+    pub(crate) async fn connect_with(
+        &self,
+        https: bool,
+        host: &str,
+        port: u16,
+        egress: &EgressChoice,
+    ) -> Result<TcpStream> {
+        match egress {
+            EgressChoice::Inherit => self.upstream.snapshot().connect(https, host, port).await,
+            EgressChoice::Direct => connect_direct(host, port).await,
+            EgressChoice::Proxy(endpoint) => {
+                if is_loopback_target(host) {
+                    return connect_direct(host, port).await;
+                }
+                if endpoint.is_listener(&self.upstream.listen) {
+                    bail!("the provider's egress proxy is this local proxy itself");
+                }
+                open_tunnel(endpoint, host, port).await
+            }
+            EgressChoice::System => {
+                let tracker = self
+                    .upstream
+                    .system
+                    .as_ref()
+                    .context("system egress is not tracked by this process")?;
+                tracker.snapshot().connect(https, host, port).await
+            }
+        }
+    }
+
     /// Tests: routes with a cached client (configured and system policy).
     #[cfg(test)]
     pub(crate) fn cached_routes(&self) -> (usize, usize) {

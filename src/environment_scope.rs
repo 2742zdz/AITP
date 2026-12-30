@@ -228,6 +228,7 @@ fn command_product(command: &Command) -> Option<&'static str> {
         } => Some("claude"),
         Command::InitCodex(_)
         | Command::Codex(_)
+        | Command::CodexProviders(_)
         | Command::VSCode
         | Command::Desktop {
             product: crate::desktop_product::DesktopProduct::Codex,
