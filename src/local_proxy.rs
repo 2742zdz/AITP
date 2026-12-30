@@ -602,8 +602,9 @@ where
             })
             .flatten()
     });
-    let track_system =
-        crate::policy().claude_routing == crate::ClaudeRouting::Store || codex_runtime.is_some();
+    let track_system = crate::policy().claude_routing == crate::ClaudeRouting::Store
+        || codex_runtime.is_some()
+        || (crate::policy().cli == crate::Cli::Multi && agy_init.is_some());
     let mut state = State::build_with_agy_and_system(
         cfg,
         env,
@@ -672,6 +673,7 @@ where
     // listeners (B5).
     let mut agy_listener = None;
     let mut agy_lease: Option<agy::EndpointLease> = None;
+    let mut _agy_poller: Option<AbortOnDrop> = None;
     if let Some((dir, listener, desired)) = agy_publish {
         let address = listener
             .local_addr()
@@ -684,6 +686,16 @@ where
             None,
             state.agy_required,
         )? {
+            if let Some(agy_rt) = state.agy_route_runtime() {
+                if let Some(profiles) = &state.profiles {
+                    agy_rt.set_run_id(profiles.run_id().to_string());
+                }
+                agy_rt.set_endpoint_owner(lease.owner_id().to_string(), None);
+                let first = Arc::clone(agy_rt);
+                let agy_bound = address.to_string();
+                let _ = tokio::task::spawn_blocking(move || first.bound(&agy_bound)).await;
+                _agy_poller = Some(AbortOnDrop(agy_rt.spawn_poller()));
+            }
             agy_listener = Some(listener);
             agy_lease = Some(lease);
         }
@@ -751,7 +763,19 @@ where
                     Err(error) => {
                         eprintln!("agy listener stopped after accept error: {error}");
                         agy_listener = None;
-                        agy_lease = None;
+                        if let Some(mut lease) = agy_lease.take() {
+                            lease.release();
+                        }
+                        // P2 #10: stop the agy poller and retire the runtime so
+                        // `agy-providers.applied.lock` is released immediately.
+                        _agy_poller = None;
+                        if let Some(agy_rt) = state.agy_route_runtime().cloned() {
+                            let _ = tokio::task::spawn_blocking(move || agy_rt.retire()).await;
+                        }
+                        if state.agy_required {
+                            return Err(anyhow::Error::new(error)
+                                .context("standalone Antigravity listener stopped after accept error"));
+                        }
                         continue;
                     }
                 };
@@ -764,6 +788,10 @@ where
                 signal.context("failed to listen for Ctrl-C")?;
                 if let Some(mut lease) = agy_lease.take() {
                     lease.release();
+                }
+                _agy_poller = None;
+                if let Some(agy_rt) = state.agy_route_runtime().cloned() {
+                    let _ = tokio::task::spawn_blocking(move || agy_rt.retire()).await;
                 }
                 eprintln!("{brand_binary} local proxy stopped", brand_binary = BRAND.binary_name);
                 return Ok(());
@@ -1001,9 +1029,20 @@ impl State {
                 creds,
                 config_digest,
                 ..
-            } => Some(Arc::new(agy::AgyRuntime::Gateway(Arc::new(
-                agy::GatewayProxy::new(creds, config_digest),
-            )))),
+            } => {
+                let gw_proxy = if crate::policy().cli == crate::Cli::Multi {
+                    let agy_rt = Arc::new(crate::agy_providers::AgyRouteRuntime::for_gateway(
+                        dir,
+                        cfg.listen.parse().ok(),
+                        creds.clone(),
+                        config_digest.clone(),
+                    ));
+                    agy::GatewayProxy::with_runtime(creds, config_digest, agy_rt)
+                } else {
+                    agy::GatewayProxy::new(creds, config_digest)
+                };
+                Some(Arc::new(agy::AgyRuntime::Gateway(Arc::new(gw_proxy))))
+            }
             _ => None,
         });
 
@@ -1055,6 +1094,15 @@ impl State {
         }
     }
 
+    /// Hot-reloadable Antigravity Gateway route runtime (`Some` only when
+    /// running Antigravity in Gateway mode under `Cli::Multi`).
+    pub(crate) fn agy_route_runtime(&self) -> Option<&Arc<crate::agy_providers::AgyRouteRuntime>> {
+        match self.agy.as_deref() {
+            Some(agy::AgyRuntime::Gateway(gw)) => gw.route_runtime(),
+            _ => None,
+        }
+    }
+
     /// Whether this generation was retired (never for a per-environment
     /// proxy).
     fn is_retired(&self) -> bool {
@@ -1090,11 +1138,10 @@ impl State {
             api_key: Zeroizing::new(route.api_key.to_string()),
         })
         .collect();
-        if let Some(agy::AgyRuntime::Gateway(gw)) = self.agy.as_deref() {
-            routes.push(ConfiguredRoute {
-                base_url: gw.upstream_route.base_url.clone(),
-                api_key: Zeroizing::new(gw.upstream_route.api_key.to_string()),
-            });
+        if let Some(agy::AgyRuntime::Gateway(gw)) = self.agy.as_deref()
+            && let Some(route) = gw.configured_route()
+        {
+            routes.push(route);
         }
         let session = self.gateway.start(GatewayStart {
             state_dir: self.gateway_state_dir.clone(),

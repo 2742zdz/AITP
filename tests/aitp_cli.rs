@@ -292,7 +292,9 @@ impl Sandbox {
                     // (Windows byte-range locks refuse reads): nothing to
                     // check in it.
                     if path.file_name().is_some_and(|name| {
-                        name == "providers.applied.lock" || name == "codex-providers.applied.lock"
+                        name == "providers.applied.lock"
+                            || name == "codex-providers.applied.lock"
+                            || name == "agy-providers.applied.lock"
                     }) {
                         continue;
                     }
@@ -6021,5 +6023,172 @@ fn codex_provider_cli_lifecycle_and_uninstall_cleanup() {
     assert!(
         !aitp_dir.join("codex-providers.lock").exists(),
         "uninstall must remove codex-providers.lock"
+    );
+}
+
+/// `aitp agy-provider`: help text, default-only environment enforcement,
+/// `init-antigravity` integration, multi-account on same `base_url`, masked
+/// `list --json`, `edit`, `use` in-place projection preserving placeholders
+/// AND client token files byte-for-byte, active-removal refusal, `rm`,
+/// `agy logout` preserving `agy-providers.json`, and `uninstall --yes` cleanup.
+#[test]
+fn agy_provider_cli_lifecycle_logout_and_uninstall_cleanup() {
+    let sandbox = Sandbox::new();
+    let help = sandbox.run(&["--help"]);
+    assert!(help.contains("aitp agy-provider list"), "{help}");
+    assert!(help.contains("aitp agy-provider use"), "{help}");
+
+    // `--environment` selector is rejected (default environment only).
+    let (ok, err_text) =
+        sandbox.output(&mut sandbox.command(&["--environment", "codex", "agy-provider", "list"]));
+    assert!(!ok, "{err_text}");
+    assert!(err_text.contains("default environment"), "{err_text}");
+
+    // Install a dummy official `agy` CLI in `$HOME/.local/bin` so
+    // `init-antigravity` passes preflight without touching the host.
+    let local_bin = sandbox.home.join(".local").join("bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_agy = local_bin.join("agy");
+        std::fs::write(&fake_agy, "#!/bin/sh\necho '1.5.32'\n").unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let fake_agy = local_bin.join("agy.exe");
+        std::fs::write(&fake_agy, b"MZ").unwrap();
+    }
+
+    // Initialize Antigravity Gateway via init-antigravity.
+    sandbox.run(&[
+        "init-antigravity",
+        "--base-url",
+        "http://127.0.0.1:9/",
+        "--api-key",
+        "TEST_ONLY_AGY_KEY_A1",
+    ]);
+    let aitp_dir = sandbox.home.join(".aitp");
+    let store_path = aitp_dir.join("agy-providers.json");
+    assert!(
+        store_path.exists(),
+        "init-antigravity must create agy-providers.json"
+    );
+    let store = read_json(&store_path);
+    assert_eq!(store["schema_version"], 1);
+    assert_eq!(store["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(store["providers"][0]["base_url"], "http://127.0.0.1:9");
+    let first_id = store["providers"][0]["id"].as_str().unwrap().to_string();
+    assert!(first_id.starts_with("ag_"), "{first_id}");
+
+    // Snapshot placeholders and client token files BEFORE hot-switch.
+    let gw_before = read_json(&aitp_dir.join("agy-gateway.json"));
+    let orig_refresh = gw_before["active"]["placeholder_refresh"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_access = gw_before["active"]["placeholder_access"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cli_token_path = sandbox
+        .home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token-unified");
+    let standalone_token_path = sandbox
+        .home
+        .join(".gemini")
+        .join("jetski-standalone-oauth-token-unified");
+    let cli_token_before = std::fs::read(&cli_token_path).unwrap();
+    let standalone_token_before = std::fs::read(&standalone_token_path).unwrap();
+
+    // Add a second account on the SAME base_url with custom egress, even while
+    // CODEX_HOME is set (agy-provider must ignore CODEX_HOME/CLAUDE_CONFIG_DIR).
+    let mut add_cmd = sandbox.command(&[
+        "agy-provider",
+        "add",
+        "--base-url",
+        "http://127.0.0.1:9",
+        "--api-key",
+        "TEST_ONLY_AGY_KEY_A2",
+        "--name",
+        "Account 2",
+        "--egress",
+        "direct",
+    ]);
+    add_cmd.env("CODEX_HOME", sandbox.root.join("other-codex"));
+    let (ok, add_out) = sandbox.output(&mut add_cmd);
+    assert!(ok, "{add_out}");
+
+    // `list --json` masks keys and never echoes plaintext secrets.
+    let list_json = sandbox.run(&["agy-provider", "list", "--json"]);
+    assert!(!list_json.contains("TEST_ONLY_AGY_KEY_A1"), "{list_json}");
+    assert!(!list_json.contains("TEST_ONLY_AGY_KEY_A2"), "{list_json}");
+    let listed: serde_json::Value = serde_json::from_str(&list_json).unwrap();
+    let providers = listed["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0]["key"], "****Y_A1");
+    assert_eq!(providers[0]["active"], true);
+    assert_eq!(providers[1]["name"], "Account 2");
+    assert_eq!(providers[1]["egress"], "direct");
+    assert_eq!(providers[1]["key"], "****Y_A2");
+    assert_eq!(providers[1]["active"], false);
+
+    // Edit Account 2's name and egress.
+    sandbox.run(&[
+        "agy-provider",
+        "edit",
+        "Account 2",
+        "--name",
+        "Account Two",
+        "--egress",
+        "http://127.0.0.1:7890",
+    ]);
+
+    // Switch active to Account Two and verify in-place projection into
+    // agy-gateway.json preserves placeholders AND leaves client token files untouched!
+    sandbox.run(&["agy-provider", "use", "Account Two"]);
+    let gw_after = read_json(&aitp_dir.join("agy-gateway.json"));
+    assert_eq!(gw_after["active"]["base_url"], "http://127.0.0.1:9");
+    assert_eq!(gw_after["active"]["api_key"], "TEST_ONLY_AGY_KEY_A2");
+    assert_eq!(gw_after["active"]["placeholder_refresh"], orig_refresh);
+    assert_eq!(gw_after["active"]["placeholder_access"], orig_access);
+    assert_eq!(gw_after["last_generation"], 2);
+    assert_eq!(std::fs::read(&cli_token_path).unwrap(), cli_token_before);
+    assert_eq!(
+        std::fs::read(&standalone_token_path).unwrap(),
+        standalone_token_before
+    );
+
+    // Removing the active provider must fail.
+    let (ok, err_text) =
+        sandbox.output(&mut sandbox.command(&["agy-provider", "rm", "Account Two"]));
+    assert!(!ok, "{err_text}");
+    assert!(err_text.contains("cannot remove the active"), "{err_text}");
+
+    // Removing the inactive first provider succeeds.
+    sandbox.run(&["agy-provider", "rm", &first_id]);
+    let store_after = read_json(&store_path);
+    assert_eq!(store_after["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(store_after["providers"][0]["name"], "Account Two");
+
+    // `aitp agy logout` signs out of Gateway mode while PRESERVING agy-providers.json!
+    sandbox.run(&["agy", "logout"]);
+    assert!(
+        store_path.exists(),
+        "agy logout must preserve saved agy-providers.json list"
+    );
+
+    // Uninstall cleans up agy-providers.* files completely.
+    sandbox.run(&["uninstall", "--yes"]);
+    assert!(
+        !store_path.exists(),
+        "uninstall must remove agy-providers.json"
+    );
+    assert!(
+        !aitp_dir.join("agy-providers.lock").exists(),
+        "uninstall must remove agy-providers.lock"
     );
 }

@@ -278,8 +278,8 @@ async fn readiness_endpoint_dispatch_order_in_gateway_and_broker_modes() {
     // B11: Gateway mode dispatch order on oauth2.googleapis.com:443
     let gw = test_gateway_proxy("http://127.0.0.1:9".into());
     let access = gw.placeholder_access.expose().to_string();
-    let expected_gen = gw.generation;
-    let expected_digest = gw.config_digest.clone();
+    let expected_gen = gw.generation();
+    let expected_digest = gw.config_digest();
     let (state, ca_pem, ca_key_pem) = gateway_state(gw, "http://127.0.0.1:9");
     let (addr, server) = start_agy_server(state).await;
     let path = gw_store::agy_readiness_path();
@@ -614,9 +614,9 @@ fn standalone_antigravity_only_route_and_migration_guard() {
     let gw = test_gateway_proxy("http://127.0.0.1:9".into());
     let (ca_cert_pem, ca_key_pem) = test_ca();
     let creds = gw_store::GatewayCredentials {
-        generation: gw.generation,
-        base_url: gw.base_url.clone(),
-        api_key: gw.api_key.clone(),
+        generation: gw.generation(),
+        base_url: gw.startup_base_url().to_string(),
+        api_key: gw.startup_api_key().clone(),
         placeholder_refresh: gw.placeholder_refresh.clone(),
         placeholder_access: gw.placeholder_access.clone(),
         created_at: "2026-12-22T00:00:00Z".into(),
@@ -644,7 +644,7 @@ fn standalone_antigravity_only_route_and_migration_guard() {
             dir.path().to_path_buf(),
             gw_store::ResolvedActivation::Gateway {
                 creds,
-                config_digest: gw.config_digest.clone(),
+                config_digest: gw.config_digest(),
                 is_recovered_pending: false,
             },
         )),
@@ -1372,14 +1372,14 @@ fn b5_publish_or_degrade_and_activation_state_matrix() {
             root.to_path_buf(),
             gw_store::ResolvedActivation::Gateway {
                 creds: gw_store::GatewayCredentials {
-                    generation: gw.generation,
-                    base_url: gw.base_url.clone(),
-                    api_key: gw.api_key.clone(),
+                    generation: gw.generation(),
+                    base_url: gw.startup_base_url().to_string(),
+                    api_key: gw.startup_api_key().clone(),
                     placeholder_refresh: gw.placeholder_refresh.clone(),
                     placeholder_access: gw.placeholder_access.clone(),
                     created_at: "2026-12-22T00:00:00Z".into(),
                 },
-                config_digest: gw.config_digest.clone(),
+                config_digest: gw.config_digest(),
                 is_recovered_pending: false,
             },
         ))
@@ -2251,4 +2251,605 @@ async fn gateway_set_user_settings_handles_local_privacy_preferences() {
     assert_eq!(status, 501);
 
     server.abort();
+}
+
+/// Starts a local TLS mock Gateway for `host` (signed by `ca_cert_pem`/`ca_key_pem`)
+/// and returns `(bound_addr, captured_requests, server_handle)`.
+async fn start_tls_mock_gateway(
+    host: &str,
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+    response_body: Vec<u8>,
+) -> (
+    SocketAddr,
+    Arc<Mutex<Vec<CapturedReq>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let tls_cfg = super::super::build_leaf_server_config(host, ca_cert_pem, ca_key_pem).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg.config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap = Arc::clone(&captured);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let cap = Arc::clone(&cap);
+            let body_out = response_body.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut reader = BufReader::new(tls);
+                let Ok(head) = read_head(&mut reader, Duration::from_secs(5)).await else {
+                    return;
+                };
+                let cl = header_values(&head.headers, "content-length")
+                    .first()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut req_body = vec![0u8; cl];
+                if cl > 0 {
+                    let _ = reader.read_exact(&mut req_body).await;
+                }
+                cap.lock().unwrap().push(CapturedReq {
+                    target: head.target,
+                    headers: head.headers,
+                    body: req_body,
+                });
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_out.len()
+                );
+                let writer = reader.get_mut();
+                let _ = writer.write_all(resp.as_bytes()).await;
+                let _ = writer.write_all(&body_out).await;
+                let _ = writer.flush().await;
+            });
+        }
+    });
+    (addr, captured, handle)
+}
+
+/// Starts a local HTTP CONNECT proxy that records each CONNECT target and
+/// tunnels bytes straight to `forward_to`.
+async fn start_mock_connect_proxy(
+    forward_to: SocketAddr,
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&targets);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let Ok(head) = read_head(&mut reader, Duration::from_secs(5)).await else {
+                    return;
+                };
+                if head.method != "CONNECT" {
+                    return;
+                }
+                seen.lock().unwrap().push(head.target.clone());
+                let mut client = reader.into_inner();
+                let Ok(mut upstream) = TcpStream::connect(forward_to).await else {
+                    return;
+                };
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), targets, handle)
+}
+
+/// End-to-end Antigravity Gateway hot-switch without restarting `EntryPoint::Agy`
+/// and without changing `placeholder_refresh` or `placeholder_access`:
+/// 1. Request 1 (`streamGenerateContent`) hits Mock Gateway A with Key A1.
+/// 2. Hot-switch `agy-providers.json` + in-place projection into
+///    `agy-gateway.json`/`agy-listener.json` to Provider B (`https://gateway-b.test`
+///    via custom HTTP CONNECT egress proxy + Key B2). Verify `placeholder_refresh`
+///    & `placeholder_access` are unchanged and `readiness()` reports the new
+///    `(generation, config_digest)`.
+/// 3. Request 2 (`listExperiments`) on the EXACT SAME running `EntryPoint::Agy`
+///    with the EXACT SAME `placeholder_access` routes through the custom CONNECT
+///    egress proxy to TLS Mock Gateway B with Key B2!
+/// 4. Hot-switch to a SECOND account on Gateway A's SAME `base_url` with Key A2;
+///    Request 3 hits Gateway A with Key A2!
+#[tokio::test]
+async fn agy_gateway_hot_switch_updates_upstream_key_egress_and_readiness_without_restart() {
+    use crate::agy_providers::{AgyRouteRuntime, SPEC};
+    use crate::provider_store::{EgressSetting, Secret};
+    use crate::simple_provider_store::{self as simple, SimpleProviderInput, SimpleProviderStore};
+
+    super::super::ensure_rustls_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Upstream A (plain loopback HTTP mock gateway).
+    let (url_a, captured_a, server_a) = start_mock_gateway(
+        200,
+        vec![("content-type", "text/event-stream")],
+        b"data: from-gateway-a\n\n".to_vec(),
+    )
+    .await;
+
+    // Upstream B (TLS mock gateway for `https://gateway-b.test` behind a custom HTTP CONNECT egress proxy).
+    let (gw_b_ca_pem, gw_b_key_pem) = test_ca();
+    let (tls_b_addr, captured_b, server_b) = start_tls_mock_gateway(
+        "gateway-b.test",
+        &gw_b_ca_pem,
+        &gw_b_key_pem,
+        br#"{"experiments":["from-gateway-b"]}"#.to_vec(),
+    )
+    .await;
+    let (egress_proxy_b_url, connect_targets_b, server_proxy_b) =
+        start_mock_connect_proxy(tls_b_addr).await;
+
+    // Commit initial Gateway mode pointing at Gateway A with Key A1.
+    let act1 = gw_store::commit_gateway_mode(root, &url_a, "sk-agy-MOCK_A1_1111").unwrap();
+    let orig_refresh = act1.placeholder_refresh.expose().to_string();
+    let orig_access = act1.placeholder_access.expose().to_string();
+    let orig_creds = gw_store::read_gateway_strict(root)
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+    let orig_digest = orig_creds.config_digest();
+
+    // Seed agy-providers.json with Provider A1.
+    let mut store = SimpleProviderStore::new_empty();
+    let id_a1 = store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: Some("Gateway A Main".to_string()),
+                base_url: url_a.clone(),
+                api_key: Secret::new("sk-agy-MOCK_A1_1111"),
+                egress: EgressSetting::parse("direct").unwrap(),
+                source: "init".to_string(),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    let digest1 = simple::save(&SPEC, root, &store, None).unwrap();
+
+    // Build State with custom HttpClients trusting Gateway B's test CA.
+    let (ca_cert_pem, ca_key_pem) = test_ca();
+    let mut state = State::for_process(Config {
+        listen: "127.0.0.1:0".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        api_key: "sk-main-test-key".into(),
+        claude: None,
+        codex: None,
+        ca_cert_pem: ca_cert_pem.clone(),
+        ca_key_pem: ca_key_pem.clone(),
+        verbose: false,
+        chatgpt_chat_passthrough: false,
+        desktop_browser_use: false,
+        gateway_state_dir: None,
+        desktop_config_root: None,
+        upstream_proxy: Some("direct".into()),
+    })
+    .unwrap();
+    let gw_b_root_cert = reqwest::Certificate::from_pem(gw_b_ca_pem.as_bytes()).unwrap();
+    state.http = Arc::new(crate::upstream_proxy::HttpClients::new(
+        Arc::new(
+            crate::upstream_proxy::UpstreamProxy::new(Some("direct"), None, Vec::new())
+                .track_system(),
+        ),
+        move || {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .add_root_certificate(gw_b_root_cert.clone())
+        },
+    ));
+
+    let agy_rt = Arc::new(AgyRouteRuntime::for_gateway(
+        root.to_path_buf(),
+        None,
+        orig_creds,
+        orig_digest.clone(),
+    ));
+    let gw_proxy = Arc::new(GatewayProxy::with_runtime(
+        gw_store::read_gateway_strict(root)
+            .unwrap()
+            .unwrap()
+            .active
+            .unwrap(),
+        orig_digest.clone(),
+        Arc::clone(&agy_rt),
+    ));
+    state.agy = Some(Arc::new(AgyRuntime::Gateway(Arc::clone(&gw_proxy))));
+    let state = Arc::new(state);
+    let (proxy_addr, server) = start_agy_server(Arc::clone(&state)).await;
+
+    // Publish endpoint + bind runtime + start background poller (single instance, never restarted!).
+    let desired1 = DesiredEndpoint {
+        mode: AgyMode::Gateway,
+        generation: 1,
+        config_digest: Some(orig_digest.clone()),
+    };
+    let owner_id = match gw_store::publish_endpoint_owned(
+        root,
+        proxy_addr,
+        "127.0.0.1:19908",
+        &desired1,
+        None,
+    ) {
+        gw_store::PublishOutcome::Published { owner_id } => owner_id,
+        other => panic!("expected Published, got {other:?}"),
+    };
+    agy_rt.set_endpoint_owner(owner_id, None);
+    agy_rt.bound(&proxy_addr.to_string());
+    let poller = agy_rt.spawn_poller();
+
+    // Receipt 1 written by bound().
+    let r1 = simple::read_receipt(&SPEC, root).unwrap().unwrap();
+    assert_eq!(r1.applied_revision, 1);
+    assert_eq!(r1.applied_active.as_deref(), Some(id_a1.as_str()));
+    assert_eq!(r1.store_sha256.as_deref(), Some(digest1.as_str()));
+
+    // Request 1 -> Gateway A with Key A1.
+    {
+        let mut tls = tls_connect(proxy_addr, &ca_cert_pem, CLOUDCODE_HOST).await;
+        let req = format!(
+            "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {orig_access}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let (status, _, body) = send_raw(&mut tls, req.as_bytes()).await;
+        assert_eq!(status, 200);
+        assert!(
+            String::from_utf8_lossy(&body).contains("data: from-gateway-a\n\n"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // Hot-switch #1: Provider B (https://gateway-b.test + custom HTTP CONNECT egress + Key B2).
+    let id_b = store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: Some("Gateway B Proxy".to_string()),
+                base_url: "https://gateway-b.test".to_string(),
+                api_key: Secret::new("sk-agy-MOCK_B2_2222"),
+                egress: EgressSetting::parse(&egress_proxy_b_url).unwrap(),
+                source: "manual".to_string(),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    let mode_lock = gw_store::lock_mode(root).unwrap();
+    let gw_lock = gw_store::lock_gateway(root).unwrap();
+    let p_lock = simple::lock(&SPEC, root).unwrap();
+    let (digest2, projected_b) = gw_store::commit_provider_with_gateway_projection(
+        root,
+        &mode_lock,
+        gw_lock,
+        p_lock,
+        Some("https://gateway-b.test"),
+        Some("sk-agy-MOCK_B2_2222"),
+        || {
+            Ok((
+                simple::save(&SPEC, root, &store, None)?,
+                creds::Persist::Written,
+            ))
+        },
+        || Ok(()),
+        || simple::lock(&SPEC, root),
+    )
+    .unwrap();
+    drop(mode_lock);
+    let projected_b = projected_b.expect("expected in-place gateway projection");
+    assert_eq!(projected_b.generation, 2);
+
+    // Placeholders MUST be 100% preserved!
+    let gw_after_b = gw_store::read_gateway_strict(root)
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+    assert_eq!(gw_after_b.placeholder_refresh.expose(), orig_refresh);
+    assert_eq!(gw_after_b.placeholder_access.expose(), orig_access);
+
+    // Wait for background poller to publish `"active"` receipt for revision 2
+    // (NO restart!). By P1 #5, `"active"` MUST only appear AFTER endpoint &
+    // readiness synchronization succeeded.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(r)) = simple::read_receipt(&SPEC, root)
+            && r.status == "active"
+            && r.error.is_none()
+            && r.applied_revision == 2
+            && r.applied_active.as_deref() == Some(id_b.as_str())
+            && r.store_sha256.as_deref() == Some(digest2.as_str())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for agy hot-reload receipt revision 2"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Live readiness() AND agy-endpoint.json MUST immediately reflect generation 2 + new config_digest!
+    let expected_listener_b =
+        ListenerConfig::gateway(projected_b.generation, projected_b.config_digest.clone());
+    let ca_clone = ca_cert_pem.clone();
+    let key_clone = ca_key_pem.clone();
+    let root_clone = root.to_path_buf();
+    let verified_addr = tokio::task::spawn_blocking(move || {
+        gw_store::verify_readiness(&root_clone, &ca_clone, &key_clone, &expected_listener_b)
+    })
+    .await
+    .unwrap()
+    .expect("readiness and endpoint must match hot-reloaded generation 2");
+    assert_eq!(verified_addr, proxy_addr);
+
+    // Request 2 on the EXACT SAME running EntryPoint::Agy with EXACT SAME placeholder_access ->
+    // routes through custom CONNECT egress proxy to TLS Mock Gateway B with Key B2!
+    {
+        let mut tls = tls_connect(proxy_addr, &ca_cert_pem, CLOUDCODE_HOST).await;
+        let req = format!(
+            "POST /v1internal:listExperiments HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {orig_access}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let (status, _, body) = send_raw(&mut tls, req.as_bytes()).await;
+        assert_eq!(status, 200);
+        assert!(
+            String::from_utf8_lossy(&body).contains(r#"{"experiments":["from-gateway-b"]}"#),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // Hot-switch #2: SECOND account on Gateway A's SAME base_url with Key A2!
+    let id_a2 = store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: Some("Gateway A Backup".to_string()),
+                base_url: url_a.clone(),
+                api_key: Secret::new("sk-agy-MOCK_A2_3333"),
+                egress: EgressSetting::parse("direct").unwrap(),
+                source: "manual".to_string(),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    let mode_lock = gw_store::lock_mode(root).unwrap();
+    let gw_lock = gw_store::lock_gateway(root).unwrap();
+    let p_lock = simple::lock(&SPEC, root).unwrap();
+    let (digest3, _) = gw_store::commit_provider_with_gateway_projection(
+        root,
+        &mode_lock,
+        gw_lock,
+        p_lock,
+        Some(&url_a),
+        Some("sk-agy-MOCK_A2_3333"),
+        || {
+            Ok((
+                simple::save(&SPEC, root, &store, None)?,
+                creds::Persist::Written,
+            ))
+        },
+        || Ok(()),
+        || simple::lock(&SPEC, root),
+    )
+    .unwrap();
+    drop(mode_lock);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(r)) = simple::read_receipt(&SPEC, root)
+            && r.status == "active"
+            && r.error.is_none()
+            && r.applied_revision == 3
+            && r.applied_active.as_deref() == Some(id_a2.as_str())
+            && r.store_sha256.as_deref() == Some(digest3.as_str())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for agy hot-reload receipt revision 3"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Request 3 -> back to Gateway A, now carrying Key A2!
+    {
+        let mut tls = tls_connect(proxy_addr, &ca_cert_pem, CLOUDCODE_HOST).await;
+        let req = format!(
+            "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {orig_access}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let (status, _, body) = send_raw(&mut tls, req.as_bytes()).await;
+        assert_eq!(status, 200);
+        assert!(
+            String::from_utf8_lossy(&body).contains("data: from-gateway-a\n\n"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    poller.abort();
+    agy_rt.retire();
+    server.abort();
+    server_a.abort();
+    server_b.abort();
+    server_proxy_b.abort();
+
+    let cap_a = captured_a.lock().unwrap().clone();
+    assert_eq!(cap_a.len(), 2);
+    assert_eq!(
+        cap_a[0].target,
+        "/antigravity/v1internal:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        header_values(&cap_a[0].headers, "authorization"),
+        vec!["Bearer sk-agy-MOCK_A1_1111"]
+    );
+    assert_eq!(
+        cap_a[1].target,
+        "/antigravity/v1internal:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        header_values(&cap_a[1].headers, "authorization"),
+        vec!["Bearer sk-agy-MOCK_A2_3333"]
+    );
+
+    let connects = connect_targets_b.lock().unwrap().clone();
+    assert_eq!(connects, vec!["gateway-b.test:443"]);
+    let cap_b = captured_b.lock().unwrap().clone();
+    assert_eq!(cap_b.len(), 1);
+    assert_eq!(cap_b[0].target, "/antigravity/v1internal:listExperiments");
+    assert_eq!(
+        header_values(&cap_b[0].headers, "authorization"),
+        vec!["Bearer sk-agy-MOCK_B2_2222"]
+    );
+}
+
+/// Even while `agy-providers.applied.lock` is held by another process, the
+/// running `EntryPoint::Agy` MUST still load `agy-providers.json` and honor
+/// its custom per-provider `egress` proxy immediately.
+#[tokio::test]
+async fn agy_gateway_honors_custom_egress_while_receipt_lock_is_held() {
+    use crate::agy_providers::{AgyRouteRuntime, SPEC};
+    use crate::provider_store::{EgressSetting, Secret};
+    use crate::simple_provider_store::{self as simple, SimpleProviderInput, SimpleProviderStore};
+
+    super::super::ensure_rustls_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let (gw_b_ca_pem, gw_b_key_pem) = test_ca();
+    let (tls_b_addr, captured_b, server_b) = start_tls_mock_gateway(
+        "gateway-b.test",
+        &gw_b_ca_pem,
+        &gw_b_key_pem,
+        br#"{"ok":true}"#.to_vec(),
+    )
+    .await;
+    let (egress_proxy_b_url, connect_targets_b, server_proxy_b) =
+        start_mock_connect_proxy(tls_b_addr).await;
+
+    let act = gw_store::commit_gateway_mode(root, "https://gateway-b.test", "sk-agy-CONTENDED_B")
+        .unwrap();
+    let orig_access = act.placeholder_access.expose().to_string();
+    let orig_creds = gw_store::read_gateway_strict(root)
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+    let orig_digest = orig_creds.config_digest();
+
+    let mut store = SimpleProviderStore::new_empty();
+    store
+        .add(
+            &SPEC,
+            SimpleProviderInput {
+                name: Some("Egress B".to_string()),
+                base_url: "https://gateway-b.test".to_string(),
+                api_key: Secret::new("sk-agy-CONTENDED_B"),
+                egress: EgressSetting::parse(&egress_proxy_b_url).unwrap(),
+                source: "manual".to_string(),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    simple::save(&SPEC, root, &store, None).unwrap();
+
+    // Hold agy-providers.applied.lock exclusively from an external handle!
+    let external_lock = simple::try_lock_applied(&SPEC, root)
+        .unwrap()
+        .expect("acquired external applied lock");
+
+    let (ca_cert_pem, ca_key_pem) = test_ca();
+    let mut state = State::for_process(Config {
+        listen: "127.0.0.1:0".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        api_key: "sk-main-test-key".into(),
+        claude: None,
+        codex: None,
+        ca_cert_pem: ca_cert_pem.clone(),
+        ca_key_pem: ca_key_pem.clone(),
+        verbose: false,
+        chatgpt_chat_passthrough: false,
+        desktop_browser_use: false,
+        gateway_state_dir: None,
+        desktop_config_root: None,
+        upstream_proxy: Some("direct".into()),
+    })
+    .unwrap();
+    let gw_b_root_cert = reqwest::Certificate::from_pem(gw_b_ca_pem.as_bytes()).unwrap();
+    state.http = Arc::new(crate::upstream_proxy::HttpClients::new(
+        Arc::new(
+            crate::upstream_proxy::UpstreamProxy::new(Some("direct"), None, Vec::new())
+                .track_system(),
+        ),
+        move || {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .add_root_certificate(gw_b_root_cert.clone())
+        },
+    ));
+    let agy_rt = Arc::new(AgyRouteRuntime::for_gateway(
+        root.to_path_buf(),
+        None,
+        orig_creds.clone(),
+        orig_digest.clone(),
+    ));
+    agy_rt.bound("127.0.0.1:41234");
+    let gw_proxy = Arc::new(GatewayProxy::with_runtime(
+        orig_creds,
+        orig_digest,
+        Arc::clone(&agy_rt),
+    ));
+    state.agy = Some(Arc::new(AgyRuntime::Gateway(gw_proxy)));
+    let (proxy_addr, server) = start_agy_server(Arc::new(state)).await;
+
+    let mut tls = tls_connect(proxy_addr, &ca_cert_pem, CLOUDCODE_HOST).await;
+    let req = format!(
+        "POST /v1internal:listExperiments HTTP/1.1\r\nHost: {CLOUDCODE_HOST}\r\nAuthorization: Bearer {orig_access}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+    );
+    let (status, _, body) = send_raw(&mut tls, req.as_bytes()).await;
+    assert_eq!(status, 200);
+    assert!(
+        String::from_utf8_lossy(&body).contains(r#"{"ok":true}"#),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    drop(external_lock);
+    server.abort();
+    server_b.abort();
+    server_proxy_b.abort();
+
+    assert_eq!(
+        *connect_targets_b.lock().unwrap(),
+        vec!["gateway-b.test:443"]
+    );
+    let cap_b = captured_b.lock().unwrap().clone();
+    assert_eq!(cap_b.len(), 1);
+    assert_eq!(
+        header_values(&cap_b[0].headers, "authorization"),
+        vec!["Bearer sk-agy-CONTENDED_B"]
+    );
 }
