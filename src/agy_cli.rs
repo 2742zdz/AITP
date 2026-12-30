@@ -1807,7 +1807,7 @@ pub(crate) static AFTER_AGY_LOGIN: std::sync::Mutex<Option<fn()>> = std::sync::M
 pub(crate) const COMMAND_LOCK: &str = "agy-command.lock";
 
 /// The command lock, or an error at once when another command holds it.
-fn lock_command(root: &Path) -> Result<std::fs::File> {
+pub(crate) fn lock_command(root: &Path) -> Result<std::fs::File> {
     crate::private_file::create_state_dir(root)
         .with_context(|| format!("failed to create {}", root.display()))?;
     try_lock_command(&root.join(COMMAND_LOCK))?.with_context(|| {
@@ -2638,6 +2638,20 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
         check_gateway_token_conflict(&paths, gw.as_ref(), args.replace)?;
     }
 
+    // 5b. Pre-validate `agy-providers.json` BEFORE writing `agy-gateway.json`
+    // or external token files (`Cli::Multi` only; `Cli::Single` leaves
+    // `init-antigravity` untouched).
+    let agy_provider_session = if crate::policy().cli == crate::product_policy::Cli::Multi {
+        Some(crate::agy_providers::InitAgySession::prepare(
+            &paths.root,
+            &base_url,
+            &api_key,
+            config.listen.parse().ok(),
+        )?)
+    } else {
+        None
+    };
+
     // 6. Install/refresh shims/agy and PATH when CLI binary exists; always
     // print warnings even in --brief (`N2`).
     if install_cli_shims {
@@ -2684,6 +2698,13 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
             &before_standalone_session,
             broker.as_ref(),
         )?;
+
+        // Commit `agy-providers.json` BEFORE publishing external client tokens
+        // or VS Code shims (`Cli::Multi` only) so a provider-store write error
+        // leaves external tokens untouched and allows clean idempotent retry.
+        if let Some(session) = agy_provider_session {
+            session.commit(config.listen.parse().ok())?;
+        }
 
         if need_cli_write {
             publish_gateway_token_atomic(
@@ -2741,6 +2762,9 @@ pub(crate) fn init_antigravity(args: InitAntigravityArgs) -> Result<()> {
         (generation, config_digest)
     } else {
         let act = crate::agy_gateway::commit_gateway_mode(&paths.root, &base_url, &api_key)?;
+        if let Some(session) = agy_provider_session {
+            session.commit(config.listen.parse().ok())?;
+        }
         if broker_has_residual_creds(broker.as_ref()) {
             creds::forget(&store)?;
         }

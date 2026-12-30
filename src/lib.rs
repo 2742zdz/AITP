@@ -45,6 +45,7 @@ mod agy_cli;
 mod agy_credentials;
 mod agy_desktop;
 mod agy_gateway;
+mod agy_providers;
 mod app_config;
 mod brand;
 // The kernel's test brand (unit-test fallback brand).
@@ -581,12 +582,14 @@ fn run_with_args(
             if policy().cli == Cli::Multi {
                 println!("{}", provider_cli::usage_tail());
                 println!("{}", codex_providers::usage_tail());
+                println!("{}", agy_providers::usage_tail());
             }
             println!("{}", agy_cli::usage_lines());
             Ok(())
         }
         Command::Profiles(command) => provider_cli::run(command),
         Command::CodexProviders(command) => codex_providers::run(command),
+        Command::AgyProviders(command) => agy_providers::run(command),
         Command::RunProxy { verbose } => run_local_proxy(verbose, !pinned),
         Command::Start => {
             recover_store_before_managed_start();
@@ -755,6 +758,8 @@ enum Command {
     Profiles(provider_cli::ProfileCommand),
     /// `codex-provider …` (`Cli::Multi` only).
     CodexProviders(codex_providers::CodexProviderCommand),
+    /// `agy-provider …` (`Cli::Multi` only, default environment).
+    AgyProviders(agy_providers::AgyProviderCommand),
     /// `agy …` (AITP only).
     Agy(agy_cli::AgyCommand),
     #[cfg(target_os = "linux")]
@@ -899,6 +904,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
         "codex-provider" if policy().cli == Cli::Multi => {
             return codex_providers::parse(&args[1..]).map(Command::CodexProviders);
         }
+        "agy-provider" if policy().cli == Cli::Multi => {
+            return agy_providers::parse(&args[1..]).map(Command::AgyProviders);
+        }
         #[cfg(feature = "ui")]
         "ui" if policy().cli == Cli::Multi => {
             return provider_cli::parse_ui(&args[1..]).map(Command::Profiles);
@@ -1014,6 +1022,7 @@ fn private_state_gate(
             | Command::InitCodex(_)
             | Command::Profiles(_)
             | Command::CodexProviders(_)
+            | Command::AgyProviders(_)
             | Command::UpstreamProxy(Some(_))
             | Command::Restart
             | Command::Migrate(_)
@@ -2050,6 +2059,7 @@ fn refuse_macos_root(command: &Command, euid: u32) -> Result<()> {
                     | provider_cli::ProfileCommand::ProfileList { .. }
             )
             | Command::CodexProviders(codex_providers::CodexProviderCommand::List { .. })
+            | Command::AgyProviders(agy_providers::AgyProviderCommand::List { .. })
     ) {
         return Ok(());
     }

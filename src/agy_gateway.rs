@@ -12,11 +12,19 @@
 //!
 //! Lock order (never violated):
 //! - CLI / storage: `agy-command.lock` -> `agy-mode.lock` ->
-//!   (`agy-gateway.lock` OR `agy-credentials.lock`, never both) ->
-//!   `agy-endpoint.lock` (release `agy-gateway.lock` BEFORE locking
-//!   `agy-endpoint.lock`).
-//! - Runtime publish / cleanup: `DesktopGuard` (Single only) ->
-//!   `agy-endpoint.lock`.
+//!   (`agy-gateway.lock` [-> `agy-providers.lock`] OR `agy-credentials.lock`,
+//!   never both) -> `agy-endpoint.lock` (release `agy-providers.lock` and
+//!   `agy-gateway.lock` BEFORE locking `agy-endpoint.lock`).
+//! - Runtime startup lazy migration (`bound()`, BEFORE acquiring
+//!   `agy-providers.applied.lock`): `agy-gateway.lock` -> `agy-providers.lock`.
+//! - Runtime steady-state (proxy generation): `agy-providers.applied.lock`
+//!   (non-blocking per-generation receipt-writer lease; never taken by CLI,
+//!   never held while acquiring `agy-command.lock`, `agy-mode.lock`,
+//!   `agy-gateway.lock`, or `agy-providers.lock`) -> `DesktopGuard`
+//!   (Single only) -> `agy-endpoint.lock`. `AgyLedger` mutex is always dropped
+//!   BEFORE acquiring `DesktopGuard` / `agy-endpoint.lock`.
+//! - Runtime retirement: drops `agy-providers.applied.lock` BEFORE
+//!   `desktop_barrier()` (`DesktopGuard`).
 //! - Runtime unpublish on exit: `agy-endpoint.lock` only (owner_id check).
 //! - Uninstall coordinator: `L1` -> `L2` -> `L4` -> non-blocking
 //!   `agy-command.lock` -> non-blocking `agy-mode.lock`.
@@ -186,6 +194,13 @@ pub(crate) struct GatewayStoreFile {
     pub(crate) active: Option<GatewayCredentials>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending: Option<GatewayCredentials>,
+    /// Previous `active` credential retained during an in-place provider
+    /// projection until `agy-listener.json` commits the new generation.
+    /// Shares the exact same `placeholder_refresh` and `placeholder_access` as
+    /// `active` so a crash before `agy-listener.json` commits recovers
+    /// cleanly without `gateway_mismatch` or client re-login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) projection_previous: Option<GatewayCredentials>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) retired_placeholders: Vec<String>,
     pub(crate) updated_at: String,
@@ -199,6 +214,7 @@ impl fmt::Debug for GatewayStoreFile {
             .field("last_generation", &self.last_generation)
             .field("active", &self.active.is_some())
             .field("pending", &self.pending.is_some())
+            .field("projection_previous", &self.projection_previous.is_some())
             .field("retired_placeholders", &self.retired_placeholders.len())
             .field("updated_at", &self.updated_at)
             .finish()
@@ -212,6 +228,7 @@ impl GatewayStoreFile {
             last_generation,
             active: None,
             pending: None,
+            projection_previous: None,
             retired_placeholders: Vec::new(),
             updated_at: now_rfc3339(),
         }
@@ -250,6 +267,24 @@ impl GatewayStoreFile {
                 ) {
                     return Err("pending_reuses_placeholder");
                 }
+            }
+        }
+        if let Some(prev) = &self.projection_previous {
+            prev.validate(self.last_generation)?;
+            let Some(active) = &self.active else {
+                return Err("projection_previous_without_active");
+            };
+            if prev.generation >= active.generation {
+                return Err("projection_previous_generation_order");
+            }
+            if !constant_time_eq(
+                prev.placeholder_refresh.expose(),
+                active.placeholder_refresh.expose(),
+            ) || !constant_time_eq(
+                prev.placeholder_access.expose(),
+                active.placeholder_access.expose(),
+            ) {
+                return Err("projection_previous_placeholder_mismatch");
             }
         }
         if self.retired_placeholders.len() > MAX_RETIRED
@@ -669,6 +704,12 @@ pub(crate) fn known_gateway_placeholders(store: Option<&GatewayStoreFile>) -> Ve
                         .iter()
                         .map(|c| c.placeholder_refresh.expose().to_string()),
                 )
+                .chain(
+                    store
+                        .projection_previous
+                        .iter()
+                        .map(|c| c.placeholder_refresh.expose().to_string()),
+                )
                 .chain(store.retired_placeholders.iter().cloned())
         })
         .collect()
@@ -697,9 +738,12 @@ pub(crate) fn is_recorded_any_placeholder(
         || is_recorded_gateway_placeholder(token, gw)
 }
 
-/// Whether `store` currently holds any active or pending Gateway credentials.
+/// Whether `store` currently holds any active, pending, or in-flight projected
+/// Gateway credentials.
 pub(crate) fn gateway_store_has_creds(store: Option<&GatewayStoreFile>) -> bool {
-    store.is_some_and(|s| s.active.is_some() || s.pending.is_some())
+    store.is_some_and(|s| {
+        s.active.is_some() || s.pending.is_some() || s.projection_previous.is_some()
+    })
 }
 
 /// Whether the default root has any Antigravity configuration/state file or
@@ -823,7 +867,7 @@ fn try_lock_file(path: &Path) -> Result<Option<std::fs::File>> {
     }
 }
 
-fn lock_mode(dir: &Path) -> Result<std::fs::File> {
+pub(crate) fn lock_mode(dir: &Path) -> Result<std::fs::File> {
     crate::private_file::create_state_dir(dir)
         .with_context(|| format!("failed to create {}", dir.display()))?;
     let lock = crate::private_file::open_lock(&dir.join(MODE_LOCK_FILE))?;
@@ -831,7 +875,7 @@ fn lock_mode(dir: &Path) -> Result<std::fs::File> {
     Ok(lock)
 }
 
-fn lock_gateway(dir: &Path) -> Result<std::fs::File> {
+pub(crate) fn lock_gateway(dir: &Path) -> Result<std::fs::File> {
     crate::private_file::create_state_dir(dir)
         .with_context(|| format!("failed to create {}", dir.display()))?;
     let lock = crate::private_file::open_lock(&dir.join(GATEWAY_LOCK_FILE))?;
@@ -1159,18 +1203,45 @@ fn matches_listener(creds: &GatewayCredentials, listener: &ListenerRead) -> bool
 }
 
 fn reconcile_pending(store: &mut GatewayStoreFile, listener: &ListenerRead) -> bool {
-    let Some(pending) = store.pending.take() else {
-        return false;
-    };
-    if matches_listener(&pending, listener) {
-        if let Some(old_active) = store.active.replace(pending) {
-            store.retire_refresh(old_active.placeholder_refresh.expose());
+    let mut changed = false;
+    if let Some(prev) = store.projection_previous.take() {
+        let active_matches = store
+            .active
+            .as_ref()
+            .is_some_and(|active| matches_listener(active, listener));
+        if !active_matches && matches_listener(&prev, listener) {
+            // An earlier projection crashed before committing agy-listener.json;
+            // restore the committed `prev` credential as `active`.
+            store.active = Some(prev);
+        } else if !active_matches {
+            // Listener moved on to another mode/generation; remember placeholder
+            // only if it differs from whatever remains active.
+            let same_as_active = store.active.as_ref().is_some_and(|a| {
+                constant_time_eq(
+                    a.placeholder_refresh.expose(),
+                    prev.placeholder_refresh.expose(),
+                )
+            });
+            if !same_as_active {
+                store.retire_refresh(prev.placeholder_refresh.expose());
+            }
         }
-    } else {
-        store.retire_refresh(pending.placeholder_refresh.expose());
+        changed = true;
     }
-    store.updated_at = now_rfc3339();
-    true
+    if let Some(pending) = store.pending.take() {
+        if matches_listener(&pending, listener) {
+            if let Some(old_active) = store.active.replace(pending) {
+                store.retire_refresh(old_active.placeholder_refresh.expose());
+            }
+        } else {
+            store.retire_refresh(pending.placeholder_refresh.expose());
+        }
+        changed = true;
+    }
+    if changed {
+        store.updated_at = now_rfc3339();
+    }
+    changed
 }
 
 fn next_gen(listener: &ListenerRead, gw: Option<&GatewayStoreFile>) -> Result<u64> {
@@ -1393,6 +1464,9 @@ pub(crate) fn retire_gateway_credentials(dir: &Path) -> Result<()> {
     if let Some(pending) = store.pending.take() {
         store.retire_refresh(pending.placeholder_refresh.expose());
     }
+    if let Some(prev) = store.projection_previous.take() {
+        store.retire_refresh(prev.placeholder_refresh.expose());
+    }
     store.last_generation = store.last_generation.max(listener.generation());
     store.updated_at = now_rfc3339();
     let bytes = encode_gateway(&store)?;
@@ -1405,11 +1479,297 @@ pub(crate) fn retire_gateway_credentials(dir: &Path) -> Result<()> {
     require_written(persisted, "agy gateway credential file")
 }
 
+/// Result of an in-place Gateway credential projection (preserving the
+/// existing `placeholder_refresh` and `placeholder_access` tokens).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectedGateway {
+    pub(crate) generation: u64,
+    pub(crate) config_digest: String,
+}
+
+/// Coordinates writing `agy-providers.json` together with a crash-recoverable
+/// in-place projection to `agy-gateway.json` + `agy-listener.json` when Gateway
+/// mode is currently active and `(base_url, api_key)` changed.
+///
+/// Preserves `placeholder_refresh`, `placeholder_access`, `created_at`,
+/// `retired_placeholders`, and `mode = Gateway` verbatim so running clients
+/// (`agy` CLI, VS Code extension, Desktop App) never re-login or restart.
+///
+/// Crash-recovery and rollback protocol:
+/// 1. Caller holds `agy-command.lock` -> `agy-mode.lock` (`_mode_lock`) ->
+///    `agy-gateway.lock` (`gw_lock`) -> `agy-providers.lock` (`providers_lock`).
+/// 2. Pre-validates and encodes `agy-gateway.json` (retaining old `active` in
+///    `projection_previous`) and `agy-listener.json` BEFORE writing any file.
+/// 3. Step 1: writes `agy-gateway.json` (`active = new`, `projection_previous = old`).
+///    A crash here leaves `agy-listener.json` pointing at `old`, which
+///    `resolve_activation()` recovers seamlessly from `projection_previous`.
+/// 4. Step 2: invokes `write_providers()` which returns `(T, Persist)` verified
+///    against on-disk bytes after any ambiguous error.
+///    - On `Persist::NotWritten`: restores `agy-gateway.json` and verifies
+///      restoration (propagating rollback failures explicitly).
+///    - On `Persist::Unknown` or error: restores BOTH `agy-gateway.json` and
+///      `agy-providers.json` via `restore_providers()` and propagates any
+///      rollback failure explicitly.
+/// 5. Releases `agy-providers.lock` and `agy-gateway.lock` BEFORE locking
+///    `agy-endpoint.lock` (strict lock order).
+/// 6. Step 3: commits `agy-listener.json` with `(next_generation, config_digest)`.
+///    - On `Persist::NotWritten` or error: requires BOTH `agy-gateway.lock` and
+///      `agy-providers.lock` to be re-acquired cleanly (never ignores lock
+///      errors) before restoring and verifying BOTH `agy-gateway.json` and
+///      `agy-providers.json`, propagating any lock or rollback failure.
+///    - On `Persist::Unknown`: leaves `projection_previous` intact so either
+///      outcome remains recoverable on disk and returns an explicit error.
+/// 7. Step 4 (best-effort cleanup): re-acquires `agy-gateway.lock` under
+///    `_mode_lock` and clears `projection_previous = None` once
+///    `agy-listener.json` is committed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_provider_with_gateway_projection<T>(
+    dir: &Path,
+    _mode_lock: &std::fs::File,
+    gw_lock: std::fs::File,
+    providers_lock: std::fs::File,
+    active_base_url: Option<&str>,
+    active_api_key: Option<&str>,
+    write_providers: impl FnOnce() -> Result<(T, Persist)>,
+    restore_providers: impl FnOnce() -> Result<()>,
+    reacquire_providers_lock: impl Fn() -> Result<std::fs::File>,
+) -> Result<(T, Option<ProjectedGateway>)> {
+    let (listener, listener_old) = read_listener_with_bytes(dir).map_err(anyhow::Error::new)?;
+    let is_gateway = matches!(
+        listener,
+        ListenerRead::V2(ref cfg) if cfg.mode == AgyMode::Gateway
+    );
+    let current_gw = read_gateway_with_bytes(dir).map_err(anyhow::Error::new)?;
+
+    let projection = if is_gateway
+        && let (Some(base_url), Some(api_key), Some((mut gw_store, old_gw_bytes))) =
+            (active_base_url, active_api_key, current_gw)
+    {
+        let base_url = validate_gateway_base_url(base_url)?;
+        let api_key = validate_gateway_api_key(api_key)?;
+        reconcile_pending(&mut gw_store, &listener);
+        if let Some(active) = gw_store.active.as_ref()
+            && active.base_url == base_url
+            && constant_time_eq(active.api_key.expose(), &api_key)
+        {
+            None
+        } else {
+            let next_generation = next_gen(&listener, Some(&gw_store))?;
+            if let Some(previous_active) = gw_store.active.clone() {
+                let mut next_active = previous_active.clone();
+                // Preserve placeholder_refresh, placeholder_access, created_at,
+                // retired_placeholders, and Gateway mode verbatim!
+                next_active.generation = next_generation;
+                next_active.base_url = base_url;
+                next_active.api_key = Secret::new(api_key);
+                let config_digest = next_active.config_digest();
+                gw_store.active = Some(next_active);
+                gw_store.projection_previous = Some(previous_active);
+                gw_store.last_generation = next_generation;
+                gw_store.pending = None;
+                gw_store.updated_at = now_rfc3339();
+                let staged_gw_bytes = encode_gateway(&gw_store)?;
+                let mut finalized_gw_store = gw_store;
+                finalized_gw_store.projection_previous = None;
+                let finalized_gw_bytes = encode_gateway(&finalized_gw_store)?;
+                let next_listener = ListenerConfig::gateway(next_generation, config_digest.clone());
+                // Validate & encode listener BEFORE touching any file.
+                let _ = encode_listener(&next_listener)?;
+                Some((
+                    old_gw_bytes,
+                    staged_gw_bytes,
+                    finalized_gw_bytes,
+                    next_listener,
+                    ProjectedGateway {
+                        generation: next_generation,
+                        config_digest,
+                    },
+                ))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let Some((old_gw_bytes, staged_gw_bytes, finalized_gw_bytes, next_listener, projected)) =
+        projection
+    else {
+        let (value, persisted) = write_providers()?;
+        drop(providers_lock);
+        drop(gw_lock);
+        require_written(persisted, "agy provider store")?;
+        return Ok((value, None));
+    };
+
+    // Step 1: write crash-recoverable agy-gateway.json (active = new,
+    // projection_previous = old) under agy-gateway.lock.
+    let gw_path = dir.join(GATEWAY_FILE);
+    let gw_persisted = persist_private(
+        &gw_path,
+        Some(&old_gw_bytes),
+        &staged_gw_bytes,
+        MAX_FILE_BYTES,
+    );
+    if gw_persisted != Persist::Written {
+        drop(providers_lock);
+        drop(gw_lock);
+        return Err(require_written(gw_persisted, "agy gateway credential file")
+            .expect_err("non-written persist must fail"));
+    }
+
+    // Step 2: write agy-providers.json with read-back verification; roll back
+    // agy-gateway.json (and agy-providers.json if ambiguous) on failure and
+    // propagate any rollback error explicitly.
+    let written = match write_providers() {
+        Ok((value, Persist::Written)) => value,
+        Ok((_, Persist::NotWritten)) => {
+            let gw_rb = persist_private(
+                &gw_path,
+                Some(&staged_gw_bytes),
+                &old_gw_bytes,
+                MAX_FILE_BYTES,
+            );
+            drop(providers_lock);
+            drop(gw_lock);
+            if gw_rb != Persist::Written {
+                bail!(
+                    "the agy provider store was not written, and rolling back agy-gateway.json failed ({gw_rb:?})"
+                );
+            }
+            bail!("the agy provider store was not written");
+        }
+        Ok((_, Persist::Unknown)) => {
+            let gw_rb = persist_private(
+                &gw_path,
+                Some(&staged_gw_bytes),
+                &old_gw_bytes,
+                MAX_FILE_BYTES,
+            );
+            let prov_rb = restore_providers();
+            drop(providers_lock);
+            drop(gw_lock);
+            let mut details =
+                vec!["the agy provider store could not be verified after writing".to_string()];
+            if gw_rb != Persist::Written {
+                details.push(format!("rollback of agy-gateway.json failed ({gw_rb:?})"));
+            }
+            if let Err(rb_err) = prov_rb {
+                details.push(format!(
+                    "rollback of agy-providers.json failed ({rb_err:#})"
+                ));
+            }
+            bail!("{}", details.join("; "));
+        }
+        Err(error) => {
+            let gw_rb = persist_private(
+                &gw_path,
+                Some(&staged_gw_bytes),
+                &old_gw_bytes,
+                MAX_FILE_BYTES,
+            );
+            let prov_rb = restore_providers();
+            drop(providers_lock);
+            drop(gw_lock);
+            let mut rb_errors = Vec::new();
+            if gw_rb != Persist::Written {
+                rb_errors.push(format!("agy-gateway.json rollback failed ({gw_rb:?})"));
+            }
+            if let Err(rb_err) = prov_rb {
+                rb_errors.push(format!("agy-providers.json rollback failed ({rb_err:#})"));
+            }
+            if !rb_errors.is_empty() {
+                return Err(error.context(format!(
+                    "provider store write failed and rollback was incomplete: {}",
+                    rb_errors.join("; ")
+                )));
+            }
+            return Err(error);
+        }
+    };
+
+    // Release agy-providers.lock and agy-gateway.lock BEFORE acquiring
+    // agy-endpoint.lock (strict lock order).
+    drop(providers_lock);
+    drop(gw_lock);
+
+    // Helper for lock-checked dual-file rollback on Step 3 failure.
+    let rollback_both = |cause: String| -> anyhow::Error {
+        let gw_lock = match lock_gateway(dir) {
+            Ok(lock) => lock,
+            Err(lock_err) => {
+                return anyhow::anyhow!(
+                    "{cause}; rollback aborted because agy-gateway.lock could not be re-acquired ({lock_err:#})"
+                );
+            }
+        };
+        let providers_lock = match reacquire_providers_lock() {
+            Ok(lock) => lock,
+            Err(lock_err) => {
+                drop(gw_lock);
+                return anyhow::anyhow!(
+                    "{cause}; rollback aborted because agy-providers.lock could not be re-acquired ({lock_err:#})"
+                );
+            }
+        };
+        let gw_rb = persist_private(
+            &gw_path,
+            Some(&staged_gw_bytes),
+            &old_gw_bytes,
+            MAX_FILE_BYTES,
+        );
+        let prov_rb = restore_providers();
+        drop(providers_lock);
+        drop(gw_lock);
+        let mut rb_errors = Vec::new();
+        if gw_rb != Persist::Written {
+            rb_errors.push(format!("agy-gateway.json rollback failed ({gw_rb:?})"));
+        }
+        if let Err(rb_err) = prov_rb {
+            rb_errors.push(format!("agy-providers.json rollback failed ({rb_err:#})"));
+        }
+        if rb_errors.is_empty() {
+            anyhow::anyhow!("{cause}")
+        } else {
+            anyhow::anyhow!("{cause}; rollback was incomplete: {}", rb_errors.join("; "))
+        }
+    };
+
+    // Step 3: commit agy-listener.json with updated (generation, config_digest).
+    match commit_listener_locked(dir, listener_old.as_deref(), &next_listener) {
+        Ok(Persist::Written) => {
+            // Step 4 (best-effort cleanup): clear `projection_previous` under
+            // `agy-gateway.lock`. If this fails, `active` already matches the
+            // committed `agy-listener.json` and the next transition reconciles it.
+            if let Ok(_gw_lock) = lock_gateway(dir) {
+                let _ = persist_private(
+                    &gw_path,
+                    Some(&staged_gw_bytes),
+                    &finalized_gw_bytes,
+                    MAX_FILE_BYTES,
+                );
+            }
+            Ok((written, Some(projected)))
+        }
+        Ok(Persist::NotWritten) => Err(rollback_both(
+            "the agy listener state was not written".to_string(),
+        )),
+        Ok(Persist::Unknown) => {
+            // Keep `projection_previous` intact so whichever outcome landed in
+            // `agy-listener.json` recovers cleanly via `resolve_activation()`.
+            bail!("the agy listener state could not be verified after writing")
+        }
+        Err(error) => Err(rollback_both(format!("{error:#}"))),
+    }
+}
+
 // ------------------------------------------------------------------ Activation resolution
 
 /// Resolves the active Agy mode for proxy startup. In Gateway mode, recovers
-/// seamlessly from `pending` if a previous commit stopped between Step 2 and
-/// Step 3.
+/// seamlessly from `pending` (interrupted mode commit) or `projection_previous`
+/// (interrupted in-place provider projection before `agy-listener.json`
+/// committed).
 pub(crate) fn resolve_activation(dir: &Path) -> ResolvedActivation {
     let listener = match read_listener_strict(dir) {
         Ok(listener) => listener,
@@ -1438,12 +1798,12 @@ pub(crate) fn resolve_activation(dir: &Path) -> ResolvedActivation {
                     Ok(None) => return ResolvedActivation::Invalid("gateway_missing"),
                     Err(_) => return ResolvedActivation::Invalid("gateway_invalid"),
                 };
-                if let Some(active) = store.active
+                if let Some(active) = store.active.as_ref()
                     && active.generation == cfg.generation
                     && active.config_digest() == expected_digest
                 {
                     return ResolvedActivation::Gateway {
-                        creds: active,
+                        creds: active.clone(),
                         config_digest: expected_digest,
                         is_recovered_pending: false,
                     };
@@ -1454,6 +1814,25 @@ pub(crate) fn resolve_activation(dir: &Path) -> ResolvedActivation {
                 {
                     return ResolvedActivation::Gateway {
                         creds: pending,
+                        config_digest: expected_digest,
+                        is_recovered_pending: true,
+                    };
+                }
+                if let Some(prev) = store.projection_previous
+                    && prev.generation == cfg.generation
+                    && prev.config_digest() == expected_digest
+                    && store.active.as_ref().is_some_and(|active| {
+                        constant_time_eq(
+                            prev.placeholder_refresh.expose(),
+                            active.placeholder_refresh.expose(),
+                        ) && constant_time_eq(
+                            prev.placeholder_access.expose(),
+                            active.placeholder_access.expose(),
+                        )
+                    })
+                {
+                    return ResolvedActivation::Gateway {
+                        creds: prev,
                         config_digest: expected_digest,
                         is_recovered_pending: true,
                     };
@@ -1632,6 +2011,61 @@ pub(crate) fn unpublish_endpoint_if_owned(dir: &Path, owner_id: &str) {
     {
         let _ = creds::remove_if_present(&dir.join(creds::ENDPOINT_FILE));
     }
+}
+
+/// Refreshes an already-published `agy-endpoint.json` in place with a
+/// hot-reloaded `(generation, config_digest)` ONLY when:
+/// - the current `agy-endpoint.json` is still owned by `owner_id`,
+/// - `agy-listener.json` commits `AgyMode::Gateway` with the exact same
+///   `(generation, config_digest)`, and
+/// - the endpoint's `(generation, config_digest)` actually differs.
+///
+/// Lock order: `DesktopGuard` (Single only) -> `agy-endpoint.lock`.
+/// Caller MUST NOT hold `agy-gateway.lock` or `agy-providers.lock`.
+pub(crate) fn refresh_endpoint_if_owned(
+    dir: &Path,
+    owner_id: &str,
+    generation: u64,
+    config_digest: &str,
+    guard: Option<&crate::local_proxy::generation::DesktopGuard>,
+) -> bool {
+    let expected = DesiredEndpoint {
+        mode: AgyMode::Gateway,
+        generation,
+        config_digest: Some(config_digest.to_string()),
+    };
+    with_optional_guard(guard, || {
+        let _endpoint_lock = lock_endpoint(dir)?;
+        let current = read_listener_strict(dir)
+            .ok()
+            .and_then(|listener| listener.desired_active());
+        if current.as_ref() != Some(&expected) {
+            return Ok(false);
+        }
+        let Some(existing) = read_endpoint_v2(dir) else {
+            return Ok(false);
+        };
+        if existing.owner_id.as_deref() != Some(owner_id) {
+            return Ok(false);
+        }
+        if expected.matches_endpoint(&existing) {
+            return Ok(false);
+        }
+        let bytes = endpoint_v2_bytes(
+            existing.listen,
+            &existing.main_listen,
+            AgyMode::Gateway,
+            generation,
+            Some(config_digest),
+            owner_id,
+        )?;
+        let path = dir.join(creds::ENDPOINT_FILE);
+        let old = read_private_bounded(&path, MAX_ENDPOINT_BYTES)
+            .ok()
+            .flatten();
+        Ok(persist_private(&path, old.as_deref(), &bytes, MAX_ENDPOINT_BYTES) == Persist::Written)
+    })
+    .unwrap_or(false)
 }
 
 // ------------------------------------------------------------------ Readiness & Activation
@@ -2377,5 +2811,206 @@ mod tests {
         assert_ne!(owner2, owner3);
         unpublish_endpoint_if_owned(root, &owner3);
         assert!(read_endpoint_v2(root).is_none());
+    }
+
+    #[test]
+    fn provider_projection_rolls_back_on_provider_write_error_and_refreshes_owned_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let act1 = commit_gateway_mode(root, "https://gw1.example.com", "sk-gw-1").unwrap();
+        let desired1 = DesiredEndpoint {
+            mode: AgyMode::Gateway,
+            generation: act1.generation,
+            config_digest: Some(act1.config_digest.clone()),
+        };
+        let owner_id = match publish_endpoint_owned(
+            root,
+            "127.0.0.1:41555".parse().unwrap(),
+            "127.0.0.1:19908",
+            &desired1,
+            None,
+        ) {
+            PublishOutcome::Published { owner_id } => owner_id,
+            other => panic!("expected Published, got {other:?}"),
+        };
+
+        // Failure in `write_providers` must roll back agy-gateway.json and leave listener untouched.
+        let mode_lock = lock_mode(root).unwrap();
+        let gw_lock = lock_gateway(root).unwrap();
+        let p_lock = crate::private_file::open_lock(&root.join("agy-providers.lock")).unwrap();
+        p_lock.lock().unwrap();
+        let err = commit_provider_with_gateway_projection::<()>(
+            root,
+            &mode_lock,
+            gw_lock,
+            p_lock,
+            Some("https://gw2.example.com"),
+            Some("sk-gw-2"),
+            || bail!("injected provider write failure"),
+            || Ok(()),
+            || {
+                let f = crate::private_file::open_lock(&root.join("agy-providers.lock"))?;
+                f.lock()?;
+                Ok(f)
+            },
+        )
+        .unwrap_err();
+        drop(mode_lock);
+        assert!(err.to_string().contains("injected provider write failure"));
+        let gw_still = read_gateway_strict(root).unwrap().unwrap();
+        assert_eq!(gw_still.last_generation, 1);
+        assert_eq!(
+            gw_still.active.as_ref().unwrap().base_url,
+            "https://gw1.example.com"
+        );
+
+        // Successful projection advances generation to 2, clears projection_previous,
+        // and preserves placeholders.
+        let mode_lock = lock_mode(root).unwrap();
+        let gw_lock = lock_gateway(root).unwrap();
+        let p_lock = crate::private_file::open_lock(&root.join("agy-providers.lock")).unwrap();
+        p_lock.lock().unwrap();
+        let (_, projected) = commit_provider_with_gateway_projection(
+            root,
+            &mode_lock,
+            gw_lock,
+            p_lock,
+            Some("https://gw2.example.com"),
+            Some("sk-gw-2"),
+            || Ok(((), Persist::Written)),
+            || Ok(()),
+            || {
+                let f = crate::private_file::open_lock(&root.join("agy-providers.lock"))?;
+                f.lock()?;
+                Ok(f)
+            },
+        )
+        .unwrap();
+        drop(mode_lock);
+        let projected = projected.expect("projected");
+        assert_eq!(projected.generation, 2);
+        assert!(
+            read_gateway_strict(root)
+                .unwrap()
+                .unwrap()
+                .projection_previous
+                .is_none()
+        );
+
+        // Wrong owner cannot refresh endpoint.
+        assert!(!refresh_endpoint_if_owned(
+            root,
+            "wrong-owner",
+            projected.generation,
+            &projected.config_digest,
+            None,
+        ));
+        assert_eq!(read_endpoint_v2(root).unwrap().generation, 1);
+
+        // Matching owner refreshes endpoint in place while preserving listen & owner_id.
+        assert!(refresh_endpoint_if_owned(
+            root,
+            &owner_id,
+            projected.generation,
+            &projected.config_digest,
+            None,
+        ));
+        let ep = read_endpoint_v2(root).unwrap();
+        assert_eq!(ep.owner_id.as_deref(), Some(owner_id.as_str()));
+        assert_eq!(ep.listen, "127.0.0.1:41555".parse::<SocketAddr>().unwrap());
+        assert_eq!(ep.generation, 2);
+        assert_eq!(
+            ep.config_digest.as_deref(),
+            Some(projected.config_digest.as_str())
+        );
+
+        // Crash recovery (P1 #1): simulate ambiguous listener write leaving
+        // `projection_previous` on disk while `agy-listener.json` still names
+        // generation 2 -> `resolve_activation()` recovers generation 2 cleanly
+        // (zero `gateway_mismatch`, zero client re-login), and the next
+        // transaction reconciles `projection_previous` cleanly.
+        let listener_path = root.join(creds::ENABLED_FILE);
+        set_write_fault(&listener_path, Some(WriteFault::UnknownAfterWrite));
+        let mode_lock = lock_mode(root).unwrap();
+        let gw_lock = lock_gateway(root).unwrap();
+        let p_lock = crate::private_file::open_lock(&root.join("agy-providers.lock")).unwrap();
+        p_lock.lock().unwrap();
+        let err = commit_provider_with_gateway_projection(
+            root,
+            &mode_lock,
+            gw_lock,
+            p_lock,
+            Some("https://gw3.example.com"),
+            Some("sk-gw-3"),
+            || Ok(((), Persist::Written)),
+            || Ok(()),
+            || {
+                let f = crate::private_file::open_lock(&root.join("agy-providers.lock"))?;
+                f.lock()?;
+                Ok(f)
+            },
+        )
+        .unwrap_err();
+        drop(mode_lock);
+        set_write_fault(&listener_path, None);
+        assert!(err.to_string().contains("could not be verified"), "{err:#}");
+        let gw_crashed = read_gateway_strict(root).unwrap().unwrap();
+        assert!(gw_crashed.projection_previous.is_some());
+        assert_eq!(gw_crashed.active.as_ref().unwrap().generation, 3);
+        assert_eq!(
+            gw_crashed.projection_previous.as_ref().unwrap().generation,
+            2
+        );
+        match resolve_activation(root) {
+            ResolvedActivation::Gateway {
+                creds,
+                config_digest,
+                is_recovered_pending,
+            } => {
+                assert!(is_recovered_pending);
+                assert_eq!(creds.generation, 2);
+                assert_eq!(creds.base_url, "https://gw2.example.com");
+                assert_eq!(creds.api_key.expose(), "sk-gw-2");
+                assert_eq!(config_digest, projected.config_digest);
+            }
+            other => panic!("expected recovery from projection_previous, got {other:?}"),
+        }
+
+        // Rollback lock acquisition failure (P2 #6): when Step 3 fails AND
+        // re-acquiring providers lock fails, rollback aborts without clobbering
+        // and propagates the explicit error.
+        let restored = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let restored_flag = std::sync::Arc::clone(&restored);
+        set_write_fault(&listener_path, Some(WriteFault::BeforeRename));
+        let mode_lock = lock_mode(root).unwrap();
+        let gw_lock = lock_gateway(root).unwrap();
+        let p_lock = crate::private_file::open_lock(&root.join("agy-providers.lock")).unwrap();
+        p_lock.lock().unwrap();
+        let err = commit_provider_with_gateway_projection(
+            root,
+            &mode_lock,
+            gw_lock,
+            p_lock,
+            Some("https://gw4.example.com"),
+            Some("sk-gw-4"),
+            || Ok(((), Persist::Written)),
+            move || {
+                restored_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+            || bail!("injected providers lock re-acquire error"),
+        )
+        .unwrap_err();
+        drop(mode_lock);
+        set_write_fault(&listener_path, None);
+        assert!(
+            err.to_string()
+                .contains("agy-providers.lock could not be re-acquired"),
+            "{err:#}"
+        );
+        assert!(
+            !restored.load(std::sync::atomic::Ordering::SeqCst),
+            "restore_providers MUST NOT run without holding agy-providers.lock"
+        );
     }
 }

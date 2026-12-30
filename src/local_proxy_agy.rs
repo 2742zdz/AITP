@@ -237,15 +237,36 @@ impl AgyRuntime {
     }
 }
 
+struct AgyStaticRoute {
+    generation: u64,
+    config_digest: String,
+    base_url: String,
+    api_key: crate::agy_gateway::Secret,
+    upstream_route: UpstreamRoute,
+}
+
+enum EffectiveGatewayRoute {
+    Ready {
+        base_url: String,
+        api_key: Zeroizing<String>,
+        egress: crate::upstream_proxy::EgressChoice,
+        upstream_route: UpstreamRoute,
+    },
+    Unusable(&'static str),
+}
+
 /// Runtime state for Antigravity Gateway Mode.
+///
+/// `placeholder_refresh` and `placeholder_access` remain immutable for the
+/// lifetime of a Gateway generation so clients never re-login; upstream
+/// `(base_url, api_key, egress)` and live `(generation, config_digest)` are
+/// hot-reloaded dynamically from `route_runtime` (`agy-providers.json`) when
+/// attached (`Cli::Multi`).
 pub(super) struct GatewayProxy {
-    pub(super) generation: u64,
-    pub(super) config_digest: String,
-    pub(super) base_url: String,
-    pub(super) api_key: crate::agy_gateway::Secret,
     pub(super) placeholder_refresh: crate::agy_gateway::Secret,
     pub(super) placeholder_access: crate::agy_gateway::Secret,
-    pub(super) upstream_route: UpstreamRoute,
+    startup: AgyStaticRoute,
+    route_runtime: Option<Arc<crate::agy_providers::AgyRouteRuntime>>,
 }
 
 impl GatewayProxy {
@@ -253,29 +274,131 @@ impl GatewayProxy {
         creds: crate::agy_gateway::GatewayCredentials,
         config_digest: String,
     ) -> Self {
+        Self::build(creds, config_digest, None)
+    }
+
+    pub(super) fn with_runtime(
+        creds: crate::agy_gateway::GatewayCredentials,
+        config_digest: String,
+        route_runtime: Arc<crate::agy_providers::AgyRouteRuntime>,
+    ) -> Self {
+        Self::build(creds, config_digest, Some(route_runtime))
+    }
+
+    fn build(
+        creds: crate::agy_gateway::GatewayCredentials,
+        config_digest: String,
+        route_runtime: Option<Arc<crate::agy_providers::AgyRouteRuntime>>,
+    ) -> Self {
         let upstream_route = UpstreamRoute {
             base_url: creds.base_url.clone(),
             api_key: Zeroizing::new(creds.api_key.expose().to_string()),
             unusable: None,
         };
         Self {
-            generation: creds.generation,
-            config_digest,
-            base_url: creds.base_url,
-            api_key: creds.api_key,
             placeholder_refresh: creds.placeholder_refresh,
             placeholder_access: creds.placeholder_access,
-            upstream_route,
+            startup: AgyStaticRoute {
+                generation: creds.generation,
+                config_digest,
+                base_url: creds.base_url,
+                api_key: creds.api_key,
+                upstream_route,
+            },
+            route_runtime,
+        }
+    }
+
+    pub(super) fn route_runtime(&self) -> Option<&Arc<crate::agy_providers::AgyRouteRuntime>> {
+        self.route_runtime.as_ref()
+    }
+
+    pub(super) fn configured_route(&self) -> Option<ConfiguredRoute> {
+        match self.resolve_gateway_route() {
+            EffectiveGatewayRoute::Ready {
+                base_url, api_key, ..
+            } => Some(ConfiguredRoute { base_url, api_key }),
+            EffectiveGatewayRoute::Unusable(_) => None,
         }
     }
 
     pub(super) fn readiness(&self) -> crate::agy_gateway::Readiness {
+        if let Some(runtime) = &self.route_runtime
+            && let crate::agy_providers::AgyResolvedRoute::Active(active) = runtime.snapshot()
+        {
+            return crate::agy_gateway::Readiness {
+                version: crate::agy_gateway::LISTENER_VERSION_V2,
+                mode: crate::agy_gateway::AgyMode::Gateway,
+                generation: active.generation,
+                config_digest: Some(active.config_digest.clone()),
+            };
+        }
         crate::agy_gateway::Readiness {
             version: crate::agy_gateway::LISTENER_VERSION_V2,
             mode: crate::agy_gateway::AgyMode::Gateway,
-            generation: self.generation,
-            config_digest: Some(self.config_digest.clone()),
+            generation: self.startup.generation,
+            config_digest: Some(self.startup.config_digest.clone()),
         }
+    }
+
+    fn resolve_gateway_route(&self) -> EffectiveGatewayRoute {
+        if let Some(runtime) = &self.route_runtime {
+            match runtime.snapshot() {
+                crate::agy_providers::AgyResolvedRoute::Active(active) => {
+                    let upstream_route = UpstreamRoute {
+                        base_url: active.base_url.clone(),
+                        api_key: active.api_key.clone(),
+                        unusable: None,
+                    };
+                    return EffectiveGatewayRoute::Ready {
+                        base_url: active.base_url.clone(),
+                        api_key: active.api_key.clone(),
+                        egress: active.egress.clone(),
+                        upstream_route,
+                    };
+                }
+                crate::agy_providers::AgyResolvedRoute::Broken(_) => {
+                    return EffectiveGatewayRoute::Unusable("agy_provider_store_broken");
+                }
+                crate::agy_providers::AgyResolvedRoute::Fallback => {}
+            }
+        }
+        EffectiveGatewayRoute::Ready {
+            base_url: self.startup.base_url.clone(),
+            api_key: Zeroizing::new(self.startup.api_key.expose().to_string()),
+            egress: crate::upstream_proxy::EgressChoice::Inherit,
+            upstream_route: self.startup.upstream_route.clone(),
+        }
+    }
+
+    fn active_secrets(&self) -> Vec<Zeroizing<String>> {
+        let mut secrets = vec![Zeroizing::new(self.startup.api_key.expose().to_string())];
+        if let Some(runtime) = &self.route_runtime
+            && let crate::agy_providers::AgyResolvedRoute::Active(active) = runtime.snapshot()
+        {
+            secrets.push(active.api_key.clone());
+        }
+        secrets
+    }
+
+    #[cfg(test)]
+    pub(super) fn generation(&self) -> u64 {
+        self.readiness().generation
+    }
+
+    #[cfg(test)]
+    pub(super) fn config_digest(&self) -> String {
+        self.readiness().config_digest.unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn startup_base_url(&self) -> &str {
+        &self.startup.base_url
+    }
+
+    #[cfg(test)]
+    pub(super) fn startup_api_key(&self) -> &crate::agy_gateway::Secret {
+        &self.startup.api_key
     }
 }
 
@@ -294,6 +417,10 @@ impl EndpointLease {
             owner_id,
             released: false,
         }
+    }
+
+    pub(super) fn owner_id(&self) -> &str {
+        &self.owner_id
     }
 
     pub(super) fn release(&mut self) {
@@ -2789,7 +2916,8 @@ fn handle_gateway_token(headers: &[(String, String)], body: &[u8], gw: &GatewayP
         "expires_in": GATEWAY_ACCESS_TTL_SECS,
         "token_type": "Bearer",
     });
-    let secrets = [gw.api_key.expose()];
+    let owned_secrets = gw.active_secrets();
+    let secrets: Vec<&str> = owned_secrets.iter().map(|s| s.as_str()).collect();
     Broker::checked(200, payload, &secrets, "gateway_token_ok")
 }
 
@@ -2801,7 +2929,8 @@ fn handle_gateway_userinfo(gw: &GatewayProxy) -> Reply {
         "verified_email": true,
         "name": BRAND.binary_name,
     });
-    let secrets = [gw.api_key.expose()];
+    let owned_secrets = gw.active_secrets();
+    let secrets: Vec<&str> = owned_secrets.iter().map(|s| s.as_str()).collect();
     Broker::checked(200, payload, &secrets, "gateway_userinfo_ok")
 }
 
@@ -2835,7 +2964,8 @@ fn handle_gateway_tokeninfo(gw: &GatewayProxy) -> Reply {
         "expires_in": "3599",
         "access_type": "offline",
     });
-    let secrets = [gw.api_key.expose()];
+    let owned_secrets = gw.active_secrets();
+    let secrets: Vec<&str> = owned_secrets.iter().map(|s| s.as_str()).collect();
     Broker::checked(200, payload, &secrets, "tokeninfo_ok")
 }
 
@@ -2851,7 +2981,23 @@ async fn forward_gateway_rpc<W: AsyncWrite + Unpin>(
     rpc_label: &'static str,
 ) -> bool {
     let started = Instant::now();
-    let Ok(url) = Url::parse(&format!("{}/antigravity{}", gw.base_url, head.target)) else {
+    let (base_url, api_key, egress, upstream_route) = match gw.resolve_gateway_route() {
+        EffectiveGatewayRoute::Ready {
+            base_url,
+            api_key,
+            egress,
+            upstream_route,
+        } => (base_url, api_key, egress, upstream_route),
+        EffectiveGatewayRoute::Unusable(reason) => {
+            let reply = gateway_error_reply(502, reason);
+            log_event(format!(
+                "gateway rpc={rpc_label} status=502 reason={reason}"
+            ));
+            let _ = write_reply(writer, &reply, true).await;
+            return true;
+        }
+    };
+    let Ok(url) = Url::parse(&format!("{base_url}/antigravity{}", head.target)) else {
         let reply = gateway_error_reply(502, "invalid_upstream_url");
         log_event(format!(
             "gateway rpc={rpc_label} status=502 reason=invalid_upstream_url"
@@ -2859,7 +3005,7 @@ async fn forward_gateway_rpc<W: AsyncWrite + Unpin>(
         let _ = write_reply(writer, &reply, true).await;
         return true;
     };
-    let client = match state.http.for_url(url.as_str()).await {
+    let client = match state.http.for_url_with(url.as_str(), &egress).await {
         Ok(client) => client,
         Err(_) => {
             let reply = Reply::empty(502, "upstream_route");
@@ -2888,8 +3034,8 @@ async fn forward_gateway_rpc<W: AsyncWrite + Unpin>(
     if framing.gzip {
         builder = builder.header("content-encoding", "gzip");
     }
-    let bearer = format!("Bearer {}", gw.api_key.expose());
-    builder = builder.header("authorization", bearer);
+    let bearer = Zeroizing::new(format!("Bearer {}", api_key.as_str()));
+    builder = builder.header("authorization", bearer.as_str());
 
     let mut request = match builder.body(body).build() {
         Ok(request) => request,
@@ -2905,10 +3051,10 @@ async fn forward_gateway_rpc<W: AsyncWrite + Unpin>(
     let signed_target = gateway::wire_target(request.url());
     for (name, value) in state.gateway_signature(
         Transport::Http,
-        &gw.upstream_route,
+        &upstream_route,
         "POST",
         &signed_target,
-        Some(gw.api_key.expose()),
+        Some(api_key.as_str()),
     ) {
         if let Ok(value) = reqwest::header::HeaderValue::from_str(&value) {
             request
