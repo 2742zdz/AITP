@@ -6996,6 +6996,48 @@ fn run_update() -> Result<()> {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DoctorPlan {
+    check_claude: bool,
+    check_codex: bool,
+    check_agy: bool,
+    check_grok: bool,
+    only_sidecar: bool,
+    standalone_agy: bool,
+    standalone_grok: bool,
+}
+
+fn resolve_doctor_plan(
+    target: DoctorTarget,
+    standalone_base: bool,
+    has_agy: bool,
+    has_grok: bool,
+) -> DoctorPlan {
+    let standalone_agy = matches!(target, DoctorTarget::All) && standalone_base && has_agy;
+    let standalone_grok = matches!(target, DoctorTarget::All) && standalone_base && has_grok;
+    let only_sidecar = matches!(target, DoctorTarget::Antigravity | DoctorTarget::Grok)
+        || standalone_agy
+        || standalone_grok;
+    let check_claude = !only_sidecar && matches!(target, DoctorTarget::All | DoctorTarget::Claude);
+    let check_codex = !only_sidecar && matches!(target, DoctorTarget::All | DoctorTarget::Codex);
+    // Gate implicit Agy/Grok checks in bare `doctor` on authoritative active or
+    // invalid listener state (`B11`), independently of each other so both
+    // sidecars are inspected whenever both are configured.
+    let check_agy =
+        target == DoctorTarget::Antigravity || (matches!(target, DoctorTarget::All) && has_agy);
+    let check_grok =
+        target == DoctorTarget::Grok || (matches!(target, DoctorTarget::All) && has_grok);
+    DoctorPlan {
+        check_claude,
+        check_codex,
+        check_agy,
+        check_grok,
+        only_sidecar,
+        standalone_agy,
+        standalone_grok,
+    }
+}
+
 fn run_doctor(target: DoctorTarget) -> Result<()> {
     let mut report = DoctorReport::new();
     report.ok(
@@ -7021,36 +7063,26 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
         }
     };
     let root = app_config_dir().ok();
-    let standalone_agy = matches!(target, DoctorTarget::All)
-        && cfg
-            .as_ref()
-            .zip(root.as_deref())
-            .is_some_and(|(c, r)| agy_cli::is_standalone_agy_only(c, r));
-    let standalone_grok = matches!(target, DoctorTarget::All)
-        && !standalone_agy
-        && cfg
-            .as_ref()
-            .zip(root.as_deref())
-            .is_some_and(|(c, r)| grok_cli::is_standalone_grok_only(c, r));
-    let only_agy = target == DoctorTarget::Antigravity || standalone_agy;
-    let only_grok = target == DoctorTarget::Grok || standalone_grok;
-    let only_sidecar = only_agy || only_grok;
-    let check_claude = !only_sidecar && matches!(target, DoctorTarget::All | DoctorTarget::Claude);
-    let check_codex = !only_sidecar && matches!(target, DoctorTarget::All | DoctorTarget::Codex);
-    // Gate implicit Agy/Grok checks in bare `doctor` on authoritative active or
-    // invalid listener state (`B11`).
-    let check_agy = target == DoctorTarget::Antigravity
-        || (matches!(target, DoctorTarget::All)
-            && !only_grok
-            && root
-                .as_deref()
-                .is_some_and(agy_gateway::has_active_or_invalid_agy));
-    let check_grok = target == DoctorTarget::Grok
-        || (matches!(target, DoctorTarget::All)
-            && !only_agy
-            && root
-                .as_deref()
-                .is_some_and(grok_gateway::has_active_or_invalid_grok));
+    let has_agy = root
+        .as_deref()
+        .is_some_and(agy_gateway::has_active_or_invalid_agy);
+    let has_grok = root
+        .as_deref()
+        .is_some_and(grok_gateway::has_active_or_invalid_grok);
+    let standalone_base = cfg
+        .as_ref()
+        .zip(root.as_deref())
+        .is_some_and(|(c, r)| agy_cli::is_standalone_base_config(c, r));
+    let plan = resolve_doctor_plan(target, standalone_base, has_agy, has_grok);
+    let DoctorPlan {
+        check_claude,
+        check_codex,
+        check_agy,
+        check_grok,
+        only_sidecar,
+        standalone_agy,
+        standalone_grok,
+    } = plan;
 
     // These checks apply Claude Code's conflict rules; program-managed Codex
     // launchers set their own child-only routing environment.
@@ -7062,7 +7094,12 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
 
     if let Some(cfg) = &cfg {
         check_app_config_with(&mut report, cfg, !only_sidecar);
-        if standalone_agy {
+        if standalone_agy && standalone_grok {
+            report.ok(
+                "default route",
+                "not configured (Antigravity + Grok sidecar-only mode)",
+            );
+        } else if standalone_agy {
             report.ok("default route", "not configured (Antigravity-only mode)");
         } else if standalone_grok {
             report.ok("default route", "not configured (Grok-only mode)");
@@ -7152,78 +7189,110 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
             ),
             Err(err) => report.error("local proxy MITM", format!("{err:#}")),
         }
-        let health_base = if only_agy {
-            agy_gateway_url.as_deref()
-        } else if only_grok {
-            grok_gateway_url.as_deref()
+        if only_sidecar {
+            let sidecar_probes: Vec<(&str, &str)> = [
+                agy_gateway_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .map(|u| ("Antigravity Gateway health", u)),
+                grok_gateway_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .map(|u| ("Grok Gateway health", u)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !sidecar_probes.is_empty() {
+                let egress = Egress::for_config(cfg);
+                report.ok(
+                    "upstream proxy",
+                    format!(
+                        "{} (as seen by this doctor process; the service logs its own at startup)",
+                        egress.upstream.description()
+                    ),
+                );
+                if let Some(message) = egress.upstream.unavailable() {
+                    report.error("upstream proxy", message);
+                }
+                for (health_label, health_base) in sidecar_probes {
+                    if let Ok(upstream_proxy::Route::Proxy(endpoint)) =
+                        upstream_proxy::route_for_url_blocking(&egress.upstream, health_base)
+                        && let Some(address) = endpoint.loopback_address()
+                    {
+                        report.warn(
+                            "upstream proxy",
+                            format!(
+                                "{brand_product} egress goes through a proxy on this machine ({address}); make sure it is not this program itself or a local proxy that routes back here",
+                                brand_product = BRAND.product_name
+                            ),
+                        );
+                    }
+                    let egress_label =
+                        format!("{brand_product} egress", brand_product = BRAND.product_name);
+                    match upstream_proxy::route_for_url_blocking(&egress.upstream, health_base) {
+                        Ok(route) => report.ok(&egress_label, format!("{health_base} {route}")),
+                        Err(error) => {
+                            report.error(&egress_label, format!("{health_base}: {error:#}"))
+                        }
+                    }
+                    match runtime.block_on(check_antigravity_gateway_health(health_base, &egress)) {
+                        Ok(AntigravityHealth::Ok(msg)) => report.ok(health_label, msg),
+                        Ok(AntigravityHealth::ReachableUnverified(msg)) => {
+                            report.warn(health_label, msg)
+                        }
+                        Err(err) => report.error(health_label, format!("{err:#}")),
+                    }
+                }
+            }
         } else {
-            Some(match target {
+            let health_base = Some(match target {
                 DoctorTarget::Claude => provider_route(cfg, ProviderKind::Claude).0,
                 DoctorTarget::Codex => provider_route(cfg, ProviderKind::Codex).0,
                 DoctorTarget::All | DoctorTarget::Antigravity | DoctorTarget::Grok => {
                     cfg.base_url.as_str()
                 }
-            })
-        };
-        if let Some(health_base) = health_base.filter(|u| !u.trim().is_empty()) {
-            let egress = Egress::for_config(cfg);
-            report.ok(
-                "upstream proxy",
-                format!(
-                    "{} (as seen by this doctor process; the service logs its own at startup)",
-                    egress.upstream.description()
-                ),
-            );
-            if let Some(message) = egress.upstream.unavailable() {
-                report.error("upstream proxy", message);
-            }
-            // A loopback upstream may be another local proxy (possibly one that
-            // routes back here) or a local tunnel: worth a look, not an error.
-            if let Ok(upstream_proxy::Route::Proxy(endpoint)) =
-                upstream_proxy::route_for_url_blocking(&egress.upstream, health_base)
-                && let Some(address) = endpoint.loopback_address()
-            {
-                report.warn(
+            });
+            if let Some(health_base) = health_base.filter(|u| !u.trim().is_empty()) {
+                let egress = Egress::for_config(cfg);
+                report.ok(
                     "upstream proxy",
                     format!(
-                        "{brand_product} egress goes through a proxy on this machine ({address}); make sure it is not this program itself or a local proxy that routes back here",
-                        brand_product = BRAND.product_name
+                        "{} (as seen by this doctor process; the service logs its own at startup)",
+                        egress.upstream.description()
                     ),
                 );
-            }
-            let mut egress_checks = vec![(
-                format!("{brand_product} egress", brand_product = BRAND.product_name),
-                health_base,
-            )];
-            if !only_sidecar {
-                egress_checks.push((
-                    "Claude downloads egress".to_string(),
-                    "https://downloads.claude.ai",
-                ));
-            }
-            for (label, url) in egress_checks {
-                match upstream_proxy::route_for_url_blocking(&egress.upstream, url) {
-                    Ok(route) => report.ok(&label, format!("{url} {route}")),
-                    Err(error) => report.error(&label, format!("{url}: {error:#}")),
+                if let Some(message) = egress.upstream.unavailable() {
+                    report.error("upstream proxy", message);
                 }
-            }
-            if only_agy {
-                match runtime.block_on(check_antigravity_gateway_health(health_base, &egress)) {
-                    Ok(AntigravityHealth::Ok(msg)) => report.ok("Antigravity Gateway health", msg),
-                    Ok(AntigravityHealth::ReachableUnverified(msg)) => {
-                        report.warn("Antigravity Gateway health", msg)
+                if let Ok(upstream_proxy::Route::Proxy(endpoint)) =
+                    upstream_proxy::route_for_url_blocking(&egress.upstream, health_base)
+                    && let Some(address) = endpoint.loopback_address()
+                {
+                    report.warn(
+                        "upstream proxy",
+                        format!(
+                            "{brand_product} egress goes through a proxy on this machine ({address}); make sure it is not this program itself or a local proxy that routes back here",
+                            brand_product = BRAND.product_name
+                        ),
+                    );
+                }
+                let egress_checks = [
+                    (
+                        format!("{brand_product} egress", brand_product = BRAND.product_name),
+                        health_base,
+                    ),
+                    (
+                        "Claude downloads egress".to_string(),
+                        "https://downloads.claude.ai",
+                    ),
+                ];
+                for (label, url) in egress_checks {
+                    match upstream_proxy::route_for_url_blocking(&egress.upstream, url) {
+                        Ok(route) => report.ok(&label, format!("{url} {route}")),
+                        Err(error) => report.error(&label, format!("{url}: {error:#}")),
                     }
-                    Err(err) => report.error("Antigravity Gateway health", format!("{err:#}")),
                 }
-            } else if only_grok {
-                match runtime.block_on(check_antigravity_gateway_health(health_base, &egress)) {
-                    Ok(AntigravityHealth::Ok(msg)) => report.ok("Grok Gateway health", msg),
-                    Ok(AntigravityHealth::ReachableUnverified(msg)) => {
-                        report.warn("Grok Gateway health", msg)
-                    }
-                    Err(err) => report.error("Grok Gateway health", format!("{err:#}")),
-                }
-            } else {
                 match runtime.block_on(check_gateway_health(
                     health_base,
                     &egress,
@@ -15692,5 +15761,49 @@ HTTPS_PROXY="http://127.0.0.1:1111"
             "{msg}"
         );
         assert!(msg.contains("gateway_invalid"), "{msg}");
+    }
+
+    #[test]
+    fn bare_doctor_plan_checks_both_agy_and_grok_when_both_configured_without_default_route() {
+        let dir = TempDir::new().unwrap();
+        agy_gateway::commit_gateway_mode(
+            dir.path(),
+            "https://agy-gw.example.com",
+            "sk-agy-doctor-test-key",
+        )
+        .unwrap();
+        grok_gateway::commit_gateway_mode(
+            dir.path(),
+            "https://grok-gw.example.com",
+            "sk-grok-doctor-test-key",
+        )
+        .unwrap();
+        let cfg = test_app_config("");
+        let standalone_base = agy_cli::is_standalone_base_config(&cfg, dir.path());
+        let has_agy = agy_gateway::has_active_or_invalid_agy(dir.path());
+        let has_grok = grok_gateway::has_active_or_invalid_grok(dir.path());
+        assert!(standalone_base);
+        assert!(has_agy);
+        assert!(has_grok);
+
+        let plan = resolve_doctor_plan(DoctorTarget::All, standalone_base, has_agy, has_grok);
+        assert!(plan.only_sidecar);
+        assert!(!plan.check_claude);
+        assert!(!plan.check_codex);
+        assert!(plan.check_agy, "bare doctor must inspect Antigravity");
+        assert!(
+            plan.check_grok,
+            "bare doctor must also inspect Grok when Antigravity is configured without default route"
+        );
+        assert!(plan.standalone_agy);
+        assert!(plan.standalone_grok);
+
+        // Explicit `doctor grok` checks only Grok, not Antigravity or Claude/Codex.
+        let grok_only = resolve_doctor_plan(DoctorTarget::Grok, standalone_base, has_agy, has_grok);
+        assert!(grok_only.only_sidecar);
+        assert!(grok_only.check_grok);
+        assert!(!grok_only.check_agy);
+        assert!(!grok_only.check_claude);
+        assert!(!grok_only.check_codex);
     }
 }

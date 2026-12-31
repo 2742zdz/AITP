@@ -965,8 +965,71 @@ fn write_listener_atomic_under_endpoint_lock(
 
 // ------------------------------------------------------------------ Transactional State Machine
 
+/// Stages a new Grok Gateway credential into `pending` (Step 1 of
+/// `commit_gateway_mode`). If an existing `pending` credential matches the
+/// currently committed `grok-listener.json`, it is promoted to `active`
+/// BEFORE staging the new replacement so an interruption between Step 1 and
+/// Step 2 never orphans the currently committed listener.
+fn stage_gateway_mode(
+    dir: &Path,
+    base_url: &str,
+    api_key: &str,
+    listener_before: &GrokListenerRead,
+) -> Result<(u64, String, Secret, Secret)> {
+    let listener_gen = listener_before.generation();
+    let _gw_lock = lock_gateway(dir)?;
+    let (existing, old_bytes) = read_gateway_with_bytes_mode(dir, crate::private_file::Repair::Fix)
+        .map_err(|error| anyhow::anyhow!("cannot read grok gateway state ({error})"))?;
+    let mut store = existing.unwrap_or_else(|| GrokGatewayStoreFile::empty(0));
+    let next_gen = store.last_generation.max(listener_gen).saturating_add(1);
+    let placeholder_refresh = Secret::new(new_placeholder_refresh());
+    let placeholder_access = Secret::new(new_placeholder_access());
+    let pending = GrokGatewayCredentials {
+        generation: next_gen,
+        base_url: base_url.to_string(),
+        api_key: Secret::new(api_key.to_string()),
+        placeholder_refresh: placeholder_refresh.clone(),
+        placeholder_access: placeholder_access.clone(),
+        created_at: now_rfc3339(),
+    };
+    let digest = pending.config_digest();
+    if let Some(prev_pending) = store.pending.take() {
+        let prev_matches_committed = matches!(
+            listener_before,
+            GrokListenerRead::Config(cfg)
+                if cfg.mode == GrokMode::Gateway
+                    && prev_pending.generation == cfg.generation
+                    && cfg.config_digest.as_deref() == Some(prev_pending.config_digest().as_str())
+        );
+        if prev_matches_committed {
+            // Preserve the committed pending credential by promoting it to
+            // `active` before staging the replacement.
+            if let Some(old_active) = store.active.replace(prev_pending) {
+                store.retire_placeholder(old_active.placeholder_refresh.expose());
+                store.retire_placeholder(old_active.placeholder_access.expose());
+            }
+        } else {
+            store.retire_placeholder(prev_pending.placeholder_refresh.expose());
+            store.retire_placeholder(prev_pending.placeholder_access.expose());
+        }
+    }
+    store.last_generation = next_gen;
+    store.pending = Some(pending);
+    store.updated_at = now_rfc3339();
+    let bytes = serde_json::to_vec_pretty(&store)?;
+    let persisted = persist_private(
+        &dir.join(GATEWAY_FILE),
+        old_bytes.as_deref(),
+        &bytes,
+        MAX_FILE_BYTES,
+    );
+    require_written(persisted, "grok gateway credentials (stage)")?;
+    Ok((next_gen, digest, placeholder_refresh, placeholder_access))
+}
+
 /// Commits Grok Gateway mode with monotonic generation numbering:
-/// 1. Stage `pending` in `grok-gateway.json` under `grok-gateway.lock`.
+/// 1. Stage `pending` in `grok-gateway.json` under `grok-gateway.lock`
+///    (promoting any previously committed `pending` into `active` first).
 /// 2. Commit `grok-listener.json` (`mode: gateway`, `generation`, `config_digest`)
 ///    under `grok-endpoint.lock` (after releasing `grok-gateway.lock`).
 /// 3. Promote `pending -> active` in `grok-gateway.json` under `grok-gateway.lock`,
@@ -983,45 +1046,10 @@ pub(crate) fn commit_gateway_mode(
     let (listener_before, listener_bytes) =
         read_listener_with_bytes_mode(dir, crate::private_file::Repair::Fix)
             .map_err(|error| anyhow::anyhow!("cannot read grok listener state ({error})"))?;
-    let listener_gen = listener_before.generation();
 
     // Step 1: stage pending credential under grok-gateway.lock.
-    let (generation, config_digest, placeholder_refresh, placeholder_access) = {
-        let _gw_lock = lock_gateway(dir)?;
-        let (existing, old_bytes) =
-            read_gateway_with_bytes_mode(dir, crate::private_file::Repair::Fix)
-                .map_err(|error| anyhow::anyhow!("cannot read grok gateway state ({error})"))?;
-        let mut store = existing.unwrap_or_else(|| GrokGatewayStoreFile::empty(0));
-        let next_gen = store.last_generation.max(listener_gen).saturating_add(1);
-        let placeholder_refresh = Secret::new(new_placeholder_refresh());
-        let placeholder_access = Secret::new(new_placeholder_access());
-        let pending = GrokGatewayCredentials {
-            generation: next_gen,
-            base_url: base_url.clone(),
-            api_key: Secret::new(api_key),
-            placeholder_refresh: placeholder_refresh.clone(),
-            placeholder_access: placeholder_access.clone(),
-            created_at: now_rfc3339(),
-        };
-        let digest = pending.config_digest();
-        // Retire any abandoned previous pending placeholder before overwriting.
-        if let Some(prev_pending) = store.pending.take() {
-            store.retire_placeholder(prev_pending.placeholder_refresh.expose());
-            store.retire_placeholder(prev_pending.placeholder_access.expose());
-        }
-        store.last_generation = next_gen;
-        store.pending = Some(pending);
-        store.updated_at = now_rfc3339();
-        let bytes = serde_json::to_vec_pretty(&store)?;
-        let persisted = persist_private(
-            &dir.join(GATEWAY_FILE),
-            old_bytes.as_deref(),
-            &bytes,
-            MAX_FILE_BYTES,
-        );
-        require_written(persisted, "grok gateway credentials (stage)")?;
-        (next_gen, digest, placeholder_refresh, placeholder_access)
-    };
+    let (generation, config_digest, placeholder_refresh, placeholder_access) =
+        stage_gateway_mode(dir, &base_url, &api_key, &listener_before)?;
 
     // Step 2: commit grok-listener.json under grok-endpoint.lock.
     let listener_cfg = GrokListenerConfig::gateway(generation, config_digest.clone());
@@ -1674,5 +1702,52 @@ mod tests {
         // Real owner unpublishes cleanly.
         unpublish_endpoint_if_owned(dir.path(), &owner1);
         assert!(read_endpoint(dir.path()).is_none());
+    }
+
+    #[test]
+    fn reinit_stage_preserves_committed_pending_credentials_across_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let a1 = commit_gateway_mode(dir.path(), "https://gw1.example.com", "sk-key-1").unwrap();
+        // Simulate Step 3 never having run for generation 1: move active -> pending
+        // while `grok-listener.json` remains committed at generation 1.
+        let mut store = read_gateway_strict(dir.path()).unwrap().unwrap();
+        let gen1_creds = store.active.take().unwrap();
+        store.pending = Some(gen1_creds);
+        crate::private_file::write(
+            &dir.path().join(GATEWAY_FILE),
+            &serde_json::to_vec_pretty(&store).unwrap(),
+        )
+        .unwrap();
+
+        // Simulate an interrupted reinitialization that stages generation 2
+        // (Step 1) and crashes BEFORE updating `grok-listener.json` (Step 2).
+        let listener_before = read_listener_strict(dir.path()).unwrap();
+        let (gen2, _digest2, _, _) = stage_gateway_mode(
+            dir.path(),
+            "https://gw2.example.com",
+            "sk-key-2",
+            &listener_before,
+        )
+        .unwrap();
+        assert_eq!(gen2, 2);
+
+        // Generation 1 must have been promoted to `active` so the still-committed
+        // listener is NEVER orphaned into `Invalid("gateway_mismatch")`.
+        let store_after = read_gateway_strict(dir.path()).unwrap().unwrap();
+        assert_eq!(store_after.active.as_ref().unwrap().generation, 1);
+        assert_eq!(store_after.pending.as_ref().unwrap().generation, 2);
+        match resolve_activation(dir.path()) {
+            ResolvedGrokActivation::Gateway {
+                creds,
+                config_digest,
+                from_pending,
+            } => {
+                assert_eq!(creds.generation, 1);
+                assert_eq!(creds.base_url, "https://gw1.example.com");
+                assert_eq!(config_digest, a1.config_digest);
+                assert!(!from_pending);
+            }
+            other => panic!("committed pending credential was orphaned: {other:?}"),
+        }
     }
 }

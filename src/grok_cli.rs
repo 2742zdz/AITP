@@ -8,9 +8,9 @@
 //! `auth.json`.
 //!
 //! NEVER writes or modifies `cli_chat_proxy_base_url` in `~/.grok/config.toml`.
-use crate::agy_cli::{
-    self, EntryOwner, SHIMS_DIR, ShellFile, ShellPlan, ShellRecord, ShellState, ShimRecord,
-};
+use crate::agy_cli::{self, EntryOwner, SHIMS_DIR, ShellState, ShimRecord};
+#[cfg(unix)]
+use crate::agy_cli::{ShellFile, ShellPlan, ShellRecord};
 use crate::agy_credentials::constant_time_eq;
 use crate::brand::BRAND;
 use crate::grok_gateway::{
@@ -475,22 +475,54 @@ pub(crate) fn entry_matches_creds(entry: &Value, creds: &GrokGatewayCredentials)
         && obj.get("oidc_client_id").and_then(Value::as_str) == Some(XAI_OAUTH2_CLIENT_ID)
 }
 
+/// All credential token fields that may appear in a `GrokAuth` JSON object.
+const AUTH_CREDENTIAL_FIELDS: &[&str] = &["key", "refresh_token", "access_token", "id_token"];
+
+/// Collects every populated non-empty credential field from `entry`. Returns
+/// `None` if `entry` is not a JSON object or if any credential field has a
+/// non-string, non-null type (conservative fail-closed ownership check).
+fn populated_credential_tokens(entry: &Value) -> Option<Vec<&str>> {
+    let obj = entry.as_object()?;
+    let mut tokens = Vec::new();
+    for field in AUTH_CREDENTIAL_FIELDS {
+        match obj.get(*field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(value)) if value.is_empty() => {}
+            Some(Value::String(value)) => tokens.push(value.as_str()),
+            Some(_) => return None,
+        }
+    }
+    Some(tokens)
+}
+
+/// Returns `true` ONLY when at least one credential field is populated AND
+/// EVERY populated credential field (`key`, `refresh_token`, `access_token`,
+/// `id_token`) matches a placeholder recorded by this root's `store`. Mixed
+/// entries (e.g. a real access token paired with an old placeholder refresh
+/// token, or vice versa) conservatively return `false`.
 pub(crate) fn entry_is_recorded_ours(entry: &Value, store: Option<&GrokGatewayStoreFile>) -> bool {
-    let (key, refresh) = entry_key_and_refresh(entry);
-    key.is_some_and(|k| gw_store::is_recorded_placeholder(k, store))
-        || refresh.is_some_and(|r| gw_store::is_recorded_placeholder(r, store))
+    let Some(tokens) = populated_credential_tokens(entry) else {
+        return false;
+    };
+    !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|token| gw_store::is_recorded_placeholder(token, store))
 }
 
 fn entry_is_any_brand_placeholder(entry: &Value) -> bool {
-    let (key, refresh) = entry_key_and_refresh(entry);
-    key.is_some_and(gw_store::is_any_brand_grok_placeholder)
-        || refresh.is_some_and(gw_store::is_any_brand_grok_placeholder)
+    let Some(tokens) = populated_credential_tokens(entry) else {
+        return false;
+    };
+    !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|token| gw_store::is_any_brand_grok_placeholder(token))
 }
 
-fn backup_auth_json_once(auth_path: &Path, raw: &[u8], timestamp: &str) -> Result<Option<PathBuf>> {
-    if raw.is_empty() {
-        return Ok(None);
-    }
+/// Writes an owner-only (`0600`) backup of an existing `auth.json` before
+/// `--replace` overwrites it. Fails closed if the backup cannot be written.
+fn backup_auth_json_once(auth_path: &Path, raw: &[u8], timestamp: &str) -> Result<PathBuf> {
     let bin = BRAND.binary_name;
     let file_name = auth_path
         .file_name()
@@ -499,12 +531,12 @@ fn backup_auth_json_once(auth_path: &Path, raw: &[u8], timestamp: &str) -> Resul
     let backup = auth_path.with_file_name(format!("{file_name}.{bin}-backup-{timestamp}"));
     crate::private_file::write(&backup, raw).with_context(|| {
         format!(
-            "failed to back up {} to {}",
+            "failed to back up {} to {}; aborting without overwriting it",
             auth_path.display(),
             backup.display()
         )
     })?;
-    Ok(Some(backup))
+    Ok(backup)
 }
 
 fn write_auth_map_atomic(auth_path: &Path, map: &BTreeMap<String, Value>) -> Result<()> {
@@ -543,7 +575,15 @@ fn check_auth_json_conflict(
                     auth_path.display()
                 );
             }
-            let raw = std::fs::read(auth_path).unwrap_or_default();
+            // Never swallow a read failure into an empty buffer: `--replace`
+            // must preserve the existing file in a verified backup before
+            // overwriting it.
+            let raw = std::fs::read(auth_path).with_context(|| {
+                format!(
+                    "cannot read {} to back it up before replacing ({reason}); aborting without overwriting it",
+                    auth_path.display()
+                )
+            })?;
             Ok((BTreeMap::new(), Some(raw)))
         }
         AuthFileRead::Map { map, raw } => {
@@ -605,7 +645,8 @@ pub(crate) fn remove_placeholder_from_auth_json(
             }
             map.remove(XAI_AUTH_SCOPE);
             if map.is_empty() {
-                let _ = crate::agy_credentials::remove_if_present(auth_path);
+                crate::agy_credentials::remove_if_present(auth_path)
+                    .with_context(|| format!("failed to remove {}", auth_path.display()))?;
                 Ok(format!("removed placeholder {}.", auth_path.display()))
             } else {
                 write_auth_map_atomic(auth_path, &map)?;
@@ -1229,35 +1270,34 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
     #[cfg(windows)]
     {
         let entry_str = shims.to_string_lossy().into_owned();
-        if state.windows_path_entry.is_none()
-            && !crate::uninstall::user_path_contains(&shims).unwrap_or(false)
-        {
+        let fresh = state.windows_path_entry.is_none()
+            && !crate::uninstall::user_path_contains(&shims).unwrap_or(false);
+        if fresh {
             state.windows_path_entry = Some(entry_str);
             write_shell_state(&paths.root, &state)?;
         }
         match crate::uninstall::prepend_user_path(&shims) {
-            Ok((change, warning)) => {
-                match change {
-                    crate::uninstall::PathChange::Added => lines.push(format!(
-                        "added {} to the front of your user PATH (new terminals)",
-                        shims.display()
-                    )),
-                    crate::uninstall::PathChange::Moved => lines.push(format!(
-                        "moved {} to the front of your user PATH (new terminals)",
-                        shims.display()
-                    )),
-                    crate::uninstall::PathChange::Unchanged => {}
+            Ok(change) => match change {
+                crate::uninstall::PathChange::Added => lines.push(format!(
+                    "added {} to the front of your user PATH (new terminals)",
+                    shims.display()
+                )),
+                crate::uninstall::PathChange::Moved => lines.push(format!(
+                    "moved {} to the front of your user PATH (new terminals)",
+                    shims.display()
+                )),
+                crate::uninstall::PathChange::Unchanged => {}
+            },
+            Err(error) => {
+                if fresh && !crate::uninstall::user_path_contains(&shims).unwrap_or(true) {
+                    state.windows_path_entry = None;
+                    let _ = write_shell_state(&paths.root, &state);
                 }
-                if let Some(warning) = warning {
-                    lines.push(format!(
-                        "warning: user PATH changed, but notifying running programs failed ({warning:#})"
-                    ));
-                }
+                lines.push(format!(
+                    "warning: the user PATH was not changed ({error:#}); put {} first on PATH yourself",
+                    shims.display()
+                ));
             }
-            Err(error) => lines.push(format!(
-                "warning: the user PATH was not changed ({error:#}); put {} first on PATH yourself",
-                shims.display()
-            )),
         }
     }
     write_shell_state(&paths.root, &state)?;
@@ -1266,6 +1306,7 @@ fn install_entry(paths: &Paths) -> Result<Vec<String>> {
 
 // ------------------------------------------------------------------ Config & Standalone Detection
 
+#[allow(dead_code)]
 pub(crate) fn is_standalone_grok_only(cfg: &crate::AppConfig, root: &Path) -> bool {
     agy_cli::is_standalone_base_config(cfg, root)
         && matches!(
@@ -1334,6 +1375,17 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
     let (mut auth_map, backup_raw) =
         check_auth_json_conflict(&auth_path, gw_before.as_ref(), args.replace)?;
 
+    // Back up existing real/corrupt auth.json BEFORE mutating gateway state or
+    // overwriting auth.json so a backup failure aborts cleanly without data loss.
+    if let Some(raw) = backup_raw.as_deref() {
+        let backup = backup_auth_json_once(&auth_path, raw, &timestamp)?;
+        crate::say!(
+            "backed up previous {} to {}",
+            auth_path.display(),
+            backup.display()
+        );
+    }
+
     // Install shim and PATH entry.
     for line in install_entry(&paths)? {
         if line.starts_with("warning:") {
@@ -1346,17 +1398,6 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
     // Commit gateway credentials + listener marker transactionally.
     let activation = gw_store::commit_gateway_mode(&paths.root, &base_url, &api_key)?;
 
-    // Back up existing real auth.json once if replacing, then write placeholder
-    // entry atomically with 0600 permissions (NEVER modifies config.toml!).
-    if let Some(raw) = backup_raw.as_deref()
-        && let Some(backup) = backup_auth_json_once(&auth_path, raw, &timestamp)?
-    {
-        crate::say!(
-            "backed up previous {} to {}",
-            auth_path.display(),
-            backup.display()
-        );
-    }
     auth_map.insert(
         XAI_AUTH_SCOPE.to_string(),
         build_placeholder_auth_entry(
@@ -1540,6 +1581,39 @@ fn status(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+/// Reloads or stops the proxy service during `grok logout` and verifies that
+/// the old Grok listener actually stops accepting connections before removing
+/// any stale `grok-endpoint.json`. If reload fails or the listener remains
+/// alive past `wait`, `grok-endpoint.json` is preserved and an explicit error
+/// is returned so logout never falsely reports success.
+fn converge_grok_logout_shutdown(
+    root: &Path,
+    disabled_cfg: &GrokListenerConfig,
+    ca_pem: &str,
+    ca_key_pem: &str,
+    wait: std::time::Duration,
+    apply_service_stop_or_reload: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    apply_service_stop_or_reload()?;
+    gw_store::wait_for_desired_state(
+        root,
+        ca_pem,
+        ca_key_pem,
+        disabled_cfg,
+        Instant::now() + wait,
+    )
+    .with_context(|| {
+        format!(
+            "the old grok listener did not shut down cleanly; run `{bin} stop` or `{bin} restart` and rerun `{bin} grok logout`",
+            bin = BRAND.binary_name
+        )
+    })?;
+    // Listener is confirmed stopped (no longer accepting connections): safe to
+    // remove any leftover dead endpoint record.
+    gw_store::cleanup_stale_endpoint(root, None);
+    Ok(())
+}
+
 fn logout(paths: &Paths) -> Result<()> {
     let _lock = gw_store::lock_command(&paths.root)?;
     let listener = gw_store::read_listener_strict(&paths.root)
@@ -1551,46 +1625,105 @@ fn logout(paths: &Paths) -> Result<()> {
         listener,
         GrokListenerRead::Config(ref cfg) if cfg.mode == GrokMode::Gateway
     );
+    let is_disabled = matches!(
+        listener,
+        GrokListenerRead::Config(ref cfg) if cfg.mode == GrokMode::Disabled
+    );
     let has_gw_creds = gw_store::gateway_store_has_creds(gw.as_ref());
     let has_endpoint = paths.root.join(gw_store::ENDPOINT_FILE).exists();
     let auth_path = paths.auth_json();
 
-    if is_gateway {
-        let disabled = gw_store::disable_listener_mode(&paths.root)?;
-        if has_gw_creds {
-            gw_store::retire_gateway_credentials(&paths.root)?;
+    // 1. Disable listener marker if Gateway mode is active.
+    let disabled_cfg = match listener {
+        GrokListenerRead::Config(ref cfg) if cfg.mode == GrokMode::Gateway => {
+            Some(gw_store::disable_listener_mode(&paths.root)?)
         }
-        // Best-effort service reload so the running proxy shuts down the Grok listener.
-        let skipped = crate::should_skip_initialization_proxy_start(
-            std::env::var(BRAND.env.skip_start).ok().as_deref(),
-        );
-        if !skipped {
-            let _ = reload_running_service_for_logout();
-            if let Ok(Some(app_cfg)) = crate::app_config::read_app_config_if_present()
-                && let (Ok(ca_pem), Ok(ca_key_pem)) = (
-                    std::fs::read_to_string(&app_cfg.ca_cert_path),
-                    std::fs::read_to_string(&app_cfg.ca_key_path),
-                )
-            {
-                let _ = gw_store::wait_for_desired_state(
-                    &paths.root,
-                    &ca_pem,
-                    &ca_key_pem,
-                    &disabled,
-                    Instant::now() + std::time::Duration::from_secs(5),
-                );
-            }
-        }
-        if has_endpoint {
-            gw_store::cleanup_stale_endpoint(&paths.root, None);
-        }
-    } else if has_gw_creds {
+        GrokListenerRead::Config(ref cfg) if cfg.mode == GrokMode::Disabled => Some(cfg.clone()),
+        _ => None,
+    };
+    // 2. Retire any stored Gateway credentials (preserving last_generation and
+    // retired placeholders so auth.json ownership stays recognizable).
+    if has_gw_creds {
         gw_store::retire_gateway_credentials(&paths.root)?;
     }
-
+    // 3. Remove placeholder scope from auth.json (propagating errors, never
+    // touching real or mixed entries).
     let gw_after = gw_store::read_gateway_inspect(&paths.root).ok().flatten();
     let msg = remove_placeholder_from_auth_json(&auth_path, gw_after.as_ref().or(gw.as_ref()))?;
     println!("{msg}");
+
+    // 4. Stop standalone Grok-only service or reload mixed-mode service ONLY
+    // if running, and confirm the live Grok listener actually stops before
+    // reporting logout success. Never delete `grok-endpoint.json` while a live
+    // listener is still serving requests.
+    if is_gateway || is_disabled || has_endpoint {
+        let skipped = crate::should_skip_initialization_proxy_start(
+            std::env::var(BRAND.env.skip_start).ok().as_deref(),
+        );
+        let app_cfg = crate::app_config::read_app_config_at_if_present(
+            &paths.root.join(crate::CONFIG_FILENAME.get()),
+        )
+        .context("cannot read configuration during grok logout")?;
+        let wait_cfg = disabled_cfg.unwrap_or_else(|| GrokListenerConfig::disabled(0));
+        let ca_pem = app_cfg
+            .as_ref()
+            .and_then(|c| std::fs::read_to_string(&c.ca_cert_path).ok())
+            .unwrap_or_default();
+        let ca_key_pem = app_cfg
+            .as_ref()
+            .and_then(|c| std::fs::read_to_string(&c.ca_key_path).ok())
+            .unwrap_or_default();
+        if skipped {
+            // Even when service management is skipped (e.g. test harness),
+            // verify no live listener is still accepting on the endpoint.
+            converge_grok_logout_shutdown(
+                &paths.root,
+                &wait_cfg,
+                &ca_pem,
+                &ca_key_pem,
+                std::time::Duration::from_millis(250),
+                || Ok(()),
+            )?;
+        } else {
+            let standalone = app_cfg.as_ref().is_some_and(|cfg| {
+                agy_cli::is_standalone_base_config(cfg, &paths.root)
+                    && !crate::agy_gateway::has_active_or_invalid_agy(&paths.root)
+            });
+            converge_grok_logout_shutdown(
+                &paths.root,
+                &wait_cfg,
+                &ca_pem,
+                &ca_key_pem,
+                READY_WAIT,
+                || {
+                    if app_cfg.is_none() {
+                        return Ok(());
+                    }
+                    if standalone {
+                        match crate::policy().service_topology {
+                            crate::ServiceTopology::Single => {
+                                if let Some(report) = crate::service_ops::stop_default_env()? {
+                                    if !report.summary().is_empty() {
+                                        println!("{}", report.summary());
+                                    }
+                                    crate::service_ops::exit_code(&report)?;
+                                } else {
+                                    crate::run_service_stop()?;
+                                }
+                            }
+                            crate::ServiceTopology::PerEnvironment => {
+                                crate::run_service_stop()?;
+                            }
+                        }
+                    } else {
+                        reload_running_service_for_logout()?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+    }
+
     println!(
         "grok is signed out of {}; nothing was revoked at xAI.",
         BRAND.product_name
@@ -1601,9 +1734,17 @@ fn logout(paths: &Paths) -> Result<()> {
 fn reload_running_service_for_logout() -> Result<()> {
     match crate::policy().service_topology {
         crate::ServiceTopology::Single if crate::service_ops::active_single()?.is_some() => {
-            crate::service_ops::reload_active()
+            if let Some(report) = crate::service_ops::reload_default_if_running()? {
+                if !report.summary().is_empty() {
+                    println!("{}", report.summary());
+                }
+                crate::service_ops::exit_code(&report)?;
+            }
+            Ok(())
         }
-        _ => crate::reload_managed_service_if_running().map(|_| ()),
+        _ => crate::reload_managed_service_if_running()
+            .context("cannot reload the local proxy service during grok logout")
+            .map(|_| ()),
     }
 }
 

@@ -158,7 +158,6 @@ fn auth_json_placeholder_conflict_backup_replace_and_logout_preserve_unrelated_s
         backup_raw.as_deref().unwrap(),
         "20261230-000000",
     )
-    .unwrap()
     .unwrap();
     assert!(backup.is_file());
 
@@ -276,4 +275,205 @@ fn shell_block_add_and_remove_round_trip() {
         .unwrap()
         .unwrap();
     assert_eq!(removed, "export FOO=1");
+}
+
+#[test]
+fn replace_aborts_when_existing_auth_json_cannot_be_read_or_backed_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let auth_path = tmp.path().join("auth.json");
+    std::fs::write(&auth_path, b"corrupt-non-json-credentials").unwrap();
+
+    // Backup failure when backup destination cannot be written must error out.
+    let ts = "20261230-000001";
+    let blocking_dir = auth_path.with_file_name(format!(
+        "auth.json.{}-backup-{ts}",
+        crate::brand::BRAND.binary_name
+    ));
+    std::fs::create_dir_all(&blocking_dir).unwrap();
+    let err = backup_auth_json_once(&auth_path, b"corrupt-non-json-credentials", ts)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("failed to back up"), "{err}");
+
+    // Unreadable existing auth.json must abort `--replace` (never swallow read
+    // error into an empty buffer). Note: root bypasses chmod 000, so guard on
+    // non-root uid on Unix.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = check_auth_json_conflict(&auth_path, None, true);
+        std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("cannot read"), "{err}");
+        assert_eq!(
+            std::fs::read(&auth_path).unwrap(),
+            b"corrupt-non-json-credentials"
+        );
+    }
+}
+
+#[test]
+fn mixed_placeholder_and_real_tokens_are_not_owned_by_init_or_logout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let grok_home = tmp.path().join("grok-home");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&grok_home).unwrap();
+    let auth_path = grok_home.join("auth.json");
+
+    let act = gw_store::commit_gateway_mode(&root, "https://gw.example.com", "sk-key-1").unwrap();
+    let gw = gw_store::read_gateway_strict(&root).unwrap().unwrap();
+
+    let mixed_cases = [
+        // Real key + recorded placeholder refresh_token
+        serde_json::json!({
+            "key": "real-xai-jwt-access-token",
+            "auth_mode": "oidc",
+            "refresh_token": act.placeholder_refresh.expose(),
+        }),
+        // Recorded placeholder key + real refresh_token
+        serde_json::json!({
+            "key": act.placeholder_access.expose(),
+            "auth_mode": "oidc",
+            "refresh_token": "real-xai-refresh-token",
+        }),
+        // Recorded placeholders + extra real access_token field
+        serde_json::json!({
+            "key": act.placeholder_access.expose(),
+            "refresh_token": act.placeholder_refresh.expose(),
+            "access_token": "real-extra-access-token",
+            "auth_mode": "oidc",
+        }),
+    ];
+
+    for (idx, entry) in mixed_cases.iter().enumerate() {
+        assert!(
+            !entry_is_recorded_ours(entry, Some(&gw)),
+            "case {idx}: mixed entry must NOT be treated as owned"
+        );
+        let file_json = serde_json::json!({ XAI_AUTH_SCOPE: entry });
+        let bytes = serde_json::to_vec_pretty(&file_json).unwrap();
+        crate::private_file::write(&auth_path, &bytes).unwrap();
+
+        // init without --replace must refuse.
+        let err = check_auth_json_conflict(&auth_path, Some(&gw), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--replace"), "case {idx}: {err}");
+
+        // logout must preserve the mixed entry intact.
+        let msg = remove_placeholder_from_auth_json(&auth_path, Some(&gw)).unwrap();
+        assert!(msg.contains("kept"), "case {idx}: {msg}");
+        assert_eq!(std::fs::read(&auth_path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn logout_verifies_live_listener_stops_and_preserves_endpoint_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let act = gw_store::commit_gateway_mode(root, "https://gw.example.com", "sk-key-1").unwrap();
+    let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_addr = live_listener.local_addr().unwrap();
+    let desired = gw_store::GrokDesiredEndpoint {
+        mode: GrokMode::Gateway,
+        generation: act.generation,
+        config_digest: Some(act.config_digest),
+    };
+    let pub_outcome =
+        gw_store::publish_endpoint_owned(root, listen_addr, "127.0.0.1:38443", &desired, None);
+    assert!(matches!(
+        pub_outcome,
+        gw_store::PublishOutcome::Published { .. }
+    ));
+
+    let disabled = gw_store::disable_listener_mode(root).unwrap();
+
+    // Case A: service reload returns an error -> logout fails and endpoint stays intact.
+    let err = converge_grok_logout_shutdown(
+        root,
+        &disabled,
+        "",
+        "",
+        std::time::Duration::from_millis(300),
+        || bail!("simulated reload failure"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("simulated reload failure"), "{err}");
+    assert!(
+        gw_store::read_endpoint_inspect(root).is_some(),
+        "endpoint record must remain while live listener is still running"
+    );
+
+    // Case B: reload reports Ok, but the live listener never actually stops ->
+    // convergence times out, logout errors, and endpoint stays intact.
+    let err = converge_grok_logout_shutdown(
+        root,
+        &disabled,
+        "",
+        "",
+        std::time::Duration::from_millis(350),
+        || Ok(()),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("did not shut down cleanly"), "{err}");
+    assert!(
+        gw_store::read_endpoint_inspect(root).is_some(),
+        "endpoint record must remain when listener refuses to stop"
+    );
+
+    // Case C: reload drops the live listener -> convergence succeeds and cleans up dead endpoint.
+    let mut listener_opt = Some(live_listener);
+    converge_grok_logout_shutdown(
+        root,
+        &disabled,
+        "",
+        "",
+        std::time::Duration::from_secs(2),
+        || {
+            listener_opt.take();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(gw_store::read_endpoint_inspect(root).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_placeholder_propagates_error_when_removing_last_scope_fails() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let grok_home = tmp.path().join("grok-home");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&grok_home).unwrap();
+    let auth_path = grok_home.join("auth.json");
+
+    let act = gw_store::commit_gateway_mode(&root, "https://gw.example.com", "sk-key-1").unwrap();
+    let gw = gw_store::read_gateway_strict(&root).unwrap().unwrap();
+    let mut map = BTreeMap::new();
+    map.insert(
+        XAI_AUTH_SCOPE.to_string(),
+        build_placeholder_auth_entry(
+            act.placeholder_access.expose(),
+            act.placeholder_refresh.expose(),
+        ),
+    );
+    write_auth_map_atomic(&auth_path, &map).unwrap();
+
+    // Make parent directory read-only so unlinking auth.json fails.
+    std::fs::set_permissions(&grok_home, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let res = remove_placeholder_from_auth_json(&auth_path, Some(&gw));
+    std::fs::set_permissions(&grok_home, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = res.unwrap_err().to_string();
+    assert!(err.contains("failed to remove"), "{err}");
+    assert!(auth_path.exists());
 }

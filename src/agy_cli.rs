@@ -2055,6 +2055,7 @@ fn is_standalone_agy_config(cfg: &crate::AppConfig, root: &Path) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn is_standalone_agy_only(cfg: &crate::AppConfig, root: &Path) -> bool {
     is_standalone_agy_config(cfg, root)
         && matches!(
