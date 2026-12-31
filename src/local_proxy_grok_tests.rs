@@ -793,3 +793,129 @@ async fn grok_gateway_hot_switch_updates_upstream_key_egress_and_readiness_witho
     gw1_handle.abort();
     gw2_handle.abort();
 }
+
+/// When `GrokRouteRuntime` holds `GrokResolvedRoute::Broken`, the readiness
+/// endpoint MUST fail with HTTP 503 instead of falling back to startup
+/// generation/digest so `ensure_grok_ready` never reports ready while traffic
+/// returns 502.
+#[tokio::test]
+async fn broken_grok_provider_runtime_fails_readiness_with_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ca_cert_pem, ca_key_pem) = crate::generate_installation_ca().unwrap();
+
+    let act = gw_store::commit_gateway_mode(root, "http://127.0.0.1:9", "sk-grok-init").unwrap();
+    // Write a corrupt grok-providers.json before bound() so runtime enters Broken!
+    crate::private_file::write(
+        &crate::grok_providers::SPEC.store_path(root),
+        b"{not-valid-json",
+    )
+    .unwrap();
+
+    let resolved = gw_store::resolve_activation(root);
+    let (startup_creds, startup_digest) = match &resolved {
+        gw_store::ResolvedGrokActivation::Gateway {
+            creds,
+            config_digest,
+            ..
+        } => (creds.clone(), config_digest.clone()),
+        other => panic!("unexpected activation: {other:?}"),
+    };
+    let grok_rt = Arc::new(crate::grok_providers::GrokRouteRuntime::for_gateway(
+        root.to_path_buf(),
+        Some("127.0.0.1:40997".parse().unwrap()),
+        startup_creds.clone(),
+        startup_digest.clone(),
+    ));
+    let runtime = Arc::new(GrokRuntime::with_runtime(
+        startup_creds,
+        startup_digest,
+        Arc::clone(&grok_rt),
+    ));
+
+    let cfg = Config {
+        listen: "127.0.0.1:40997".to_string(),
+        base_url: String::new(),
+        api_key: String::new(),
+        claude: None,
+        codex: None,
+        ca_cert_pem: ca_cert_pem.clone(),
+        ca_key_pem: ca_key_pem.clone(),
+        verbose: false,
+        chatgpt_chat_passthrough: true,
+        desktop_browser_use: false,
+        gateway_state_dir: None,
+        desktop_config_root: None,
+        upstream_proxy: Some("direct".to_string()),
+    };
+    let mut state = State::build_with_agy_grok_and_system(
+        cfg,
+        EnvContext::process(),
+        None,
+        &[],
+        None,
+        Some((root.to_path_buf(), resolved)),
+        false,
+    )
+    .unwrap();
+    state.grok = Some(Arc::clone(&runtime));
+    let state = Arc::new(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    grok_rt.bound(&proxy_addr.to_string());
+    assert!(matches!(
+        grok_rt.snapshot(),
+        crate::grok_providers::GrokResolvedRoute::Broken(_)
+    ));
+    assert!(runtime.readiness().is_none());
+
+    let proxy_handle = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = serve_connection(state, stream).await;
+                });
+            }
+        }
+    });
+
+    // Direct readiness HTTP request returns 503 with grok_provider_store_broken.
+    let path = gw_store::grok_readiness_path();
+    let token = crate::local_proxy::local_path_token(&path, &ca_key_pem);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {AUTH_HOST}\r\n{}: {token}\r\nConnection: close\r\n\r\n",
+        crate::local_proxy::STATE_TOKEN_HEADER
+    );
+    let (status, _, body) = tls_request(proxy_addr, &ca_cert_pem, AUTH_HOST, &req).await;
+    assert_eq!(status, 503);
+    assert!(
+        String::from_utf8_lossy(&body).contains("grok_provider_store_broken"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // probe_readiness refuses 503 as well.
+    let probe_err = tokio::task::spawn_blocking({
+        let ca_cert = ca_cert_pem.clone();
+        let ca_key = ca_key_pem.clone();
+        move || gw_store::probe_readiness(proxy_addr, &ca_cert, &ca_key)
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(probe_err.to_string().contains("503"), "{probe_err:#}");
+
+    // Forwarding traffic also fails closed with 502.
+    let models_req = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: {CHAT_PROXY_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        act.placeholder_access.expose()
+    );
+    let (status, _, _) = tls_request(proxy_addr, &ca_cert_pem, CHAT_PROXY_HOST, &models_req).await;
+    assert_eq!(status, 502);
+
+    grok_rt.retire();
+    proxy_handle.abort();
+}

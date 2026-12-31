@@ -253,23 +253,29 @@ impl GrokRuntime {
         }
     }
 
-    pub(super) fn readiness(&self) -> GrokReadiness {
-        if let Some(runtime) = &self.route_runtime
-            && let crate::grok_providers::GrokResolvedRoute::Active(active) = runtime.snapshot()
-        {
-            return GrokReadiness {
-                version: gw_store::LISTENER_VERSION,
-                mode: GrokMode::Gateway,
-                generation: active.generation,
-                config_digest: Some(active.config_digest.clone()),
-            };
+    pub(super) fn readiness(&self) -> Option<GrokReadiness> {
+        if let Some(runtime) = &self.route_runtime {
+            match runtime.snapshot() {
+                crate::grok_providers::GrokResolvedRoute::Active(active) => {
+                    return Some(GrokReadiness {
+                        version: gw_store::LISTENER_VERSION,
+                        mode: GrokMode::Gateway,
+                        generation: active.generation,
+                        config_digest: Some(active.config_digest.clone()),
+                    });
+                }
+                crate::grok_providers::GrokResolvedRoute::Broken(_) => {
+                    return None;
+                }
+                crate::grok_providers::GrokResolvedRoute::Fallback => {}
+            }
         }
-        GrokReadiness {
+        Some(GrokReadiness {
             version: gw_store::LISTENER_VERSION,
             mode: GrokMode::Gateway,
             generation: self.startup.generation,
             config_digest: Some(self.startup.config_digest.clone()),
-        }
+        })
     }
 
     fn resolve_gateway_route(&self) -> EffectiveGrokRoute {
@@ -1467,18 +1473,26 @@ async fn serve_intercepted_host(
                     && has_state_token(&head.headers, &state.ca_key_pem)
                     && is_empty_declared_body(&head.headers)
                 {
-                    let body =
-                        Zeroizing::new(serde_json::to_vec(&gw.readiness()).unwrap_or_default());
-                    let reply = Reply {
-                        status: 200,
-                        body,
-                        reason: "readiness_ok",
+                    let (reply, close) = match gw.readiness() {
+                        Some(readiness) => (
+                            Reply {
+                                status: 200,
+                                body: Zeroizing::new(
+                                    serde_json::to_vec(&readiness).unwrap_or_default(),
+                                ),
+                                reason: "readiness_ok",
+                            },
+                            client_close,
+                        ),
+                        None => {
+                            log_event(
+                                "readiness status=503 reason=grok_provider_store_broken"
+                                    .to_string(),
+                            );
+                            (Reply::error(503, "grok_provider_store_broken"), true)
+                        }
                     };
-                    if write_reply(reader.get_mut(), &reply, client_close)
-                        .await
-                        .is_err()
-                        || client_close
-                    {
+                    if write_reply(reader.get_mut(), &reply, close).await.is_err() || close {
                         return Ok(());
                     }
                     continue;

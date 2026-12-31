@@ -342,21 +342,25 @@ impl InitGrokSession {
         let listener = gw::read_listener_inspect(dir).unwrap_or(GrokListenerRead::Missing);
         let existing_gw = gw::read_gateway_inspect(dir).ok().flatten();
 
+        let rebuild_from_legacy = || -> Result<SimpleProviderStore> {
+            match extract_legacy_grok_route_from(&listener, existing_gw.as_ref()) {
+                Some((old_url, old_key)) => build_migrated_store(old_url, old_key, listen),
+                None => Ok(SimpleProviderStore::new_empty()),
+            }
+        };
         let mut quarantine_corrupt = None;
         let mut next_store = match simple::load(&SPEC, dir, listen, Repair::Fix) {
-            SimpleLoadResult::Ok(store, _) => store,
-            SimpleLoadResult::Missing => {
-                match extract_legacy_grok_route_from(&listener, existing_gw.as_ref()) {
-                    Some((old_url, old_key)) => build_migrated_store(old_url, old_key, listen)?,
-                    None => SimpleProviderStore::new_empty(),
+            SimpleLoadResult::Ok(store, _) => match validate_grok_store(&store, listen, true) {
+                Ok(()) => store,
+                Err(error) => {
+                    quarantine_corrupt = Some(format!("{error:#}"));
+                    rebuild_from_legacy()?
                 }
-            }
+            },
+            SimpleLoadResult::Missing => rebuild_from_legacy()?,
             SimpleLoadResult::Corrupt(reason) => {
                 quarantine_corrupt = Some(reason);
-                match extract_legacy_grok_route_from(&listener, existing_gw.as_ref()) {
-                    Some((old_url, old_key)) => build_migrated_store(old_url, old_key, listen)?,
-                    None => SimpleProviderStore::new_empty(),
-                }
+                rebuild_from_legacy()?
             }
             // FutureSchema, Unreadable, Oversized: fail cleanly BEFORE writing grok-gateway.json!
             other => bail!(
@@ -1193,9 +1197,14 @@ pub(crate) fn evaluate_receipt(
         return None;
     }
     if let Some(error) = &receipt.error {
-        let matches_target = receipt.attempted_digest.as_deref() == Some(target_digest)
-            || receipt.attempted_revision == Some(target_revision)
-            || receipt.status == "broken";
+        // Only treat an error as refusing THIS write when its attempted digest
+        // (or revision, when no digest was captured) matches the target commit.
+        // A stale `broken` receipt from an earlier digest/revision must NOT
+        // prematurely fail a newer valid write before the poller reloads it.
+        let matches_target = match receipt.attempted_digest.as_deref() {
+            Some(digest) => digest == target_digest,
+            None => receipt.attempted_revision == Some(target_revision),
+        };
         if matches_target {
             return Some(GrokWaitOutcome::Refused(error.clone()));
         }
@@ -2059,7 +2068,17 @@ fn run_edit(args: GrokEditArgs) -> Result<()> {
 
     let paths = crate::grok_cli::Paths::resolve()?;
     let mut ctx = WriteContext::open(paths.root.clone(), true)?;
-    let target_id = resolve_reference(&ctx.store, &args.reference)?.id.clone();
+    let existing = resolve_reference(&ctx.store, &args.reference)?.clone();
+    let target_id = existing.id.clone();
+    if let Some(next_url) = base_url.as_deref() {
+        let same_origin = simple::url_origin(next_url).is_some()
+            && simple::url_origin(next_url) == simple::url_origin(&existing.base_url);
+        if !same_origin && api_key.is_none() {
+            bail!(
+                "changing the Grok Gateway origin requires passing a new `--api-key <key>` or `--api-key-stdin`"
+            );
+        }
+    }
     let listen = ctx.listen();
     let is_active = ctx.store.edit(
         &SPEC,
@@ -3323,6 +3342,110 @@ mod tests {
                 "old"
             ),
             Some(GrokWaitOutcome::Superseded { revision: 2 })
+        );
+        // Stale `broken` receipt from an older digest/revision MUST NOT
+        // prematurely refuse a newer valid write while waiting for reload.
+        let stale_broken = SimpleAppliedReceipt {
+            schema_version: SCHEMA_V1,
+            run_id: Some("run-1".to_string()),
+            applied_active: None,
+            applied_revision: 0,
+            store_sha256: None,
+            attempted_revision: Some(1),
+            attempted_digest: Some("old-corrupt-digest".to_string()),
+            pid: 1,
+            listen: Some("127.0.0.1:41234".to_string()),
+            status: "broken".to_string(),
+            error: Some("grok-providers.json is corrupt".to_string()),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            evaluate_receipt(
+                &stale_broken,
+                "127.0.0.1:41234",
+                Some("run-1"),
+                2,
+                "gk_0123456789ab",
+                "new-valid-digest"
+            ),
+            None
+        );
+        // Even if the rebuilt store happens to share revision 1 with a new digest,
+        // a broken receipt bearing the old digest is still ignored as stale.
+        assert_eq!(
+            evaluate_receipt(
+                &stale_broken,
+                "127.0.0.1:41234",
+                Some("run-1"),
+                1,
+                "gk_0123456789ab",
+                "new-valid-digest"
+            ),
+            None
+        );
+        // A broken receipt whose attempted digest DOES match the target still fails fast.
+        assert_eq!(
+            evaluate_receipt(
+                &stale_broken,
+                "127.0.0.1:41234",
+                Some("run-1"),
+                1,
+                "gk_0123456789ab",
+                "old-corrupt-digest"
+            ),
+            Some(GrokWaitOutcome::Refused(
+                "grok-providers.json is corrupt".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn init_grok_session_quarantines_grok_specific_corrupt_url_with_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Write a store that passes generic `simple::load` (valid JSON & https URL)
+        // but violates Grok's root-only base_url rule (`https://gateway.example/v1`).
+        let bad_store = serde_json::json!({
+            "schema_version": SCHEMA_V1,
+            "revision": 1,
+            "active_id": "gk_0123456789ab",
+            "providers": [
+                {
+                    "id": "gk_0123456789ab",
+                    "name": "BadPath",
+                    "base_url": "https://gateway.example/v1",
+                    "api_key": "sk-grok-old-bad",
+                    "egress": { "mode": "inherit" },
+                    "source": "manual",
+                    "created_at": "2026-12-30T00:00:00Z",
+                    "updated_at": "2026-12-30T00:00:00Z"
+                }
+            ]
+        });
+        private_file::write(
+            &SPEC.store_path(root),
+            &serde_json::to_vec_pretty(&bad_store).unwrap(),
+        )
+        .unwrap();
+
+        let session =
+            InitGrokSession::prepare(root, "https://good-gw.example.com", "sk-grok-good", None)
+                .unwrap();
+        let rebuilt = session.commit(None).unwrap();
+        assert_eq!(rebuilt.providers.len(), 1);
+        assert_eq!(rebuilt.providers[0].base_url, "https://good-gw.example.com");
+        assert_eq!(rebuilt.providers[0].api_key.expose(), "sk-grok-good");
+
+        // Verify the corrupt file was quarantined alongside the rebuilt store.
+        let quarantined = fs::read_dir(root).unwrap().filter_map(|e| e.ok()).any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("grok-providers.json.corrupt-")
+        });
+        assert!(
+            quarantined,
+            "expected quarantined grok-providers.json.corrupt-* file"
         );
     }
 

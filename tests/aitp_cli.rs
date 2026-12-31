@@ -6289,6 +6289,39 @@ fn grok_provider_cli_lifecycle_logout_and_uninstall_cleanup() {
         "http://127.0.0.1:7890",
     ]);
 
+    // Changing the gateway origin via CLI edit WITHOUT --api-key MUST be refused
+    // (prevents forwarding the old API key to a different host).
+    let (ok, origin_err) = sandbox.output(&mut sandbox.command(&[
+        "grok-provider",
+        "edit",
+        "Grok Two",
+        "--base-url",
+        "https://other-host.example",
+    ]));
+    assert!(!ok, "{origin_err}");
+    assert!(origin_err.contains("--api-key"), "{origin_err}");
+
+    // Changing the gateway origin WITH an explicit --api-key succeeds, and
+    // editing back to http://127.0.0.1:9 with TEST_ONLY_GROK_KEY_G2 also succeeds.
+    sandbox.run(&[
+        "grok-provider",
+        "edit",
+        "Grok Two",
+        "--base-url",
+        "https://other-host.example",
+        "--api-key",
+        "TEST_ONLY_GROK_KEY_OTHER",
+    ]);
+    sandbox.run(&[
+        "grok-provider",
+        "edit",
+        "Grok Two",
+        "--base-url",
+        "http://127.0.0.1:9",
+        "--api-key",
+        "TEST_ONLY_GROK_KEY_G2",
+    ]);
+
     // Switch active to Grok Two and verify in-place projection into
     // grok-gateway.json preserves placeholders AND leaves ~/.grok/auth.json untouched!
     sandbox.run(&["grok-provider", "use", "Grok Two"]);

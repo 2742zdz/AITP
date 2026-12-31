@@ -194,7 +194,6 @@ pub(crate) fn baseline_of(revision: u64, digest: &str) -> String {
 
 /// Origin `(scheme, lowercase_host, effective_port)` of a URL; `None` if unparseable.
 /// Changing scheme (e.g. HTTPS -> HTTP), host, or port changes the origin.
-#[cfg(feature = "ui")]
 pub(crate) fn url_origin(raw: &str) -> Option<(String, String, u16)> {
     let parsed = url::Url::parse(raw).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
