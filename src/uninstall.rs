@@ -2273,6 +2273,22 @@ fn plan_grok(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
         Err(_) => {}
     }
 
+    for managed_name in [
+        grok_cli::MANAGED_GROK_CLI_DIR,
+        grok_cli::MANAGED_GROK_HOME_DIR,
+    ] {
+        let managed = root.join(managed_name);
+        match fs::symlink_metadata(&managed) {
+            Ok(meta) if meta.is_dir() => plan.remove_tree(Area::Grok, managed),
+            Ok(_) => plan.note(
+                Area::Grok,
+                managed.display().to_string(),
+                Outcome::Kept("not a directory; nothing is removed through it".into()),
+            ),
+            Err(_) => {}
+        }
+    }
+
     #[cfg(windows)]
     if state.windows_path_entry.is_some() {
         plan_windows_user_path_in(&shims, Area::Grok, plan)?;
@@ -6384,6 +6400,11 @@ mod tests {
                 act.placeholder_access.expose(),
                 act.placeholder_refresh.expose(),
             ),
+            "cursor::session": {
+                "api_origin": "https://api2.cursor.sh",
+                "auth_mode": "oidc",
+                "key": "cursor-token"
+            },
             "https://other.idp.example::cid": {
                 "key": "other-token",
                 "auth_mode": "oidc"
@@ -6391,6 +6412,17 @@ mod tests {
         });
         crate::private_file::write(&auth_path, &serde_json::to_vec_pretty(&mixed_auth).unwrap())
             .unwrap();
+        let managed_cli_bin = root
+            .join(crate::grok_cli::MANAGED_GROK_CLI_DIR)
+            .join("bin")
+            .join("grok");
+        fs::create_dir_all(managed_cli_bin.parent().unwrap()).unwrap();
+        fs::write(&managed_cli_bin, b"#!/bin/sh\necho grok 1.0.122\n").unwrap();
+        let managed_home_auth = root
+            .join(crate::grok_cli::MANAGED_GROK_HOME_DIR)
+            .join("auth.json");
+        fs::create_dir_all(managed_home_auth.parent().unwrap()).unwrap();
+        fs::write(&managed_home_auth, b"{}").unwrap();
         let shims = root.join(crate::agy_cli::SHIMS_DIR);
         fs::create_dir_all(&shims).unwrap();
         #[cfg(unix)]
@@ -6436,10 +6468,12 @@ mod tests {
         );
         per_env_locks.release_all_once();
 
-        // Grok state files, shim, and shell block are gone; unrelated auth scope & zshrc content preserved.
+        // Grok state files, managed dirs, shim, and shell block are gone; unrelated auth scopes & zshrc content preserved.
         assert!(!root.join(crate::grok_gateway::GATEWAY_FILE).exists());
         assert!(!root.join(crate::grok_gateway::LISTENER_FILE).exists());
         assert!(!root.join(crate::grok_gateway::SHELL_STATE_FILE).exists());
+        assert!(!root.join(crate::grok_cli::MANAGED_GROK_CLI_DIR).exists());
+        assert!(!root.join(crate::grok_cli::MANAGED_GROK_HOME_DIR).exists());
         assert!(!crate::grok_cli::entry_path(&shims).exists());
         assert!(!shims.exists());
         assert_eq!(fs::read_to_string(&zshrc).unwrap(), "export KEEP=1\n");
@@ -6450,6 +6484,7 @@ mod tests {
                 .get(crate::grok_gateway::XAI_AUTH_SCOPE)
                 .is_none()
         );
+        assert!(remaining_auth.get("cursor::session").is_some());
         assert!(
             remaining_auth
                 .get("https://other.idp.example::cid")

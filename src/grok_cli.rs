@@ -29,6 +29,16 @@ use std::time::Instant;
 
 pub(crate) const GROK_LOCAL_NO_PROXY: &str = "localhost,127.0.0.1,::1";
 pub(crate) const SET_ASIDE_PREFIX: &str = ".grok-old-";
+pub(crate) const MANAGED_GROK_CLI_DIR: &str = "grok-cli";
+pub(crate) const MANAGED_GROK_HOME_DIR: &str = "grok-home";
+const CURSOR_SESSION_SCOPE: &str = "cursor::session";
+const OFFICIAL_CLASSIC_BASE_URLS: &[&str] = &[
+    "https://x.ai/cli",
+    "https://storage.googleapis.com/grok-build-public-artifacts/cli",
+];
+const MAX_GROK_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_VERSION_PROBE_BYTES: usize = 4096;
+const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const AUTH_JSON_MAX_BYTES: usize = 256 * 1024;
 const MAX_DEPTH: u32 = 2;
 
@@ -48,7 +58,10 @@ pub(crate) const CONFLICTING_ENV: &[&str] = &[
     "SSL_CERT_FILE",
     "XAI_API_KEY",
     "GROK_API_KEY",
+    "GROK_CODE_XAI_API_KEY",
+    "GROK_DEPLOYMENT_KEY",
     "CLI_CHAT_PROXY_BASE_URL",
+    "GROK_PRODUCTION_CLI_CHAT_PROXY_BASE_URL",
 ];
 
 const PROXY_ENV: &[&str] = &[
@@ -364,9 +377,86 @@ impl Paths {
         self.root.join(SHIMS_DIR)
     }
 
+    pub(crate) fn managed_grok_home(&self) -> PathBuf {
+        self.root.join(MANAGED_GROK_HOME_DIR)
+    }
+
+    pub(crate) fn managed_grok_bin_dir(&self) -> PathBuf {
+        self.root.join(MANAGED_GROK_CLI_DIR).join("bin")
+    }
+
+    pub(crate) fn managed_grok_bin(&self) -> PathBuf {
+        self.managed_grok_bin_dir()
+            .join(if cfg!(windows) { "grok.exe" } else { "grok" })
+    }
+
     pub(crate) fn auth_json(&self) -> PathBuf {
         resolve_auth_json_path(&self.grok_home)
     }
+
+    pub(crate) fn grok_home_explicit(&self) -> bool {
+        env_var_non_empty("GROK_HOME") || env_var_non_empty("GROK_AUTH_PATH")
+    }
+
+    /// Returns `(effective_grok_home, is_isolated)`.
+    ///
+    /// Isolated mode (`<root>/grok-home`) is selected automatically whenever
+    /// the caller did not explicitly set `$GROK_HOME`/`$GROK_AUTH_PATH` AND:
+    /// - `<root>/grok-home/auth.json` or `<root>/grok-cli/bin/grok[.exe]` already exists, OR
+    /// - default `~/.grok/auth.json` holds a `cursor::session` scope (without our xAI scope), OR
+    /// - binary discovery resolves to `ManagedClassic` or `UnifiedOnly`.
+    ///
+    /// This preserves a user's existing `[unified]` Grok / `cursor::session`
+    /// installation untouched while classic Grok runs transparently against the
+    /// configured Gateway.
+    pub(crate) fn effective_grok_home_with(
+        &self,
+        search: &OsStr,
+        explicit_override: bool,
+    ) -> (PathBuf, bool) {
+        if explicit_override {
+            return (self.grok_home.clone(), false);
+        }
+        let managed_home = self.managed_grok_home();
+        if managed_home.join("auth.json").exists() || self.managed_grok_bin().exists() {
+            return (managed_home, true);
+        }
+        if default_auth_has_cursor_session_only(&self.grok_home.join("auth.json")) {
+            return (managed_home, true);
+        }
+        match resolve_grok_binary(self, search) {
+            GrokBinaryResolution::ManagedClassic { .. }
+            | GrokBinaryResolution::UnifiedOnly { .. } => (managed_home, true),
+            GrokBinaryResolution::SystemClassic { .. } | GrokBinaryResolution::Missing => {
+                (self.grok_home.clone(), false)
+            }
+        }
+    }
+
+    pub(crate) fn effective_auth_json_with(
+        &self,
+        search: &OsStr,
+        explicit_override: bool,
+    ) -> (PathBuf, bool) {
+        let (home, isolated) = self.effective_grok_home_with(search, explicit_override);
+        if isolated {
+            (home.join("auth.json"), true)
+        } else {
+            (resolve_auth_json_path(&home), false)
+        }
+    }
+}
+
+fn env_var_non_empty(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+fn default_auth_has_cursor_session_only(auth_path: &Path) -> bool {
+    matches!(
+        read_auth_file(auth_path),
+        AuthFileRead::Map { map, .. }
+            if map.contains_key(CURSOR_SESSION_SCOPE) && !map.contains_key(XAI_AUTH_SCOPE)
+    )
 }
 
 /// Resolves Grok home identically to official `xai-dirs`: non-empty
@@ -803,12 +893,99 @@ pub(crate) fn is_entry_leftover(name: &str) -> bool {
         || (name.starts_with(SET_ASIDE_PREFIX) && name.ends_with(".exe"))
 }
 
-pub(crate) fn find_real_grok(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrokBinaryKind {
+    /// Standard xAI OAuth (`cli-chat-proxy.grok.com`) build (or non-unified stub).
+    Classic(String),
+    /// Cursor `[unified]` (`api2.cursor.sh` / `cursor::session`) build.
+    Unified(String),
+    /// Failed to execute, timed out, or exited non-zero.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrokBinaryResolution {
+    ManagedClassic {
+        path: PathBuf,
+        version: String,
+        coexisting_unified: Option<PathBuf>,
+    },
+    SystemClassic {
+        path: PathBuf,
+        version: String,
+    },
+    UnifiedOnly {
+        path: PathBuf,
+        version: String,
+    },
+    Missing,
+}
+
+/// Probes `<path> --version` with a bounded timeout and stdout cap to classify
+/// classic (`cli-chat-proxy.grok.com`) vs `[unified]` (`api2.cursor.sh`) builds.
+pub(crate) fn probe_grok_binary(path: &Path) -> GrokBinaryKind {
+    use std::io::Read;
+    use std::process::Stdio;
+    let Ok(mut child) = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return GrokBinaryKind::Unknown;
+    };
+    let reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut stdout)
+                .take(MAX_VERSION_PROBE_BYTES as u64)
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => break None,
+        }
+    };
+    let output = reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let Some(status) = status else {
+        return GrokBinaryKind::Unknown;
+    };
+    if !status.success() {
+        return GrokBinaryKind::Unknown;
+    }
+    let text = String::from_utf8_lossy(&output);
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string();
+    if first_line.to_ascii_lowercase().contains("[unified]") {
+        GrokBinaryKind::Unified(first_line)
+    } else {
+        GrokBinaryKind::Classic(first_line)
+    }
+}
+
+fn candidate_grok_binaries(
     search: &OsStr,
     home: &Path,
     grok_home: &Path,
     shims: &Path,
-) -> Option<PathBuf> {
+) -> Vec<PathBuf> {
     let own = std::env::current_exe().ok().and_then(|exe| identity(&exe));
     let shims_canonical = std::fs::canonicalize(shims).ok();
     let in_shims = |directory: &Path| {
@@ -818,14 +995,14 @@ pub(crate) fn find_real_grok(
                 .is_some_and(|canonical| Some(&canonical) == shims_canonical.as_ref())
     };
     let name = if cfg!(windows) { "grok.exe" } else { "grok" };
-    let fallbacks = [grok_home.join("bin"), home.join(".local").join("bin")];
-    let valid = |candidate: &Path| {
-        is_program(candidate)
-            && identity(candidate).is_some()
-            && identity(candidate) != own
-            && !candidate.with_file_name(SHIM_RECORD_FILE).exists()
-    };
-    std::env::split_paths(search)
+    let fallbacks = [
+        grok_home.join("bin"),
+        home.join(".grok").join("bin"),
+        home.join(".local").join("bin"),
+    ];
+    let mut seen_ids = Vec::new();
+    let mut out = Vec::new();
+    for candidate in std::env::split_paths(search)
         .chain(fallbacks)
         .filter(|directory| {
             !directory.as_os_str().is_empty()
@@ -833,7 +1010,367 @@ pub(crate) fn find_real_grok(
                 && !is_grok_entry_dir(directory)
         })
         .map(|directory| directory.join(name))
-        .find(|candidate| valid(candidate))
+    {
+        if !is_program(&candidate) || candidate.with_file_name(SHIM_RECORD_FILE).exists() {
+            continue;
+        }
+        let Some(id) = identity(&candidate) else {
+            continue;
+        };
+        if Some(&id) == own.as_ref() || seen_ids.contains(&id) {
+            continue;
+        }
+        seen_ids.push(id);
+        out.push(candidate);
+    }
+    out
+}
+
+/// Resolves the best classic `grok` binary, preferring our managed classic copy
+/// (`<root>/grok-cli/bin/grok[.exe]`), then any non-`[unified]` system binary,
+/// and explicitly surfacing `UnifiedOnly` when only the Cursor `[unified]`
+/// build is installed.
+pub(crate) fn resolve_grok_binary(paths: &Paths, search: &OsStr) -> GrokBinaryResolution {
+    let system_candidates =
+        candidate_grok_binaries(search, &paths.home, &paths.grok_home, &paths.shims());
+    let mut first_unified: Option<(PathBuf, String)> = None;
+    let mut first_system_classic: Option<(PathBuf, String)> = None;
+    for candidate in system_candidates {
+        match probe_grok_binary(&candidate) {
+            GrokBinaryKind::Unified(ver) => {
+                if first_unified.is_none() {
+                    first_unified = Some((candidate, ver));
+                }
+            }
+            GrokBinaryKind::Classic(ver) => {
+                if first_system_classic.is_none() {
+                    first_system_classic = Some((candidate, ver));
+                }
+            }
+            GrokBinaryKind::Unknown => {
+                // Keep compatibility with non-unified executable stubs.
+                if first_system_classic.is_none() {
+                    first_system_classic = Some((candidate, String::new()));
+                }
+            }
+        }
+    }
+
+    let managed = paths.managed_grok_bin();
+    if std::fs::symlink_metadata(&managed).is_ok_and(|m| m.file_type().is_file())
+        && is_program(&managed)
+        && let GrokBinaryKind::Classic(ver) = probe_grok_binary(&managed)
+    {
+        return GrokBinaryResolution::ManagedClassic {
+            path: managed,
+            version: ver,
+            coexisting_unified: first_unified.map(|(p, _)| p),
+        };
+    }
+
+    if let Some((path, version)) = first_system_classic {
+        return GrokBinaryResolution::SystemClassic { path, version };
+    }
+    if let Some((path, version)) = first_unified {
+        return GrokBinaryResolution::UnifiedOnly { path, version };
+    }
+    GrokBinaryResolution::Missing
+}
+
+fn grok_cli_base_url_env_name() -> String {
+    format!(
+        "{}_GROK_CLI_BASE_URL",
+        BRAND.binary_name.to_ascii_uppercase()
+    )
+}
+
+fn grok_auto_install_env_name() -> String {
+    format!(
+        "{}_GROK_AUTO_INSTALL",
+        BRAND.binary_name.to_ascii_uppercase()
+    )
+}
+
+pub(crate) fn is_valid_grok_version(version: &str) -> bool {
+    if version.is_empty() || version.len() > 64 {
+        return false;
+    }
+    let (core, suffix) = match version.split_once('-') {
+        Some((c, s)) => (c, Some(s)),
+        None => (version, None),
+    };
+    let mut parts = core.split('.');
+    let valid_core = matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && b.bytes().all(|x| x.is_ascii_digit())
+                && c.bytes().all(|x| x.is_ascii_digit())
+    );
+    if !valid_core {
+        return false;
+    }
+    suffix.is_none_or(|s| {
+        !s.is_empty()
+            && !s.contains("..")
+            && s.bytes()
+                .all(|x| x.is_ascii_alphanumeric() || matches!(x, b'.' | b'_' | b'-'))
+    })
+}
+
+fn classic_grok_asset_name(version: &str) -> Result<String> {
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "linux-x86_64",
+        ("linux", "aarch64") => "linux-aarch64",
+        ("macos", "x86_64") => "macos-x86_64",
+        ("macos", "aarch64") => "macos-aarch64",
+        ("windows", "x86_64") => "windows-x86_64.exe",
+        ("windows", "aarch64") => "windows-aarch64.exe",
+        (os, arch) => bail!("unsupported platform for classic grok binary: {os}-{arch}"),
+    };
+    Ok(format!("grok-{version}-{platform}"))
+}
+
+fn validate_grok_download_base(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = url::Url::parse(trimmed).context("invalid grok CLI download base URL")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("grok CLI download base URL must not contain credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("grok CLI download base URL must not contain query or fragment");
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            let host = parsed.host_str().unwrap_or("");
+            if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+                bail!("plain HTTP grok CLI download base is only allowed on loopback");
+            }
+        }
+        scheme => bail!("unsupported scheme in grok CLI download base: {scheme}"),
+    }
+    Ok(trimmed.to_string())
+}
+
+fn ensure_non_symlink_dir(path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_dir() {
+            bail!(
+                "{} is not a directory (symlinks are not followed)",
+                path.display()
+            );
+        }
+        return Ok(());
+    }
+    std::fs::create_dir_all(path).with_context(|| format!("failed to create {}", path.display()))
+}
+
+/// Downloads and verifies the official classic Grok CLI binary into
+/// `<root>/grok-cli/bin/grok[.exe]`, leaving any existing system `[unified]`
+/// binary and `~/.grok/auth.json` untouched.
+pub(crate) fn install_managed_classic_grok(
+    paths: &Paths,
+    config: &crate::AppConfig,
+    custom_base_override: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    let managed_root = paths.root.join(MANAGED_GROK_CLI_DIR);
+    ensure_non_symlink_dir(&managed_root)?;
+    let bin_dir = paths.managed_grok_bin_dir();
+    ensure_non_symlink_dir(&bin_dir)?;
+    let dest = paths.managed_grok_bin();
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if !meta.file_type().is_file() {
+            bail!(
+                "{} is not a regular file (symlinks are not followed)",
+                dest.display()
+            );
+        }
+        if is_program(&dest)
+            && let GrokBinaryKind::Classic(ver) = probe_grok_binary(&dest)
+            && ver.to_ascii_lowercase().starts_with("grok ")
+        {
+            return Ok((dest, ver));
+        }
+    }
+
+    let bases: Vec<String> = match custom_base_override {
+        Some(raw) => vec![validate_grok_download_base(raw)?],
+        None => OFFICIAL_CLASSIC_BASE_URLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+    let egress = crate::Egress::for_config(config);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to start download runtime")?;
+
+    let mut last_error: Option<anyhow::Error> = None;
+    for base in bases {
+        match runtime.block_on(download_classic_grok_from_base(
+            &base, &bin_dir, &dest, &egress,
+        )) {
+            Ok(result) => return Ok(result),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("classic grok download failed")))
+}
+
+async fn download_classic_grok_from_base(
+    base: &str,
+    bin_dir: &Path,
+    dest: &Path,
+    egress: &crate::Egress,
+) -> Result<(PathBuf, String)> {
+    use futures_util::StreamExt;
+    use std::io::Write;
+
+    let channel_url = format!("{base}/stable");
+    let client = egress
+        .client_builder(&channel_url)?
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .context("failed to build classic grok channel client")?;
+    let resp = client
+        .get(&channel_url)
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch {channel_url}"))?;
+    if !resp.status().is_success() {
+        bail!("GET {channel_url} returned HTTP {}", resp.status());
+    }
+    let body = resp
+        .bytes()
+        .await
+        .context("failed to read stable version")?;
+    if body.len() > 128 {
+        bail!("unexpected response size from {channel_url}");
+    }
+    let version = std::str::from_utf8(&body)
+        .context("stable version is not UTF-8")?
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !is_valid_grok_version(&version) {
+        bail!("invalid classic grok version from {channel_url}: {version:?}");
+    }
+
+    let asset = classic_grok_asset_name(&version)?;
+    let asset_url = format!("{base}/{asset}");
+    crate::say!("downloading classic grok {version}...");
+    let dl_client = egress
+        .client_builder(&asset_url)?
+        .timeout(std::time::Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .context("failed to build classic grok download client")?;
+    let dl_resp = dl_client
+        .get(&asset_url)
+        .send()
+        .await
+        .with_context(|| format!("failed to download {asset_url}"))?;
+    if !dl_resp.status().is_success() {
+        bail!("GET {asset_url} returned HTTP {}", dl_resp.status());
+    }
+    if let Some(len) = dl_resp.content_length()
+        && len > MAX_GROK_BINARY_BYTES
+    {
+        bail!("classic grok binary exceeds size limit ({len} bytes)");
+    }
+
+    let tmp_name = if cfg!(windows) {
+        format!(".grok.{}.tmp.exe", uuid::Uuid::new_v4().simple())
+    } else {
+        format!(".grok.{}.tmp", uuid::Uuid::new_v4().simple())
+    };
+    let tmp_path = bin_dir.join(tmp_name);
+    let mut written: u64 = 0;
+    let write_res: Result<()> = async {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+        let mut stream = dl_resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("classic grok download interrupted")?;
+            written = written.saturating_add(chunk.len() as u64);
+            if written > MAX_GROK_BINARY_BYTES {
+                bail!("classic grok binary exceeded size limit");
+            }
+            file.write_all(&chunk)
+                .context("failed writing classic grok binary")?;
+        }
+        file.flush()
+            .context("failed flushing classic grok binary")?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) =
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).context("failed to chmod classic grok binary");
+        }
+    }
+
+    let verified_version = match probe_grok_binary(&tmp_path) {
+        GrokBinaryKind::Classic(ver) if ver.to_ascii_lowercase().starts_with("grok ") => ver,
+        GrokBinaryKind::Unified(ver) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            bail!("downloaded grok binary is unexpectedly a [unified] build ({ver})");
+        }
+        other => {
+            let _ = std::fs::remove_file(&tmp_path);
+            bail!("downloaded classic grok binary failed verification ({other:?})");
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        if dest.exists() {
+            let aside = bin_dir.join(format!(".grok-old-{}.exe", uuid::Uuid::new_v4().simple()));
+            if let Err(err) = std::fs::rename(dest, &aside) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err).context("failed to replace existing managed grok binary");
+            }
+            if let Err(err) = std::fs::rename(&tmp_path, dest) {
+                let _ = std::fs::rename(&aside, dest);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err).context("failed to install managed grok binary");
+            }
+            let _ = std::fs::remove_file(&aside);
+        } else if let Err(err) = std::fs::rename(&tmp_path, dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).context("failed to install managed grok binary");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = std::fs::rename(&tmp_path, dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).context("failed to install managed grok binary");
+        }
+    }
+
+    Ok((dest.to_path_buf(), verified_version))
 }
 
 fn path_without(search: &OsStr, shims: &Path) -> OsString {
@@ -866,6 +1403,7 @@ fn sanitize_proxy_environment(own: &[SocketAddr]) {
 
 /// Environment mutations for launching the official `grok` binary through the
 /// transparent local HTTPS proxy.
+#[cfg(test)]
 pub(crate) fn child_environment(
     endpoint: SocketAddr,
     ca_cert_path: &str,
@@ -873,7 +1411,19 @@ pub(crate) fn child_environment(
     shims: &Path,
     depth: u32,
 ) -> (Vec<&'static str>, Vec<(OsString, OsString)>) {
+    child_environment_with_home(endpoint, ca_cert_path, search, shims, depth, None)
+}
+
+pub(crate) fn child_environment_with_home(
+    endpoint: SocketAddr,
+    ca_cert_path: &str,
+    search: &OsStr,
+    shims: &Path,
+    depth: u32,
+    grok_home_override: Option<&Path>,
+) -> (Vec<&'static str>, Vec<(OsString, OsString)>) {
     let proxy = OsString::from(format!("http://{endpoint}"));
+    let mut remove = CONFLICTING_ENV.to_vec();
     let mut set: Vec<(OsString, OsString)> = vec![
         ("HTTPS_PROXY".into(), proxy.clone()),
         ("https_proxy".into(), proxy.clone()),
@@ -887,8 +1437,11 @@ pub(crate) fn child_environment(
         (depth_variable().into(), (depth + 1).to_string().into()),
         ("PATH".into(), path_without(search, shims)),
     ];
-    let _ = &mut set;
-    (CONFLICTING_ENV.to_vec(), set)
+    if let Some(isolated_home) = grok_home_override {
+        remove.push("GROK_AUTH_PATH");
+        set.push(("GROK_HOME".into(), isolated_home.as_os_str().to_os_string()));
+    }
+    (remove, set)
 }
 
 // ------------------------------------------------------------------ Shell PATH Block
@@ -1369,9 +1922,46 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
     let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
     let (config, _ca_changed) = prepare_grok_config_and_ca(&paths, &timestamp)?;
 
+    let skipped = crate::should_skip_initialization_proxy_start(
+        std::env::var(BRAND.env.skip_start).ok().as_deref(),
+    );
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let custom_cli_base = std::env::var(grok_cli_base_url_env_name())
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let auto_install_disabled = std::env::var(grok_auto_install_env_name())
+        .ok()
+        .is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("false"));
+    let mut binary_resolution = resolve_grok_binary(&paths, &search);
+    if matches!(
+        binary_resolution,
+        GrokBinaryResolution::UnifiedOnly { .. } | GrokBinaryResolution::Missing
+    ) && !auto_install_disabled
+        && (!skipped || custom_cli_base.is_some())
+    {
+        match install_managed_classic_grok(&paths, &config, custom_cli_base.as_deref()) {
+            Ok((installed_path, installed_ver)) => {
+                crate::say!(
+                    "installed classic grok ({installed_ver}) at {}",
+                    installed_path.display()
+                );
+                binary_resolution = resolve_grok_binary(&paths, &search);
+            }
+            Err(err) => {
+                println!(
+                    "warning: could not auto-install classic grok ({err:#}); install classic grok from https://x.ai/cli and rerun `{bin} init-grok`"
+                );
+            }
+        }
+    }
+
     let gw_before = gw_store::read_gateway_strict(&paths.root)
         .map_err(|error| anyhow::anyhow!("cannot read grok gateway state ({error})"))?;
-    let auth_path = paths.auth_json();
+    let (auth_path, isolated_grok_home) =
+        paths.effective_auth_json_with(&search, paths.grok_home_explicit());
+    if isolated_grok_home {
+        ensure_non_symlink_dir(&paths.managed_grok_home())?;
+    }
     let (mut auth_map, backup_raw) =
         check_auth_json_conflict(&auth_path, gw_before.as_ref(), args.replace)?;
 
@@ -1411,7 +2001,7 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
     // Commit gateway credentials + listener marker transactionally.
     let activation = gw_store::commit_gateway_mode(&paths.root, &base_url, &api_key)?;
 
-    // Commit `grok-providers.json` BEFORE writing `~/.grok/auth.json`
+    // Commit `grok-providers.json` BEFORE writing `auth.json`
     // (`Cli::Multi` only) so a provider-store write error leaves auth.json
     // untouched and allows clean idempotent retry.
     if let Some(session) = grok_provider_session {
@@ -1427,22 +2017,38 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
     );
     write_auth_map_atomic(&auth_path, &auth_map)?;
 
-    // Warn if official `grok` binary is not installed yet (non-fatal).
-    let search = std::env::var_os("PATH").unwrap_or_default();
-    if find_real_grok(&search, &paths.home, &paths.grok_home, &paths.shims()).is_none() {
-        println!(
-            "warning: official `grok` binary was not found on PATH, in {}, or in {}; install it before running `grok`",
-            paths.grok_home.join("bin").display(),
-            paths.home.join(".local").join("bin").display()
-        );
+    match &binary_resolution {
+        GrokBinaryResolution::ManagedClassic {
+            path,
+            version,
+            coexisting_unified: Some(unified),
+        } => {
+            crate::say!(
+                "using managed classic grok ({version}) at {} (coexisting with [unified] grok at {}; original ~/.grok untouched)",
+                path.display(),
+                unified.display()
+            );
+        }
+        GrokBinaryResolution::ManagedClassic { .. }
+        | GrokBinaryResolution::SystemClassic { .. } => {}
+        GrokBinaryResolution::UnifiedOnly { path, version } => {
+            println!(
+                "warning: detected [unified] grok ({version}) at {}, which uses api2.cursor.sh instead of xAI OAuth; install classic grok from https://x.ai/cli or rerun `{bin} init-grok` online so {product} can install a coexisting classic copy",
+                path.display()
+            );
+        }
+        GrokBinaryResolution::Missing => {
+            println!(
+                "warning: official `grok` binary was not found on PATH, in {}, or in {}; install it before running `grok`",
+                paths.grok_home.join("bin").display(),
+                paths.home.join(".local").join("bin").display()
+            );
+        }
     }
 
     // Activate background proxy and wait for readiness (unless skip-start is set).
     let binary_changed = crate::binary_changed_during_initialization(
         std::env::var(BRAND.env.binary_updated).ok().as_deref(),
-    );
-    let skipped = crate::should_skip_initialization_proxy_start(
-        std::env::var(BRAND.env.skip_start).ok().as_deref(),
     );
     let desired = GrokListenerConfig::gateway(activation.generation, activation.config_digest);
     match single {
@@ -1546,11 +2152,17 @@ fn status(paths: &Paths) -> Result<()> {
                         "  gateway: host {}",
                         agy_cli::gateway_url_host(&creds.base_url)
                     );
-                    let auth_path = paths.auth_json();
+                    let search = std::env::var_os("PATH").unwrap_or_default();
+                    let (auth_path, isolated) =
+                        paths.effective_auth_json_with(&search, paths.grok_home_explicit());
                     let auth_state = match read_auth_file(&auth_path) {
                         AuthFileRead::Map { map, .. } => match map.get(XAI_AUTH_SCOPE) {
                             Some(entry) if entry_matches_creds(entry, &creds) => {
-                                "matches current placeholder".to_string()
+                                if isolated {
+                                    "matches current placeholder (isolated coexistence)".to_string()
+                                } else {
+                                    "matches current placeholder".to_string()
+                                }
                             }
                             Some(_) => format!(
                                 "does not match active placeholder (run `{bin} init-grok --base-url <url> --replace`)"
@@ -1593,9 +2205,31 @@ fn status(paths: &Paths) -> Result<()> {
     };
     println!("  shim: {shim_state}");
     let search = std::env::var_os("PATH").unwrap_or_default();
-    match find_real_grok(&search, &paths.home, &paths.grok_home, &shims) {
-        Some(real) => println!("  official grok: {}", real.display()),
-        None => println!("  official grok: not found on PATH"),
+    match resolve_grok_binary(paths, &search) {
+        GrokBinaryResolution::ManagedClassic {
+            path,
+            version,
+            coexisting_unified: Some(unified),
+        } => println!(
+            "  official grok: {} ({version}; coexisting with [unified] at {})",
+            path.display(),
+            unified.display()
+        ),
+        GrokBinaryResolution::ManagedClassic { path, version, .. } => {
+            println!("  official grok: {} ({version}, managed)", path.display())
+        }
+        GrokBinaryResolution::SystemClassic { path, version } => {
+            if version.is_empty() {
+                println!("  official grok: {}", path.display());
+            } else {
+                println!("  official grok: {} ({version})", path.display());
+            }
+        }
+        GrokBinaryResolution::UnifiedOnly { path, version } => println!(
+            "  official grok: {} ({version} — incompatible [unified] build; rerun `{bin} init-grok` to install coexisting classic grok)",
+            path.display()
+        ),
+        GrokBinaryResolution::Missing => println!("  official grok: not found on PATH"),
     }
     let _ = product;
     Ok(())
@@ -1658,7 +2292,8 @@ fn logout(paths: &Paths) -> Result<()> {
     );
     let has_gw_creds = gw_store::gateway_store_has_creds(gw.as_ref());
     let has_endpoint = paths.root.join(gw_store::ENDPOINT_FILE).exists();
-    let auth_path = paths.auth_json();
+    let default_auth_path = paths.auth_json();
+    let managed_auth_path = paths.managed_grok_home().join("auth.json");
 
     // 1. Disable listener marker if Gateway mode is active.
     let disabled_cfg = match listener {
@@ -1673,15 +2308,37 @@ fn logout(paths: &Paths) -> Result<()> {
     if has_gw_creds {
         gw_store::retire_gateway_credentials(&paths.root)?;
     }
-    // 3. Attempt removing placeholder scope from auth.json, but preserve any
-    // error until after step 4 so a read-only auth.json directory never skips
-    // shutting down a live Grok listener holding the API key in memory.
+    // 3. Attempt removing placeholder scope from auth.json (isolated managed
+    // grok-home if present, plus default auth.json if it still holds our
+    // recorded placeholder), preserving any error until after step 4 so a
+    // read-only auth.json directory never skips shutting down a live listener.
     let gw_after = gw_store::read_gateway_inspect(&paths.root).ok().flatten();
-    let auth_cleanup =
-        remove_placeholder_from_auth_json(&auth_path, gw_after.as_ref().or(gw.as_ref()));
-    if let Ok(ref msg) = auth_cleanup {
-        println!("{msg}");
-    }
+    let gw_ref = gw_after.as_ref().or(gw.as_ref());
+    let managed_cleanup = if managed_auth_path != default_auth_path
+        && std::fs::symlink_metadata(&managed_auth_path).is_ok()
+    {
+        let res = remove_placeholder_from_auth_json(&managed_auth_path, gw_ref);
+        if let Ok(ref msg) = res {
+            println!("{msg}");
+        }
+        Some(res)
+    } else {
+        None
+    };
+    let auth_cleanup = if managed_cleanup.is_some()
+        && !matches!(
+            read_auth_file(&default_auth_path),
+            AuthFileRead::Map { map, .. }
+                if map.get(XAI_AUTH_SCOPE).is_some_and(|e| entry_is_recorded_ours(e, gw_ref))
+        ) {
+        Ok(String::new())
+    } else {
+        let res = remove_placeholder_from_auth_json(&default_auth_path, gw_ref);
+        if let Ok(ref msg) = res {
+            println!("{msg}");
+        }
+        res
+    };
 
     // 4. Stop standalone Grok-only service or reload mixed-mode service ONLY
     // when Grok was active, had credentials, or still has an endpoint record
@@ -1755,6 +2412,9 @@ fn logout(paths: &Paths) -> Result<()> {
         }
     }
 
+    if let Some(res) = managed_cleanup {
+        res?;
+    }
     auth_cleanup?;
 
     println!(
@@ -1790,31 +2450,62 @@ fn informational(args: &[String]) -> bool {
 
 fn grok_command(paths: &Paths, route: Option<(SocketAddr, &str)>) -> Result<std::process::Command> {
     let search = std::env::var_os("PATH").unwrap_or_default();
+    let explicit = paths.grok_home_explicit();
+    grok_command_with(paths, &search, explicit, route)
+}
+
+fn grok_command_with(
+    paths: &Paths,
+    search: &OsStr,
+    explicit_grok_home: bool,
+    route: Option<(SocketAddr, &str)>,
+) -> Result<std::process::Command> {
+    let bin = BRAND.binary_name;
+    let product = BRAND.product_name;
     let depth = current_depth();
     if depth >= MAX_DEPTH {
         bail!(
             "the grok entry started itself again; the grok binary it found is not the official program"
         );
     }
-    let real = find_real_grok(&search, &paths.home, &paths.grok_home, &paths.shims()).with_context(
-        || {
-            format!(
-                "the official `grok` binary was not found on PATH, in {}, or in {}; install it first",
-                paths.grok_home.join("bin").display(),
-                paths.home.join(".local").join("bin").display()
-            )
-        },
-    )?;
+    let real = match resolve_grok_binary(paths, search) {
+        GrokBinaryResolution::ManagedClassic { path, .. }
+        | GrokBinaryResolution::SystemClassic { path, .. } => path,
+        GrokBinaryResolution::UnifiedOnly { path, version } => bail!(
+            "found [unified] grok ({version}) at {}, which uses api2.cursor.sh instead of xAI OAuth; rerun `{bin} init-grok` to install a coexisting classic grok under {} (your existing [unified] grok and ~/.grok/auth.json will not be modified)",
+            path.display(),
+            paths.managed_grok_bin_dir().display()
+        ),
+        GrokBinaryResolution::Missing => bail!(
+            "the official `grok` binary was not found on PATH, in {}, or in {}; rerun `{bin} init-grok` or install classic grok from https://x.ai/cli ({product} keeps it isolated)",
+            paths.grok_home.join("bin").display(),
+            paths.home.join(".local").join("bin").display()
+        ),
+    };
+    let (effective_home, isolated) = paths.effective_grok_home_with(search, explicit_grok_home);
+    let grok_home_override = isolated.then_some(effective_home.as_path());
     let mut command = std::process::Command::new(real);
     let (remove, set) = match route {
-        Some((endpoint, ca)) => child_environment(endpoint, ca, &search, &paths.shims(), depth),
-        None => (
-            CONFLICTING_ENV.to_vec(),
-            vec![
-                (depth_variable().into(), (depth + 1).to_string().into()),
-                ("PATH".into(), path_without(&search, &paths.shims())),
-            ],
+        Some((endpoint, ca)) => child_environment_with_home(
+            endpoint,
+            ca,
+            search,
+            &paths.shims(),
+            depth,
+            grok_home_override,
         ),
+        None => {
+            let mut rem = CONFLICTING_ENV.to_vec();
+            let mut set_env = vec![
+                (depth_variable().into(), (depth + 1).to_string().into()),
+                ("PATH".into(), path_without(search, &paths.shims())),
+            ];
+            if let Some(isolated_home) = grok_home_override {
+                rem.push("GROK_AUTH_PATH");
+                set_env.push(("GROK_HOME".into(), isolated_home.as_os_str().to_os_string()));
+            }
+            (rem, set_env)
+        }
     };
     for name in remove {
         command.env_remove(name);
@@ -1900,7 +2591,8 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
             "Grok Gateway configuration is invalid ({reason}); run `{bin} init-grok --base-url <url>` to repair it"
         ),
     };
-    let auth_path = paths.auth_json();
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let (auth_path, _) = paths.effective_auth_json_with(&search, paths.grok_home_explicit());
     match read_auth_file(&auth_path) {
         AuthFileRead::Map { map, .. }
             if map
@@ -1957,9 +2649,41 @@ pub(crate) fn check_grok_with(
             return None;
         }
     };
-    match find_real_grok(search, &paths.home, &paths.grok_home, &paths.shims()) {
-        Some(real) => report.ok("official grok", real.display().to_string()),
-        None => report.warn(
+    match resolve_grok_binary(paths, search) {
+        GrokBinaryResolution::ManagedClassic {
+            path,
+            version,
+            coexisting_unified: Some(unified),
+        } => report.ok(
+            "official grok",
+            format!(
+                "{} ({version}; coexisting with [unified] at {})",
+                path.display(),
+                unified.display()
+            ),
+        ),
+        GrokBinaryResolution::ManagedClassic { path, version, .. } => report.ok(
+            "official grok",
+            format!("{} ({version}, managed)", path.display()),
+        ),
+        GrokBinaryResolution::SystemClassic { path, version } => {
+            if version.is_empty() {
+                report.ok("official grok", path.display().to_string());
+            } else {
+                report.ok(
+                    "official grok",
+                    format!("{} ({version})", path.display()),
+                );
+            }
+        }
+        GrokBinaryResolution::UnifiedOnly { path, version } => report.error(
+            "official grok",
+            format!(
+                "{} is Cursor [unified] ({version}), which uses api2.cursor.sh instead of xAI OAuth; rerun `{bin} init-grok` to install a coexisting classic grok",
+                path.display()
+            ),
+        ),
+        GrokBinaryResolution::Missing => report.warn(
             "official grok",
             format!(
                 "official `grok` binary not found on PATH, in {}, or in {}",
@@ -2008,17 +2732,23 @@ pub(crate) fn check_grok_with(
                         "Grok Gateway",
                         format!("host {}", agy_cli::gateway_url_host(&creds.base_url)),
                     );
-                    let auth_path = paths.auth_json();
+                    let (auth_path, isolated) =
+                        paths.effective_auth_json_with(search, paths.grok_home_explicit());
                     match read_auth_file(&auth_path) {
                         AuthFileRead::Map { map, .. }
                             if map
                                 .get(XAI_AUTH_SCOPE)
                                 .is_some_and(|e| entry_matches_creds(e, &creds)) =>
                         {
-                            report.ok(
-                                "grok auth.json",
-                                format!("{} matches active placeholder", auth_path.display()),
-                            );
+                            let detail = if isolated {
+                                format!(
+                                    "{} matches active placeholder (isolated coexistence)",
+                                    auth_path.display()
+                                )
+                            } else {
+                                format!("{} matches active placeholder", auth_path.display())
+                            };
+                            report.ok("grok auth.json", detail);
                         }
                         AuthFileRead::Missing => report.error(
                             "grok auth.json",

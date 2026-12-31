@@ -677,14 +677,21 @@ pub(crate) fn is_grok_file(name: &str) -> bool {
 /// discovery between planning and confirmation).
 /// Zero side effects: creates no files or locks.
 pub(crate) fn has_any_grok_state(dir: &Path) -> bool {
-    let state_present = [GATEWAY_FILE, LISTENER_FILE, ENDPOINT_FILE, SHELL_STATE_FILE]
-        .iter()
-        .any(|name| {
-            !matches!(
-                std::fs::symlink_metadata(dir.join(name)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            )
-        });
+    let state_present = [
+        GATEWAY_FILE,
+        LISTENER_FILE,
+        ENDPOINT_FILE,
+        SHELL_STATE_FILE,
+        crate::grok_cli::MANAGED_GROK_CLI_DIR,
+        crate::grok_cli::MANAGED_GROK_HOME_DIR,
+    ]
+    .iter()
+    .any(|name| {
+        !matches!(
+            std::fs::symlink_metadata(dir.join(name)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    });
     if state_present {
         return true;
     }
