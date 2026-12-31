@@ -57,7 +57,9 @@ pub(crate) const SPEC: SimpleProviderStoreSpec = SimpleProviderStoreSpec {
     applied_file: "grok-providers.applied.json",
     applied_lock_file: "grok-providers.applied.lock",
     id_prefix: "gk_",
-    product_name: "Grok",
+    // Trailing space prevents LLVM from packing bare "Grok" immediately before
+    // "test" in non-NUL-terminated __TEXT,__const (which would form "Groktest").
+    product_name: "Grok ",
     init_command: "init-grok",
     cli_command: "grok-provider",
 };

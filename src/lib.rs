@@ -7199,15 +7199,29 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
             Err(err) => report.error("local proxy MITM", format!("{err:#}")),
         }
         if only_sidecar {
-            let sidecar_probes: Vec<(&str, &str)> = [
+            let sidecar_probes: Vec<(&str, &str, &str, &str)> = [
                 agy_gateway_url
                     .as_deref()
                     .filter(|u| !u.trim().is_empty())
-                    .map(|u| ("Antigravity Gateway health", u)),
+                    .map(|u| {
+                        (
+                            "Antigravity Gateway health",
+                            "Antigravity health-check",
+                            "Antigravity group or account availability",
+                            u,
+                        )
+                    }),
                 grok_gateway_url
                     .as_deref()
                     .filter(|u| !u.trim().is_empty())
-                    .map(|u| ("Grok Gateway health", u)),
+                    .map(|u| {
+                        (
+                            "Grok Gateway health",
+                            "Grok health-check",
+                            "Grok group or account availability",
+                            u,
+                        )
+                    }),
             ]
             .into_iter()
             .flatten()
@@ -7224,7 +7238,8 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
                 if let Some(message) = egress.upstream.unavailable() {
                     report.error("upstream proxy", message);
                 }
-                for (health_label, health_base) in sidecar_probes {
+                for (health_label, client_label, availability_label, health_base) in sidecar_probes
+                {
                     if let Ok(upstream_proxy::Route::Proxy(endpoint)) =
                         upstream_proxy::route_for_url_blocking(&egress.upstream, health_base)
                         && let Some(address) = endpoint.loopback_address()
@@ -7245,7 +7260,12 @@ fn run_doctor(target: DoctorTarget) -> Result<()> {
                             report.error(&egress_label, format!("{health_base}: {error:#}"))
                         }
                     }
-                    match runtime.block_on(check_antigravity_gateway_health(health_base, &egress)) {
+                    match runtime.block_on(check_sidecar_gateway_health(
+                        health_base,
+                        &egress,
+                        client_label,
+                        availability_label,
+                    )) {
                         Ok(AntigravityHealth::Ok(msg)) => report.ok(health_label, msg),
                         Ok(AntigravityHealth::ReachableUnverified(msg)) => {
                             report.warn(health_label, msg)
@@ -8876,12 +8896,14 @@ enum AntigravityHealth {
     ReachableUnverified(String),
 }
 
-/// Dedicated Antigravity Gateway `/health` check (`B12`): never gives
+/// Dedicated sidecar Gateway `/health` check (`B12`): never gives
 /// Claude-specific advice and separates HTTP 2xx from reachable-but-unverified
 /// 401/403/404 responses and transport/5xx errors.
-async fn check_antigravity_gateway_health(
+async fn check_sidecar_gateway_health(
     base_url: &str,
     egress: &Egress,
+    client_label: &str,
+    availability_label: &str,
 ) -> Result<AntigravityHealth> {
     let health_url = format!("{}/health", base_url.trim().trim_end_matches('/'));
     let response = egress
@@ -8889,7 +8911,7 @@ async fn check_antigravity_gateway_health(
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .context("failed to build Antigravity health-check HTTP client")?
+        .with_context(|| format!("failed to build {client_label} HTTP client"))?
         .get(&health_url)
         .send()
         .await
@@ -8897,12 +8919,12 @@ async fn check_antigravity_gateway_health(
     let status = response.status();
     if status.is_success() {
         return Ok(AntigravityHealth::Ok(format!(
-            "GET {health_url} returned {status} (checks Gateway /health only; does not verify Antigravity group or account availability)"
+            "GET {health_url} returned {status} (checks Gateway /health only; does not verify {availability_label})"
         )));
     }
     if matches!(status.as_u16(), 401 | 403 | 404) {
         return Ok(AntigravityHealth::ReachableUnverified(format!(
-            "GET {health_url} returned {status}: Gateway host is reachable over HTTP, but /health is unverified (does not verify Antigravity group or account availability)"
+            "GET {health_url} returned {status}: Gateway host is reachable over HTTP, but /health is unverified (does not verify {availability_label})"
         )));
     }
     bail!("GET {health_url} returned {status}")

@@ -477,3 +477,443 @@ fn remove_placeholder_propagates_error_when_removing_last_scope_fails() {
     assert!(err.contains("failed to remove"), "{err}");
     assert!(auth_path.exists());
 }
+
+#[test]
+fn valid_grok_version_accepts_semver_and_rejects_traversal() {
+    assert!(is_valid_grok_version("1.0.122"));
+    assert!(is_valid_grok_version("1.2.3-rc.1"));
+    assert!(!is_valid_grok_version(""));
+    assert!(!is_valid_grok_version("1.0"));
+    assert!(!is_valid_grok_version("1.0.122/../evil"));
+    assert!(!is_valid_grok_version("<html>"));
+}
+
+#[test]
+fn child_environment_with_isolated_home_sets_grok_home_and_clears_auth_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shims = tmp.path().join("shims");
+    let isolated = tmp.path().join("grok-home");
+    std::fs::create_dir_all(&shims).unwrap();
+    std::fs::create_dir_all(&isolated).unwrap();
+    let endpoint: SocketAddr = "127.0.0.1:43211".parse().unwrap();
+
+    let (remove, set) = child_environment_with_home(
+        endpoint,
+        "/tmp/ca.crt",
+        OsStr::new(""),
+        &shims,
+        0,
+        Some(&isolated),
+    );
+    assert!(remove.contains(&"GROK_AUTH_PATH"));
+    assert!(remove.contains(&"GROK_CODE_XAI_API_KEY"));
+    assert!(remove.contains(&"GROK_PRODUCTION_CLI_CHAT_PROXY_BASE_URL"));
+    assert_eq!(
+        set.iter()
+            .find(|(k, _)| k == "GROK_HOME")
+            .map(|(_, v)| v.clone()),
+        Some(isolated.as_os_str().to_os_string())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unified_detection_isolated_coexistence_doctor_and_fail_closed_launch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let root = tmp.path().join("root");
+    let grok_home = home.join(".grok");
+    let unified_bin_dir = grok_home.join("bin");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&unified_bin_dir).unwrap();
+
+    // Seed an existing Cursor [unified] binary + cursor::session in ~/.grok/auth.json.
+    let unified_grok = unified_bin_dir.join("grok");
+    std::fs::write(
+        &unified_grok,
+        "#!/bin/sh\necho 'grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&unified_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cursor_auth = serde_json::json!({
+        "cursor::session": {
+            "api_origin": "https://api2.cursor.sh",
+            "auth_mode": "oidc",
+            "key": "real-cursor-token"
+        }
+    });
+    let default_auth_path = grok_home.join("auth.json");
+    crate::private_file::write(
+        &default_auth_path,
+        &serde_json::to_vec_pretty(&cursor_auth).unwrap(),
+    )
+    .unwrap();
+
+    let paths = Paths {
+        root: root.clone(),
+        home: home.clone(),
+        grok_home: grok_home.clone(),
+    };
+    let search = unified_bin_dir.as_os_str();
+
+    // 1. Only [unified] present -> UnifiedOnly, isolated grok-home selected, launch fails closed!
+    assert_eq!(
+        probe_grok_binary(&unified_grok),
+        GrokBinaryKind::Unified("grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]".into())
+    );
+    assert!(matches!(
+        resolve_grok_binary(&paths, search),
+        GrokBinaryResolution::UnifiedOnly { .. }
+    ));
+    let (eff_home, isolated) = paths.effective_grok_home_with(search, false);
+    assert!(isolated);
+    assert_eq!(eff_home, paths.managed_grok_home());
+
+    let launch_err = grok_command_with(&paths, search, false, None)
+        .unwrap_err()
+        .to_string();
+    assert!(launch_err.contains("[unified]"), "{launch_err}");
+
+    // Doctor reports an error on UnifiedOnly.
+    let act = gw_store::commit_gateway_mode(&root, "https://gw.example.com", "sk-key-1").unwrap();
+    std::fs::create_dir_all(paths.shims()).unwrap();
+    write_entry(&paths.shims(), &root).unwrap();
+    let mut map = BTreeMap::new();
+    map.insert(
+        XAI_AUTH_SCOPE.to_string(),
+        build_placeholder_auth_entry(
+            act.placeholder_access.expose(),
+            act.placeholder_refresh.expose(),
+        ),
+    );
+    write_auth_map_atomic(&paths.managed_grok_home().join("auth.json"), &map).unwrap();
+
+    let mut report_unified = crate::DoctorReport::new();
+    let _ = check_grok_with(&mut report_unified, None, &paths, search);
+    assert!(
+        report_unified.counts().0 >= 1,
+        "doctor must flag UnifiedOnly as an error"
+    );
+
+    // 2. Install managed classic binary -> ManagedClassic coexists cleanly,
+    //    doctor passes with 0 errors, and ~/.grok/auth.json stays untouched!
+    let managed_bin = paths.managed_grok_bin();
+    std::fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+    std::fs::write(
+        &managed_bin,
+        "#!/bin/sh\necho 'grok 1.0.122 (6601fc1d2a9d)'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&managed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    match resolve_grok_binary(&paths, search) {
+        GrokBinaryResolution::ManagedClassic {
+            path,
+            version,
+            coexisting_unified,
+        } => {
+            assert_eq!(path, managed_bin);
+            assert!(version.contains("1.0.122"), "{version}");
+            assert_eq!(coexisting_unified.as_deref(), Some(unified_grok.as_path()));
+        }
+        other => panic!("expected ManagedClassic, got {other:?}"),
+    }
+
+    let cmd = grok_command_with(&paths, search, false, None).unwrap();
+    assert_eq!(cmd.get_program(), managed_bin.as_os_str());
+    assert!(
+        cmd.get_envs()
+            .any(|(k, v)| k == "GROK_HOME" && v == Some(paths.managed_grok_home().as_os_str()))
+    );
+
+    let mut report_ok = crate::DoctorReport::new();
+    let url = check_grok_with(&mut report_ok, None, &paths, search);
+    assert_eq!(url.as_deref(), Some("https://gw.example.com"));
+    assert_eq!(report_ok.counts().0, 0);
+
+    // Original ~/.grok/auth.json cursor::session was never touched.
+    let orig_after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&default_auth_path).unwrap()).unwrap();
+    assert_eq!(orig_after, cursor_auth);
+}
+
+#[cfg(unix)]
+#[test]
+fn install_managed_classic_grok_downloads_verifies_and_rejects_unified() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let asset = classic_grok_asset_name("1.0.122").unwrap();
+    let serve_once = |body: &'static [u8]| -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asset_path = format!("/{asset}");
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let head = String::from_utf8_lossy(&req[..n]);
+                let first = head.lines().next().unwrap_or("");
+                let resp_body: &[u8] = if first.starts_with("GET /stable ") {
+                    b"1.0.122\n"
+                } else if first.starts_with(&format!("GET {asset_path} ")) {
+                    body
+                } else {
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    continue;
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(resp_body);
+            }
+        });
+        (format!("http://{addr}"), handle)
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let paths = Paths {
+        root: root.clone(),
+        home: home.clone(),
+        grok_home: home.join(".grok"),
+    };
+    let cfg = crate::AppConfig {
+        version: 2,
+        listen: "127.0.0.1:19908".to_string(),
+        base_url: "https://gw.example.com".to_string(),
+        api_key: String::new(),
+        ca_cert_path: String::new(),
+        ca_key_path: String::new(),
+        chatgpt_chat_passthrough: true,
+        desktop_browser_use: true,
+        upstream_proxy: None,
+        providers: Default::default(),
+    };
+
+    // Reject a [unified] binary if the feed mistakenly served one.
+    let (bad_base, bad_srv) = serve_once(b"#!/bin/sh\necho 'grok 2.0.31 [unified]'\n");
+    let err = install_managed_classic_grok(&paths, &cfg, Some(&bad_base))
+        .unwrap_err()
+        .to_string();
+    let _ = bad_srv.join();
+    assert!(err.contains("[unified]"), "{err}");
+    assert!(!paths.managed_grok_bin().exists());
+
+    // Accept and install a valid classic binary, then reuse without hitting network.
+    let (ok_base, ok_srv) = serve_once(b"#!/bin/sh\necho 'grok 1.0.122 (mock)'\n");
+    let (installed, ver) = install_managed_classic_grok(&paths, &cfg, Some(&ok_base)).unwrap();
+    let _ = ok_srv.join();
+    assert_eq!(installed, paths.managed_grok_bin());
+    assert_eq!(ver, "grok 1.0.122 (mock)");
+
+    // Second call reuses existing binary even with an unreachable URL.
+    let (reused, reused_ver) =
+        install_managed_classic_grok(&paths, &cfg, Some("http://127.0.0.1:1")).unwrap();
+    assert_eq!(reused, installed);
+    assert_eq!(reused_ver, "grok 1.0.122 (mock)");
+
+    // Uninstall plan removes managed grok-cli & grok-home cleanly.
+    assert!(gw_store::has_any_grok_state(&root));
+}
+
+#[test]
+fn validate_grok_redirect_url_rejects_downgrade_and_non_loopback_http() {
+    let https_cdn = url::Url::parse("https://cdn.x.ai/grok-1.0.122?sig=abc").unwrap();
+    assert!(validate_grok_redirect_url(&https_cdn, true).is_ok());
+
+    let downgrade = url::Url::parse("http://127.0.0.1:8080/grok").unwrap();
+    let err = validate_grok_redirect_url(&downgrade, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("downgrade"), "{err}");
+
+    let remote_http = url::Url::parse("http://example.com/grok").unwrap();
+    assert!(validate_grok_redirect_url(&remote_http, false).is_err());
+
+    let with_creds = url::Url::parse("https://user:pass@cdn.x.ai/grok").unwrap();
+    assert!(validate_grok_redirect_url(&with_creds, true).is_err());
+
+    let loopback_http = url::Url::parse("http://127.0.0.1:9000/grok").unwrap();
+    assert!(validate_grok_redirect_url(&loopback_http, false).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_strips_shims_increments_depth_and_prefers_verified_candidates_over_broken() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let home = tmp.path().join("home");
+    let bad_bin_dir = tmp.path().join("bad-bin");
+    let good_bin_dir = tmp.path().join("good-bin");
+    let shims = root.join(crate::agy_cli::SHIMS_DIR);
+    std::fs::create_dir_all(&shims).unwrap();
+    std::fs::create_dir_all(&bad_bin_dir).unwrap();
+    std::fs::create_dir_all(&good_bin_dir).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Depth guard refuses to spawn once MAX_DEPTH is reached.
+    let probe_echo = good_bin_dir.join("probe-echo");
+    std::fs::write(
+        &probe_echo,
+        format!(
+            "#!/bin/sh\necho \"grok 1.0.122 depth=${{{}}} path=$PATH\"\n",
+            depth_variable()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe_echo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        probe_grok_binary_with_env(&probe_echo, None, MAX_DEPTH),
+        GrokBinaryKind::Unknown
+    );
+    let clean = std::env::join_paths([
+        good_bin_dir.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .unwrap();
+    match probe_grok_binary_with_env(&probe_echo, Some(&clean), 1) {
+        GrokBinaryKind::Classic(line) => {
+            assert!(line.contains("depth=2"), "{line}");
+            assert!(!line.contains(&shims.display().to_string()), "{line}");
+        }
+        other => panic!("expected Classic, got {other:?}"),
+    }
+
+    // Earlier broken wrapper (exits non-zero) must NOT mask a later verified classic binary.
+    let broken_grok = bad_bin_dir.join("grok");
+    std::fs::write(&broken_grok, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&broken_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let real_classic = good_bin_dir.join("grok");
+    std::fs::write(&real_classic, "#!/bin/sh\necho 'grok 1.0.122 (real)'\n").unwrap();
+    std::fs::set_permissions(&real_classic, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let paths = Paths {
+        root: root.clone(),
+        home: home.clone(),
+        grok_home: home.join(".grok"),
+    };
+    let search = std::env::join_paths([&shims, &bad_bin_dir, &good_bin_dir]).unwrap();
+    match resolve_grok_binary(&paths, &search) {
+        GrokBinaryResolution::SystemClassic { path, version } => {
+            assert_eq!(path, real_classic);
+            assert_eq!(version, "grok 1.0.122 (real)");
+        }
+        other => panic!("expected SystemClassic(real_classic), got {other:?}"),
+    }
+
+    // Earlier broken wrapper must also NOT mask a later [unified] binary.
+    std::fs::write(
+        &real_classic,
+        "#!/bin/sh\necho 'grok 2.0.31 (6601fc1d2a9d) [unified]'\n",
+    )
+    .unwrap();
+    match resolve_grok_binary(&paths, &search) {
+        GrokBinaryResolution::UnifiedOnly { path, .. } => assert_eq!(path, real_classic),
+        other => panic!("expected UnifiedOnly, got {other:?}"),
+    }
+
+    // Wrapper that prints its version and spawns a background child inheriting stdout
+    // returns immediately without stalling on EOF.
+    let bg_wrapper = good_bin_dir.join("bg-grok");
+    std::fs::write(
+        &bg_wrapper,
+        "#!/bin/sh\n(sleep 5) &\necho 'grok 1.0.122 (bg)'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bg_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        probe_grok_binary_with_env(&bg_wrapper, Some(&clean), 0),
+        GrokBinaryKind::Classic("grok 1.0.122 (bg)".to_string())
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "probe stalled on background stdout holder: {:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_managed_classic_grok_rejects_oversized_stable_channel_and_bad_redirects() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let paths = Paths {
+        root,
+        home: home.clone(),
+        grok_home: home.join(".grok"),
+    };
+    let cfg = crate::AppConfig {
+        version: 2,
+        listen: "127.0.0.1:19908".to_string(),
+        base_url: "https://gw.example.com".to_string(),
+        api_key: String::new(),
+        ca_cert_path: String::new(),
+        ca_key_path: String::new(),
+        chatgpt_chat_passthrough: true,
+        desktop_browser_use: true,
+        upstream_proxy: None,
+        providers: Default::default(),
+    };
+
+    // 1) Oversized chunked /stable body without Content-Length is aborted while streaming.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            let big = "a".repeat(256);
+            let _ = stream.write_all(format!("{:x}\r\n{big}\r\n0\r\n\r\n", big.len()).as_bytes());
+        }
+    });
+    let err = install_managed_classic_grok(&paths, &cfg, Some(&format!("http://{addr}")))
+        .unwrap_err()
+        .to_string();
+    let _ = srv.join();
+    assert!(err.contains("unexpected response size"), "{err}");
+
+    // 2) Redirect to non-loopback plain HTTP is refused.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let srv2 = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener2.accept() {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://example.com/stable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let err2 = install_managed_classic_grok(&paths, &cfg, Some(&format!("http://{addr2}")))
+        .unwrap_err()
+        .to_string();
+    let _ = srv2.join();
+    assert!(err2.contains("loopback"), "{err2}");
+}

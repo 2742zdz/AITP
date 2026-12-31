@@ -2032,66 +2032,7 @@ fn plan_grok(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
         return Ok(());
     }
 
-    match auth_read {
-        AuthFileRead::Missing => {}
-        AuthFileRead::NotRegular => plan.note(
-            Area::Grok,
-            auth_path.display().to_string(),
-            Outcome::Kept("not a regular file; nothing is removed through it".into()),
-        ),
-        AuthFileRead::Unusable(why) => plan.note(
-            Area::Grok,
-            auth_path.display().to_string(),
-            Outcome::Kept(format!("not checked ({why}); grok's own file")),
-        ),
-        AuthFileRead::Map { mut map, raw } => {
-            if let Some(entry) = map.get(XAI_AUTH_SCOPE)
-                && grok_cli::entry_is_recorded_ours(entry, gw.as_ref())
-            {
-                map.remove(XAI_AUTH_SCOPE);
-                let (text, replacement) = if map.is_empty() {
-                    (
-                        format!(
-                            "remove {} (grok's placeholder sign-in through {brand_product})",
-                            auth_path.display(),
-                            brand_product = BRAND.product_name
-                        ),
-                        None,
-                    )
-                } else {
-                    let mut next = serde_json::to_vec_pretty(&map)?;
-                    next.push(b'\n');
-                    (
-                        format!(
-                            "edit {}: remove {brand_product} Grok placeholder scope",
-                            auth_path.display(),
-                            brand_product = BRAND.product_name
-                        ),
-                        Some(next),
-                    )
-                };
-                plan.act(
-                    Area::Grok,
-                    text,
-                    Action::Edit {
-                        path: auth_path.clone(),
-                        original: raw,
-                        replacement,
-                        private: true,
-                    },
-                );
-            } else if map.contains_key(XAI_AUTH_SCOPE) {
-                plan.note(
-                    Area::Grok,
-                    auth_path.display().to_string(),
-                    Outcome::Kept(format!(
-                        "not this {brand_product} home's sign-in",
-                        brand_product = BRAND.product_name
-                    )),
-                );
-            }
-        }
-    }
+    plan_grok_auth_cleanup(&auth_path, auth_read, gw.as_ref(), plan)?;
 
     let state = grok_cli::read_shell_state_inspect(root);
     for record in &state.files {
@@ -2273,9 +2214,113 @@ fn plan_grok(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
         Err(_) => {}
     }
 
+    let managed_cli = root.join(grok_cli::MANAGED_GROK_CLI_DIR);
+    match fs::symlink_metadata(&managed_cli) {
+        Ok(meta) if meta.is_dir() => plan.remove_tree(Area::Grok, managed_cli),
+        Ok(_) => plan.note(
+            Area::Grok,
+            managed_cli.display().to_string(),
+            Outcome::Kept("not a directory; nothing is removed through it".into()),
+        ),
+        Err(_) => {}
+    }
+
+    // Isolated GROK_HOME may contain user sessions, config, backups, or
+    // unrelated auth scopes: clean only our placeholder scope and remove the
+    // directory only if empty afterward.
+    let managed_home = root.join(grok_cli::MANAGED_GROK_HOME_DIR);
+    match fs::symlink_metadata(&managed_home) {
+        Ok(meta) if meta.is_dir() => {
+            let managed_auth = managed_home.join("auth.json");
+            if managed_auth != auth_path {
+                let managed_read = grok_cli::read_auth_file(&managed_auth);
+                plan_grok_auth_cleanup(&managed_auth, managed_read, gw.as_ref(), plan)?;
+            }
+            plan.remove_empty_dir(Area::Grok, managed_home);
+        }
+        Ok(_) => plan.note(
+            Area::Grok,
+            managed_home.display().to_string(),
+            Outcome::Kept("not a directory; nothing is removed through it".into()),
+        ),
+        Err(_) => {}
+    }
+
     #[cfg(windows)]
     if state.windows_path_entry.is_some() {
         plan_windows_user_path_in(&shims, Area::Grok, plan)?;
+    }
+    Ok(())
+}
+
+fn plan_grok_auth_cleanup(
+    auth_path: &Path,
+    auth_read: crate::grok_cli::AuthFileRead,
+    gw: Option<&crate::grok_gateway::GrokGatewayStoreFile>,
+    plan: &mut Plan,
+) -> Result<()> {
+    use crate::grok_cli::{self, AuthFileRead};
+    use crate::grok_gateway::XAI_AUTH_SCOPE;
+
+    match auth_read {
+        AuthFileRead::Missing => {}
+        AuthFileRead::NotRegular => plan.note(
+            Area::Grok,
+            auth_path.display().to_string(),
+            Outcome::Kept("not a regular file; nothing is removed through it".into()),
+        ),
+        AuthFileRead::Unusable(why) => plan.note(
+            Area::Grok,
+            auth_path.display().to_string(),
+            Outcome::Kept(format!("not checked ({why}); grok's own file")),
+        ),
+        AuthFileRead::Map { mut map, raw } => {
+            if let Some(entry) = map.get(XAI_AUTH_SCOPE)
+                && grok_cli::entry_is_recorded_ours(entry, gw)
+            {
+                map.remove(XAI_AUTH_SCOPE);
+                let (text, replacement) = if map.is_empty() {
+                    (
+                        format!(
+                            "remove {} (grok's placeholder sign-in through {brand_product})",
+                            auth_path.display(),
+                            brand_product = BRAND.product_name
+                        ),
+                        None,
+                    )
+                } else {
+                    let mut next = serde_json::to_vec_pretty(&map)?;
+                    next.push(b'\n');
+                    (
+                        format!(
+                            "edit {}: remove {brand_product} Grok placeholder scope",
+                            auth_path.display(),
+                            brand_product = BRAND.product_name
+                        ),
+                        Some(next),
+                    )
+                };
+                plan.act(
+                    Area::Grok,
+                    text,
+                    Action::Edit {
+                        path: auth_path.to_path_buf(),
+                        original: raw,
+                        replacement,
+                        private: true,
+                    },
+                );
+            } else if map.contains_key(XAI_AUTH_SCOPE) {
+                plan.note(
+                    Area::Grok,
+                    auth_path.display().to_string(),
+                    Outcome::Kept(format!(
+                        "not this {brand_product} home's sign-in",
+                        brand_product = BRAND.product_name
+                    )),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -6384,6 +6429,11 @@ mod tests {
                 act.placeholder_access.expose(),
                 act.placeholder_refresh.expose(),
             ),
+            "cursor::session": {
+                "api_origin": "https://api2.cursor.sh",
+                "auth_mode": "oidc",
+                "key": "cursor-token"
+            },
             "https://other.idp.example::cid": {
                 "key": "other-token",
                 "auth_mode": "oidc"
@@ -6391,6 +6441,27 @@ mod tests {
         });
         crate::private_file::write(&auth_path, &serde_json::to_vec_pretty(&mixed_auth).unwrap())
             .unwrap();
+        let managed_cli_bin = root
+            .join(crate::grok_cli::MANAGED_GROK_CLI_DIR)
+            .join("bin")
+            .join("grok");
+        fs::create_dir_all(managed_cli_bin.parent().unwrap()).unwrap();
+        fs::write(&managed_cli_bin, b"#!/bin/sh\necho grok 1.0.122\n").unwrap();
+        let managed_home_auth = root
+            .join(crate::grok_cli::MANAGED_GROK_HOME_DIR)
+            .join("auth.json");
+        fs::create_dir_all(managed_home_auth.parent().unwrap()).unwrap();
+        let managed_only_placeholder = serde_json::json!({
+            crate::grok_gateway::XAI_AUTH_SCOPE: crate::grok_cli::build_placeholder_auth_entry(
+                act.placeholder_access.expose(),
+                act.placeholder_refresh.expose(),
+            ),
+        });
+        crate::private_file::write(
+            &managed_home_auth,
+            &serde_json::to_vec_pretty(&managed_only_placeholder).unwrap(),
+        )
+        .unwrap();
         let shims = root.join(crate::agy_cli::SHIMS_DIR);
         fs::create_dir_all(&shims).unwrap();
         #[cfg(unix)]
@@ -6436,10 +6507,12 @@ mod tests {
         );
         per_env_locks.release_all_once();
 
-        // Grok state files, shim, and shell block are gone; unrelated auth scope & zshrc content preserved.
+        // Grok state files, managed dirs, shim, and shell block are gone; unrelated auth scopes & zshrc content preserved.
         assert!(!root.join(crate::grok_gateway::GATEWAY_FILE).exists());
         assert!(!root.join(crate::grok_gateway::LISTENER_FILE).exists());
         assert!(!root.join(crate::grok_gateway::SHELL_STATE_FILE).exists());
+        assert!(!root.join(crate::grok_cli::MANAGED_GROK_CLI_DIR).exists());
+        assert!(!root.join(crate::grok_cli::MANAGED_GROK_HOME_DIR).exists());
         assert!(!crate::grok_cli::entry_path(&shims).exists());
         assert!(!shims.exists());
         assert_eq!(fs::read_to_string(&zshrc).unwrap(), "export KEEP=1\n");
@@ -6450,11 +6523,75 @@ mod tests {
                 .get(crate::grok_gateway::XAI_AUTH_SCOPE)
                 .is_none()
         );
+        assert!(remaining_auth.get("cursor::session").is_some());
         assert!(
             remaining_auth
                 .get("https://other.idp.example::cid")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn uninstall_grok_preserves_user_data_in_isolated_grok_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let discovery = agy_discovery(dir.path());
+        let root = &discovery.root;
+        fs::create_dir_all(root).unwrap();
+
+        let act =
+            crate::grok_gateway::commit_gateway_mode(root, "https://gw.example.com", "sk-grok-key")
+                .unwrap();
+        let managed_home = root.join(crate::grok_cli::MANAGED_GROK_HOME_DIR);
+        fs::create_dir_all(&managed_home).unwrap();
+        let managed_auth = managed_home.join("auth.json");
+        let auth_with_extra = serde_json::json!({
+            crate::grok_gateway::XAI_AUTH_SCOPE: crate::grok_cli::build_placeholder_auth_entry(
+                act.placeholder_access.expose(),
+                act.placeholder_refresh.expose(),
+            ),
+            "custom::scope": { "key": "keep-me" }
+        });
+        crate::private_file::write(
+            &managed_auth,
+            &serde_json::to_vec_pretty(&auth_with_extra).unwrap(),
+        )
+        .unwrap();
+        let user_cfg = managed_home.join("config.toml");
+        fs::write(&user_cfg, "model = \"grok-4\"\n").unwrap();
+        let backup = managed_home.join("auth.json.bak");
+        fs::write(&backup, "{}").unwrap();
+
+        let mut plan = Plan::default();
+        plan_grok(&discovery, &mut plan).unwrap();
+        plan_data(&discovery, &mut plan, false).unwrap();
+
+        let args = Args::default();
+        let mut install_locks: InstallLocks = Vec::new();
+        let mut root_locks = single::RootLocks::default();
+        let mut per_env_locks = lock_per_env_agy(root).unwrap();
+        verify_per_env_agy_unchanged(root, &plan, &per_env_locks).unwrap();
+        place_per_env_agy_locks_last(&mut plan, &per_env_locks);
+        execute_with_agy_locks(
+            &mut plan,
+            &args,
+            &mut install_locks,
+            &mut root_locks,
+            root,
+            &mut per_env_locks,
+        );
+        per_env_locks.release_all_once();
+
+        // Placeholder scope removed, but directory, user config, backup, and unrelated scope remain.
+        assert!(managed_home.is_dir());
+        assert_eq!(
+            fs::read_to_string(&user_cfg).unwrap(),
+            "model = \"grok-4\"\n"
+        );
+        assert!(backup.exists());
+        let after: serde_json::Value =
+            serde_json::from_slice(&fs::read(&managed_auth).unwrap()).unwrap();
+        assert!(after.get(crate::grok_gateway::XAI_AUTH_SCOPE).is_none());
+        assert!(after.get("custom::scope").is_some());
     }
 
     #[test]

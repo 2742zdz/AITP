@@ -421,7 +421,7 @@ impl SimpleProviderStore {
                 if self.name_taken(&explicit, None) {
                     bail!(
                         "a {} provider named \"{explicit}\" already exists",
-                        spec.product_name
+                        spec.product_name.trim()
                     );
                 }
                 explicit
@@ -470,7 +470,7 @@ impl SimpleProviderStore {
             bail!("nothing to update");
         }
         if self.find_by_id(id).is_none() {
-            bail!("no {} provider with id {id}", spec.product_name);
+            bail!("no {} provider with id {id}", spec.product_name.trim());
         }
         if let Some(name) = &patch.name {
             if !valid_name(name) {
@@ -481,7 +481,7 @@ impl SimpleProviderStore {
             if self.name_taken(name, Some(id)) {
                 bail!(
                     "a {} provider named \"{name}\" already exists",
-                    spec.product_name
+                    spec.product_name.trim()
                 );
             }
         }
@@ -531,7 +531,7 @@ impl SimpleProviderStore {
         listen: Option<SocketAddr>,
     ) -> Result<()> {
         if self.find_by_id(id).is_none() {
-            bail!("no {} provider with id {id}", spec.product_name);
+            bail!("no {} provider with id {id}", spec.product_name.trim());
         }
         let next_revision = self
             .revision
@@ -550,12 +550,12 @@ impl SimpleProviderStore {
         listen: Option<SocketAddr>,
     ) -> Result<SimpleProvider> {
         let Some(index) = self.providers.iter().position(|provider| provider.id == id) else {
-            bail!("no {} provider with id {id}", spec.product_name);
+            bail!("no {} provider with id {id}", spec.product_name.trim());
         };
         if self.active_id == id {
             bail!(
                 "cannot remove the active {} provider; switch to another provider with `{} {} use <id|name>` first",
-                spec.product_name,
+                spec.product_name.trim(),
                 BRAND.binary_name,
                 spec.cli_command
             );
