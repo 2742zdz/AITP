@@ -654,7 +654,8 @@ where
     });
     let track_system = crate::policy().claude_routing == crate::ClaudeRouting::Store
         || codex_runtime.is_some()
-        || (crate::policy().cli == crate::Cli::Multi && agy_init.is_some());
+        || (crate::policy().cli == crate::Cli::Multi
+            && (agy_init.is_some() || grok_init.is_some()));
     let mut state = State::build_with_agy_grok_and_system(
         cfg,
         env,
@@ -755,6 +756,7 @@ where
     }
     let mut grok_listener = None;
     let mut grok_lease: Option<grok::EndpointLease> = None;
+    let mut _grok_poller: Option<AbortOnDrop> = None;
     if let Some((dir, listener, desired)) = grok_publish {
         let address = listener
             .local_addr()
@@ -767,6 +769,16 @@ where
             None,
             state.grok_required,
         )? {
+            if let Some(grok_rt) = state.grok_route_runtime() {
+                if let Some(profiles) = &state.profiles {
+                    grok_rt.set_run_id(profiles.run_id().to_string());
+                }
+                grok_rt.set_endpoint_owner(lease.owner_id().to_string(), None);
+                let first = Arc::clone(grok_rt);
+                let grok_bound = address.to_string();
+                let _ = tokio::task::spawn_blocking(move || first.bound(&grok_bound)).await;
+                _grok_poller = Some(AbortOnDrop(grok_rt.spawn_poller()));
+            }
             eprintln!("grok listener on http://{address}");
             grok_listener = Some(listener);
             grok_lease = Some(lease);
@@ -874,6 +886,10 @@ where
                         if let Some(mut lease) = grok_lease.take() {
                             lease.release();
                         }
+                        _grok_poller = None;
+                        if let Some(grok_rt) = state.grok_route_runtime().cloned() {
+                            let _ = tokio::task::spawn_blocking(move || grok_rt.retire()).await;
+                        }
                         if state.grok_required {
                             return Err(anyhow::Error::new(error)
                                 .context("standalone Grok listener stopped after accept error"));
@@ -897,6 +913,10 @@ where
                 _agy_poller = None;
                 if let Some(agy_rt) = state.agy_route_runtime().cloned() {
                     let _ = tokio::task::spawn_blocking(move || agy_rt.retire()).await;
+                }
+                _grok_poller = None;
+                if let Some(grok_rt) = state.grok_route_runtime().cloned() {
+                    let _ = tokio::task::spawn_blocking(move || grok_rt.retire()).await;
                 }
                 eprintln!("{brand_binary} local proxy stopped", brand_binary = BRAND.binary_name);
                 return Ok(());
@@ -1198,12 +1218,25 @@ impl State {
             _ => None,
         });
 
-        let grok = grok_init.and_then(|(_, activation)| match activation {
+        let grok = grok_init.and_then(|(dir, activation)| match activation {
             crate::grok_gateway::ResolvedGrokActivation::Gateway {
                 creds,
                 config_digest,
                 ..
-            } => Some(Arc::new(grok::GrokRuntime::new(creds, config_digest))),
+            } => {
+                let grok_runtime = if crate::policy().cli == crate::Cli::Multi {
+                    let grok_rt = Arc::new(crate::grok_providers::GrokRouteRuntime::for_gateway(
+                        dir,
+                        cfg.listen.parse().ok(),
+                        creds.clone(),
+                        config_digest.clone(),
+                    ));
+                    grok::GrokRuntime::with_runtime(creds, config_digest, grok_rt)
+                } else {
+                    grok::GrokRuntime::new(creds, config_digest)
+                };
+                Some(Arc::new(grok_runtime))
+            }
             _ => None,
         });
 
@@ -1267,6 +1300,14 @@ impl State {
         }
     }
 
+    /// Hot-reloadable Grok Gateway route runtime (`Some` only when running
+    /// Grok in Gateway mode under `Cli::Multi`).
+    pub(crate) fn grok_route_runtime(
+        &self,
+    ) -> Option<&Arc<crate::grok_providers::GrokRouteRuntime>> {
+        self.grok.as_deref().and_then(|gw| gw.route_runtime())
+    }
+
     /// Whether this generation was retired (never for a per-environment
     /// proxy).
     fn is_retired(&self) -> bool {
@@ -1307,8 +1348,10 @@ impl State {
         {
             routes.push(route);
         }
-        if let Some(grok_rt) = self.grok.as_deref() {
-            routes.push(grok_rt.configured_route());
+        if let Some(grok_rt) = self.grok.as_deref()
+            && let Some(route) = grok_rt.configured_route()
+        {
+            routes.push(route);
         }
         let session = self.gateway.start(GatewayStart {
             state_dir: self.gateway_state_dir.clone(),

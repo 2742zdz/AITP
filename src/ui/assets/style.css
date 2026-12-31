@@ -476,10 +476,10 @@ dialog[open] { animation: rise 220ms var(--ease); }
   .env-grid dd { margin-bottom: 6px; }
 }
 
-/* ---------- 多产品切换（Claude / Codex / Antigravity） ---------- */
+/* ---------- 多产品切换（Claude / Codex / Antigravity / Grok） ---------- */
 .product-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 3px;
   padding: 10px 10px 8px;
   border-bottom: 1px solid var(--border);

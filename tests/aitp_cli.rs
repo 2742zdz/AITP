@@ -295,6 +295,7 @@ impl Sandbox {
                         name == "providers.applied.lock"
                             || name == "codex-providers.applied.lock"
                             || name == "agy-providers.applied.lock"
+                            || name == "grok-providers.applied.lock"
                     }) {
                         continue;
                     }
@@ -6190,5 +6191,141 @@ fn agy_provider_cli_lifecycle_logout_and_uninstall_cleanup() {
     assert!(
         !aitp_dir.join("agy-providers.lock").exists(),
         "uninstall must remove agy-providers.lock"
+    );
+}
+
+/// `aitp grok-provider`: help text, default-only environment enforcement,
+/// `init-grok` integration, multi-account on same `base_url`, masked
+/// `list --json`, `edit`, `use` in-place projection preserving placeholders
+/// AND `~/.grok/auth.json` byte-for-byte, active-removal refusal, `rm`,
+/// `grok logout` preserving `grok-providers.json`, and `uninstall --yes` cleanup.
+#[test]
+fn grok_provider_cli_lifecycle_logout_and_uninstall_cleanup() {
+    let sandbox = Sandbox::new();
+    let help = sandbox.run(&["--help"]);
+    assert!(help.contains("aitp grok-provider list"), "{help}");
+    assert!(help.contains("aitp grok-provider use"), "{help}");
+
+    // `--environment` selector is rejected (default environment only).
+    let (ok, err_text) =
+        sandbox.output(&mut sandbox.command(&["--environment", "codex", "grok-provider", "list"]));
+    assert!(!ok, "{err_text}");
+    assert!(err_text.contains("default environment"), "{err_text}");
+
+    // Initialize Grok transparent proxy mode via init-grok.
+    sandbox.run(&[
+        "init-grok",
+        "--base-url",
+        "http://127.0.0.1:9/",
+        "--api-key",
+        "TEST_ONLY_GROK_KEY_G1",
+    ]);
+    let aitp_dir = sandbox.home.join(".aitp");
+    let store_path = aitp_dir.join("grok-providers.json");
+    assert!(
+        store_path.exists(),
+        "init-grok must create grok-providers.json"
+    );
+    let store = read_json(&store_path);
+    assert_eq!(store["schema_version"], 1);
+    assert_eq!(store["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(store["providers"][0]["base_url"], "http://127.0.0.1:9");
+    let first_id = store["providers"][0]["id"].as_str().unwrap().to_string();
+    assert!(first_id.starts_with("gk_"), "{first_id}");
+
+    // Snapshot placeholders and ~/.grok/auth.json BEFORE hot-switch.
+    let gw_before = read_json(&aitp_dir.join("grok-gateway.json"));
+    let orig_refresh = gw_before["active"]["placeholder_refresh"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_access = gw_before["active"]["placeholder_access"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let auth_path = sandbox.home.join(".grok").join("auth.json");
+    let auth_before = std::fs::read(&auth_path).unwrap();
+
+    // Add a second account on the SAME base_url with custom egress, even while
+    // CODEX_HOME is set (grok-provider must ignore CODEX_HOME/CLAUDE_CONFIG_DIR).
+    let mut add_cmd = sandbox.command(&[
+        "grok-provider",
+        "add",
+        "--base-url",
+        "http://127.0.0.1:9",
+        "--api-key",
+        "TEST_ONLY_GROK_KEY_G2",
+        "--name",
+        "Grok Account 2",
+        "--egress",
+        "direct",
+    ]);
+    add_cmd.env("CODEX_HOME", sandbox.root.join("other-codex"));
+    let (ok, add_out) = sandbox.output(&mut add_cmd);
+    assert!(ok, "{add_out}");
+
+    // `list --json` masks keys and never echoes plaintext secrets.
+    let list_json = sandbox.run(&["grok-provider", "list", "--json"]);
+    assert!(!list_json.contains("TEST_ONLY_GROK_KEY_G1"), "{list_json}");
+    assert!(!list_json.contains("TEST_ONLY_GROK_KEY_G2"), "{list_json}");
+    let listed: serde_json::Value = serde_json::from_str(&list_json).unwrap();
+    let providers = listed["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0]["key"], "****Y_G1");
+    assert_eq!(providers[0]["active"], true);
+    assert_eq!(providers[1]["name"], "Grok Account 2");
+    assert_eq!(providers[1]["egress"], "direct");
+    assert_eq!(providers[1]["key"], "****Y_G2");
+    assert_eq!(providers[1]["active"], false);
+
+    // Edit Grok Account 2's name and egress.
+    sandbox.run(&[
+        "grok-provider",
+        "edit",
+        "Grok Account 2",
+        "--name",
+        "Grok Two",
+        "--egress",
+        "http://127.0.0.1:7890",
+    ]);
+
+    // Switch active to Grok Two and verify in-place projection into
+    // grok-gateway.json preserves placeholders AND leaves ~/.grok/auth.json untouched!
+    sandbox.run(&["grok-provider", "use", "Grok Two"]);
+    let gw_after = read_json(&aitp_dir.join("grok-gateway.json"));
+    assert_eq!(gw_after["active"]["base_url"], "http://127.0.0.1:9");
+    assert_eq!(gw_after["active"]["api_key"], "TEST_ONLY_GROK_KEY_G2");
+    assert_eq!(gw_after["active"]["placeholder_refresh"], orig_refresh);
+    assert_eq!(gw_after["active"]["placeholder_access"], orig_access);
+    assert_eq!(gw_after["last_generation"], 2);
+    assert_eq!(std::fs::read(&auth_path).unwrap(), auth_before);
+
+    // Removing the active provider must fail.
+    let (ok, err_text) = sandbox.output(&mut sandbox.command(&["grok-provider", "rm", "Grok Two"]));
+    assert!(!ok, "{err_text}");
+    assert!(err_text.contains("cannot remove the active"), "{err_text}");
+
+    // Removing the inactive first provider succeeds.
+    sandbox.run(&["grok-provider", "rm", &first_id]);
+    let store_after = read_json(&store_path);
+    assert_eq!(store_after["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(store_after["providers"][0]["name"], "Grok Two");
+
+    // `aitp grok logout` signs out of Gateway mode while PRESERVING grok-providers.json!
+    sandbox.run(&["grok", "logout"]);
+    assert!(
+        store_path.exists(),
+        "grok logout must preserve saved grok-providers.json list"
+    );
+
+    // Uninstall cleans up grok-providers.* files completely.
+    sandbox.run(&["uninstall", "--yes"]);
+    assert!(
+        !store_path.exists(),
+        "uninstall must remove grok-providers.json"
+    );
+    assert!(
+        !aitp_dir.join("grok-providers.lock").exists(),
+        "uninstall must remove grok-providers.lock"
     );
 }

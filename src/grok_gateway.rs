@@ -12,12 +12,26 @@
 //! - `grok-gateway.lock`, `grok-endpoint.lock`, `grok-command.lock`.
 //!
 //! Lock order (never violated):
-//! `grok-command.lock` -> `grok-gateway.lock` (released BEFORE
-//! `grok-endpoint.lock`) -> `grok-endpoint.lock`.
+//! - CLI / UI writes (`grok-provider add/edit/use/rm`):
+//!   `grok-command.lock` -> `grok-gateway.lock` -> `grok-providers.lock`;
+//!   release `grok-providers.lock` and `grok-gateway.lock` BEFORE locking
+//!   `grok-endpoint.lock` to commit `grok-listener.json`.
+//! - Runtime startup lazy migration (`GrokRouteRuntime::bound`, BEFORE
+//!   acquiring `grok-providers.applied.lock`):
+//!   `grok-gateway.lock` -> `grok-providers.lock`.
+//! - Runtime steady-state (proxy generation):
+//!   `grok-providers.applied.lock` (non-blocking per-generation receipt-writer
+//!   lease; never taken by CLI, never held while acquiring
+//!   `grok-command.lock`, `grok-gateway.lock`, or `grok-providers.lock`) ->
+//!   `DesktopGuard` (Single only) -> `grok-endpoint.lock`. `GrokLedger` mutex
+//!   is always dropped BEFORE acquiring `DesktopGuard` / `grok-endpoint.lock`.
+//! - Runtime retirement: drops `grok-providers.applied.lock` BEFORE
+//!   `desktop_barrier()` (`DesktopGuard`).
+//! - Runtime unpublish on exit: `grok-endpoint.lock` only (owner_id check).
 //!
-//! Designed so a future multi-provider hot-switch layer (`grok_providers.rs`)
-//! can project active `(base_url, api_key)` cleanly onto `grok-gateway.json`
-//! without rotating placeholders or forcing re-login.
+//! Supports crash-recoverable in-place projection from `grok_providers.rs`
+//! onto `grok-gateway.json` + `grok-listener.json` without rotating
+//! placeholders or forcing re-login.
 use crate::agy_credentials::{Persist, constant_time_eq};
 pub(crate) use crate::agy_gateway::Secret;
 use crate::brand::BRAND;
@@ -162,6 +176,13 @@ pub(crate) struct GrokGatewayStoreFile {
     pub(crate) active: Option<GrokGatewayCredentials>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending: Option<GrokGatewayCredentials>,
+    /// Previous `active` credential retained during an in-place provider
+    /// projection until `grok-listener.json` commits the new generation.
+    /// Shares the exact same `placeholder_refresh` and `placeholder_access` as
+    /// `active` so a crash before `grok-listener.json` commits recovers
+    /// cleanly without `gateway_mismatch` or client re-login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) projection_previous: Option<GrokGatewayCredentials>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) retired_placeholders: Vec<String>,
     pub(crate) updated_at: String,
@@ -175,6 +196,7 @@ impl fmt::Debug for GrokGatewayStoreFile {
             .field("last_generation", &self.last_generation)
             .field("active", &self.active.is_some())
             .field("pending", &self.pending.is_some())
+            .field("projection_previous", &self.projection_previous.is_some())
             .field("retired_placeholders", &self.retired_placeholders.len())
             .field("updated_at", &self.updated_at)
             .finish()
@@ -188,6 +210,7 @@ impl GrokGatewayStoreFile {
             last_generation,
             active: None,
             pending: None,
+            projection_previous: None,
             retired_placeholders: Vec::new(),
             updated_at: now_rfc3339(),
         }
@@ -226,6 +249,24 @@ impl GrokGatewayStoreFile {
                 ) {
                     return Err("pending_reuses_placeholder");
                 }
+            }
+        }
+        if let Some(prev) = &self.projection_previous {
+            prev.validate(self.last_generation)?;
+            let Some(active) = &self.active else {
+                return Err("projection_previous_without_active");
+            };
+            if prev.generation >= active.generation {
+                return Err("projection_previous_generation_order");
+            }
+            if !constant_time_eq(
+                prev.placeholder_refresh.expose(),
+                active.placeholder_refresh.expose(),
+            ) || !constant_time_eq(
+                prev.placeholder_access.expose(),
+                active.placeholder_access.expose(),
+            ) {
+                return Err("projection_previous_placeholder_mismatch");
             }
         }
         if self.retired_placeholders.len() > MAX_RETIRED
@@ -593,6 +634,10 @@ pub(crate) fn known_grok_placeholders(store: Option<&GrokGatewayStoreFile>) -> V
         out.push(pending.placeholder_refresh.expose().to_string());
         out.push(pending.placeholder_access.expose().to_string());
     }
+    if let Some(prev) = &store.projection_previous {
+        out.push(prev.placeholder_refresh.expose().to_string());
+        out.push(prev.placeholder_access.expose().to_string());
+    }
     out.extend(store.retired_placeholders.iter().cloned());
     out
 }
@@ -604,7 +649,9 @@ pub(crate) fn is_recorded_placeholder(token: &str, store: Option<&GrokGatewaySto
 }
 
 pub(crate) fn gateway_store_has_creds(store: Option<&GrokGatewayStoreFile>) -> bool {
-    store.is_some_and(|s| s.active.is_some() || s.pending.is_some())
+    store.is_some_and(|s| {
+        s.active.is_some() || s.pending.is_some() || s.projection_previous.is_some()
+    })
 }
 
 /// Files of this feature in the default environment directory (uninstall owns
@@ -781,7 +828,49 @@ fn lock_endpoint(dir: &Path) -> Result<std::fs::File> {
 
 // ------------------------------------------------------------------ Persistence & Strict Readers
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteFault {
+    BeforeRename,
+    UnknownAfterWrite,
+}
+
+#[cfg(test)]
+static WRITE_FAULTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, WriteFault>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+fn set_write_fault(path: &Path, fault: Option<WriteFault>) {
+    let mut map = WRITE_FAULTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match fault {
+        Some(f) => {
+            map.insert(path.to_path_buf(), f);
+        }
+        None => {
+            map.remove(path);
+        }
+    }
+}
+
+#[cfg(test)]
+fn take_write_fault(path: &Path) -> Option<WriteFault> {
+    WRITE_FAULTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(path)
+}
+
 fn persist_private(path: &Path, old: Option<&[u8]>, new: &[u8], max_bytes: usize) -> Persist {
+    #[cfg(test)]
+    if let Some(fault) = take_write_fault(path) {
+        return match fault {
+            WriteFault::BeforeRename => Persist::NotWritten,
+            WriteFault::UnknownAfterWrite => Persist::Unknown,
+        };
+    }
     if crate::private_file::write(path, new).is_ok() {
         return Persist::Written;
     }
@@ -947,41 +1036,136 @@ pub(crate) fn read_gateway_inspect(
     read_gateway_with_bytes_mode(dir, crate::private_file::Repair::Inspect).map(|(s, _)| s)
 }
 
+fn encode_gateway(store: &GrokGatewayStoreFile) -> Result<Vec<u8>> {
+    store
+        .validate()
+        .map_err(|why| anyhow::anyhow!("refusing to write invalid grok gateway store ({why})"))?;
+    let bytes = serde_json::to_vec_pretty(store).context("failed to encode grok gateway store")?;
+    if bytes.len() > MAX_FILE_BYTES {
+        bail!("refusing to write grok gateway store over its size limit");
+    }
+    Ok(bytes)
+}
+
+fn encode_listener(listener: &GrokListenerConfig) -> Result<Vec<u8>> {
+    listener
+        .validate()
+        .map_err(|why| anyhow::anyhow!("refusing to write invalid grok listener state ({why})"))?;
+    let bytes =
+        serde_json::to_vec_pretty(listener).context("failed to encode grok listener state")?;
+    if bytes.len() > MAX_LISTENER_BYTES {
+        bail!("refusing to write grok listener state over its size limit");
+    }
+    Ok(bytes)
+}
+
+fn commit_listener_locked(
+    dir: &Path,
+    old_bytes: Option<&[u8]>,
+    cfg: &GrokListenerConfig,
+) -> Result<Persist> {
+    let bytes = encode_listener(cfg)?;
+    let _ep_lock = lock_endpoint(dir)?;
+    Ok(persist_private(
+        &dir.join(LISTENER_FILE),
+        old_bytes,
+        &bytes,
+        MAX_LISTENER_BYTES,
+    ))
+}
+
 fn write_listener_atomic_under_endpoint_lock(
     dir: &Path,
     old_bytes: Option<&[u8]>,
     cfg: &GrokListenerConfig,
 ) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(cfg)?;
-    let _ep_lock = lock_endpoint(dir)?;
-    let persisted = persist_private(
-        &dir.join(LISTENER_FILE),
-        old_bytes,
-        &bytes,
-        MAX_LISTENER_BYTES,
-    );
+    let persisted = commit_listener_locked(dir, old_bytes, cfg)?;
     require_written(persisted, "grok listener config")
 }
 
 // ------------------------------------------------------------------ Transactional State Machine
 
+fn matches_listener(creds: &GrokGatewayCredentials, listener: &GrokListenerRead) -> bool {
+    matches!(
+        listener,
+        GrokListenerRead::Config(cfg)
+            if cfg.mode == GrokMode::Gateway
+                && cfg.generation == creds.generation
+                && cfg.config_digest.as_deref() == Some(creds.config_digest().as_str())
+    )
+}
+
+fn reconcile_pending(store: &mut GrokGatewayStoreFile, listener: &GrokListenerRead) -> bool {
+    let mut changed = false;
+    if let Some(prev) = store.projection_previous.take() {
+        let active_matches = store
+            .active
+            .as_ref()
+            .is_some_and(|active| matches_listener(active, listener));
+        if !active_matches && matches_listener(&prev, listener) {
+            store.active = Some(prev);
+        } else if !active_matches {
+            let same_as_active = store.active.as_ref().is_some_and(|a| {
+                constant_time_eq(
+                    a.placeholder_refresh.expose(),
+                    prev.placeholder_refresh.expose(),
+                ) && constant_time_eq(
+                    a.placeholder_access.expose(),
+                    prev.placeholder_access.expose(),
+                )
+            });
+            if !same_as_active {
+                store.retire_placeholder(prev.placeholder_refresh.expose());
+                store.retire_placeholder(prev.placeholder_access.expose());
+            }
+        }
+        changed = true;
+    }
+    if let Some(pending) = store.pending.take() {
+        if matches_listener(&pending, listener) {
+            if let Some(old_active) = store.active.replace(pending) {
+                store.retire_placeholder(old_active.placeholder_refresh.expose());
+                store.retire_placeholder(old_active.placeholder_access.expose());
+            }
+        } else {
+            store.retire_placeholder(pending.placeholder_refresh.expose());
+            store.retire_placeholder(pending.placeholder_access.expose());
+        }
+        changed = true;
+    }
+    if changed {
+        store.updated_at = now_rfc3339();
+    }
+    changed
+}
+
+fn next_gen(listener: &GrokListenerRead, gw: Option<&GrokGatewayStoreFile>) -> Result<u64> {
+    let floor = listener
+        .generation()
+        .max(gw.map_or(0, |store| store.last_generation));
+    floor
+        .checked_add(1)
+        .context("the grok mode generation is exhausted")
+}
+
 /// Stages a new Grok Gateway credential into `pending` (Step 1 of
-/// `commit_gateway_mode`). If an existing `pending` credential matches the
-/// currently committed `grok-listener.json`, it is promoted to `active`
-/// BEFORE staging the new replacement so an interruption between Step 1 and
-/// Step 2 never orphans the currently committed listener.
+/// `commit_gateway_mode`). If an existing `pending` or `projection_previous`
+/// credential matches the currently committed `grok-listener.json`, it is
+/// reconciled into `active` BEFORE staging the new replacement so an
+/// interruption between Step 1 and Step 2 never orphans the currently
+/// committed listener.
 fn stage_gateway_mode(
     dir: &Path,
     base_url: &str,
     api_key: &str,
     listener_before: &GrokListenerRead,
 ) -> Result<(u64, String, Secret, Secret)> {
-    let listener_gen = listener_before.generation();
     let _gw_lock = lock_gateway(dir)?;
     let (existing, old_bytes) = read_gateway_with_bytes_mode(dir, crate::private_file::Repair::Fix)
         .map_err(|error| anyhow::anyhow!("cannot read grok gateway state ({error})"))?;
     let mut store = existing.unwrap_or_else(|| GrokGatewayStoreFile::empty(0));
-    let next_gen = store.last_generation.max(listener_gen).saturating_add(1);
+    reconcile_pending(&mut store, listener_before);
+    let next_gen = next_gen(listener_before, Some(&store))?;
     let placeholder_refresh = Secret::new(new_placeholder_refresh());
     let placeholder_access = Secret::new(new_placeholder_access());
     let pending = GrokGatewayCredentials {
@@ -993,30 +1177,10 @@ fn stage_gateway_mode(
         created_at: now_rfc3339(),
     };
     let digest = pending.config_digest();
-    if let Some(prev_pending) = store.pending.take() {
-        let prev_matches_committed = matches!(
-            listener_before,
-            GrokListenerRead::Config(cfg)
-                if cfg.mode == GrokMode::Gateway
-                    && prev_pending.generation == cfg.generation
-                    && cfg.config_digest.as_deref() == Some(prev_pending.config_digest().as_str())
-        );
-        if prev_matches_committed {
-            // Preserve the committed pending credential by promoting it to
-            // `active` before staging the replacement.
-            if let Some(old_active) = store.active.replace(prev_pending) {
-                store.retire_placeholder(old_active.placeholder_refresh.expose());
-                store.retire_placeholder(old_active.placeholder_access.expose());
-            }
-        } else {
-            store.retire_placeholder(prev_pending.placeholder_refresh.expose());
-            store.retire_placeholder(prev_pending.placeholder_access.expose());
-        }
-    }
     store.last_generation = next_gen;
     store.pending = Some(pending);
     store.updated_at = now_rfc3339();
-    let bytes = serde_json::to_vec_pretty(&store)?;
+    let bytes = encode_gateway(&store)?;
     let persisted = persist_private(
         &dir.join(GATEWAY_FILE),
         old_bytes.as_deref(),
@@ -1127,7 +1291,7 @@ pub(crate) fn retire_gateway_credentials(dir: &Path) -> Result<()> {
     let Some(mut store) = existing else {
         return Ok(());
     };
-    if store.active.is_none() && store.pending.is_none() {
+    if store.active.is_none() && store.pending.is_none() && store.projection_previous.is_none() {
         return Ok(());
     }
     if let Some(active) = store.active.take() {
@@ -1138,8 +1302,12 @@ pub(crate) fn retire_gateway_credentials(dir: &Path) -> Result<()> {
         store.retire_placeholder(pending.placeholder_refresh.expose());
         store.retire_placeholder(pending.placeholder_access.expose());
     }
+    if let Some(prev) = store.projection_previous.take() {
+        store.retire_placeholder(prev.placeholder_refresh.expose());
+        store.retire_placeholder(prev.placeholder_access.expose());
+    }
     store.updated_at = now_rfc3339();
-    let bytes = serde_json::to_vec_pretty(&store)?;
+    let bytes = encode_gateway(&store)?;
     let persisted = persist_private(
         &dir.join(GATEWAY_FILE),
         old_bytes.as_deref(),
@@ -1147,6 +1315,274 @@ pub(crate) fn retire_gateway_credentials(dir: &Path) -> Result<()> {
         MAX_FILE_BYTES,
     );
     require_written(persisted, "grok gateway credential retirement")
+}
+
+/// Result of an in-place Grok Gateway credential projection (preserving the
+/// existing `placeholder_refresh` and `placeholder_access` tokens).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectedGrokGateway {
+    pub(crate) generation: u64,
+    pub(crate) config_digest: String,
+}
+
+/// Coordinates writing `grok-providers.json` together with a crash-recoverable
+/// in-place projection to `grok-gateway.json` + `grok-listener.json` when
+/// Gateway mode is currently active and `(base_url, api_key)` changed.
+///
+/// Preserves `placeholder_refresh`, `placeholder_access`, `created_at`,
+/// `retired_placeholders`, and `mode = Gateway` verbatim so running `grok` CLI
+/// sessions switch providers with ZERO re-login and ZERO restarts.
+///
+/// Lock order: caller holds `grok-command.lock` (`_cmd_lock`) ->
+/// `grok-gateway.lock` (`gw_lock`) -> `grok-providers.lock` (`providers_lock`),
+/// releasing `providers_lock` and `gw_lock` BEFORE locking `grok-endpoint.lock`
+/// to commit `grok-listener.json`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_provider_with_gateway_projection<T>(
+    dir: &Path,
+    _cmd_lock: &std::fs::File,
+    gw_lock: std::fs::File,
+    providers_lock: std::fs::File,
+    active_base_url: Option<&str>,
+    active_api_key: Option<&str>,
+    write_providers: impl FnOnce() -> Result<(T, Persist)>,
+    restore_providers: impl FnOnce() -> Result<()>,
+    reacquire_providers_lock: impl Fn() -> Result<std::fs::File>,
+) -> Result<(T, Option<ProjectedGrokGateway>)> {
+    let (listener, listener_old) =
+        read_listener_with_bytes_mode(dir, crate::private_file::Repair::Fix)
+            .map_err(|error| anyhow::anyhow!("cannot read grok listener state ({error})"))?;
+    let is_gateway = matches!(
+        listener,
+        GrokListenerRead::Config(ref cfg) if cfg.mode == GrokMode::Gateway
+    );
+    let (current_gw, old_gw_bytes) =
+        read_gateway_with_bytes_mode(dir, crate::private_file::Repair::Fix)
+            .map_err(|error| anyhow::anyhow!("cannot read grok gateway state ({error})"))?;
+
+    let projection = if is_gateway
+        && let (Some(base_url), Some(api_key), Some(mut gw_store), Some(old_gw_bytes)) =
+            (active_base_url, active_api_key, current_gw, old_gw_bytes)
+    {
+        let base_url = validate_grok_base_url(base_url)?;
+        let api_key = validate_grok_api_key(api_key)?;
+        reconcile_pending(&mut gw_store, &listener);
+        if let Some(active) = gw_store.active.as_ref()
+            && active.base_url == base_url
+            && constant_time_eq(active.api_key.expose(), &api_key)
+        {
+            None
+        } else {
+            let next_generation = next_gen(&listener, Some(&gw_store))?;
+            if let Some(previous_active) = gw_store.active.clone() {
+                let mut next_active = previous_active.clone();
+                // Preserve placeholder_refresh, placeholder_access, created_at,
+                // retired_placeholders, and Gateway mode verbatim!
+                next_active.generation = next_generation;
+                next_active.base_url = base_url;
+                next_active.api_key = Secret::new(api_key);
+                let config_digest = next_active.config_digest();
+                gw_store.active = Some(next_active);
+                gw_store.projection_previous = Some(previous_active);
+                gw_store.last_generation = next_generation;
+                gw_store.pending = None;
+                gw_store.updated_at = now_rfc3339();
+                let staged_gw_bytes = encode_gateway(&gw_store)?;
+                let mut finalized_gw_store = gw_store;
+                finalized_gw_store.projection_previous = None;
+                let finalized_gw_bytes = encode_gateway(&finalized_gw_store)?;
+                let next_listener =
+                    GrokListenerConfig::gateway(next_generation, config_digest.clone());
+                // Validate & encode listener BEFORE touching any file.
+                let _ = encode_listener(&next_listener)?;
+                Some((
+                    old_gw_bytes,
+                    staged_gw_bytes,
+                    finalized_gw_bytes,
+                    next_listener,
+                    ProjectedGrokGateway {
+                        generation: next_generation,
+                        config_digest,
+                    },
+                ))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let Some((old_gw_bytes, staged_gw_bytes, finalized_gw_bytes, next_listener, projected)) =
+        projection
+    else {
+        let (value, persisted) = write_providers()?;
+        drop(providers_lock);
+        drop(gw_lock);
+        require_written(persisted, "grok provider store")?;
+        return Ok((value, None));
+    };
+
+    // Step 1: write crash-recoverable grok-gateway.json (active = new,
+    // projection_previous = old) under grok-gateway.lock.
+    let gw_path = dir.join(GATEWAY_FILE);
+    let gw_persisted = persist_private(
+        &gw_path,
+        Some(&old_gw_bytes),
+        &staged_gw_bytes,
+        MAX_FILE_BYTES,
+    );
+    if gw_persisted != Persist::Written {
+        drop(providers_lock);
+        drop(gw_lock);
+        return Err(
+            require_written(gw_persisted, "grok gateway credential file")
+                .expect_err("non-written persist must fail"),
+        );
+    }
+
+    // Step 2: write grok-providers.json with read-back verification; roll back
+    // grok-gateway.json (and grok-providers.json if ambiguous) on failure.
+    let written = match write_providers() {
+        Ok((value, Persist::Written)) => value,
+        Ok((_, Persist::NotWritten)) => {
+            let gw_rb = persist_private(
+                &gw_path,
+                Some(&staged_gw_bytes),
+                &old_gw_bytes,
+                MAX_FILE_BYTES,
+            );
+            drop(providers_lock);
+            drop(gw_lock);
+            if gw_rb != Persist::Written {
+                bail!(
+                    "the grok provider store was not written, and rolling back grok-gateway.json failed ({gw_rb:?})"
+                );
+            }
+            bail!("the grok provider store was not written");
+        }
+        Ok((_, Persist::Unknown)) => {
+            let gw_rb = persist_private(
+                &gw_path,
+                Some(&staged_gw_bytes),
+                &old_gw_bytes,
+                MAX_FILE_BYTES,
+            );
+            let prov_rb = restore_providers();
+            drop(providers_lock);
+            drop(gw_lock);
+            let mut details =
+                vec!["the grok provider store could not be verified after writing".to_string()];
+            if gw_rb != Persist::Written {
+                details.push(format!("rollback of grok-gateway.json failed ({gw_rb:?})"));
+            }
+            if let Err(rb_err) = prov_rb {
+                details.push(format!(
+                    "rollback of grok-providers.json failed ({rb_err:#})"
+                ));
+            }
+            bail!("{}", details.join("; "));
+        }
+        Err(error) => {
+            let gw_rb = persist_private(
+                &gw_path,
+                Some(&staged_gw_bytes),
+                &old_gw_bytes,
+                MAX_FILE_BYTES,
+            );
+            let prov_rb = restore_providers();
+            drop(providers_lock);
+            drop(gw_lock);
+            let mut rb_errors = Vec::new();
+            if gw_rb != Persist::Written {
+                rb_errors.push(format!("grok-gateway.json rollback failed ({gw_rb:?})"));
+            }
+            if let Err(rb_err) = prov_rb {
+                rb_errors.push(format!("grok-providers.json rollback failed ({rb_err:#})"));
+            }
+            if !rb_errors.is_empty() {
+                return Err(error.context(format!(
+                    "provider store write failed and rollback was incomplete: {}",
+                    rb_errors.join("; ")
+                )));
+            }
+            return Err(error);
+        }
+    };
+
+    // Release grok-providers.lock and grok-gateway.lock BEFORE acquiring
+    // grok-endpoint.lock (strict lock order).
+    drop(providers_lock);
+    drop(gw_lock);
+
+    // Helper for lock-checked dual-file rollback on Step 3 failure.
+    let rollback_both = |cause: String| -> anyhow::Error {
+        let gw_lock = match lock_gateway(dir) {
+            Ok(lock) => lock,
+            Err(lock_err) => {
+                return anyhow::anyhow!(
+                    "{cause}; rollback aborted because grok-gateway.lock could not be re-acquired ({lock_err:#})"
+                );
+            }
+        };
+        let providers_lock = match reacquire_providers_lock() {
+            Ok(lock) => lock,
+            Err(lock_err) => {
+                drop(gw_lock);
+                return anyhow::anyhow!(
+                    "{cause}; rollback aborted because grok-providers.lock could not be re-acquired ({lock_err:#})"
+                );
+            }
+        };
+        let gw_rb = persist_private(
+            &gw_path,
+            Some(&staged_gw_bytes),
+            &old_gw_bytes,
+            MAX_FILE_BYTES,
+        );
+        let prov_rb = restore_providers();
+        drop(providers_lock);
+        drop(gw_lock);
+        let mut rb_errors = Vec::new();
+        if gw_rb != Persist::Written {
+            rb_errors.push(format!("grok-gateway.json rollback failed ({gw_rb:?})"));
+        }
+        if let Err(rb_err) = prov_rb {
+            rb_errors.push(format!("grok-providers.json rollback failed ({rb_err:#})"));
+        }
+        if rb_errors.is_empty() {
+            anyhow::anyhow!("{cause}")
+        } else {
+            anyhow::anyhow!("{cause}; rollback was incomplete: {}", rb_errors.join("; "))
+        }
+    };
+
+    // Step 3: commit grok-listener.json with updated (generation, config_digest).
+    match commit_listener_locked(dir, listener_old.as_deref(), &next_listener) {
+        Ok(Persist::Written) => {
+            // Step 4 (best-effort cleanup): clear `projection_previous` under
+            // `grok-gateway.lock`. If this fails, `active` already matches the
+            // committed `grok-listener.json` and the next transition reconciles it.
+            if let Ok(_gw_lock) = lock_gateway(dir) {
+                let _ = persist_private(
+                    &gw_path,
+                    Some(&staged_gw_bytes),
+                    &finalized_gw_bytes,
+                    MAX_FILE_BYTES,
+                );
+            }
+            Ok((written, Some(projected)))
+        }
+        Ok(Persist::NotWritten) => Err(rollback_both(
+            "the grok listener state was not written".to_string(),
+        )),
+        Ok(Persist::Unknown) => {
+            // Keep `projection_previous` intact so whichever outcome landed in
+            // `grok-listener.json` recovers cleanly via `resolve_activation()`.
+            bail!("the grok listener state could not be verified after writing")
+        }
+        Err(error) => Err(rollback_both(format!("{error:#}"))),
+    }
 }
 
 /// Resolves the authoritative Grok listener activation state, transparently
@@ -1199,6 +1635,25 @@ pub(crate) fn resolve_activation(dir: &Path) -> ResolvedGrokActivation {
     {
         return ResolvedGrokActivation::Gateway {
             creds: pending.clone(),
+            config_digest: expected_digest.to_string(),
+            from_pending: true,
+        };
+    }
+    if let Some(prev) = &store.projection_previous
+        && prev.generation == cfg.generation
+        && prev.config_digest() == expected_digest
+        && store.active.as_ref().is_some_and(|active| {
+            constant_time_eq(
+                prev.placeholder_refresh.expose(),
+                active.placeholder_refresh.expose(),
+            ) && constant_time_eq(
+                prev.placeholder_access.expose(),
+                active.placeholder_access.expose(),
+            )
+        })
+    {
+        return ResolvedGrokActivation::Gateway {
+            creds: prev.clone(),
             config_digest: expected_digest.to_string(),
             from_pending: true,
         };
@@ -1287,6 +1742,53 @@ pub(crate) fn publish_endpoint_owned(
         }
     });
     result.unwrap_or(PublishOutcome::Failed)
+}
+
+/// Refreshes `grok-endpoint.json` in place for a live Grok Gateway listener
+/// after a hot-reloaded provider projection advances `(generation,
+/// config_digest)`. Preserves `listen`, `main_listen`, and `owner_id` verbatim,
+/// and refuses if `grok-listener.json` no longer matches or if another
+/// `owner_id` took over `grok-endpoint.json`.
+pub(crate) fn refresh_endpoint_if_owned(
+    dir: &Path,
+    owner_id: &str,
+    generation: u64,
+    config_digest: &str,
+    guard: Option<&crate::local_proxy::generation::DesktopGuard>,
+) -> bool {
+    let result = run_guarded(guard, || {
+        let _lock = lock_endpoint(dir)?;
+        let current = read_listener_strict(dir)
+            .map_err(|error| anyhow::anyhow!("cannot read grok listener state ({error})"))?;
+        let matches = matches!(
+            current,
+            GrokListenerRead::Config(ref cfg)
+                if cfg.mode == GrokMode::Gateway
+                    && cfg.generation == generation
+                    && cfg.config_digest.as_deref() == Some(config_digest)
+        );
+        if !matches {
+            return Ok(false);
+        }
+        let Some(mut ep) = read_endpoint(dir) else {
+            return Ok(false);
+        };
+        if ep.mode != GrokMode::Gateway || ep.owner_id != owner_id {
+            return Ok(false);
+        }
+        if ep.generation == generation && ep.config_digest.as_deref() == Some(config_digest) {
+            return Ok(true);
+        }
+        ep.generation = generation;
+        ep.config_digest = Some(config_digest.to_string());
+        let bytes = serde_json::to_vec_pretty(&ep)?;
+        let path = dir.join(ENDPOINT_FILE);
+        let old = read_private_bounded(&path, MAX_ENDPOINT_BYTES)
+            .ok()
+            .flatten();
+        Ok(persist_private(&path, old.as_deref(), &bytes, MAX_ENDPOINT_BYTES) == Persist::Written)
+    });
+    result.unwrap_or(false)
 }
 
 /// Removes a stale `grok-endpoint.json` when Grok is absent, disabled, invalid,
@@ -1749,5 +2251,177 @@ mod tests {
             }
             other => panic!("committed pending credential was orphaned: {other:?}"),
         }
+    }
+
+    #[test]
+    fn in_place_projection_preserves_placeholders_refreshes_endpoint_and_recovers_from_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a1 = commit_gateway_mode(root, "https://gw1.example.com", "sk-gw-1").unwrap();
+        let desired1 = GrokDesiredEndpoint {
+            mode: GrokMode::Gateway,
+            generation: a1.generation,
+            config_digest: Some(a1.config_digest.clone()),
+        };
+        let addr: SocketAddr = "127.0.0.1:41555".parse().unwrap();
+        let owner_id = match publish_endpoint_owned(root, addr, "127.0.0.1:38443", &desired1, None)
+        {
+            PublishOutcome::Published { owner_id } => owner_id,
+            other => panic!("expected Published, got {other:?}"),
+        };
+
+        // Project new upstream URL & API key in place: placeholders MUST stay identical!
+        let cmd_lock = lock_command(root).unwrap();
+        let gw_lock = lock_gateway(root).unwrap();
+        let p_lock = crate::private_file::open_lock(&root.join("grok-providers.lock")).unwrap();
+        p_lock.lock().unwrap();
+        let ((), projected) = commit_provider_with_gateway_projection(
+            root,
+            &cmd_lock,
+            gw_lock,
+            p_lock,
+            Some("https://gw2.example.com"),
+            Some("sk-gw-2"),
+            || Ok(((), Persist::Written)),
+            || Ok(()),
+            || {
+                let f = crate::private_file::open_lock(&root.join("grok-providers.lock"))?;
+                f.lock()?;
+                Ok(f)
+            },
+        )
+        .unwrap();
+        drop(cmd_lock);
+        let projected = projected.expect("projection must bump generation");
+        assert_eq!(projected.generation, 2);
+        assert_ne!(projected.config_digest, a1.config_digest);
+
+        let gw_after = read_gateway_strict(root).unwrap().unwrap();
+        assert!(gw_after.projection_previous.is_none());
+        let active = gw_after.active.as_ref().unwrap();
+        assert_eq!(active.generation, 2);
+        assert_eq!(active.base_url, "https://gw2.example.com");
+        assert_eq!(active.api_key.expose(), "sk-gw-2");
+        assert_eq!(
+            active.placeholder_refresh.expose(),
+            a1.placeholder_refresh.expose()
+        );
+        assert_eq!(
+            active.placeholder_access.expose(),
+            a1.placeholder_access.expose()
+        );
+
+        // Wrong owner cannot refresh endpoint.
+        assert!(!refresh_endpoint_if_owned(
+            root,
+            "wrong-owner",
+            projected.generation,
+            &projected.config_digest,
+            None,
+        ));
+        assert_eq!(read_endpoint(root).unwrap().generation, 1);
+
+        // Matching owner refreshes endpoint in place while preserving listen & owner_id.
+        assert!(refresh_endpoint_if_owned(
+            root,
+            &owner_id,
+            projected.generation,
+            &projected.config_digest,
+            None,
+        ));
+        let ep = read_endpoint(root).unwrap();
+        assert_eq!(ep.owner_id, owner_id);
+        assert_eq!(ep.listen, addr);
+        assert_eq!(ep.generation, 2);
+        assert_eq!(
+            ep.config_digest.as_deref(),
+            Some(projected.config_digest.as_str())
+        );
+
+        // Crash recovery: ambiguous listener write leaves `projection_previous`
+        // on disk while `grok-listener.json` still names generation 2 ->
+        // `resolve_activation()` recovers generation 2 cleanly.
+        let listener_path = root.join(LISTENER_FILE);
+        set_write_fault(&listener_path, Some(WriteFault::UnknownAfterWrite));
+        let cmd_lock = lock_command(root).unwrap();
+        let gw_lock = lock_gateway(root).unwrap();
+        let p_lock = crate::private_file::open_lock(&root.join("grok-providers.lock")).unwrap();
+        p_lock.lock().unwrap();
+        let err = commit_provider_with_gateway_projection(
+            root,
+            &cmd_lock,
+            gw_lock,
+            p_lock,
+            Some("https://gw3.example.com"),
+            Some("sk-gw-3"),
+            || Ok(((), Persist::Written)),
+            || Ok(()),
+            || {
+                let f = crate::private_file::open_lock(&root.join("grok-providers.lock"))?;
+                f.lock()?;
+                Ok(f)
+            },
+        )
+        .unwrap_err();
+        drop(cmd_lock);
+        set_write_fault(&listener_path, None);
+        assert!(err.to_string().contains("could not be verified"), "{err:#}");
+        let gw_crashed = read_gateway_strict(root).unwrap().unwrap();
+        assert!(gw_crashed.projection_previous.is_some());
+        assert_eq!(gw_crashed.active.as_ref().unwrap().generation, 3);
+        assert_eq!(
+            gw_crashed.projection_previous.as_ref().unwrap().generation,
+            2
+        );
+        match resolve_activation(root) {
+            ResolvedGrokActivation::Gateway {
+                creds,
+                config_digest,
+                from_pending,
+            } => {
+                assert!(from_pending);
+                assert_eq!(creds.generation, 2);
+                assert_eq!(creds.base_url, "https://gw2.example.com");
+                assert_eq!(creds.api_key.expose(), "sk-gw-2");
+                assert_eq!(config_digest, projected.config_digest);
+            }
+            other => panic!("expected recovery from projection_previous, got {other:?}"),
+        }
+
+        // Rollback lock acquisition failure: when Step 3 fails AND re-acquiring
+        // providers lock fails, rollback aborts without clobbering.
+        let restored = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let restored_flag = std::sync::Arc::clone(&restored);
+        set_write_fault(&listener_path, Some(WriteFault::BeforeRename));
+        let cmd_lock = lock_command(root).unwrap();
+        let gw_lock = lock_gateway(root).unwrap();
+        let p_lock = crate::private_file::open_lock(&root.join("grok-providers.lock")).unwrap();
+        p_lock.lock().unwrap();
+        let err = commit_provider_with_gateway_projection(
+            root,
+            &cmd_lock,
+            gw_lock,
+            p_lock,
+            Some("https://gw4.example.com"),
+            Some("sk-gw-4"),
+            || Ok(((), Persist::Written)),
+            move || {
+                restored_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+            || bail!("injected providers lock re-acquire error"),
+        )
+        .unwrap_err();
+        drop(cmd_lock);
+        set_write_fault(&listener_path, None);
+        assert!(
+            err.to_string()
+                .contains("grok-providers.lock could not be re-acquired"),
+            "{err:#}"
+        );
+        assert!(
+            !restored.load(std::sync::atomic::Ordering::SeqCst),
+            "restore_providers MUST NOT run without holding grok-providers.lock"
+        );
     }
 }

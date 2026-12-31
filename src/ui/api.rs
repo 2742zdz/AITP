@@ -20,6 +20,8 @@ use super::{Scoped, Ui, dto, envs, single};
 use crate::agy_gateway;
 use crate::agy_providers;
 use crate::codex_providers;
+use crate::grok_gateway;
+use crate::grok_providers;
 use crate::provider_cli::{self, Target, Waited};
 use crate::provider_store::{self as store, Op, Secret, SettingsStep};
 use crate::provider_tx::{self as tx, TxError};
@@ -185,6 +187,12 @@ enum Action {
     AgyUse(String),
     AgyDelete(String),
     AgyTest(String),
+    /// Grok multi-provider routes (`gk_<12 hex>`, default env only).
+    GrokAdd,
+    GrokEdit(String),
+    GrokUse(String),
+    GrokDelete(String),
+    GrokTest(String),
 }
 
 fn post_action(path: &str) -> Option<Action> {
@@ -218,6 +226,14 @@ fn post_action(path: &str) -> Option<Action> {
             "use" => Some(Action::AgyUse(id.to_string())),
             "delete" => Some(Action::AgyDelete(id.to_string())),
             "test" => Some(Action::AgyTest(id.to_string())),
+            _ => None,
+        },
+        ["", "api", "grok", "providers"] => Some(Action::GrokAdd),
+        ["", "api", "grok", "providers", id, action] if valid_id(id, "gk_") => match *action {
+            "edit" => Some(Action::GrokEdit(id.to_string())),
+            "use" => Some(Action::GrokUse(id.to_string())),
+            "delete" => Some(Action::GrokDelete(id.to_string())),
+            "test" => Some(Action::GrokTest(id.to_string())),
             _ => None,
         },
         ["", "api", "environments"] | ["", "api", "environments", "preflight"] => {
@@ -448,6 +464,19 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                         "Antigravity 仅绑定默认环境；请切换到默认环境",
                     );
                 }
+                Action::GrokAdd
+                | Action::GrokEdit(_)
+                | Action::GrokUse(_)
+                | Action::GrokDelete(_)
+                | Action::GrokTest(_)
+                    if !scope.supports_grok() =>
+                {
+                    return error(
+                        409,
+                        "not_applicable",
+                        "Grok 仅绑定默认环境；请切换到默认环境",
+                    );
+                }
                 _ => {}
             }
             let Some(body) = http::read_body(stream, started, length).await else {
@@ -484,6 +513,11 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                 Action::AgyUse(id) => agy_use(ui, scope, &id, &body).await,
                 Action::AgyDelete(id) => agy_delete(ui, scope, &id, &body).await,
                 Action::AgyTest(id) => simple_test(ui, scope, &id, &body, SimpleKind::Agy).await,
+                Action::GrokAdd => grok_add(ui, scope, &path, &seal, &body).await,
+                Action::GrokEdit(id) => grok_edit(ui, scope, &path, &seal, &id, &body).await,
+                Action::GrokUse(id) => grok_use(ui, scope, &id, &body).await,
+                Action::GrokDelete(id) => grok_delete(ui, scope, &id, &body).await,
+                Action::GrokTest(id) => simple_test(ui, scope, &id, &body, SimpleKind::Grok).await,
             }
         }
         _ => Response::status(405),
@@ -602,6 +636,8 @@ struct Observed {
     codex_dto: dto::CodexSnapshotDto,
     agy_inspect: Option<agy_providers::AgyUiInspect>,
     agy_dto: dto::AntigravitySnapshotDto,
+    grok_inspect: Option<grok_providers::GrokUiInspect>,
+    grok_dto: dto::GrokSnapshotDto,
 }
 
 fn observe(scope: &Scoped) -> Observed {
@@ -667,6 +703,30 @@ fn observe(scope: &Scoped) -> Observed {
         }
     };
 
+    let (grok_inspect, grok_dto) = if !scope.supports_grok() {
+        (None, dto::grok_snapshot(false, None, None))
+    } else if let Some(sec) = dir_security_repair {
+        (None, dto::grok_snapshot(true, None, Some(sec)))
+    } else {
+        let store_path = grok_providers::SPEC.store_path(&paths.dir);
+        let gw_path = paths.dir.join(grok_gateway::GATEWAY_FILE);
+        let listener_path = paths.dir.join(grok_gateway::LISTENER_FILE);
+        if let Some(sec) = state::check_dir_and_files(
+            &paths.dir,
+            &[&paths.config, &store_path, &gw_path, &listener_path],
+        ) {
+            (None, dto::grok_snapshot(true, None, Some(&sec)))
+        } else {
+            let inspect = grok_providers::inspect_for_ui(
+                &paths.dir,
+                classified.config.as_ref(),
+                probe.as_ref(),
+            );
+            let dto = dto::grok_snapshot(true, Some(&inspect), None);
+            (Some(inspect), dto)
+        }
+    };
+
     Observed {
         classified,
         settings,
@@ -676,6 +736,8 @@ fn observe(scope: &Scoped) -> Observed {
         codex_dto,
         agy_inspect,
         agy_dto,
+        grok_inspect,
+        grok_dto,
     }
 }
 
@@ -722,6 +784,7 @@ async fn snapshot(scope: Scoped) -> Response {
             obs.proxy,
             obs.codex_dto,
             obs.agy_dto,
+            obs.grok_dto,
         ))
     })
     .await
@@ -794,6 +857,12 @@ async fn diagnostics(ui: &Arc<Ui>, scope: Scoped) -> Response {
                 scrub_egress(&mut scrubber, &provider.egress);
             }
         }
+        if let Some(store) = obs.grok_inspect.as_ref().and_then(|g| g.store.as_ref()) {
+            for provider in &store.providers {
+                scrubber.add(provider.api_key.expose());
+                scrub_egress(&mut scrubber, &provider.egress);
+            }
+        }
         let snapshot = dto::snapshot(
             &obs.classified,
             obs.settings,
@@ -801,6 +870,7 @@ async fn diagnostics(ui: &Arc<Ui>, scope: Scoped) -> Response {
             obs.proxy,
             obs.codex_dto,
             obs.agy_dto,
+            obs.grok_dto,
         );
         scrubber.scrub(&diagnostics_text(&snapshot, failure))
     })
@@ -958,6 +1028,34 @@ fn diagnostics_text(
             snapshot.antigravity.receipt.status
         ));
         for provider in &snapshot.antigravity.providers {
+            lines.push(format!(
+                "  - {} {} {} 凭证={} 出口={}{} 来源={}{}",
+                provider.id,
+                provider.name,
+                provider.base_url,
+                provider.credential,
+                provider.egress.mode,
+                provider
+                    .egress
+                    .proxy
+                    .as_ref()
+                    .map(|proxy| format!(" {proxy}"))
+                    .unwrap_or_default(),
+                provider.source,
+                if provider.active { " (当前)" } else { "" }
+            ));
+        }
+    }
+    if snapshot.grok.supported {
+        lines.push(format!(
+            "Grok 服务商（{} 个；已配置={}；待迁移={}；监听={}；回执={}）:",
+            snapshot.grok.providers.len(),
+            snapshot.grok.configured,
+            snapshot.grok.pending_migration,
+            snapshot.grok.listener_status.status,
+            snapshot.grok.receipt.status
+        ));
+        for provider in &snapshot.grok.providers {
             lines.push(format!(
                 "  - {} {} {} 凭证={} 出口={}{} 来源={}{}",
                 provider.id,
@@ -2095,6 +2193,7 @@ async fn network(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8], models: boo
 enum SimpleKind {
     Codex,
     Agy,
+    Grok,
 }
 
 #[derive(Deserialize)]
@@ -2315,6 +2414,59 @@ fn check_agy_safety(paths: &store::StoreCtx) -> Result<(), Response> {
     let store_path = agy_providers::SPEC.store_path(&paths.dir);
     let gw_path = paths.dir.join(agy_gateway::GATEWAY_FILE);
     let listener_path = paths.dir.join(crate::agy_credentials::ENABLED_FILE);
+    if let Some(repair) = state::check_dir_and_files(
+        &paths.dir,
+        &[&paths.config, &store_path, &gw_path, &listener_path],
+    ) {
+        return Err(repair_response(&repair));
+    }
+    Ok(())
+}
+
+fn grok_write_error(err: grok_providers::GrokUiWriteError) -> Response {
+    match err {
+        grok_providers::GrokUiWriteError::BaselineConflict => baseline_conflict(),
+        grok_providers::GrokUiWriteError::StoreRepair(repair) => Response::json(
+            409,
+            &json!({
+                "ok": false,
+                "error": "repair",
+                "message": format!("未写入：{}", repair.message),
+                "repair": dto::grok_repair(&repair),
+            }),
+        ),
+        grok_providers::GrokUiWriteError::NotFound(msg) => error(404, "provider_missing", &msg),
+        grok_providers::GrokUiWriteError::ActiveProvider(msg) => {
+            error(409, "provider_active", &msg)
+        }
+        grok_providers::GrokUiWriteError::InvalidInput(code, msg) => error(400, code, &msg),
+        grok_providers::GrokUiWriteError::LockUnavailable(msg) => {
+            error(409, "lock_unavailable", &format!("未写入：{msg}"))
+        }
+        grok_providers::GrokUiWriteError::Unknown => unknown_result(),
+    }
+}
+
+fn grok_write_ok(res: grok_providers::GrokUiWriteResult) -> Response {
+    Response::json(
+        200,
+        &json!({
+            "ok": true,
+            "disk": res.disk,
+            "id": res.id,
+            "revision": res.revision,
+            "active_id": res.active_id,
+            "proxy": res.proxy,
+            "observed_revision": res.observed_revision,
+            "detail": res.detail,
+        }),
+    )
+}
+
+fn check_grok_safety(paths: &store::StoreCtx) -> Result<(), Response> {
+    let store_path = grok_providers::SPEC.store_path(&paths.dir);
+    let gw_path = paths.dir.join(grok_gateway::GATEWAY_FILE);
+    let listener_path = paths.dir.join(grok_gateway::LISTENER_FILE);
     if let Some(repair) = state::check_dir_and_files(
         &paths.dir,
         &[&paths.config, &store_path, &gw_path, &listener_path],
@@ -2594,9 +2746,144 @@ async fn agy_delete(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8]) -> Respo
     .unwrap_or_else(unknown_result)
 }
 
+async fn grok_add(
+    ui: &Arc<Ui>,
+    scope: Scoped,
+    path: &str,
+    seal: &[u8; 32],
+    body: &[u8],
+) -> Response {
+    let body: SimpleAddBody = match parse_simple(body, |b: &SimpleAddBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    let api_key = match unseal_field(seal, path, &body.baseline, "api_key", &body.api_key) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let egress = match parse_simple_egress_add(seal, path, &body.baseline, &body.egress) {
+        Ok(egress) => egress,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    blocking(move || {
+        if let Err(response) = check_grok_safety(&paths) {
+            return response;
+        }
+        match grok_providers::ui_add(
+            paths.dir.clone(),
+            &body.baseline,
+            body.name,
+            &body.base_url,
+            api_key,
+            egress,
+            body.activate,
+        ) {
+            Ok(res) => grok_write_ok(res),
+            Err(err) => grok_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+async fn grok_edit(
+    ui: &Arc<Ui>,
+    scope: Scoped,
+    path: &str,
+    seal: &[u8; 32],
+    id: &str,
+    body: &[u8],
+) -> Response {
+    let body: SimpleEditBody = match parse_simple(body, |b: &SimpleEditBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    let api_key = match &body.api_key {
+        None => None,
+        Some(sealed) => match unseal_field(seal, path, &body.baseline, "api_key", sealed) {
+            Ok(key) => Some(key),
+            Err(response) => return response,
+        },
+    };
+    let egress = match parse_simple_egress_edit(seal, path, &body.baseline, body.egress.as_ref()) {
+        Ok(egress) => egress,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    let id = id.to_string();
+    blocking(move || {
+        if let Err(response) = check_grok_safety(&paths) {
+            return response;
+        }
+        match grok_providers::ui_edit(
+            paths.dir.clone(),
+            &body.baseline,
+            &id,
+            body.name,
+            body.base_url,
+            api_key,
+            egress,
+        ) {
+            Ok(res) => grok_write_ok(res),
+            Err(err) => grok_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+async fn grok_use(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8]) -> Response {
+    let body: BaselineBody = match parse_simple(body, |b: &BaselineBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    let id = id.to_string();
+    blocking(move || {
+        if let Err(response) = check_grok_safety(&paths) {
+            return response;
+        }
+        match grok_providers::ui_use(paths.dir.clone(), &body.baseline, &id) {
+            Ok(res) => grok_write_ok(res),
+            Err(err) => grok_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
+async fn grok_delete(ui: &Arc<Ui>, scope: Scoped, id: &str, body: &[u8]) -> Response {
+    let body: BaselineBody = match parse_simple(body, |b: &BaselineBody| &b.baseline) {
+        Ok(b) => b,
+        Err(response) => return response,
+    };
+    ui.touch();
+    let _serial = ui.writes.lock().await;
+    let paths = scope.paths();
+    let id = id.to_string();
+    blocking(move || {
+        if let Err(response) = check_grok_safety(&paths) {
+            return response;
+        }
+        match grok_providers::ui_delete(paths.dir.clone(), &body.baseline, &id) {
+            Ok(res) => grok_write_ok(res),
+            Err(err) => grok_write_error(err),
+        }
+    })
+    .await
+    .unwrap_or_else(unknown_result)
+}
+
 /// Non-billable HTTP/TLS reachability test (`GET <base_url>/health`,
 /// `Health::Lenient`, zero credentials, zero model requests) for a saved
-/// Codex or Antigravity provider using its own saved `egress`.
+/// Codex, Antigravity, or Grok provider using its own saved `egress`.
 async fn simple_test(
     ui: &Arc<Ui>,
     scope: Scoped,
@@ -2612,6 +2899,7 @@ async fn simple_test(
     let action: &'static str = match kind {
         SimpleKind::Codex => "codex_test",
         SimpleKind::Agy => "agy_test",
+        SimpleKind::Grok => "grok_test",
     };
     let failure_key = scope.dir.clone();
     let deadline = Instant::now() + net::BUDGET_TIME;
@@ -2642,6 +2930,7 @@ async fn simple_test(
             match kind {
                 SimpleKind::Codex => check_codex_safety(&paths)?,
                 SimpleKind::Agy => check_agy_safety(&paths)?,
+                SimpleKind::Grok => check_grok_safety(&paths)?,
             }
             // Distinguish missing config.json from unreadable/corrupt config.json
             // so we NEVER silently bypass an `inherit` upstream_proxy setting.
@@ -2668,13 +2957,19 @@ async fn simple_test(
                 },
                 None => None,
             };
-            let agy_listen = matches!(kind, SimpleKind::Agy)
-                .then(|| agy_gateway::read_endpoint_v2_inspect(&paths.dir).map(|ep| ep.listen))
-                .flatten()
-                .filter(|addr| addr.ip().is_loopback());
+            let sidecar_listen = match kind {
+                SimpleKind::Agy => agy_gateway::read_endpoint_v2_inspect(&paths.dir)
+                    .map(|ep| ep.listen)
+                    .filter(|addr| addr.ip().is_loopback()),
+                SimpleKind::Grok => grok_gateway::read_endpoint_inspect(&paths.dir)
+                    .map(|ep| ep.listen)
+                    .filter(|addr| addr.ip().is_loopback()),
+                SimpleKind::Codex => None,
+            };
             let (spec, expected_prefix) = match kind {
                 SimpleKind::Codex => (&codex_providers::SPEC, "cx_"),
                 SimpleKind::Agy => (&agy_providers::SPEC, "ag_"),
+                SimpleKind::Grok => (&grok_providers::SPEC, "gk_"),
             };
             if !valid_id(&id, expected_prefix) {
                 return Err(error(404, "provider_missing", "服务商不存在"));
@@ -2711,40 +3006,74 @@ async fn simple_test(
             if let Some(refusal) = tx::local_secret_error(provider.api_key.expose()) {
                 return Err(tx_error(&refusal));
             }
-            if matches!(kind, SimpleKind::Agy) {
-                if agy_providers::normalize_agy_base_url(&provider.base_url)
-                    .ok()
-                    .as_deref()
-                    != Some(provider.base_url.as_str())
-                {
-                    return Err(error(
-                        400,
-                        "base_url_invalid",
-                        "已保存的 Antigravity 地址无效（仅支持 https:// 或本机回环 http:// 且无路径）",
-                    ));
+            match kind {
+                SimpleKind::Agy => {
+                    if agy_providers::normalize_agy_base_url(&provider.base_url)
+                        .ok()
+                        .as_deref()
+                        != Some(provider.base_url.as_str())
+                    {
+                        return Err(error(
+                            400,
+                            "base_url_invalid",
+                            "已保存的 Antigravity 地址无效（仅支持 https:// 或本机回环 http:// 且无路径）",
+                        ));
+                    }
+                    if agy_providers::validate_agy_api_key(provider.api_key.expose()).is_err() {
+                        return Err(error(
+                            400,
+                            "credential_invalid",
+                            "已保存的 Antigravity API Key 无效",
+                        ));
+                    }
+                    if provider.egress.validate(main_listen).is_err()
+                        || provider.egress.validate(sidecar_listen).is_err()
+                    {
+                        return Err(error(
+                            400,
+                            "egress_invalid",
+                            "出口代理无效：不能指向本机代理监听地址",
+                        ));
+                    }
                 }
-                if agy_providers::validate_agy_api_key(provider.api_key.expose()).is_err() {
-                    return Err(error(
-                        400,
-                        "credential_invalid",
-                        "已保存的 Antigravity API Key 无效",
-                    ));
+                SimpleKind::Grok => {
+                    if grok_providers::normalize_grok_base_url(&provider.base_url)
+                        .ok()
+                        .as_deref()
+                        != Some(provider.base_url.as_str())
+                    {
+                        return Err(error(
+                            400,
+                            "base_url_invalid",
+                            "已保存的 Grok 地址无效（仅支持 https:// 或本机回环 http:// 且无路径）",
+                        ));
+                    }
+                    if grok_providers::validate_grok_api_key(provider.api_key.expose()).is_err() {
+                        return Err(error(
+                            400,
+                            "credential_invalid",
+                            "已保存的 Grok API Key 无效",
+                        ));
+                    }
+                    if provider.egress.validate(main_listen).is_err()
+                        || provider.egress.validate(sidecar_listen).is_err()
+                    {
+                        return Err(error(
+                            400,
+                            "egress_invalid",
+                            "出口代理无效：不能指向本机代理监听地址",
+                        ));
+                    }
                 }
-                if provider.egress.validate(main_listen).is_err()
-                    || provider.egress.validate(agy_listen).is_err()
-                {
-                    return Err(error(
-                        400,
-                        "egress_invalid",
-                        "出口代理无效：不能指向本机代理监听地址",
-                    ));
+                SimpleKind::Codex => {
+                    if provider.egress.validate(main_listen).is_err() {
+                        return Err(error(
+                            400,
+                            "egress_invalid",
+                            "出口代理无效：不能指向本机代理监听地址",
+                        ));
+                    }
                 }
-            } else if provider.egress.validate(main_listen).is_err() {
-                return Err(error(
-                    400,
-                    "egress_invalid",
-                    "出口代理无效：不能指向本机代理监听地址",
-                ));
             }
             let egress = provider
                 .egress
@@ -2758,7 +3087,7 @@ async fn simple_test(
                         .and_then(|()| std::fs::read_to_string(&c.ca_cert_path).ok())
                 })
                 .unwrap_or_default();
-            let extra_listens: Vec<std::net::SocketAddr> = agy_listen.into_iter().collect();
+            let extra_listens: Vec<std::net::SocketAddr> = sidecar_listen.into_iter().collect();
             Ok((
                 net::HealthTarget {
                     base_url: provider.base_url.clone(),
@@ -2945,6 +3274,36 @@ mod tests {
         ] {
             assert!(post_action(bad).is_none(), "{bad}");
         }
+        // Grok routes (`gk_<12 hex>` only)
+        assert!(matches!(
+            post_action("/api/grok/providers"),
+            Some(Action::GrokAdd)
+        ));
+        assert!(matches!(
+            post_action("/api/grok/providers/gk_0123456789ab/edit"),
+            Some(Action::GrokEdit(id)) if id == "gk_0123456789ab"
+        ));
+        assert!(matches!(
+            post_action("/api/grok/providers/gk_0123456789ab/use"),
+            Some(Action::GrokUse(id)) if id == "gk_0123456789ab"
+        ));
+        assert!(matches!(
+            post_action("/api/grok/providers/gk_0123456789ab/delete"),
+            Some(Action::GrokDelete(id)) if id == "gk_0123456789ab"
+        ));
+        assert!(matches!(
+            post_action("/api/grok/providers/gk_0123456789ab/test"),
+            Some(Action::GrokTest(id)) if id == "gk_0123456789ab"
+        ));
+        for bad in [
+            "/api/grok/providers/p_0123456789ab/use",
+            "/api/grok/providers/ag_0123456789ab/use",
+            "/api/grok/providers/gk_0123/use",
+            "/api/grok/providers/gk_0123456789AB/use",
+            "/api/grok/providers/gk_0123456789ab/models",
+        ] {
+            assert!(post_action(bad).is_none(), "{bad}");
+        }
     }
 
     /// `/api/env/<id>/…` takes exactly the unprefixed actions plus start /
@@ -2982,6 +3341,14 @@ mod tests {
         assert!(matches!(
             scoped("/api/env/default/agy/providers/ag_0123456789ab/edit"),
             Some((id, Action::AgyEdit(p))) if id == "default" && p == "ag_0123456789ab"
+        ));
+        assert!(matches!(
+            scoped("/api/env/default/grok/providers"),
+            Some((id, Action::GrokAdd)) if id == "default"
+        ));
+        assert!(matches!(
+            scoped("/api/env/default/grok/providers/gk_0123456789ab/use"),
+            Some((id, Action::GrokUse(p))) if id == "default" && p == "gk_0123456789ab"
         ));
         assert!(matches!(
             scoped("/api/env/default/service/start"),

@@ -6,6 +6,7 @@
 use super::state::{Classified, ReceiptView, Repair, Settings, StoreView};
 use crate::agy_providers::{AgyUiInspect, AgyUiRepair};
 use crate::codex_providers::{CodexUiInspect, CodexUiRepair};
+use crate::grok_providers::{GrokUiInspect, GrokUiRepair};
 use crate::model_map::Tier as MapTier;
 use crate::model_map::decide::Rule;
 use crate::provider_cli::{Probe, SavedStatus};
@@ -206,6 +207,28 @@ pub(crate) struct AntigravitySnapshotDto {
 }
 
 #[derive(Serialize)]
+pub(crate) struct GrokListenerDto {
+    pub(crate) status: &'static str,
+    pub(crate) mode: Option<&'static str>,
+    pub(crate) listen: Option<String>,
+    pub(crate) readiness_ok: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct GrokSnapshotDto {
+    pub(crate) supported: bool,
+    pub(crate) configured: bool,
+    pub(crate) pending_migration: bool,
+    pub(crate) baseline: Option<String>,
+    pub(crate) revision: Option<u64>,
+    pub(crate) active_id: Option<String>,
+    pub(crate) providers: Vec<SimpleProviderDto>,
+    pub(crate) receipt: SimpleReceiptDto,
+    pub(crate) listener_status: GrokListenerDto,
+    pub(crate) repair: Option<RepairDto>,
+}
+
+#[derive(Serialize)]
 pub(crate) struct SnapshotDto {
     pub(crate) mode: &'static str,
     pub(crate) repair: Option<RepairDto>,
@@ -229,6 +252,7 @@ pub(crate) struct SnapshotDto {
     pub(crate) model_hints: Vec<HintDto>,
     pub(crate) codex: CodexSnapshotDto,
     pub(crate) antigravity: AntigravitySnapshotDto,
+    pub(crate) grok: GrokSnapshotDto,
 }
 
 fn plain_http_remote(base_url: &str) -> bool {
@@ -493,6 +517,15 @@ pub(crate) fn agy_repair(repair: &AgyUiRepair) -> RepairDto {
     }
 }
 
+pub(crate) fn grok_repair(repair: &GrokUiRepair) -> RepairDto {
+    RepairDto {
+        code: repair.code,
+        message: repair.message.clone(),
+        command: repair.command.clone(),
+        manual: None,
+    }
+}
+
 pub(crate) fn codex_snapshot(
     supported: bool,
     inspect: Option<&CodexUiInspect>,
@@ -703,6 +736,123 @@ pub(crate) fn antigravity_snapshot(
     }
 }
 
+pub(crate) fn grok_snapshot(
+    supported: bool,
+    inspect: Option<&GrokUiInspect>,
+    override_repair: Option<&Repair>,
+) -> GrokSnapshotDto {
+    if !supported {
+        return GrokSnapshotDto {
+            supported: false,
+            configured: false,
+            pending_migration: false,
+            baseline: None,
+            revision: None,
+            active_id: None,
+            providers: Vec::new(),
+            receipt: SimpleReceiptDto {
+                status: "missing",
+                applied_active: None,
+                applied_revision: None,
+                error: None,
+            },
+            listener_status: GrokListenerDto {
+                status: "not_running",
+                mode: None,
+                listen: None,
+                readiness_ok: false,
+            },
+            repair: None,
+        };
+    }
+    if let Some(repair) = override_repair {
+        return GrokSnapshotDto {
+            supported: true,
+            configured: false,
+            pending_migration: false,
+            baseline: None,
+            revision: None,
+            active_id: None,
+            providers: Vec::new(),
+            receipt: SimpleReceiptDto {
+                status: "unconfirmed",
+                applied_active: None,
+                applied_revision: None,
+                error: None,
+            },
+            listener_status: GrokListenerDto {
+                status: "unknown",
+                mode: None,
+                listen: None,
+                readiness_ok: false,
+            },
+            repair: Some(RepairDto::from(repair)),
+        };
+    }
+    let Some(inspect) = inspect else {
+        return GrokSnapshotDto {
+            supported: true,
+            configured: false,
+            pending_migration: false,
+            baseline: Some("absent".to_string()),
+            revision: None,
+            active_id: None,
+            providers: Vec::new(),
+            receipt: SimpleReceiptDto {
+                status: "missing",
+                applied_active: None,
+                applied_revision: None,
+                error: None,
+            },
+            listener_status: GrokListenerDto {
+                status: "not_running",
+                mode: None,
+                listen: None,
+                readiness_ok: false,
+            },
+            repair: None,
+        };
+    };
+    let (revision, active_id, providers) = match &inspect.store {
+        Some(store) => (
+            if inspect.pending_migration {
+                Some(0)
+            } else {
+                Some(store.revision)
+            },
+            if inspect.pending_migration || store.active_id.is_empty() {
+                None
+            } else {
+                Some(store.active_id.clone())
+            },
+            simple_providers(store, inspect.pending_migration),
+        ),
+        None => (None, None, Vec::new()),
+    };
+    GrokSnapshotDto {
+        supported: true,
+        configured: inspect.configured,
+        pending_migration: inspect.pending_migration,
+        baseline: inspect.baseline.clone(),
+        revision,
+        active_id,
+        providers,
+        receipt: SimpleReceiptDto {
+            status: inspect.receipt.status,
+            applied_active: inspect.receipt.applied_active.clone(),
+            applied_revision: inspect.receipt.applied_revision,
+            error: inspect.receipt.error.clone(),
+        },
+        listener_status: GrokListenerDto {
+            status: inspect.listener_status.status,
+            mode: inspect.listener_status.mode,
+            listen: inspect.listener_status.listen.clone(),
+            readiness_ok: inspect.listener_status.readiness_ok,
+        },
+        repair: inspect.repair.as_ref().map(grok_repair),
+    }
+}
+
 pub(crate) fn snapshot(
     classified: &Classified,
     settings: Settings,
@@ -710,6 +860,7 @@ pub(crate) fn snapshot(
     proxy: ProxyDto,
     codex: CodexSnapshotDto,
     antigravity: AntigravitySnapshotDto,
+    grok: GrokSnapshotDto,
 ) -> SnapshotDto {
     let receipt = match &classified.receipt {
         ReceiptView::Present(receipt) => ReceiptDto {
@@ -775,6 +926,7 @@ pub(crate) fn snapshot(
         model_hints,
         codex,
         antigravity,
+        grok,
     }
 }
 

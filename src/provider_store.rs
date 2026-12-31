@@ -59,6 +59,7 @@ pub(crate) fn is_store_file(name: &str) -> bool {
         || crate::agy_credentials::is_agy_file(name)
         || crate::codex_providers::is_store_file(name)
         || crate::agy_providers::is_store_file(name)
+        || crate::grok_providers::is_store_file(name)
 }
 
 /// A base URL for messages: scheme, host, port and path only (no userinfo,

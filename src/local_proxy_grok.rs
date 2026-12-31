@@ -171,48 +171,134 @@ pub(super) fn desired_endpoint(
     }
 }
 
+struct GrokStaticRoute {
+    generation: u64,
+    config_digest: String,
+    base_url: String,
+    api_key: gw_store::Secret,
+    upstream_route: UpstreamRoute,
+}
+
+enum EffectiveGrokRoute {
+    Ready {
+        base_url: String,
+        api_key: Zeroizing<String>,
+        egress: crate::upstream_proxy::EgressChoice,
+        upstream_route: UpstreamRoute,
+    },
+    Unusable(&'static str),
+}
+
 /// Runtime state for Grok Transparent Proxy Mode.
+///
+/// `placeholder_refresh` and `placeholder_access` remain immutable for the
+/// lifetime of a Gateway generation so running `grok` CLI sessions never
+/// re-login; upstream `(base_url, api_key, egress)` and live `(generation,
+/// config_digest)` are hot-reloaded dynamically from `route_runtime`
+/// (`grok-providers.json`) when attached (`Cli::Multi`).
 pub(super) struct GrokRuntime {
-    pub(super) generation: u64,
-    pub(super) config_digest: String,
-    pub(super) base_url: String,
-    pub(super) api_key: gw_store::Secret,
     pub(super) placeholder_refresh: gw_store::Secret,
     pub(super) placeholder_access: gw_store::Secret,
-    upstream_route: UpstreamRoute,
+    startup: GrokStaticRoute,
+    route_runtime: Option<Arc<crate::grok_providers::GrokRouteRuntime>>,
 }
 
 impl GrokRuntime {
     pub(super) fn new(creds: gw_store::GrokGatewayCredentials, config_digest: String) -> Self {
+        Self::build(creds, config_digest, None)
+    }
+
+    pub(super) fn with_runtime(
+        creds: gw_store::GrokGatewayCredentials,
+        config_digest: String,
+        route_runtime: Arc<crate::grok_providers::GrokRouteRuntime>,
+    ) -> Self {
+        Self::build(creds, config_digest, Some(route_runtime))
+    }
+
+    fn build(
+        creds: gw_store::GrokGatewayCredentials,
+        config_digest: String,
+        route_runtime: Option<Arc<crate::grok_providers::GrokRouteRuntime>>,
+    ) -> Self {
         let upstream_route = UpstreamRoute {
             base_url: creds.base_url.clone(),
             api_key: Zeroizing::new(creds.api_key.expose().to_string()),
             unusable: None,
         };
         Self {
-            generation: creds.generation,
-            config_digest,
-            base_url: creds.base_url,
-            api_key: creds.api_key,
             placeholder_refresh: creds.placeholder_refresh,
             placeholder_access: creds.placeholder_access,
-            upstream_route,
+            startup: GrokStaticRoute {
+                generation: creds.generation,
+                config_digest,
+                base_url: creds.base_url,
+                api_key: creds.api_key,
+                upstream_route,
+            },
+            route_runtime,
         }
     }
 
-    pub(super) fn configured_route(&self) -> ConfiguredRoute {
-        ConfiguredRoute {
-            base_url: self.base_url.clone(),
-            api_key: Zeroizing::new(self.api_key.expose().to_string()),
+    pub(super) fn route_runtime(&self) -> Option<&Arc<crate::grok_providers::GrokRouteRuntime>> {
+        self.route_runtime.as_ref()
+    }
+
+    pub(super) fn configured_route(&self) -> Option<ConfiguredRoute> {
+        match self.resolve_gateway_route() {
+            EffectiveGrokRoute::Ready {
+                base_url, api_key, ..
+            } => Some(ConfiguredRoute { base_url, api_key }),
+            EffectiveGrokRoute::Unusable(_) => None,
         }
     }
 
     pub(super) fn readiness(&self) -> GrokReadiness {
+        if let Some(runtime) = &self.route_runtime
+            && let crate::grok_providers::GrokResolvedRoute::Active(active) = runtime.snapshot()
+        {
+            return GrokReadiness {
+                version: gw_store::LISTENER_VERSION,
+                mode: GrokMode::Gateway,
+                generation: active.generation,
+                config_digest: Some(active.config_digest.clone()),
+            };
+        }
         GrokReadiness {
             version: gw_store::LISTENER_VERSION,
             mode: GrokMode::Gateway,
-            generation: self.generation,
-            config_digest: Some(self.config_digest.clone()),
+            generation: self.startup.generation,
+            config_digest: Some(self.startup.config_digest.clone()),
+        }
+    }
+
+    fn resolve_gateway_route(&self) -> EffectiveGrokRoute {
+        if let Some(runtime) = &self.route_runtime {
+            match runtime.snapshot() {
+                crate::grok_providers::GrokResolvedRoute::Active(active) => {
+                    let upstream_route = UpstreamRoute {
+                        base_url: active.base_url.clone(),
+                        api_key: active.api_key.clone(),
+                        unusable: None,
+                    };
+                    return EffectiveGrokRoute::Ready {
+                        base_url: active.base_url.clone(),
+                        api_key: active.api_key.clone(),
+                        egress: active.egress.clone(),
+                        upstream_route,
+                    };
+                }
+                crate::grok_providers::GrokResolvedRoute::Broken(_) => {
+                    return EffectiveGrokRoute::Unusable("grok_provider_store_broken");
+                }
+                crate::grok_providers::GrokResolvedRoute::Fallback => {}
+            }
+        }
+        EffectiveGrokRoute::Ready {
+            base_url: self.startup.base_url.clone(),
+            api_key: Zeroizing::new(self.startup.api_key.expose().to_string()),
+            egress: crate::upstream_proxy::EgressChoice::Inherit,
+            upstream_route: self.startup.upstream_route.clone(),
         }
     }
 }
@@ -232,6 +318,10 @@ impl EndpointLease {
             owner_id,
             released: false,
         }
+    }
+
+    pub(super) fn owner_id(&self) -> &str {
+        &self.owner_id
     }
 
     pub(super) fn release(&mut self) {
@@ -1172,7 +1262,21 @@ async fn forward_to_gateway<W: AsyncWrite + Unpin>(
     timeout_dur: Duration,
 ) -> bool {
     let started = Instant::now();
-    let Ok(url) = Url::parse(&format!("{}/grok{}", gw.base_url, head.target)) else {
+    let (base_url, api_key, egress, upstream_route) = match gw.resolve_gateway_route() {
+        EffectiveGrokRoute::Ready {
+            base_url,
+            api_key,
+            egress,
+            upstream_route,
+        } => (base_url, api_key, egress, upstream_route),
+        EffectiveGrokRoute::Unusable(reason) => {
+            let reply = Reply::error(502, reason);
+            log_event(format!("gateway route={label} status=502 reason={reason}"));
+            let _ = write_reply(writer, &reply, true).await;
+            return true;
+        }
+    };
+    let Ok(url) = Url::parse(&format!("{base_url}/grok{}", head.target)) else {
         let reply = Reply::error(502, "invalid_upstream_url");
         log_event(format!(
             "gateway route={label} status=502 reason=invalid_upstream_url"
@@ -1180,7 +1284,7 @@ async fn forward_to_gateway<W: AsyncWrite + Unpin>(
         let _ = write_reply(writer, &reply, true).await;
         return true;
     };
-    let client = match state.http.for_url(url.as_str()).await {
+    let client = match state.http.for_url_with(url.as_str(), &egress).await {
         Ok(client) => client,
         Err(_) => {
             let reply = Reply::error(502, "upstream_route");
@@ -1211,7 +1315,7 @@ async fn forward_to_gateway<W: AsyncWrite + Unpin>(
     if framing.gzip {
         builder = builder.header("content-encoding", "gzip");
     }
-    let bearer = Zeroizing::new(format!("Bearer {}", gw.api_key.expose()));
+    let bearer = Zeroizing::new(format!("Bearer {}", api_key.as_str()));
     builder = builder.header("authorization", bearer.as_str());
     if !body.is_empty() || method == reqwest::Method::POST {
         builder = builder.body(body);
@@ -1231,10 +1335,10 @@ async fn forward_to_gateway<W: AsyncWrite + Unpin>(
     let signed_target = gateway::wire_target(request.url());
     for (name, value) in state.gateway_signature(
         Transport::Http,
-        &gw.upstream_route,
+        &upstream_route,
         method.as_str(),
         &signed_target,
-        Some(gw.api_key.expose()),
+        Some(api_key.as_str()),
     ) {
         if let Ok(value) = reqwest::header::HeaderValue::from_str(&value) {
             request

@@ -3469,6 +3469,216 @@ fn agy_ui_snapshot_readonly_crud_zero_relogin_and_health_test() {
     }
 }
 
+/// Grok UI panel:
+/// - strictly read-only GET snapshot (does NOT persist `grok-providers.json` when pending);
+/// - sealed add / edit (same-origin empty-key preserves key; origin change requires key);
+/// - zero-relogin hot-switch preserving `placeholder_refresh` and `placeholder_access`
+///   verbatim in `grok-gateway.json`;
+/// - refusing active deletion + non-billable `/health` test + diagnostics scrubbing.
+#[test]
+fn grok_ui_snapshot_readonly_crud_zero_relogin_and_health_test() {
+    const GROK_KEY_A: &str = "SENTINEL-GROK-KEY-AAA111";
+    const GROK_KEY_B: &str = "SENTINEL-GROK-KEY-BBB222";
+
+    let sandbox = Sandbox::new();
+    let gw = gateway();
+    let health_ok = health_mock(200, None);
+    sandbox.init(&gw.url, STORED_KEY);
+    sandbox.run(&["init-grok", "--base-url", &gw.url, "--api-key", GROK_KEY_A]);
+
+    let grok_gw_path = sandbox.aitp_dir().join("grok-gateway.json");
+    let grok_store_path = sandbox.aitp_dir().join("grok-providers.json");
+    assert!(grok_gw_path.exists());
+    assert!(grok_store_path.exists());
+    let initial_gw: Value = serde_json::from_slice(&std::fs::read(&grok_gw_path).unwrap()).unwrap();
+    let orig_refresh = initial_gw["active"]["placeholder_refresh"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_access = initial_gw["active"]["placeholder_access"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_gen = initial_gw["active"]["generation"].as_u64().unwrap();
+
+    // Remove grok-providers.json to verify strictly read-only pending view.
+    std::fs::remove_file(&grok_store_path).unwrap();
+
+    let mut ui = sandbox.ui();
+    ui.login();
+
+    // 1. Read-only snapshot shows pending migration without writing grok-providers.json.
+    let snap = ui.get("/api/env/default/snapshot");
+    assert_eq!(snap.status, 200, "{}", snap.text());
+    assert!(!snap.text().contains(GROK_KEY_A));
+    assert!(!snap.text().contains(&orig_refresh));
+    let snap_json = snap.json();
+    assert_eq!(snap_json["grok"]["supported"], true);
+    assert_eq!(snap_json["grok"]["configured"], true);
+    assert_eq!(snap_json["grok"]["pending_migration"], true);
+    assert_eq!(snap_json["grok"]["baseline"], "pending");
+    assert_eq!(snap_json["grok"]["providers"][0]["id"], "(pending)");
+    assert!(
+        !grok_store_path.exists(),
+        "read-only snapshot must NOT create grok-providers.json"
+    );
+
+    // 2. Rejects remote plain http:// URL for Grok, AND failed pending writes
+    //    must NOT persist grok-providers.json!
+    let add_path = "/api/env/default/grok/providers";
+    let bad_url = ui.post(
+        add_path,
+        &json!({
+            "baseline": "pending",
+            "name": "Bad Remote HTTP",
+            "base_url": "http://remote.example",
+            "api_key": ui.seal_field(add_path, "pending", "api_key", GROK_KEY_B),
+            "egress": {"mode": "inherit"},
+        }),
+    );
+    assert_eq!(bad_url.status, 400, "{}", bad_url.text());
+    assert_eq!(bad_url.json()["error"], "base_url_invalid");
+    assert!(!grok_store_path.exists());
+
+    // 3. Valid sealed add (loopback http allowed for Grok) with proxy password.
+    let proxy_url = format!("http://puser:{PROXY_PASSWORD}@127.0.0.1:7892");
+    let added = ui.post(
+        add_path,
+        &json!({
+            "baseline": "pending",
+            "name": "Grok B",
+            "base_url": health_ok.url,
+            "api_key": ui.seal_field(add_path, "pending", "api_key", GROK_KEY_B),
+            "egress": {"mode": "proxy", "proxy": ui.seal_field(add_path, "pending", "proxy", &proxy_url)},
+            "activate": false,
+        }),
+    );
+    assert_eq!(added.status, 200, "{}", added.text());
+    let id_b = added.json()["id"].as_str().unwrap().to_string();
+    assert!(id_b.starts_with("gk_"), "{id_b}");
+    assert!(grok_store_path.exists());
+
+    // 4. Edit with api_key: null preserves GROK_KEY_B and updates egress to direct.
+    let snap2 = ui.snapshot();
+    let baseline = snap2["grok"]["baseline"].as_str().unwrap().to_string();
+    let id_a = snap2["grok"]["active_id"].as_str().unwrap().to_string();
+    assert!(id_a.starts_with("gk_"));
+    let edit_path = format!("/api/env/default/grok/providers/{id_b}/edit");
+    let edited = ui.post(
+        &edit_path,
+        &json!({
+            "baseline": baseline,
+            "name": "Grok B Direct",
+            "api_key": null,
+            "egress": {"mode": "direct"},
+        }),
+    );
+    assert_eq!(edited.status, 200, "{}", edited.text());
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(&grok_store_path).unwrap()).unwrap();
+    let disk_b = on_disk["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id_b)
+        .unwrap();
+    assert_eq!(disk_b["name"], "Grok B Direct");
+    assert_eq!(disk_b["api_key"], GROK_KEY_B);
+
+    // 4b. Changing origin without new api_key is refused on Grok too!
+    let baseline_after_edit = ui.snapshot()["grok"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bad_grok_origin = ui.post(
+        &edit_path,
+        &json!({
+            "baseline": baseline_after_edit,
+            "base_url": "https://other-grok-origin.example",
+            "api_key": null,
+        }),
+    );
+    assert_eq!(bad_grok_origin.status, 400, "{}", bad_grok_origin.text());
+    assert_eq!(bad_grok_origin.json()["error"], "credential_required");
+
+    // 5. Zero-relogin hot-switch to B: projects base_url + api_key into
+    //    grok-gateway.json while keeping placeholder_refresh & placeholder_access IDENTICAL!
+    let baseline = ui.snapshot()["grok"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let switched = ui.post(
+        &format!("/api/env/default/grok/providers/{id_b}/use"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(switched.status, 200, "{}", switched.text());
+    assert_eq!(switched.json()["active_id"], id_b);
+
+    let updated_gw: Value = serde_json::from_slice(&std::fs::read(&grok_gw_path).unwrap()).unwrap();
+    assert_eq!(updated_gw["active"]["base_url"], health_ok.url);
+    assert_eq!(updated_gw["active"]["api_key"], GROK_KEY_B);
+    assert!(updated_gw["active"]["generation"].as_u64().unwrap() > orig_gen);
+    assert_eq!(
+        updated_gw["active"]["placeholder_refresh"], orig_refresh,
+        "placeholder_refresh must be preserved verbatim for zero-relogin"
+    );
+    assert_eq!(
+        updated_gw["active"]["placeholder_access"], orig_access,
+        "placeholder_access must be preserved verbatim for zero-relogin"
+    );
+
+    // 6. Refuses deleting active provider B.
+    let baseline = ui.snapshot()["grok"]["baseline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del_active = ui.post(
+        &format!("/api/env/default/grok/providers/{id_b}/delete"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(del_active.status, 409, "{}", del_active.text());
+    assert_eq!(del_active.json()["error"], "provider_active");
+
+    // 7. Non-billable health test on B (GET /health, zero credentials).
+    let tested = ui.post(
+        &format!("/api/env/default/grok/providers/{id_b}/test"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(tested.status, 200, "{}", tested.text());
+    assert_eq!(tested.json()["ok"], true);
+    assert_eq!(tested.json()["via"], "health");
+    {
+        let seen = health_ok.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, "/health");
+        assert!(
+            !seen[0]
+                .2
+                .iter()
+                .any(|(k, _)| k == "authorization" || k == "x-api-key")
+        );
+    }
+
+    // 8. Delete inactive provider A succeeds.
+    let del_a = ui.post(
+        &format!("/api/env/default/grok/providers/{id_a}/delete"),
+        &json!({"baseline": baseline}),
+    );
+    assert_eq!(del_a.status, 200, "{}", del_a.text());
+
+    // 9. Diagnostics includes Grok summary and scrubs every secret.
+    let diag = ui.get("/api/env/default/diagnostics").text();
+    assert!(diag.contains("Grok 服务商"), "{diag}");
+    for secret in [
+        GROK_KEY_A,
+        GROK_KEY_B,
+        PROXY_PASSWORD,
+        &orig_refresh,
+        &orig_access,
+    ] {
+        assert!(!diag.contains(secret), "secret leaked in diagnostics");
+    }
+}
+
 /// Security & edge-case regressions for PR-3 review findings:
 /// - P1 #2: group-writable Claude `providers.json` blocks Codex writes without
 ///   re-permissioning `providers.json`;

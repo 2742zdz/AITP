@@ -73,6 +73,7 @@ mod gateway;
 mod gateway_test;
 mod grok_cli;
 mod grok_gateway;
+mod grok_providers;
 mod local_proxy;
 mod local_secret;
 // Model mapping: classification, decision, body rewrite, per-request plan.
@@ -597,6 +598,7 @@ fn run_with_args(
                 println!("{}", provider_cli::usage_tail());
                 println!("{}", codex_providers::usage_tail());
                 println!("{}", agy_providers::usage_tail());
+                println!("{}", grok_providers::usage_tail());
             }
             println!("{}", agy_cli::usage_lines());
             println!("{}", grok_cli::usage_lines());
@@ -605,6 +607,7 @@ fn run_with_args(
         Command::Profiles(command) => provider_cli::run(command),
         Command::CodexProviders(command) => codex_providers::run(command),
         Command::AgyProviders(command) => agy_providers::run(command),
+        Command::GrokProviders(command) => grok_providers::run(command),
         Command::RunProxy { verbose } => run_local_proxy(verbose, !pinned),
         Command::Start => {
             recover_store_before_managed_start();
@@ -795,6 +798,8 @@ enum Command {
     CodexProviders(codex_providers::CodexProviderCommand),
     /// `agy-provider …` (`Cli::Multi` only, default environment).
     AgyProviders(agy_providers::AgyProviderCommand),
+    /// `grok-provider …` (`Cli::Multi` only, default environment).
+    GrokProviders(grok_providers::GrokProviderCommand),
     /// `agy …` (AITP only).
     Agy(agy_cli::AgyCommand),
     /// `grok …` (transparent local HTTPS proxy launcher & status/logout).
@@ -947,6 +952,9 @@ fn parse_command(args: &[String]) -> Result<Command> {
         }
         "agy-provider" if policy().cli == Cli::Multi => {
             return agy_providers::parse(&args[1..]).map(Command::AgyProviders);
+        }
+        "grok-provider" if policy().cli == Cli::Multi => {
+            return grok_providers::parse(&args[1..]).map(Command::GrokProviders);
         }
         #[cfg(feature = "ui")]
         "ui" if policy().cli == Cli::Multi => {
@@ -2106,6 +2114,7 @@ fn refuse_macos_root(command: &Command, euid: u32) -> Result<()> {
             )
             | Command::CodexProviders(codex_providers::CodexProviderCommand::List { .. })
             | Command::AgyProviders(agy_providers::AgyProviderCommand::List { .. })
+            | Command::GrokProviders(grok_providers::GrokProviderCommand::List { .. })
     ) {
         return Ok(());
     }
