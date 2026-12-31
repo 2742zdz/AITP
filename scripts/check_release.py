@@ -217,7 +217,10 @@ def check(programs: list[Path], build_dirs: list[Path], environ=os.environ) -> N
         require(not missing, f"{program} lacks AITP brand data: {missing}")
         view = path_view(data)
         found = [name for name in names if name.encode() in view]
-        require(not found, f"{program} names another distribution: {found}")
+        require(
+            not found,
+            f"{program} names another distribution: {found}\n{path_context(data, found)}",
+        )
         found = [path for path in paths if carries_path(view, path)]
         require(not found, f"{program} carries build machine paths: {found}\n{path_context(data, found)}")
         try:

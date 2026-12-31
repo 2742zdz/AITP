@@ -192,7 +192,7 @@ enum Action {
     GrokEdit(String),
     GrokUse(String),
     GrokDelete(String),
-    GrokTest(String),
+    GrokProbe(String),
 }
 
 fn post_action(path: &str) -> Option<Action> {
@@ -233,7 +233,7 @@ fn post_action(path: &str) -> Option<Action> {
             "edit" => Some(Action::GrokEdit(id.to_string())),
             "use" => Some(Action::GrokUse(id.to_string())),
             "delete" => Some(Action::GrokDelete(id.to_string())),
-            "test" => Some(Action::GrokTest(id.to_string())),
+            "test" => Some(Action::GrokProbe(id.to_string())),
             _ => None,
         },
         ["", "api", "environments"] | ["", "api", "environments", "preflight"] => {
@@ -468,7 +468,7 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                 | Action::GrokEdit(_)
                 | Action::GrokUse(_)
                 | Action::GrokDelete(_)
-                | Action::GrokTest(_)
+                | Action::GrokProbe(_)
                     if !scope.supports_grok() =>
                 {
                     return error(
@@ -517,7 +517,7 @@ async fn route(ui: &Arc<Ui>, head: &Head, stream: &mut TcpStream, started: Vec<u
                 Action::GrokEdit(id) => grok_edit(ui, scope, &path, &seal, &id, &body).await,
                 Action::GrokUse(id) => grok_use(ui, scope, &id, &body).await,
                 Action::GrokDelete(id) => grok_delete(ui, scope, &id, &body).await,
-                Action::GrokTest(id) => simple_test(ui, scope, &id, &body, SimpleKind::Grok).await,
+                Action::GrokProbe(id) => simple_test(ui, scope, &id, &body, SimpleKind::Grok).await,
             }
         }
         _ => Response::status(405),
@@ -3293,7 +3293,7 @@ mod tests {
         ));
         assert!(matches!(
             post_action("/api/grok/providers/gk_0123456789ab/test"),
-            Some(Action::GrokTest(id)) if id == "gk_0123456789ab"
+            Some(Action::GrokProbe(id)) if id == "gk_0123456789ab"
         ));
         for bad in [
             "/api/grok/providers/p_0123456789ab/use",
