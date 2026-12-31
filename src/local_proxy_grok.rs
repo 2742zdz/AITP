@@ -1073,8 +1073,8 @@ pub(super) async fn serve_connection(state: Arc<State>, stream: TcpStream) -> Re
         GrokRoute::Tunnel => tunnel(&state, stream, &host, port).await,
         GrokRoute::Intercept(intercept) => {
             let hosts = header_values(&head.headers, "host");
-            let same = matches!(hosts.as_slice(), [value] if split_host_port(value)
-                .is_ok_and(|(named, named_port)| canonical_host(&named) == host && named_port == port));
+            let same =
+                matches!(hosts.as_slice(), [value] if connect_host_matches(value, &host, port));
             if !same
                 || !head
                     .target
@@ -1086,6 +1086,19 @@ pub(super) async fn serve_connection(state: Arc<State>, stream: TcpStream) -> Re
             serve_intercepted_host(state, gw, intercept, stream).await
         }
     }
+}
+
+fn connect_host_matches(host_header: &str, expected_host: &str, expected_port: u16) -> bool {
+    let trimmed = host_header.trim();
+    if let Ok((named, named_port)) = split_host_port(trimmed) {
+        return canonical_host(&named) == expected_host && named_port == expected_port;
+    }
+    // Node.js undici (used by unified grok's cursor-worker) omits `:443` in
+    // the CONNECT Host header (`CONNECT api.x.ai:443` + `host: api.x.ai`).
+    expected_port == 443
+        && !trimmed.contains(':')
+        && !trimmed.is_empty()
+        && canonical_host(trimmed) == expected_host
 }
 
 async fn tunnel(state: &State, mut client: TcpStream, host: &str, port: u16) -> Result<()> {

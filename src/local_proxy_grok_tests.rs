@@ -1027,3 +1027,93 @@ async fn e2e_grok_unified_xai_api_synthetic_key_forwarding_and_secret_isolation(
     proxy_handle.abort();
     gw_handle.abort();
 }
+
+#[test]
+fn connect_host_matches_accepts_default_port_and_rejects_mismatches() {
+    assert!(connect_host_matches("api.x.ai:443", "api.x.ai", 443));
+    assert!(connect_host_matches("api.x.ai", "api.x.ai", 443));
+    assert!(connect_host_matches("API.X.AI", "api.x.ai", 443));
+    assert!(!connect_host_matches("api.x.ai:8443", "api.x.ai", 443));
+    assert!(!connect_host_matches("api.x.ai:", "api.x.ai", 443));
+    assert!(!connect_host_matches("api.x.ai:abc", "api.x.ai", 443));
+    assert!(!connect_host_matches("other.x.ai", "api.x.ai", 443));
+    assert!(!connect_host_matches("", "api.x.ai", 443));
+    assert!(!connect_host_matches("api.x.ai", "api.x.ai", 8443));
+}
+
+#[tokio::test]
+async fn e2e_grok_unified_connect_without_default_port_host_header_succeeds() {
+    let (gw_addr, recorded, _hits, gw_handle) = start_mock_gateway().await;
+    let gw_url = format!("http://{gw_addr}");
+    let gw_key = "sk-test-grok-undici-connect-88888";
+    let (_dir, proxy_addr, ca_cert, _ca_key, act, proxy_handle) =
+        start_grok_proxy_harness(&gw_url, gw_key).await;
+
+    let unified_key = gw_store::unified_api_key_for_placeholder(act.placeholder_access.expose());
+
+    // Exact CONNECT wire format sent by Node.js undici ProxyAgent (omits `:443` in Host).
+    let mut stream = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let connect = format!(
+        "CONNECT {XAI_API_HOST}:443 HTTP/1.1\r\nhost: {XAI_API_HOST}\r\nconnection: close\r\nproxy-connection: keep-alive\r\n\r\n"
+    );
+    stream.write_all(connect.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut byte).await.unwrap();
+        assert_eq!(n, 1, "unexpected EOF on CONNECT with bare Host header");
+        head.push(byte[0]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 200"),
+        "CONNECT failed: {}",
+        String::from_utf8_lossy(&head)
+    );
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut ca_cert.as_bytes()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let server_name = rustls::pki_types::ServerName::try_from(XAI_API_HOST.to_string()).unwrap();
+    let mut tls = connector.connect(server_name, stream).await.unwrap();
+
+    let body_json =
+        r#"{"model":"grok-4.6","input":[{"role":"user","content":"hi"}],"stream":true}"#;
+    let req = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: {XAI_API_HOST}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+        unified_key.as_str(),
+        body_json.len()
+    );
+    tls.write_all(req.as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
+    let mut raw = Vec::new();
+    let _ = tls.read_to_end(&mut raw).await;
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains("hello ") && text.contains("grok"), "{text}");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // Mismatched port in CONNECT Host is still rejected.
+    let mut bad_stream = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    bad_stream
+        .write_all(
+            format!("CONNECT {XAI_API_HOST}:443 HTTP/1.1\r\nHost: {XAI_API_HOST}:8443\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut bad_buf = [0u8; 64];
+    let n = bad_stream.read(&mut bad_buf).await.unwrap();
+    assert_eq!(n, 0, "expected connection close on mismatched CONNECT port");
+
+    proxy_handle.abort();
+    gw_handle.abort();
+}
