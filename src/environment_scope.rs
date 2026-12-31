@@ -303,21 +303,27 @@ pub(crate) fn initialize(
         return Ok(Resolution::Single);
     }
     let (home, root) = layout()?;
-    // agy, init-antigravity, and agy-provider work on the program root's
-    // default environment, whatever CLAUDE_CONFIG_DIR / CODEX_HOME select
-    // (set AITP_HOME for another root).
+    // agy, init-antigravity, agy-provider, grok, and init-grok work on the
+    // program root's default environment, whatever CLAUDE_CONFIG_DIR /
+    // CODEX_HOME select (set AITP_HOME for another root).
     if matches!(
         command,
         Command::Agy(_)
             | Command::InitAntigravity(_)
             | Command::AgyProviders(_)
             | Command::Doctor(DoctorTarget::Antigravity)
+            | Command::Grok(_)
+            | Command::InitGrok(_)
+            | Command::Doctor(DoctorTarget::Grok)
     ) {
         if selector.is_some() {
             let name = match command {
                 Command::InitAntigravity(_) => "init-antigravity",
                 Command::AgyProviders(_) => "agy-provider",
                 Command::Doctor(DoctorTarget::Antigravity) => "doctor antigravity",
+                Command::InitGrok(_) => "init-grok",
+                Command::Doctor(DoctorTarget::Grok) => "doctor grok",
+                Command::Grok(_) => "grok",
                 _ => "agy",
             };
             bail!(

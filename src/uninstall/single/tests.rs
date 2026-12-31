@@ -139,6 +139,7 @@ fn the_single_service_plan_names_every_file_it_may_create() {
             "temporaries true",
             "lock agy-mode.lock",
             "lock agy-command.lock",
+            "lock grok-command.lock",
             "lock supervisor.lock",
             "lock services.lock",
             "lock service-control.lock",

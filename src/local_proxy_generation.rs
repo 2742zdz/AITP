@@ -590,6 +590,52 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         .as_ref()
         .and_then(|(_, listener, _)| listener.local_addr().ok());
     managed.listens.extend(agy_address);
+    let (grok_init, grok_publish) = match grok::prepare_activation(&env) {
+        grok::PreparedGrok::None => (None, None),
+        grok::PreparedGrok::CleanupStale { dir } => {
+            crate::grok_gateway::cleanup_stale_endpoint(&dir, Some(&desktop_guard));
+            (None, None)
+        }
+        grok::PreparedGrok::Active { dir, activation } => match reserved_ports.as_deref() {
+            None => {
+                crate::grok_gateway::cleanup_stale_endpoint(&dir, Some(&desktop_guard));
+                eprintln!(
+                    "grok listener unavailable: the configured ports of every environment could not be read"
+                );
+                (None, None)
+            }
+            Some(reserved) => {
+                let mut reserved = reserved.to_vec();
+                reserved.extend(crate::claude_desktop::preferred_port(
+                    cfg.desktop_config_root.as_deref(),
+                    &cfg.listen,
+                ));
+                reserved.extend(agy_address.map(|a| a.port()));
+                match grok::bind_listener(&dir, &reserved).await {
+                    Ok(listener) => {
+                        if let Some(desired) = grok::desired_endpoint(&activation) {
+                            (
+                                Some((dir.clone(), activation)),
+                                Some((dir, listener, desired)),
+                            )
+                        } else {
+                            crate::grok_gateway::cleanup_stale_endpoint(&dir, Some(&desktop_guard));
+                            (None, None)
+                        }
+                    }
+                    Err(error) => {
+                        crate::grok_gateway::cleanup_stale_endpoint(&dir, Some(&desktop_guard));
+                        eprintln!("grok listener unavailable: {error:#}");
+                        (None, None)
+                    }
+                }
+            }
+        },
+    };
+    let grok_address = grok_publish
+        .as_ref()
+        .and_then(|(_, listener, _)| listener.local_addr().ok());
+    managed.listens.extend(grok_address);
     if !managed.complete {
         eprintln!(
             "the other environments' listeners or CAs could not all be read; upstream TLS trusts the bundled root certificates only"
@@ -597,9 +643,10 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
     }
     let ca_pem = cfg.ca_cert_pem.clone();
     let mut state =
-        State::build_with_agy(cfg, env, Some(&managed), &[], agy_init).map_err(|error| {
-            start_failure(crate::service_registry::reason::CONFIG_UNREADABLE, error)
-        })?;
+        State::build_with_agy_and_grok(cfg, env, Some(&managed), &[], agy_init, grok_init)
+            .map_err(|error| {
+                start_failure(crate::service_registry::reason::CONFIG_UNREADABLE, error)
+            })?;
     state.profiles = profiles.map(Arc::new);
     if let Some(profiles) = &state.profiles {
         let retire = Arc::clone(&retire);
@@ -646,6 +693,7 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         &status,
         ca_pem,
         agy_publish,
+        grok_publish,
         &agy_poller_stop_tx,
         agy_poller_stop_rx,
     )
@@ -807,6 +855,11 @@ async fn run(
         TcpListener,
         crate::agy_gateway::DesiredEndpoint,
     )>,
+    grok_publish: Option<(
+        std::path::PathBuf,
+        TcpListener,
+        crate::grok_gateway::GrokDesiredEndpoint,
+    )>,
     agy_poller_stop_tx: &watch::Sender<bool>,
     agy_poller_stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -865,8 +918,8 @@ async fn run(
     let mut defer_running = false;
     match first {
         Bound::Active | Bound::Inactive => {
-            if state.agy_required {
-                // Keep Phase::Starting until required Agy endpoint publication
+            if state.agy_required || state.grok_required {
+                // Keep Phase::Starting until required Agy/Grok endpoint publication
                 // succeeds (B5).
                 defer_running = true;
             } else {
@@ -922,6 +975,12 @@ async fn run(
             let mut reserved = reserved.unwrap_or_default().to_vec();
             reserved.extend(
                 agy.as_ref()
+                    .and_then(|(_, listener, _)| listener.local_addr().ok())
+                    .map(|address| address.port()),
+            );
+            reserved.extend(
+                grok_publish
+                    .as_ref()
                     .and_then(|(_, listener, _)| listener.local_addr().ok())
                     .map(|address| address.port()),
             );
@@ -1000,6 +1059,27 @@ async fn run(
     } else if state.agy_required {
         bail!("agy listener is required because no other usable route is configured");
     }
+    let mut grok_listener = None;
+    let mut grok_lease: Option<grok::EndpointLease> = None;
+    if let Some((dir, listener, desired)) = grok_publish {
+        let address = listener
+            .local_addr()
+            .context("failed to read bound grok listener address")?;
+        if let Some(lease) = grok::publish_or_degrade(
+            &dir,
+            address,
+            &state.listen,
+            &desired,
+            state.desktop_guard.as_ref(),
+            state.grok_required,
+        )? {
+            eprintln!("grok listener on http://{address}");
+            grok_listener = Some(listener);
+            grok_lease = Some(lease);
+        }
+    } else if state.grok_required {
+        bail!("grok listener is required because no other usable route is configured");
+    }
     if defer_running {
         update(status, |status| {
             status.phase = Phase::Running;
@@ -1046,6 +1126,9 @@ async fn run(
             biased;
             _ = retire.wait() => {
                 if let Some(mut lease) = agy_lease.take() {
+                    lease.release();
+                }
+                if let Some(mut lease) = grok_lease.take() {
                     lease.release();
                 }
                 return Ok(());
@@ -1101,6 +1184,28 @@ async fn run(
                     if state.agy_required {
                         return Err(anyhow::Error::new(error).context(
                             "standalone Antigravity listener stopped after accept error",
+                        ));
+                    }
+                }
+            },
+            accepted = async {
+                match &grok_listener {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => match accepted {
+                Ok((stream, remote)) => {
+                    spawn_connection(&mut tasks.connections, stream, remote, EntryPoint::Grok);
+                }
+                Err(error) => {
+                    eprintln!("grok listener stopped after accept error: {error}");
+                    grok_listener = None;
+                    if let Some(mut lease) = grok_lease.take() {
+                        lease.release();
+                    }
+                    if state.grok_required {
+                        return Err(anyhow::Error::new(error).context(
+                            "standalone Grok listener stopped after accept error",
                         ));
                     }
                 }

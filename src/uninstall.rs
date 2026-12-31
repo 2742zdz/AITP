@@ -86,17 +86,19 @@ enum Area {
     Claude,
     Codex,
     Agy,
+    Grok,
     VSCode,
     Certificates,
     Data,
     Program,
 }
 
-const AREAS: [Area; 8] = [
+const AREAS: [Area; 9] = [
     Area::Services,
     Area::Claude,
     Area::Codex,
     Area::Agy,
+    Area::Grok,
     Area::VSCode,
     Area::Certificates,
     Area::Data,
@@ -110,6 +112,7 @@ impl Area {
             Self::Claude => "Claude Code".into(),
             Self::Codex => "Codex".into(),
             Self::Agy => "agy (Google Antigravity CLI)".into(),
+            Self::Grok => "grok (Grok CLI)".into(),
             Self::VSCode => "VSCode".into(),
             Self::Certificates => "Certificates".into(),
             Self::Data => {
@@ -260,6 +263,14 @@ struct Plan {
     /// file (requiring non-blocking `.agy-token.lock`, `B6`, `B10`).
     has_agy_token_action: bool,
     edit_targets: std::collections::BTreeMap<PathBuf, usize>,
+    /// Canonical shell startup file paths that `plan_agy` recorded as created
+    /// by this program (so a combined agy+grok removal can delete the file when
+    /// both blocks are stripped and nothing else remains).
+    shell_edit_created: BTreeSet<PathBuf>,
+    /// Canonical shell startup file paths where `plan_agy` had inserted a
+    /// leading newline before its block (so a combined agy+grok removal can
+    /// strip that newline cleanly once trailing blocks are removed too).
+    shell_edit_added_newline: BTreeSet<PathBuf>,
     backups: Vec<PathBuf>,
 }
 
@@ -1063,6 +1074,7 @@ fn build_plan(discovery: &Discovery, args: &Args, single_service: bool) -> Resul
     }
     // Before the program's user PATH entry (Windows): both edit one value.
     plan_agy(discovery, &mut plan)?;
+    plan_grok(discovery, &mut plan)?;
     plan_vscode(discovery, &mut plan);
     plan_certificates(discovery, &mut plan)?;
     plan_data(discovery, &mut plan, single_service)?;
@@ -1872,16 +1884,26 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
                             },
                         )
                     }
-                    Ok(Some(next)) if String::from_utf8(original.clone()).is_ok() => plan.act(
-                        Area::Agy,
-                        format!("remove the agy entry block from {}", record.path.display()),
-                        Action::Edit {
-                            path: record.path.clone(),
-                            original,
-                            replacement: Some(next.into_bytes()),
-                            private: false,
-                        },
-                    ),
+                    Ok(Some(next)) if String::from_utf8(original.clone()).is_ok() => {
+                        let key = fs::canonicalize(&record.path)
+                            .unwrap_or_else(|_| record.path.clone());
+                        if record.created {
+                            plan.shell_edit_created.insert(key.clone());
+                        }
+                        if record.added_newline {
+                            plan.shell_edit_added_newline.insert(key);
+                        }
+                        plan.act(
+                            Area::Agy,
+                            format!("remove the agy entry block from {}", record.path.display()),
+                            Action::Edit {
+                                path: record.path.clone(),
+                                original,
+                                replacement: Some(next.into_bytes()),
+                                private: false,
+                            },
+                        )
+                    }
                     Ok(Some(_)) => plan.note(
                         Area::Agy,
                         label,
@@ -1953,6 +1975,306 @@ fn plan_agy(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
     #[cfg(windows)]
     if state.windows_path_entry.is_some() {
         plan_windows_user_path_in(&shims, Area::Agy, plan)?;
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------- grok
+
+/// What `init-grok` wrote outside the program root: our placeholder scope in
+/// `~/.grok/auth.json` (respecting `$GROK_HOME` / `$GROK_AUTH_PATH`), the
+/// `<root>/shims/grok` entry, and the shell blocks recorded in `grok-shell.json`.
+/// Read-only inspection only; emits ZERO items when this root has no owned
+/// Grok state (keeps `plain_uninstall` golden byte-identical).
+fn plan_grok(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
+    use crate::grok_cli::{self, AuthFileRead};
+    use crate::grok_gateway::{self as gw_store, XAI_AUTH_SCOPE};
+    let root = &discovery.root;
+    if discovery.home_is_link {
+        if gw_store::has_any_grok_state(root) {
+            plan.note(
+                Area::Grok,
+                format!("grok sign-in and entry of {}", root.display()),
+                Outcome::Kept(format!(
+                    "{brand_product} home is reached through a symbolic link; kept with it",
+                    brand_product = BRAND.product_name
+                )),
+            );
+        }
+        return Ok(());
+    }
+    let has_root_grok_state = gw_store::has_any_grok_state(root);
+    let gw = gw_store::read_gateway_inspect(root).ok().flatten();
+    // Snapshot bounded, no-follow SHA-256 digests of Grok state files for
+    // per-env confirmation verification.
+    for name in [
+        gw_store::LISTENER_FILE,
+        gw_store::GATEWAY_FILE,
+        gw_store::SHELL_STATE_FILE,
+    ] {
+        let path = root.join(name);
+        if fs::symlink_metadata(&path).is_ok() {
+            plan.confirmed_agy_digests
+                .insert(path.clone(), agy_state_digest_inspect(&path)?);
+        }
+    }
+    let grok_home = grok_cli::resolve_grok_home(&discovery.home);
+    let auth_path = grok_cli::resolve_auth_json_path(&grok_home);
+    let auth_read = grok_cli::read_auth_file(&auth_path);
+    let auth_is_ours = matches!(
+        &auth_read,
+        AuthFileRead::Map { map, .. }
+            if map
+                .get(XAI_AUTH_SCOPE)
+                .is_some_and(|entry| grok_cli::entry_is_recorded_ours(entry, gw.as_ref()))
+    );
+    if !has_root_grok_state && !auth_is_ours {
+        return Ok(());
+    }
+
+    match auth_read {
+        AuthFileRead::Missing => {}
+        AuthFileRead::NotRegular => plan.note(
+            Area::Grok,
+            auth_path.display().to_string(),
+            Outcome::Kept("not a regular file; nothing is removed through it".into()),
+        ),
+        AuthFileRead::Unusable(why) => plan.note(
+            Area::Grok,
+            auth_path.display().to_string(),
+            Outcome::Kept(format!("not checked ({why}); grok's own file")),
+        ),
+        AuthFileRead::Map { mut map, raw } => {
+            if let Some(entry) = map.get(XAI_AUTH_SCOPE)
+                && grok_cli::entry_is_recorded_ours(entry, gw.as_ref())
+            {
+                map.remove(XAI_AUTH_SCOPE);
+                let (text, replacement) = if map.is_empty() {
+                    (
+                        format!(
+                            "remove {} (grok's placeholder sign-in through {brand_product})",
+                            auth_path.display(),
+                            brand_product = BRAND.product_name
+                        ),
+                        None,
+                    )
+                } else {
+                    let mut next = serde_json::to_vec_pretty(&map)?;
+                    next.push(b'\n');
+                    (
+                        format!(
+                            "edit {}: remove {brand_product} Grok placeholder scope",
+                            auth_path.display(),
+                            brand_product = BRAND.product_name
+                        ),
+                        Some(next),
+                    )
+                };
+                plan.act(
+                    Area::Grok,
+                    text,
+                    Action::Edit {
+                        path: auth_path.clone(),
+                        original: raw,
+                        replacement,
+                        private: true,
+                    },
+                );
+            } else if map.contains_key(XAI_AUTH_SCOPE) {
+                plan.note(
+                    Area::Grok,
+                    auth_path.display().to_string(),
+                    Outcome::Kept(format!(
+                        "not this {brand_product} home's sign-in",
+                        brand_product = BRAND.product_name
+                    )),
+                );
+            }
+        }
+    }
+
+    let state = grok_cli::read_shell_state_inspect(root);
+    for record in &state.files {
+        let label = format!("grok entry block in {}", record.path.display());
+        match fs::symlink_metadata(&record.path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Ok(meta) if !meta.is_file() => plan.note(
+                Area::Grok,
+                label,
+                Outcome::Manual("no longer a regular file; remove the block yourself".into()),
+            ),
+            Ok(_) | Err(_) => {
+                let Some(original) = read_existing(&record.path)? else {
+                    continue;
+                };
+                if String::from_utf8(original.clone()).is_err() {
+                    plan.note(
+                        Area::Grok,
+                        label,
+                        Outcome::Manual("the file is not UTF-8; remove the block yourself".into()),
+                    );
+                    continue;
+                }
+                let rendered = grok_cli::render_shell_block(&root.join(crate::agy_cli::SHIMS_DIR));
+                let key = fs::canonicalize(&record.path).unwrap_or_else(|_| record.path.clone());
+                if let Some(&existing_idx) = plan.edit_targets.get(&key) {
+                    // Combine with an already-planned shell edit (e.g. `plan_agy`)
+                    // on the same file so `Plan::act` does not treat two separate
+                    // replacements of the same file as a conflict.
+                    let base_text = match &plan.items[existing_idx].action {
+                        Action::Edit {
+                            replacement: Some(bytes),
+                            private: false,
+                            ..
+                        } => String::from_utf8(bytes.clone()).ok(),
+                        _ => None,
+                    };
+                    if let Some(current_text) = base_text {
+                        match grok_cli::remove_shell_block(
+                            &current_text,
+                            Some((&record.block, record.added_newline)),
+                            &rendered,
+                        ) {
+                            Ok(None) => {}
+                            Ok(Some(mut combined_next)) => {
+                                // Only remove the separator newline that Agy
+                                // originally added if the Grok block occupied
+                                // the end of `current_text`; preserve trailing
+                                // user-added commands and their final newline
+                                // byte-for-byte.
+                                let grok_was_at_end = current_text.ends_with(&record.block)
+                                    || current_text.ends_with(&rendered);
+                                if grok_was_at_end
+                                    && combined_next.ends_with('\n')
+                                    && plan.shell_edit_added_newline.contains(&key)
+                                {
+                                    combined_next.pop();
+                                }
+                                let created_by_us =
+                                    record.created || plan.shell_edit_created.contains(&key);
+                                let item = &mut plan.items[existing_idx];
+                                if let Action::Edit { replacement, .. } = &mut item.action {
+                                    if created_by_us && combined_next.is_empty() {
+                                        *replacement = None;
+                                        item.text = format!(
+                                            "remove {} ({brand_product} created it for the agy and grok entry blocks; nothing else is in it)",
+                                            record.path.display(),
+                                            brand_product = BRAND.product_name
+                                        );
+                                    } else {
+                                        *replacement = Some(combined_next.into_bytes());
+                                        item.text = format!(
+                                            "remove the agy and grok entry blocks from {}",
+                                            record.path.display()
+                                        );
+                                    }
+                                }
+                            }
+                            Err(why) => plan.note(
+                                Area::Grok,
+                                label,
+                                Outcome::Manual(format!("{why}; remove it yourself")),
+                            ),
+                        }
+                        continue;
+                    }
+                }
+                let text = String::from_utf8_lossy(&original);
+                match grok_cli::remove_shell_block(
+                    &text,
+                    Some((&record.block, record.added_newline)),
+                    &rendered,
+                ) {
+                    Ok(None) => {}
+                    Ok(Some(next)) if record.created && next.is_empty() => plan.act(
+                        Area::Grok,
+                        format!(
+                            "remove {} ({brand_product} created it for the grok entry block; nothing else is in it)",
+                            record.path.display(),
+                            brand_product = BRAND.product_name
+                        ),
+                        Action::Edit {
+                            path: record.path.clone(),
+                            original,
+                            replacement: None,
+                            private: false,
+                        },
+                    ),
+                    Ok(Some(next)) => plan.act(
+                        Area::Grok,
+                        format!("remove the grok entry block from {}", record.path.display()),
+                        Action::Edit {
+                            path: record.path.clone(),
+                            original,
+                            replacement: Some(next.into_bytes()),
+                            private: false,
+                        },
+                    ),
+                    Err(why) => plan.note(
+                        Area::Grok,
+                        label,
+                        Outcome::Manual(format!("{why}; remove it yourself")),
+                    ),
+                }
+            }
+        }
+    }
+
+    let shims = root.join(crate::agy_cli::SHIMS_DIR);
+    match fs::symlink_metadata(&shims) {
+        Ok(meta) if meta.is_dir() => {
+            let entry = grok_cli::entry_path(&shims);
+            let owner = grok_cli::entry_owner(&shims);
+            match owner {
+                crate::agy_cli::EntryOwner::Ours => {
+                    plan.remove_file(Area::Grok, entry);
+                    #[cfg(windows)]
+                    if fs::symlink_metadata(shims.join(gw_store::SHIM_RECORD_FILE)).is_ok() {
+                        plan.remove_file(Area::Grok, shims.join(gw_store::SHIM_RECORD_FILE));
+                    }
+                    let leftover = |name: &str| {
+                        grok_cli::is_entry_leftover(name)
+                            && (cfg!(windows) || !name.starts_with(grok_cli::SET_ASIDE_PREFIX))
+                    };
+                    for path in matching_files(&shims, leftover)? {
+                        plan.remove_file(Area::Grok, path);
+                    }
+                }
+                crate::agy_cli::EntryOwner::Absent =>
+                {
+                    #[cfg(windows)]
+                    if grok_cli::record_for(&shims).is_some() {
+                        plan.remove_file(Area::Grok, shims.join(gw_store::SHIM_RECORD_FILE));
+                    }
+                }
+                crate::agy_cli::EntryOwner::Foreign => plan.note(
+                    Area::Grok,
+                    entry.display().to_string(),
+                    Outcome::Kept(format!(
+                        "not an entry {brand_product} made",
+                        brand_product = BRAND.product_name
+                    )),
+                ),
+            }
+            // If `plan_agy` already scheduled `RemoveEmptyDir(shims)`, move it
+            // after our `shims/grok` removal so `shims/` is actually empty when
+            // both `agy` and `grok` were installed.
+            plan.items.retain(
+                |item| !matches!(&item.action, Action::RemoveEmptyDir(dir) if dir == &shims),
+            );
+            plan.remove_empty_dir(Area::Grok, shims.clone());
+        }
+        Ok(_) => plan.note(
+            Area::Grok,
+            shims.display().to_string(),
+            Outcome::Kept("not a directory; nothing is removed through it".into()),
+        ),
+        Err(_) => {}
+    }
+
+    #[cfg(windows)]
+    if state.windows_path_entry.is_some() {
+        plan_windows_user_path_in(&shims, Area::Grok, plan)?;
     }
     Ok(())
 }
@@ -2271,69 +2593,88 @@ struct HeldAgyLock {
 }
 
 /// Held per-environment Agy locks with single release-and-unlink ownership.
-/// Always releases `mode` FIRST, then `command` (strict reverse acquisition
-/// order, B3). Once taken (`None`), a lock path is NEVER unlinked again.
+/// Always releases locks in strict reverse acquisition order:
+/// `grok_endpoint` -> `grok_gateway` -> `grok_command` -> `mode` -> `command`
+/// (B3). Once taken (`None`), a lock path is NEVER unlinked again.
 #[derive(Default)]
 struct PerEnvAgyLocks {
-    mode: Option<HeldAgyLock>,
     command: Option<HeldAgyLock>,
+    mode: Option<HeldAgyLock>,
+    grok_command: Option<HeldAgyLock>,
+    grok_gateway: Option<HeldAgyLock>,
+    grok_endpoint: Option<HeldAgyLock>,
+}
+
+fn release_slot(slot: &mut Option<HeldAgyLock>) -> Result<Outcome> {
+    let Some(mut lock) = slot.take() else {
+        return Ok(Outcome::Absent);
+    };
+    #[cfg(unix)]
+    let result = execute_remove_lock_file(&lock.path);
+    #[cfg(unix)]
+    drop(lock.file.take());
+    #[cfg(not(unix))]
+    let result = {
+        drop(lock.file.take());
+        execute_remove_lock_file(&lock.path)
+    };
+    result
 }
 
 impl PerEnvAgyLocks {
+    fn iter_reverse(&self) -> [Option<&HeldAgyLock>; 5] {
+        [
+            self.grok_endpoint.as_ref(),
+            self.grok_gateway.as_ref(),
+            self.grok_command.as_ref(),
+            self.mode.as_ref(),
+            self.command.as_ref(),
+        ]
+    }
+
     fn contains(&self, path: &Path) -> bool {
-        self.mode.as_ref().is_some_and(|lock| lock.path == path)
-            || self.command.as_ref().is_some_and(|lock| lock.path == path)
-    }
-
-    fn release_and_remove_mode(&mut self) -> Result<Outcome> {
-        let Some(mut lock) = self.mode.take() else {
-            return Ok(Outcome::Absent);
-        };
-        #[cfg(unix)]
-        let result = execute_remove_lock_file(&lock.path);
-        #[cfg(unix)]
-        drop(lock.file.take());
-        #[cfg(not(unix))]
-        let result = {
-            drop(lock.file.take());
-            execute_remove_lock_file(&lock.path)
-        };
-        result
-    }
-
-    fn release_and_remove_command(&mut self) -> Result<Outcome> {
-        // Strict reverse order: ALWAYS release and unlink `mode` before `command` (B3).
-        if self.mode.is_some() {
-            let _ = self.release_and_remove_mode();
-        }
-        let Some(mut lock) = self.command.take() else {
-            return Ok(Outcome::Absent);
-        };
-        #[cfg(unix)]
-        let result = execute_remove_lock_file(&lock.path);
-        #[cfg(unix)]
-        drop(lock.file.take());
-        #[cfg(not(unix))]
-        let result = {
-            drop(lock.file.take());
-            execute_remove_lock_file(&lock.path)
-        };
-        result
+        self.iter_reverse()
+            .into_iter()
+            .flatten()
+            .any(|lock| lock.path == path)
     }
 
     fn release_and_remove_by_path(&mut self, path: &Path) -> Result<Outcome> {
-        if self.mode.as_ref().is_some_and(|lock| lock.path == path) {
-            self.release_and_remove_mode()
-        } else if self.command.as_ref().is_some_and(|lock| lock.path == path) {
-            self.release_and_remove_command()
-        } else {
-            Ok(Outcome::Absent)
+        // Strict reverse order: release any inner locks before outer locks.
+        if self.grok_endpoint.as_ref().is_some_and(|l| l.path == path) {
+            return release_slot(&mut self.grok_endpoint);
         }
+        if self.grok_gateway.as_ref().is_some_and(|l| l.path == path) {
+            let _ = release_slot(&mut self.grok_endpoint);
+            return release_slot(&mut self.grok_gateway);
+        }
+        if self.grok_command.as_ref().is_some_and(|l| l.path == path) {
+            let _ = release_slot(&mut self.grok_endpoint);
+            let _ = release_slot(&mut self.grok_gateway);
+            return release_slot(&mut self.grok_command);
+        }
+        if self.mode.as_ref().is_some_and(|l| l.path == path) {
+            let _ = release_slot(&mut self.grok_endpoint);
+            let _ = release_slot(&mut self.grok_gateway);
+            let _ = release_slot(&mut self.grok_command);
+            return release_slot(&mut self.mode);
+        }
+        if self.command.as_ref().is_some_and(|l| l.path == path) {
+            let _ = release_slot(&mut self.grok_endpoint);
+            let _ = release_slot(&mut self.grok_gateway);
+            let _ = release_slot(&mut self.grok_command);
+            let _ = release_slot(&mut self.mode);
+            return release_slot(&mut self.command);
+        }
+        Ok(Outcome::Absent)
     }
 
     fn release_all_once(&mut self) {
-        let _ = self.release_and_remove_mode();
-        let _ = self.release_and_remove_command();
+        let _ = release_slot(&mut self.grok_endpoint);
+        let _ = release_slot(&mut self.grok_gateway);
+        let _ = release_slot(&mut self.grok_command);
+        let _ = release_slot(&mut self.mode);
+        let _ = release_slot(&mut self.command);
     }
 }
 
@@ -2344,7 +2685,13 @@ impl Drop for PerEnvAgyLocks {
         // created solely by this uninstall run. On Unix, unlink while still
         // holding the exclusive flock so a racing process cannot recreate and
         // lock the path first.
-        for slot in [&mut self.mode, &mut self.command] {
+        for slot in [
+            &mut self.grok_endpoint,
+            &mut self.grok_gateway,
+            &mut self.grok_command,
+            &mut self.mode,
+            &mut self.command,
+        ] {
             if let Some(mut lock) = slot.take() {
                 if !lock.pre_existing {
                     #[cfg(unix)]
@@ -2411,22 +2758,37 @@ fn open_and_try_lock_exclusive(path: &Path, busy_msg: &str) -> Result<HeldAgyLoc
     }
 }
 
-/// Acquires non-blocking `agy-command.lock` and `agy-mode.lock` for a
-/// per-environment uninstall (fails closed if either lock is busy).
+/// Acquires non-blocking Agy (`agy-command.lock`, `agy-mode.lock`) and Grok
+/// (`grok-command.lock`, `grok-gateway.lock`, `grok-endpoint.lock`) locks for
+/// a per-environment uninstall (fails closed if any lock is busy).
 fn lock_per_env_agy(root: &Path) -> Result<PerEnvAgyLocks> {
     let mut held = PerEnvAgyLocks::default();
+    let bin = BRAND.binary_name;
     let command_path = root.join(crate::agy_cli::COMMAND_LOCK);
     let command_msg = format!(
-        "an `{bin} agy login` or `{bin} agy logout` is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
-        bin = BRAND.binary_name
+        "an `{bin} agy login` or `{bin} agy logout` is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed"
     );
     held.command = Some(open_and_try_lock_exclusive(&command_path, &command_msg)?);
     let mode_path = root.join(crate::agy_gateway::MODE_LOCK_FILE);
     let mode_msg = format!(
-        "an `{bin} agy` mode transition is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
-        bin = BRAND.binary_name
+        "an `{bin} agy` mode transition is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed"
     );
     held.mode = Some(open_and_try_lock_exclusive(&mode_path, &mode_msg)?);
+    let grok_cmd_path = root.join(crate::grok_gateway::COMMAND_LOCK_FILE);
+    let grok_cmd_msg = format!(
+        "an `{bin} init-grok` or `{bin} grok logout` is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed"
+    );
+    held.grok_command = Some(open_and_try_lock_exclusive(&grok_cmd_path, &grok_cmd_msg)?);
+    let grok_gw_path = root.join(crate::grok_gateway::GATEWAY_LOCK_FILE);
+    let grok_gw_msg = format!(
+        "a `{bin} grok` credential update is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed"
+    );
+    held.grok_gateway = Some(open_and_try_lock_exclusive(&grok_gw_path, &grok_gw_msg)?);
+    let grok_ep_path = root.join(crate::grok_gateway::ENDPOINT_LOCK_FILE);
+    let grok_ep_msg = format!(
+        "a `{bin} grok` listener update is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed"
+    );
+    held.grok_endpoint = Some(open_and_try_lock_exclusive(&grok_ep_path, &grok_ep_msg)?);
     Ok(held)
 }
 
@@ -2478,10 +2840,7 @@ fn verify_per_env_agy_unchanged(
             bin = BRAND.binary_name
         );
     }
-    for lock in [held.mode.as_ref(), held.command.as_ref()]
-        .into_iter()
-        .flatten()
-    {
+    for lock in held.iter_reverse().into_iter().flatten() {
         if lock.pre_existing && !confirmed.confirmed_agy_locks.contains(&lock.path) {
             bail!(
                 "{} appeared after confirmation; rerun `{bin} uninstall`. Nothing was removed",
@@ -2500,7 +2859,10 @@ fn verify_per_env_agy_unchanged(
             );
         }
     }
-    for path in matching_files(root, crate::agy_credentials::is_agy_file)? {
+    for path in matching_files(root, crate::agy_credentials::is_agy_file)?
+        .into_iter()
+        .chain(matching_files(root, crate::grok_gateway::is_grok_file)?)
+    {
         if held.contains(&path) {
             continue;
         }
@@ -2515,8 +2877,9 @@ fn verify_per_env_agy_unchanged(
     Ok(())
 }
 
-/// Ensures pre-existing held Agy locks are removed LAST in strict reverse
-/// acquisition order (`agy-mode.lock`, then `agy-command.lock`), right before
+/// Ensures pre-existing held Agy & Grok locks are removed LAST in strict
+/// reverse acquisition order (`grok-endpoint.lock`, `grok-gateway.lock`,
+/// `grok-command.lock`, `agy-mode.lock`, `agy-command.lock`), right before
 /// `RemoveEmptyDir(root)` and never inside the sorted data file list (B3).
 fn place_per_env_agy_locks_last(plan: &mut Plan, held: &PerEnvAgyLocks) {
     plan.items.retain(|item| match &item.action {
@@ -2532,10 +2895,7 @@ fn place_per_env_agy_locks_last(plan: &mut Plan, held: &PerEnvAgyLocks) {
         })
         .unwrap_or(plan.items.len());
     let mut offset = 0usize;
-    for lock in [held.mode.as_ref(), held.command.as_ref()]
-        .into_iter()
-        .flatten()
-    {
+    for lock in held.iter_reverse().into_iter().flatten() {
         if lock.pre_existing {
             plan.items.insert(
                 insert_at + offset,
@@ -2564,6 +2924,7 @@ pub(crate) fn is_app_home_file(name: &str) -> bool {
         .iter()
         .any(|file| file.owns(name, infix))
         || crate::agy_credentials::is_agy_file(name)
+        || crate::grok_gateway::is_grok_file(name)
         || (crate::policy().claude_routing == crate::ClaudeRouting::Store
             && crate::provider_store::is_store_file(name))
 }
@@ -2622,9 +2983,16 @@ fn plan_data(discovery: &Discovery, plan: &mut Plan, single_service: bool) -> Re
                     matches!(
                         name,
                         crate::agy_cli::COMMAND_LOCK | crate::agy_gateway::MODE_LOCK_FILE
-                    ) || (single_service
-                        && (single::is_held_lock_file(name)
-                            || single::is_lookalike_temporary(name)))
+                    ) || (!single_service
+                        && matches!(
+                            name,
+                            crate::grok_gateway::COMMAND_LOCK_FILE
+                                | crate::grok_gateway::GATEWAY_LOCK_FILE
+                                | crate::grok_gateway::ENDPOINT_LOCK_FILE
+                        ))
+                        || (single_service
+                            && (single::is_held_lock_file(name)
+                                || single::is_lookalike_temporary(name)))
                 })
             {
                 continue;
@@ -2683,11 +3051,15 @@ fn plan_data(discovery: &Discovery, plan: &mut Plan, single_service: bool) -> Re
         if environments.is_dir() && !environments_linked {
             plan.remove_empty_dir(Area::Data, environments);
         }
-        // Re-plan data only after `plan_data`: pre-existing Agy lock files
-        // are excluded from the sorted loop above, so add them after all data
-        // removals for dry-run visibility in per-environment mode too (B3).
+        // Re-plan data only after `plan_data`: pre-existing Agy & Grok lock
+        // files are excluded from the sorted loop above, so add them after all
+        // data removals in strict reverse acquisition order for dry-run
+        // visibility in per-environment mode too (B3).
         if !single_service {
             for name in [
+                crate::grok_gateway::ENDPOINT_LOCK_FILE,
+                crate::grok_gateway::GATEWAY_LOCK_FILE,
+                crate::grok_gateway::COMMAND_LOCK_FILE,
                 crate::agy_gateway::MODE_LOCK_FILE,
                 crate::agy_cli::COMMAND_LOCK,
             ] {
@@ -5967,5 +6339,310 @@ mod tests {
         }
         assert!(!desktop_dir.exists());
         assert!(!root.join("desktop").exists());
+    }
+
+    #[test]
+    fn uninstall_grok_emits_zero_items_when_unused_and_cleans_up_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let discovery = agy_discovery(dir.path());
+        let root = &discovery.root;
+        let grok_home = discovery.home.join(".grok");
+        fs::create_dir_all(&grok_home).unwrap();
+        let auth_path = grok_home.join("auth.json");
+
+        // 1. Native user auth.json with NO Grok state in root -> ZERO items emitted!
+        let native_auth = serde_json::json!({
+            crate::grok_gateway::XAI_AUTH_SCOPE: {
+                "key": "real-user-jwt",
+                "auth_mode": "oidc",
+                "create_time": "2026-01-01T00:00:00Z",
+                "user_id": "real-user",
+                "email": "real@example.com",
+                "refresh_token": "real-refresh"
+            }
+        });
+        fs::write(&auth_path, serde_json::to_vec_pretty(&native_auth).unwrap()).unwrap();
+        let mut unused_plan = Plan::default();
+        plan_grok(&discovery, &mut unused_plan).unwrap();
+        assert!(
+            unused_plan.items.is_empty(),
+            "expected zero items when Grok is unused, got: {:?}",
+            unused_plan
+                .items
+                .iter()
+                .map(|i| &i.text)
+                .collect::<Vec<_>>()
+        );
+
+        // 2. Configured Grok state with placeholder + unrelated scope + shim + shell block.
+        let act =
+            crate::grok_gateway::commit_gateway_mode(root, "https://gw.example.com", "sk-grok-key")
+                .unwrap();
+        let mixed_auth = serde_json::json!({
+            crate::grok_gateway::XAI_AUTH_SCOPE: crate::grok_cli::build_placeholder_auth_entry(
+                act.placeholder_access.expose(),
+                act.placeholder_refresh.expose(),
+            ),
+            "https://other.idp.example::cid": {
+                "key": "other-token",
+                "auth_mode": "oidc"
+            }
+        });
+        crate::private_file::write(&auth_path, &serde_json::to_vec_pretty(&mixed_auth).unwrap())
+            .unwrap();
+        let shims = root.join(crate::agy_cli::SHIMS_DIR);
+        fs::create_dir_all(&shims).unwrap();
+        #[cfg(unix)]
+        {
+            let exe = std::env::current_exe().unwrap();
+            std::os::unix::fs::symlink(&exe, crate::grok_cli::entry_path(&shims)).unwrap();
+        }
+        let zshrc = discovery.home.join(".zshrc");
+        let block = crate::grok_cli::render_shell_block(&shims);
+        fs::write(&zshrc, format!("export KEEP=1\n{block}")).unwrap();
+        let shell_state = crate::agy_cli::ShellState {
+            files: vec![crate::agy_cli::ShellRecord {
+                path: zshrc.clone(),
+                block: block.clone(),
+                added_newline: false,
+                created: false,
+            }],
+            windows_path_entry: None,
+        };
+        crate::private_file::write(
+            &root.join(crate::grok_gateway::SHELL_STATE_FILE),
+            &serde_json::to_vec_pretty(&shell_state).unwrap(),
+        )
+        .unwrap();
+
+        let mut plan = Plan::default();
+        plan_grok(&discovery, &mut plan).unwrap();
+        plan_data(&discovery, &mut plan, false).unwrap();
+
+        let args = Args::default();
+        let mut install_locks: InstallLocks = Vec::new();
+        let mut root_locks = single::RootLocks::default();
+        let mut per_env_locks = lock_per_env_agy(root).unwrap();
+        verify_per_env_agy_unchanged(root, &plan, &per_env_locks).unwrap();
+        place_per_env_agy_locks_last(&mut plan, &per_env_locks);
+        execute_with_agy_locks(
+            &mut plan,
+            &args,
+            &mut install_locks,
+            &mut root_locks,
+            root,
+            &mut per_env_locks,
+        );
+        per_env_locks.release_all_once();
+
+        // Grok state files, shim, and shell block are gone; unrelated auth scope & zshrc content preserved.
+        assert!(!root.join(crate::grok_gateway::GATEWAY_FILE).exists());
+        assert!(!root.join(crate::grok_gateway::LISTENER_FILE).exists());
+        assert!(!root.join(crate::grok_gateway::SHELL_STATE_FILE).exists());
+        assert!(!crate::grok_cli::entry_path(&shims).exists());
+        assert!(!shims.exists());
+        assert_eq!(fs::read_to_string(&zshrc).unwrap(), "export KEEP=1\n");
+        let remaining_auth: serde_json::Value =
+            serde_json::from_slice(&fs::read(&auth_path).unwrap()).unwrap();
+        assert!(
+            remaining_auth
+                .get(crate::grok_gateway::XAI_AUTH_SCOPE)
+                .is_none()
+        );
+        assert!(
+            remaining_auth
+                .get("https://other.idp.example::cid")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn uninstall_combines_agy_and_grok_shell_blocks_in_same_rc_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let discovery = agy_discovery(dir.path());
+        let root = &discovery.root;
+        let shims = root.join(crate::agy_cli::SHIMS_DIR);
+        fs::create_dir_all(&shims).unwrap();
+
+        let _agy_act =
+            crate::agy_gateway::commit_gateway_mode(root, "https://agy.example.com", "sk-agy-1")
+                .unwrap();
+        let _grok_act =
+            crate::grok_gateway::commit_gateway_mode(root, "https://grok.example.com", "sk-grok-1")
+                .unwrap();
+
+        let agy_block = crate::agy_cli::render_shell_block(&shims);
+        let grok_block = crate::grok_cli::render_shell_block(&shims);
+
+        // Case 1: Existing .zshrc with unrelated lines + BOTH agy and grok blocks.
+        let zshrc = discovery.home.join(".zshrc");
+        fs::write(&zshrc, format!("export KEEP=1\n{agy_block}{grok_block}")).unwrap();
+
+        // Case 2: .bashrc created by agy (`created: true`), then grok appended its block.
+        let bashrc = discovery.home.join(".bashrc");
+        fs::write(&bashrc, format!("{agy_block}{grok_block}")).unwrap();
+
+        crate::private_file::write(
+            &root.join(crate::agy_cli::SHELL_STATE_FILE),
+            &serde_json::to_vec_pretty(&crate::agy_cli::ShellState {
+                files: vec![
+                    crate::agy_cli::ShellRecord {
+                        path: zshrc.clone(),
+                        block: agy_block.clone(),
+                        added_newline: false,
+                        created: false,
+                    },
+                    crate::agy_cli::ShellRecord {
+                        path: bashrc.clone(),
+                        block: agy_block,
+                        added_newline: false,
+                        created: true,
+                    },
+                ],
+                windows_path_entry: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        crate::private_file::write(
+            &root.join(crate::grok_gateway::SHELL_STATE_FILE),
+            &serde_json::to_vec_pretty(&crate::agy_cli::ShellState {
+                files: vec![
+                    crate::agy_cli::ShellRecord {
+                        path: zshrc.clone(),
+                        block: grok_block.clone(),
+                        added_newline: false,
+                        created: false,
+                    },
+                    crate::agy_cli::ShellRecord {
+                        path: bashrc.clone(),
+                        block: grok_block,
+                        added_newline: false,
+                        created: false,
+                    },
+                ],
+                windows_path_entry: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut plan = Plan::default();
+        plan_agy(&discovery, &mut plan).unwrap();
+        plan_grok(&discovery, &mut plan).unwrap();
+
+        // Zero conflict failures must be emitted!
+        assert!(
+            !plan
+                .items
+                .iter()
+                .any(|item| matches!(item.outcome, Outcome::Failed(_))),
+            "unexpected conflict failure in combined shell plan: {:?}",
+            plan.items
+                .iter()
+                .map(|i| (&i.text, &i.outcome))
+                .collect::<Vec<_>>()
+        );
+
+        let args = Args::default();
+        for i in 0..plan.items.len() {
+            if plan.items[i].outcome == Outcome::Pending {
+                plan.items[i].outcome = execute_item(&plan.items[i].action, &args).unwrap();
+            }
+        }
+        assert_eq!(fs::read_to_string(&zshrc).unwrap(), "export KEEP=1\n");
+        assert!(
+            !bashrc.exists(),
+            "created-by-us .bashrc should be removed once both agy and grok blocks are stripped"
+        );
+    }
+
+    #[test]
+    fn uninstall_per_env_locks_grok_state_and_preserves_mixed_auth_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let discovery = agy_discovery(dir.path());
+        let root = &discovery.root;
+        let grok_home = discovery.home.join(".grok");
+        fs::create_dir_all(&grok_home).unwrap();
+
+        let act = crate::grok_gateway::commit_gateway_mode(
+            root,
+            "https://grok.example.com",
+            "sk-grok-lock-test",
+        )
+        .unwrap();
+        // Create all three Grok lock files as pre-existing.
+        let cmd_lock = root.join(crate::grok_gateway::COMMAND_LOCK_FILE);
+        let gw_lock = root.join(crate::grok_gateway::GATEWAY_LOCK_FILE);
+        let ep_lock = root.join(crate::grok_gateway::ENDPOINT_LOCK_FILE);
+        let _ = crate::private_file::open_lock(&cmd_lock).unwrap();
+        let _ = crate::private_file::open_lock(&gw_lock).unwrap();
+        let _ = crate::private_file::open_lock(&ep_lock).unwrap();
+
+        // Seed a mixed auth.json entry (real key + recorded placeholder refresh_token).
+        let auth_path = grok_home.join("auth.json");
+        let mixed = serde_json::json!({
+            crate::grok_gateway::XAI_AUTH_SCOPE: {
+                "key": "real-xai-user-jwt",
+                "auth_mode": "oidc",
+                "refresh_token": act.placeholder_refresh.expose(),
+            }
+        });
+        let mixed_bytes = serde_json::to_vec_pretty(&mixed).unwrap();
+        crate::private_file::write(&auth_path, &mixed_bytes).unwrap();
+
+        // 1. Holding `grok-command.lock` causes per-env uninstall locking to fail closed.
+        {
+            let busy = crate::grok_gateway::lock_command(root).unwrap();
+            let err = lock_per_env_agy(root).err().unwrap().to_string();
+            assert!(err.contains("init-grok"), "{err}");
+            drop(busy);
+        }
+
+        // 2. Plan & verify lock ordering + mixed auth preservation.
+        let mut plan = Plan::default();
+        plan_grok(&discovery, &mut plan).unwrap();
+        plan_data(&discovery, &mut plan, false).unwrap();
+
+        // Mixed auth entry must be Kept (no Edit action removing it).
+        assert!(
+            !plan.items.iter().any(
+                |item| matches!(&item.action, Action::Edit { path, .. } if path == &auth_path)
+            ),
+            "mixed auth.json must not be modified or deleted by uninstall"
+        );
+
+        let held = lock_per_env_agy(root).unwrap();
+        verify_per_env_agy_unchanged(root, &plan, &held).unwrap();
+        place_per_env_agy_locks_last(&mut plan, &held);
+
+        let gw_idx = plan
+            .items
+            .iter()
+            .position(|item| {
+                matches!(&item.action, Action::RemoveFile(p) if p == &root.join(crate::grok_gateway::GATEWAY_FILE))
+            })
+            .expect("grok-gateway.json must be planned");
+        let ep_idx = plan
+            .items
+            .iter()
+            .position(|item| matches!(&item.action, Action::RemoveRootLock(p) if p == &ep_lock))
+            .expect("grok-endpoint.lock must be scheduled as RemoveRootLock");
+        let gw_lock_idx = plan
+            .items
+            .iter()
+            .position(|item| matches!(&item.action, Action::RemoveRootLock(p) if p == &gw_lock))
+            .expect("grok-gateway.lock must be scheduled as RemoveRootLock");
+        let cmd_idx = plan
+            .items
+            .iter()
+            .position(|item| matches!(&item.action, Action::RemoveRootLock(p) if p == &cmd_lock))
+            .expect("grok-command.lock must be scheduled as RemoveRootLock");
+        assert!(
+            gw_idx < ep_idx && ep_idx < gw_lock_idx && gw_lock_idx < cmd_idx,
+            "Grok locks must be released in strict reverse acquisition order after data files"
+        );
+        drop(held);
+        assert_eq!(fs::read(&auth_path).unwrap(), mixed_bytes);
     }
 }

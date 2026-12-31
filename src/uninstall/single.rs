@@ -98,6 +98,7 @@ fn held_lock_files() -> Vec<&'static str> {
     let mut files = vec![
         crate::agy_gateway::MODE_LOCK_FILE,
         crate::agy_cli::COMMAND_LOCK,
+        crate::grok_gateway::COMMAND_LOCK_FILE,
     ];
     files.extend(lock_files());
     files
@@ -548,6 +549,16 @@ pub(super) fn lock_root(root: &Path) -> Result<RootLocks> {
         Some(file) => locks.push(mode, file),
         None => bail!(
             "an `{bin} agy` mode transition is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
+            bin = BRAND.binary_name
+        ),
+    }
+    let grok = root.join(crate::grok_gateway::COMMAND_LOCK_FILE);
+    match crate::grok_gateway::try_lock_command(&grok)
+        .context("uninstall stopped before changing anything")?
+    {
+        Some(file) => locks.push(grok, file),
+        None => bail!(
+            "an `{bin} init-grok` or `{bin} grok logout` is in progress; rerun `{bin} uninstall` after it finishes. Nothing was removed",
             bin = BRAND.binary_name
         ),
     }
