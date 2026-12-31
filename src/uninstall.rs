@@ -2137,7 +2137,15 @@ fn plan_grok(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
                         ) {
                             Ok(None) => {}
                             Ok(Some(mut combined_next)) => {
-                                if combined_next.ends_with('\n')
+                                // Only remove the separator newline that Agy
+                                // originally added if the Grok block occupied
+                                // the end of `current_text`; preserve trailing
+                                // user-added commands and their final newline
+                                // byte-for-byte.
+                                let grok_was_at_end = current_text.ends_with(&record.block)
+                                    || current_text.ends_with(&rendered);
+                                if grok_was_at_end
+                                    && combined_next.ends_with('\n')
                                     && plan.shell_edit_added_newline.contains(&key)
                                 {
                                     combined_next.pop();

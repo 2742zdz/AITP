@@ -1336,7 +1336,7 @@ pub(crate) fn grok_readiness_path() -> String {
     )
 }
 
-fn loopback_accepting(address: SocketAddr) -> bool {
+pub(crate) fn loopback_accepting(address: SocketAddr) -> bool {
     TcpStream::connect_timeout(&address, LIVE_CHECK_TIMEOUT).is_ok()
 }
 

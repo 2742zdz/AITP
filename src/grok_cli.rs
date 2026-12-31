@@ -1594,20 +1594,31 @@ fn converge_grok_logout_shutdown(
     wait: std::time::Duration,
     apply_service_stop_or_reload: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    // Capture the published listener address BEFORE invoking reload/stop so
+    // even if the service removes `grok-endpoint.json` while the previous
+    // listener is still alive, we still verify that original socket stops
+    // accepting connections.
+    let prev_listen = gw_store::read_endpoint(root).map(|ep| ep.listen);
     apply_service_stop_or_reload()?;
-    gw_store::wait_for_desired_state(
-        root,
-        ca_pem,
-        ca_key_pem,
-        disabled_cfg,
-        Instant::now() + wait,
-    )
-    .with_context(|| {
-        format!(
-            "the old grok listener did not shut down cleanly; run `{bin} stop` or `{bin} restart` and rerun `{bin} grok logout`",
-            bin = BRAND.binary_name
-        )
-    })?;
+    let deadline = Instant::now() + wait;
+    gw_store::wait_for_desired_state(root, ca_pem, ca_key_pem, disabled_cfg, deadline)
+        .with_context(|| {
+            format!(
+                "the old grok listener did not shut down cleanly; run `{bin} stop` or `{bin} restart` and rerun `{bin} grok logout`",
+                bin = BRAND.binary_name
+            )
+        })?;
+    if let Some(addr) = prev_listen {
+        while gw_store::loopback_accepting(addr) {
+            if Instant::now() >= deadline {
+                bail!(
+                    "the previous grok listener is still accepting connections; run `{bin} stop` or `{bin} restart` and rerun `{bin} grok logout`",
+                    bin = BRAND.binary_name
+                );
+            }
+            std::thread::sleep(gw_store::READY_POLL_INTERVAL);
+        }
+    }
     // Listener is confirmed stopped (no longer accepting connections): safe to
     // remove any leftover dead endpoint record.
     gw_store::cleanup_stale_endpoint(root, None);
@@ -1624,10 +1635,6 @@ fn logout(paths: &Paths) -> Result<()> {
     let is_gateway = matches!(
         listener,
         GrokListenerRead::Config(ref cfg) if cfg.mode == GrokMode::Gateway
-    );
-    let is_disabled = matches!(
-        listener,
-        GrokListenerRead::Config(ref cfg) if cfg.mode == GrokMode::Disabled
     );
     let has_gw_creds = gw_store::gateway_store_has_creds(gw.as_ref());
     let has_endpoint = paths.root.join(gw_store::ENDPOINT_FILE).exists();
@@ -1646,17 +1653,21 @@ fn logout(paths: &Paths) -> Result<()> {
     if has_gw_creds {
         gw_store::retire_gateway_credentials(&paths.root)?;
     }
-    // 3. Remove placeholder scope from auth.json (propagating errors, never
-    // touching real or mixed entries).
+    // 3. Attempt removing placeholder scope from auth.json, but preserve any
+    // error until after step 4 so a read-only auth.json directory never skips
+    // shutting down a live Grok listener holding the API key in memory.
     let gw_after = gw_store::read_gateway_inspect(&paths.root).ok().flatten();
-    let msg = remove_placeholder_from_auth_json(&auth_path, gw_after.as_ref().or(gw.as_ref()))?;
-    println!("{msg}");
+    let auth_cleanup =
+        remove_placeholder_from_auth_json(&auth_path, gw_after.as_ref().or(gw.as_ref()));
+    if let Ok(ref msg) = auth_cleanup {
+        println!("{msg}");
+    }
 
     // 4. Stop standalone Grok-only service or reload mixed-mode service ONLY
-    // if running, and confirm the live Grok listener actually stops before
-    // reporting logout success. Never delete `grok-endpoint.json` while a live
-    // listener is still serving requests.
-    if is_gateway || is_disabled || has_endpoint {
+    // when Grok was active, had credentials, or still has an endpoint record
+    // from an interrupted logout. Repeated logout on an already-logged-out
+    // installation does not restart unrelated Claude/Codex/Antigravity proxies.
+    if is_gateway || has_gw_creds || has_endpoint {
         let skipped = crate::should_skip_initialization_proxy_start(
             std::env::var(BRAND.env.skip_start).ok().as_deref(),
         );
@@ -1723,6 +1734,8 @@ fn logout(paths: &Paths) -> Result<()> {
             )?;
         }
     }
+
+    auth_cleanup?;
 
     println!(
         "grok is signed out of {}; nothing was revoked at xAI.",
