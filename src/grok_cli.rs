@@ -31,6 +31,7 @@ pub(crate) const GROK_LOCAL_NO_PROXY: &str = "localhost,127.0.0.1,::1";
 pub(crate) const SET_ASIDE_PREFIX: &str = ".grok-old-";
 pub(crate) const MANAGED_GROK_CLI_DIR: &str = "grok-cli";
 pub(crate) const MANAGED_GROK_HOME_DIR: &str = "grok-home";
+pub(crate) const UNIFIED_EMPTY_AUTH_FILE: &str = "unified-auth.json";
 const CURSOR_SESSION_SCOPE: &str = "cursor::session";
 const OFFICIAL_CLASSIC_BASE_URLS: &[&str] = &[
     "https://x.ai/cli",
@@ -55,11 +56,23 @@ pub(crate) const CONFLICTING_ENV: &[&str] = &[
     "all_proxy",
     "no_proxy",
     "GROK_EXTRA_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
     "SSL_CERT_FILE",
     "XAI_API_KEY",
     "GROK_API_KEY",
     "GROK_CODE_XAI_API_KEY",
     "GROK_DEPLOYMENT_KEY",
+    "GROK_AUTH",
+    "GROK_MODELS_BASE_URL",
+    "GROK_MODELS_LIST_URL",
+    "GROK_XAI_API_BASE_URL",
+    "GROK_DISABLE_API_KEY_AUTH",
+    "GROK_AUTH_PROVIDER_COMMAND",
+    "GROK_OIDC_ISSUER",
+    "GROK_OIDC_CLIENT_ID",
+    "CURSOR_AUTH_TOKEN",
+    "CURSOR_API_KEY",
+    "CURSOR_API_ENDPOINT",
     "CLI_CHAT_PROXY_BASE_URL",
     "GROK_PRODUCTION_CLI_CHAT_PROXY_BASE_URL",
 ];
@@ -381,6 +394,29 @@ impl Paths {
         self.root.join(MANAGED_GROK_HOME_DIR)
     }
 
+    pub(crate) fn unified_empty_auth_path(&self) -> PathBuf {
+        self.managed_grok_home().join(UNIFIED_EMPTY_AUTH_FILE)
+    }
+
+    pub(crate) fn ensure_unified_empty_auth_file(&self) -> Result<PathBuf> {
+        ensure_non_symlink_dir(&self.managed_grok_home())?;
+        let path = self.unified_empty_auth_path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.file_type().is_file() {
+                bail!(
+                    "{} is not a regular file (symlinks are not followed)",
+                    path.display()
+                );
+            }
+            if std::fs::read(&path).is_ok_and(|b| b == b"{}\n" || b == b"{}") {
+                return Ok(path);
+            }
+        }
+        crate::private_file::write(&path, b"{}\n")
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        Ok(path)
+    }
+
     pub(crate) fn managed_grok_bin_dir(&self) -> PathBuf {
         self.root.join(MANAGED_GROK_CLI_DIR).join("bin")
     }
@@ -404,10 +440,10 @@ impl Paths {
     /// the caller did not explicitly set `$GROK_HOME`/`$GROK_AUTH_PATH` AND:
     /// - `<root>/grok-home/auth.json` or `<root>/grok-cli/bin/grok[.exe]` already exists, OR
     /// - default `~/.grok/auth.json` holds a `cursor::session` scope (without our xAI scope), OR
-    /// - binary discovery resolves to `ManagedClassic` or `UnifiedOnly`.
+    /// - binary discovery resolves to `ManagedClassic` or `SystemUnified`.
     ///
     /// This preserves a user's existing `[unified]` Grok / `cursor::session`
-    /// installation untouched while classic Grok runs transparently against the
+    /// installation untouched while Grok runs transparently against the
     /// configured Gateway.
     pub(crate) fn effective_grok_home_with(
         &self,
@@ -426,7 +462,7 @@ impl Paths {
         }
         match resolve_grok_binary(self, search) {
             GrokBinaryResolution::ManagedClassic { .. }
-            | GrokBinaryResolution::UnifiedOnly { .. } => (managed_home, true),
+            | GrokBinaryResolution::SystemUnified { .. } => (managed_home, true),
             GrokBinaryResolution::SystemClassic { .. } | GrokBinaryResolution::Missing => {
                 (self.grok_home.clone(), false)
             }
@@ -905,16 +941,21 @@ pub(crate) enum GrokBinaryKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GrokBinaryResolution {
-    ManagedClassic {
+    /// Official `[unified]` build installed on the user's system; launched
+    /// natively via `api.x.ai` + `XAI_API_KEY` + isolated `GROK_AUTH_PATH` so
+    /// user `~/.grok/auth.json` (`cursor::session`) stays untouched.
+    SystemUnified {
         path: PathBuf,
         version: String,
-        coexisting_unified: Option<PathBuf>,
     },
+    /// Official classic build installed on the user's system.
     SystemClassic {
         path: PathBuf,
         version: String,
     },
-    UnifiedOnly {
+    /// Fallback classic build auto-installed under `<root>/grok-cli/bin/` when
+    /// no system `grok` binary is installed.
+    ManagedClassic {
         path: PathBuf,
         version: String,
     },
@@ -1055,30 +1096,30 @@ fn candidate_grok_binaries(
     out
 }
 
-/// Resolves the best classic `grok` binary, preferring our managed classic copy
-/// (`<root>/grok-cli/bin/grok[.exe]`), then any verified non-`[unified]` system
-/// binary, and explicitly surfacing `UnifiedOnly` when only the Cursor `[unified]`
-/// build is installed. Failed/unknown probes are kept only as a last-resort
-/// fallback when neither a verified classic nor a unified binary exists.
+/// Resolves the best `grok` binary, preferring the user's installed system
+/// binary (whether `[unified]` or classic, in PATH order) so users always run
+/// their preferred official CLI natively, falling back to our managed classic
+/// copy (`<root>/grok-cli/bin/grok[.exe]`) when no system binary is installed.
+/// Failed/unknown probes are kept only as a last-resort fallback.
 pub(crate) fn resolve_grok_binary(paths: &Paths, search: &OsStr) -> GrokBinaryResolution {
     let clean_path = path_without(search, &paths.shims());
     let depth = current_depth();
     let system_candidates =
         candidate_grok_binaries(search, &paths.home, &paths.grok_home, &paths.shims());
-    let mut first_unified: Option<(PathBuf, String)> = None;
-    let mut first_system_classic: Option<(PathBuf, String)> = None;
     let mut first_unknown: Option<PathBuf> = None;
     for candidate in system_candidates {
         match probe_grok_binary_with_env(&candidate, Some(&clean_path), depth) {
-            GrokBinaryKind::Unified(ver) => {
-                if first_unified.is_none() {
-                    first_unified = Some((candidate, ver));
-                }
+            GrokBinaryKind::Unified(version) => {
+                return GrokBinaryResolution::SystemUnified {
+                    path: candidate,
+                    version,
+                };
             }
-            GrokBinaryKind::Classic(ver) => {
-                if first_system_classic.is_none() {
-                    first_system_classic = Some((candidate, ver));
-                }
+            GrokBinaryKind::Classic(version) => {
+                return GrokBinaryResolution::SystemClassic {
+                    path: candidate,
+                    version,
+                };
             }
             GrokBinaryKind::Unknown => {
                 if first_unknown.is_none() {
@@ -1091,22 +1132,15 @@ pub(crate) fn resolve_grok_binary(paths: &Paths, search: &OsStr) -> GrokBinaryRe
     let managed = paths.managed_grok_bin();
     if std::fs::symlink_metadata(&managed).is_ok_and(|m| m.file_type().is_file())
         && is_program(&managed)
-        && let GrokBinaryKind::Classic(ver) =
+        && let GrokBinaryKind::Classic(version) =
             probe_grok_binary_with_env(&managed, Some(&clean_path), depth)
     {
         return GrokBinaryResolution::ManagedClassic {
             path: managed,
-            version: ver,
-            coexisting_unified: first_unified.map(|(p, _)| p),
+            version,
         };
     }
 
-    if let Some((path, version)) = first_system_classic {
-        return GrokBinaryResolution::SystemClassic { path, version };
-    }
-    if let Some((path, version)) = first_unified {
-        return GrokBinaryResolution::UnifiedOnly { path, version };
-    }
     if let Some(path) = first_unknown {
         return GrokBinaryResolution::SystemClassic {
             path,
@@ -1539,6 +1573,7 @@ pub(crate) fn child_environment_with_home(
         ("NO_PROXY".into(), GROK_LOCAL_NO_PROXY.into()),
         ("no_proxy".into(), GROK_LOCAL_NO_PROXY.into()),
         ("GROK_EXTRA_CA_BUNDLE".into(), ca_cert_path.into()),
+        ("NODE_EXTRA_CA_CERTS".into(), ca_cert_path.into()),
         ("SSL_CERT_FILE".into(), ca_cert_path.into()),
         ("OTEL_TRACES_EXPORTER".into(), "none".into()),
         (depth_variable().into(), (depth + 1).to_string().into()),
@@ -2040,10 +2075,8 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
         .ok()
         .is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("false"));
     let mut binary_resolution = resolve_grok_binary(&paths, &search);
-    if matches!(
-        binary_resolution,
-        GrokBinaryResolution::UnifiedOnly { .. } | GrokBinaryResolution::Missing
-    ) && !auto_install_disabled
+    if matches!(binary_resolution, GrokBinaryResolution::Missing)
+        && !auto_install_disabled
         && (!skipped || custom_cli_base.is_some())
     {
         match install_managed_classic_grok(&paths, &config, custom_cli_base.as_deref()) {
@@ -2056,7 +2089,7 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
             }
             Err(err) => {
                 println!(
-                    "warning: could not auto-install classic grok ({err:#}); install classic grok from https://x.ai/cli and rerun `{bin} init-grok`"
+                    "warning: could not auto-install classic grok ({err:#}); install grok from https://x.ai/cli and rerun `{bin} init-grok`"
                 );
             }
         }
@@ -2124,26 +2157,22 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
     );
     write_auth_map_atomic(&auth_path, &auth_map)?;
 
+    if matches!(
+        binary_resolution,
+        GrokBinaryResolution::SystemUnified { .. }
+    ) {
+        paths.ensure_unified_empty_auth_file()?;
+    }
+
     match &binary_resolution {
-        GrokBinaryResolution::ManagedClassic {
-            path,
-            version,
-            coexisting_unified: Some(unified),
-        } => {
+        GrokBinaryResolution::SystemUnified { path, version } => {
             crate::say!(
-                "using managed classic grok ({version}) at {} (coexisting with [unified] grok at {}; original ~/.grok untouched)",
-                path.display(),
-                unified.display()
+                "using official [unified] grok ({version}) at {} via native xAI route (original ~/.grok/auth.json untouched)",
+                path.display()
             );
         }
         GrokBinaryResolution::ManagedClassic { .. }
         | GrokBinaryResolution::SystemClassic { .. } => {}
-        GrokBinaryResolution::UnifiedOnly { path, version } => {
-            println!(
-                "warning: detected [unified] grok ({version}) at {}, which uses api2.cursor.sh instead of xAI OAuth; install classic grok from https://x.ai/cli or rerun `{bin} init-grok` online so {product} can install a coexisting classic copy",
-                path.display()
-            );
-        }
         GrokBinaryResolution::Missing => {
             println!(
                 "warning: official `grok` binary was not found on PATH, in {}, or in {}; install it before running `grok`",
@@ -2313,16 +2342,11 @@ fn status(paths: &Paths) -> Result<()> {
     println!("  shim: {shim_state}");
     let search = std::env::var_os("PATH").unwrap_or_default();
     match resolve_grok_binary(paths, &search) {
-        GrokBinaryResolution::ManagedClassic {
-            path,
-            version,
-            coexisting_unified: Some(unified),
-        } => println!(
-            "  official grok: {} ({version}; coexisting with [unified] at {})",
-            path.display(),
-            unified.display()
+        GrokBinaryResolution::SystemUnified { path, version } => println!(
+            "  official grok: {} ({version}, native xAI route)",
+            path.display()
         ),
-        GrokBinaryResolution::ManagedClassic { path, version, .. } => {
+        GrokBinaryResolution::ManagedClassic { path, version } => {
             println!("  official grok: {} ({version}, managed)", path.display())
         }
         GrokBinaryResolution::SystemClassic { path, version } => {
@@ -2332,10 +2356,6 @@ fn status(paths: &Paths) -> Result<()> {
                 println!("  official grok: {} ({version})", path.display());
             }
         }
-        GrokBinaryResolution::UnifiedOnly { path, version } => println!(
-            "  official grok: {} ({version} — incompatible [unified] build; rerun `{bin} init-grok` to install coexisting classic grok)",
-            path.display()
-        ),
         GrokBinaryResolution::Missing => println!("  official grok: not found on PATH"),
     }
     let _ = product;
@@ -2421,6 +2441,10 @@ fn logout(paths: &Paths) -> Result<()> {
     // read-only auth.json directory never skips shutting down a live listener.
     let gw_after = gw_store::read_gateway_inspect(&paths.root).ok().flatten();
     let gw_ref = gw_after.as_ref().or(gw.as_ref());
+    let managed_unified_auth = paths.unified_empty_auth_path();
+    if std::fs::symlink_metadata(&managed_unified_auth).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = std::fs::remove_file(&managed_unified_auth);
+    }
     let managed_cleanup = if managed_auth_path != default_auth_path
         && std::fs::symlink_metadata(&managed_auth_path).is_ok()
     {
@@ -2555,7 +2579,10 @@ fn informational(args: &[String]) -> bool {
     )
 }
 
-fn grok_command(paths: &Paths, route: Option<(SocketAddr, &str)>) -> Result<std::process::Command> {
+fn grok_command(
+    paths: &Paths,
+    route: Option<(SocketAddr, &str, &str)>,
+) -> Result<std::process::Command> {
     let search = std::env::var_os("PATH").unwrap_or_default();
     let explicit = paths.grok_home_explicit();
     grok_command_with(paths, &search, explicit, route)
@@ -2565,7 +2592,7 @@ fn grok_command_with(
     paths: &Paths,
     search: &OsStr,
     explicit_grok_home: bool,
-    route: Option<(SocketAddr, &str)>,
+    route: Option<(SocketAddr, &str, &str)>,
 ) -> Result<std::process::Command> {
     let bin = BRAND.binary_name;
     let product = BRAND.product_name;
@@ -2575,41 +2602,62 @@ fn grok_command_with(
             "the grok entry started itself again; the grok binary it found is not the official program"
         );
     }
-    let real = match resolve_grok_binary(paths, search) {
+    let (real, is_unified) = match resolve_grok_binary(paths, search) {
+        GrokBinaryResolution::SystemUnified { path, .. } => (path, true),
         GrokBinaryResolution::ManagedClassic { path, .. }
-        | GrokBinaryResolution::SystemClassic { path, .. } => path,
-        GrokBinaryResolution::UnifiedOnly { path, version } => bail!(
-            "found [unified] grok ({version}) at {}, which uses api2.cursor.sh instead of xAI OAuth; rerun `{bin} init-grok` to install a coexisting classic grok under {} (your existing [unified] grok and ~/.grok/auth.json will not be modified)",
-            path.display(),
-            paths.managed_grok_bin_dir().display()
-        ),
+        | GrokBinaryResolution::SystemClassic { path, .. } => (path, false),
         GrokBinaryResolution::Missing => bail!(
-            "the official `grok` binary was not found on PATH, in {}, or in {}; rerun `{bin} init-grok` or install classic grok from https://x.ai/cli ({product} keeps it isolated)",
+            "the official `grok` binary was not found on PATH, in {}, or in {}; rerun `{bin} init-grok` or install grok from https://x.ai/cli ({product} keeps it isolated)",
             paths.grok_home.join("bin").display(),
             paths.home.join(".local").join("bin").display()
         ),
     };
-    let (effective_home, isolated) = paths.effective_grok_home_with(search, explicit_grok_home);
-    let grok_home_override = isolated.then_some(effective_home.as_path());
     let mut command = std::process::Command::new(real);
     let (remove, set) = match route {
-        Some((endpoint, ca)) => child_environment_with_home(
-            endpoint,
-            ca,
-            search,
-            &paths.shims(),
-            depth,
-            grok_home_override,
-        ),
+        Some((endpoint, ca, placeholder_access)) if is_unified => {
+            let empty_auth = paths.ensure_unified_empty_auth_file()?;
+            let (rem, mut set_env) =
+                child_environment_with_home(endpoint, ca, search, &paths.shims(), depth, None);
+            // Keep user's GROK_HOME (sessions, config.toml, skills, runtime)
+            // intact; isolate only GROK_AUTH_PATH so [unified] bypasses
+            // ~/.grok/auth.json (cursor::session) and routes through api.x.ai.
+            set_env.push((
+                "GROK_AUTH_PATH".into(),
+                empty_auth.as_os_str().to_os_string(),
+            ));
+            let unified_key = gw_store::unified_api_key_for_placeholder(placeholder_access);
+            set_env.push(("XAI_API_KEY".into(), unified_key.as_str().into()));
+            (rem, set_env)
+        }
+        Some((endpoint, ca, _)) => {
+            let (effective_home, isolated) =
+                paths.effective_grok_home_with(search, explicit_grok_home);
+            let grok_home_override = isolated.then_some(effective_home.as_path());
+            child_environment_with_home(
+                endpoint,
+                ca,
+                search,
+                &paths.shims(),
+                depth,
+                grok_home_override,
+            )
+        }
         None => {
             let mut rem = CONFLICTING_ENV.to_vec();
             let mut set_env = vec![
                 (depth_variable().into(), (depth + 1).to_string().into()),
                 ("PATH".into(), path_without(search, &paths.shims())),
             ];
-            if let Some(isolated_home) = grok_home_override {
-                rem.push("GROK_AUTH_PATH");
-                set_env.push(("GROK_HOME".into(), isolated_home.as_os_str().to_os_string()));
+            if !is_unified {
+                let (effective_home, isolated) =
+                    paths.effective_grok_home_with(search, explicit_grok_home);
+                if isolated {
+                    rem.push("GROK_AUTH_PATH");
+                    set_env.push((
+                        "GROK_HOME".into(),
+                        effective_home.as_os_str().to_os_string(),
+                    ));
+                }
             }
             (rem, set_env)
         }
@@ -2720,7 +2768,14 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
     }
     let desired = GrokListenerConfig::gateway(creds.generation, config_digest);
     let endpoint = ensure_grok_ready(paths, &config, &desired)?;
-    let mut command = grok_command(paths, Some((endpoint, &config.ca_cert_path)))?;
+    let mut command = grok_command(
+        paths,
+        Some((
+            endpoint,
+            &config.ca_cert_path,
+            creds.placeholder_access.expose(),
+        )),
+    )?;
     command.args(args);
     run_grok_process(command)
 }
@@ -2757,19 +2812,11 @@ pub(crate) fn check_grok_with(
         }
     };
     match resolve_grok_binary(paths, search) {
-        GrokBinaryResolution::ManagedClassic {
-            path,
-            version,
-            coexisting_unified: Some(unified),
-        } => report.ok(
+        GrokBinaryResolution::SystemUnified { path, version } => report.ok(
             "official grok",
-            format!(
-                "{} ({version}; coexisting with [unified] at {})",
-                path.display(),
-                unified.display()
-            ),
+            format!("{} ({version}, native xAI route)", path.display()),
         ),
-        GrokBinaryResolution::ManagedClassic { path, version, .. } => report.ok(
+        GrokBinaryResolution::ManagedClassic { path, version } => report.ok(
             "official grok",
             format!("{} ({version}, managed)", path.display()),
         ),
@@ -2777,19 +2824,9 @@ pub(crate) fn check_grok_with(
             if version.is_empty() {
                 report.ok("official grok", path.display().to_string());
             } else {
-                report.ok(
-                    "official grok",
-                    format!("{} ({version})", path.display()),
-                );
+                report.ok("official grok", format!("{} ({version})", path.display()));
             }
         }
-        GrokBinaryResolution::UnifiedOnly { path, version } => report.error(
-            "official grok",
-            format!(
-                "{} is Cursor [unified] ({version}), which uses api2.cursor.sh instead of xAI OAuth; rerun `{bin} init-grok` to install a coexisting classic grok",
-                path.display()
-            ),
-        ),
         GrokBinaryResolution::Missing => report.warn(
             "official grok",
             format!(

@@ -2231,6 +2231,22 @@ fn plan_grok(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
     let managed_home = root.join(grok_cli::MANAGED_GROK_HOME_DIR);
     match fs::symlink_metadata(&managed_home) {
         Ok(meta) if meta.is_dir() => {
+            let unified_auth = managed_home.join(grok_cli::UNIFIED_EMPTY_AUTH_FILE);
+            match fs::symlink_metadata(&unified_auth) {
+                Ok(m) if m.file_type().is_file() => {
+                    if let Ok(raw) = fs::read(&unified_auth)
+                        && (raw == b"{}\n" || raw == b"{}")
+                    {
+                        plan.remove_file(Area::Grok, unified_auth);
+                    }
+                }
+                Ok(_) => plan.note(
+                    Area::Grok,
+                    unified_auth.display().to_string(),
+                    Outcome::Kept("not a regular file; nothing is removed through it".into()),
+                ),
+                Err(_) => {}
+            }
             let managed_auth = managed_home.join("auth.json");
             if managed_auth != auth_path {
                 let managed_read = grok_cli::read_auth_file(&managed_auth);
@@ -6460,6 +6476,13 @@ mod tests {
         crate::private_file::write(
             &managed_home_auth,
             &serde_json::to_vec_pretty(&managed_only_placeholder).unwrap(),
+        )
+        .unwrap();
+        crate::private_file::write(
+            &root
+                .join(crate::grok_cli::MANAGED_GROK_HOME_DIR)
+                .join(crate::grok_cli::UNIFIED_EMPTY_AUTH_FILE),
+            b"{}\n",
         )
         .unwrap();
         let shims = root.join(crate::agy_cli::SHIMS_DIR);

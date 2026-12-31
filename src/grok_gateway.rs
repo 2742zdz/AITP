@@ -84,6 +84,16 @@ pub(crate) const XAI_AUTH_SCOPE: &str = "https://auth.x.ai::b1a00492-073a-47ea-8
 /// `base64url({"alg":"ES256","typ":"JWT"})` (no padding).
 const PLACEHOLDER_JWT_HEADER_B64: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9";
 
+/// Deterministic `xai-`-prefixed local placeholder API key derived from the
+/// active generation's `placeholder_access` token for native `[unified]`
+/// `api.x.ai` interception. Preserved across zero-relogin hot-switches and
+/// never forwarded upstream.
+pub(crate) fn unified_api_key_for_placeholder(
+    placeholder_access: &str,
+) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(format!("xai-{placeholder_access}"))
+}
+
 // ------------------------------------------------------------------ Schema
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

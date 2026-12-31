@@ -559,25 +559,24 @@ fn unified_detection_isolated_coexistence_doctor_and_fail_closed_launch() {
     };
     let search = unified_bin_dir.as_os_str();
 
-    // 1. Only [unified] present -> UnifiedOnly, isolated grok-home selected, launch fails closed!
+    // 1. [unified] present on PATH + cursor::session in ~/.grok/auth.json ->
+    //    SystemUnified launches natively via api.x.ai + XAI_API_KEY + GROK_AUTH_PATH,
+    //    leaves ~/.grok/auth.json untouched, and doctor passes with 0 errors!
     assert_eq!(
         probe_grok_binary(&unified_grok),
         GrokBinaryKind::Unified("grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]".into())
     );
-    assert!(matches!(
-        resolve_grok_binary(&paths, search),
-        GrokBinaryResolution::UnifiedOnly { .. }
-    ));
+    match resolve_grok_binary(&paths, search) {
+        GrokBinaryResolution::SystemUnified { path, version } => {
+            assert_eq!(path, unified_grok);
+            assert!(version.contains("[unified]"), "{version}");
+        }
+        other => panic!("expected SystemUnified, got {other:?}"),
+    }
     let (eff_home, isolated) = paths.effective_grok_home_with(search, false);
     assert!(isolated);
     assert_eq!(eff_home, paths.managed_grok_home());
 
-    let launch_err = grok_command_with(&paths, search, false, None)
-        .unwrap_err()
-        .to_string();
-    assert!(launch_err.contains("[unified]"), "{launch_err}");
-
-    // Doctor reports an error on UnifiedOnly.
     let act = gw_store::commit_gateway_mode(&root, "https://gw.example.com", "sk-key-1").unwrap();
     std::fs::create_dir_all(paths.shims()).unwrap();
     write_entry(&paths.shims(), &root).unwrap();
@@ -591,15 +590,44 @@ fn unified_detection_isolated_coexistence_doctor_and_fail_closed_launch() {
     );
     write_auth_map_atomic(&paths.managed_grok_home().join("auth.json"), &map).unwrap();
 
-    let mut report_unified = crate::DoctorReport::new();
-    let _ = check_grok_with(&mut report_unified, None, &paths, search);
+    let endpoint: SocketAddr = "127.0.0.1:41999".parse().unwrap();
+    let cmd = grok_command_with(
+        &paths,
+        search,
+        false,
+        Some((endpoint, "/tmp/ca.pem", act.placeholder_access.expose())),
+    )
+    .unwrap();
+    assert_eq!(cmd.get_program(), unified_grok.as_os_str());
+    let expected_unified_key =
+        gw_store::unified_api_key_for_placeholder(act.placeholder_access.expose());
     assert!(
-        report_unified.counts().0 >= 1,
-        "doctor must flag UnifiedOnly as an error"
+        cmd.get_envs().any(
+            |(k, v)| k == "XAI_API_KEY" && v == Some(OsStr::new(expected_unified_key.as_str()))
+        )
+    );
+    assert!(
+        cmd.get_envs().any(|(k, v)| k == "GROK_AUTH_PATH"
+            && v == Some(paths.unified_empty_auth_path().as_os_str()))
+    );
+    assert!(
+        cmd.get_envs()
+            .any(|(k, v)| k == "NODE_EXTRA_CA_CERTS" && v == Some(OsStr::new("/tmp/ca.pem")))
+    );
+    // User's GROK_HOME (sessions, config.toml, skills, runtime) is NOT overridden.
+    assert!(!cmd.get_envs().any(|(k, _)| k == "GROK_HOME"));
+    assert_eq!(
+        std::fs::read_to_string(paths.unified_empty_auth_path()).unwrap(),
+        "{}\n"
     );
 
-    // 2. Install managed classic binary -> ManagedClassic coexists cleanly,
-    //    doctor passes with 0 errors, and ~/.grok/auth.json stays untouched!
+    let mut report_unified = crate::DoctorReport::new();
+    let url = check_grok_with(&mut report_unified, None, &paths, search);
+    assert_eq!(url.as_deref(), Some("https://gw.example.com"));
+    assert_eq!(report_unified.counts().0, 0);
+
+    // 2. Even if an older managed classic binary exists, SystemUnified is still preferred;
+    //    when no system binary is on PATH, ManagedClassic serves as fallback!
     let managed_bin = paths.managed_grok_bin();
     std::fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
     std::fs::write(
@@ -609,30 +637,29 @@ fn unified_detection_isolated_coexistence_doctor_and_fail_closed_launch() {
     .unwrap();
     std::fs::set_permissions(&managed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    match resolve_grok_binary(&paths, search) {
-        GrokBinaryResolution::ManagedClassic {
-            path,
-            version,
-            coexisting_unified,
-        } => {
+    assert!(matches!(
+        resolve_grok_binary(&paths, search),
+        GrokBinaryResolution::SystemUnified { .. }
+    ));
+
+    // Removing the system binary exercises the ManagedClassic fallback.
+    std::fs::remove_file(&unified_grok).unwrap();
+    let empty_search = OsStr::new("");
+    match resolve_grok_binary(&paths, empty_search) {
+        GrokBinaryResolution::ManagedClassic { path, version } => {
             assert_eq!(path, managed_bin);
             assert!(version.contains("1.0.122"), "{version}");
-            assert_eq!(coexisting_unified.as_deref(), Some(unified_grok.as_path()));
         }
-        other => panic!("expected ManagedClassic, got {other:?}"),
+        other => panic!("expected ManagedClassic fallback, got {other:?}"),
     }
 
-    let cmd = grok_command_with(&paths, search, false, None).unwrap();
-    assert_eq!(cmd.get_program(), managed_bin.as_os_str());
+    let fallback_cmd = grok_command_with(&paths, empty_search, false, None).unwrap();
+    assert_eq!(fallback_cmd.get_program(), managed_bin.as_os_str());
     assert!(
-        cmd.get_envs()
+        fallback_cmd
+            .get_envs()
             .any(|(k, v)| k == "GROK_HOME" && v == Some(paths.managed_grok_home().as_os_str()))
     );
-
-    let mut report_ok = crate::DoctorReport::new();
-    let url = check_grok_with(&mut report_ok, None, &paths, search);
-    assert_eq!(url.as_deref(), Some("https://gw.example.com"));
-    assert_eq!(report_ok.counts().0, 0);
 
     // Original ~/.grok/auth.json cursor::session was never touched.
     let orig_after: serde_json::Value =
@@ -825,8 +852,8 @@ fn probe_strips_shims_increments_depth_and_prefers_verified_candidates_over_brok
     )
     .unwrap();
     match resolve_grok_binary(&paths, &search) {
-        GrokBinaryResolution::UnifiedOnly { path, .. } => assert_eq!(path, real_classic),
-        other => panic!("expected UnifiedOnly, got {other:?}"),
+        GrokBinaryResolution::SystemUnified { path, .. } => assert_eq!(path, real_classic),
+        other => panic!("expected SystemUnified, got {other:?}"),
     }
 
     // Wrapper that prints its version and spawns a background child inheriting stdout

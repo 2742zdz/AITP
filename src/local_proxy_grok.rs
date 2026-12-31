@@ -40,6 +40,7 @@ use crate::grok_gateway::{self as gw_store, GrokDesiredEndpoint, GrokMode, GrokR
 
 pub(crate) const AUTH_HOST: &str = "auth.x.ai";
 pub(crate) const CHAT_PROXY_HOST: &str = "cli-chat-proxy.grok.com";
+pub(crate) const XAI_API_HOST: &str = "api.x.ai";
 
 const DENY_EXACT_HOSTS: &[&str] = &[
     "api.mixpanel.com",
@@ -48,6 +49,9 @@ const DENY_EXACT_HOSTS: &[&str] = &[
     "sentry.io",
     "code.grok.com",
     "grok.com",
+    "api2.cursor.sh",
+    "api2direct.cursor.sh",
+    "api3.cursor.sh",
 ];
 
 const MAX_HEAD_BYTES: usize = 32 * 1024;
@@ -403,6 +407,7 @@ pub(super) async fn bind_listener(dir: &std::path::Path, reserved: &[u16]) -> Re
 pub(super) enum GrokIntercept {
     Auth,
     ChatProxy,
+    XaiApi,
 }
 
 impl GrokIntercept {
@@ -410,6 +415,7 @@ impl GrokIntercept {
         match self {
             Self::Auth => AUTH_HOST,
             Self::ChatProxy => CHAT_PROXY_HOST,
+            Self::XaiApi => XAI_API_HOST,
         }
     }
 }
@@ -477,6 +483,13 @@ pub(super) fn grok_route(host: &str, port: u16) -> GrokRoute {
         CHAT_PROXY_HOST => {
             if port == 443 {
                 GrokRoute::Intercept(GrokIntercept::ChatProxy)
+            } else {
+                GrokRoute::Deny
+            }
+        }
+        XAI_API_HOST => {
+            if port == 443 {
+                GrokRoute::Intercept(GrokIntercept::XaiApi)
             } else {
                 GrokRoute::Deny
             }
@@ -1010,6 +1023,20 @@ fn verify_placeholder_bearer(headers: &[(String, String)], gw: &GrokRuntime) -> 
         && constant_time_eq(token, gw.placeholder_access.expose())
 }
 
+fn verify_unified_api_key_bearer(headers: &[(String, String)], gw: &GrokRuntime) -> bool {
+    let values = header_values(headers, "authorization");
+    let [raw] = values.as_slice() else {
+        return false;
+    };
+    let Some((scheme, token)) = raw.split_once(' ') else {
+        return false;
+    };
+    let expected = gw_store::unified_api_key_for_placeholder(gw.placeholder_access.expose());
+    scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && constant_time_eq(token, expected.as_str())
+}
+
 // ------------------------------------------------------------------ Connection Entry
 
 pub(super) async fn serve_connection(state: Arc<State>, stream: TcpStream) -> Result<()> {
@@ -1177,6 +1204,7 @@ fn handle_oauth_userinfo(headers: &[(String, String)], gw: &GrokRuntime) -> Repl
 
 enum ChatProxyRoute {
     SyntheticUser,
+    SyntheticApiKey,
     LocalDrop(&'static str),
     Forward {
         method: reqwest::Method,
@@ -1186,51 +1214,58 @@ enum ChatProxyRoute {
     },
 }
 
-fn classify_chat_proxy_route(method: &str, path: &str) -> Option<ChatProxyRoute> {
-    match (method, path) {
-        ("GET", "/v1/user") => Some(ChatProxyRoute::SyntheticUser),
-        ("POST", "/v1/traces") => Some(ChatProxyRoute::LocalDrop("traces")),
-        ("POST", "/v1/feedback") => Some(ChatProxyRoute::LocalDrop("feedback")),
-        ("GET" | "POST", p) if p == "/v1/deployment" || p.starts_with("/v1/deployment/") => {
+fn classify_chat_proxy_route(
+    intercept: GrokIntercept,
+    method: &str,
+    path: &str,
+) -> Option<ChatProxyRoute> {
+    match (intercept, method, path) {
+        (GrokIntercept::ChatProxy, "GET", "/v1/user") => Some(ChatProxyRoute::SyntheticUser),
+        (GrokIntercept::XaiApi, "GET", "/v1/api-key") => Some(ChatProxyRoute::SyntheticApiKey),
+        (_, "POST", "/v1/traces") => Some(ChatProxyRoute::LocalDrop("traces")),
+        (_, "POST", "/v1/feedback") => Some(ChatProxyRoute::LocalDrop("feedback")),
+        (GrokIntercept::ChatProxy, "GET" | "POST", p)
+            if p == "/v1/deployment" || p.starts_with("/v1/deployment/") =>
+        {
             Some(ChatProxyRoute::LocalDrop("deployment"))
         }
-        ("POST", "/v1/responses") => Some(ChatProxyRoute::Forward {
+        (_, "POST", "/v1/responses") => Some(ChatProxyRoute::Forward {
             method: reqwest::Method::POST,
             label: "responses",
             max_body: MAX_INFERENCE_BODY_BYTES,
             timeout: INFERENCE_BODY_TIMEOUT,
         }),
-        ("POST", "/v1/chat/completions") => Some(ChatProxyRoute::Forward {
+        (_, "POST", "/v1/chat/completions") => Some(ChatProxyRoute::Forward {
             method: reqwest::Method::POST,
             label: "chat_completions",
             max_body: MAX_INFERENCE_BODY_BYTES,
             timeout: INFERENCE_BODY_TIMEOUT,
         }),
-        ("POST", "/v1/messages") => Some(ChatProxyRoute::Forward {
+        (_, "POST", "/v1/messages") => Some(ChatProxyRoute::Forward {
             method: reqwest::Method::POST,
             label: "messages",
             max_body: MAX_INFERENCE_BODY_BYTES,
             timeout: INFERENCE_BODY_TIMEOUT,
         }),
-        ("GET", "/v1/settings") => Some(ChatProxyRoute::Forward {
+        (_, "GET", "/v1/settings") => Some(ChatProxyRoute::Forward {
             method: reqwest::Method::GET,
             label: "settings",
             max_body: MAX_CONTROL_BODY_BYTES,
             timeout: CONTROL_BODY_TIMEOUT,
         }),
-        ("GET", "/v1/models") => Some(ChatProxyRoute::Forward {
+        (_, "GET", "/v1/models") => Some(ChatProxyRoute::Forward {
             method: reqwest::Method::GET,
             label: "models",
             max_body: MAX_CONTROL_BODY_BYTES,
             timeout: CONTROL_BODY_TIMEOUT,
         }),
-        ("GET", "/v1/models-v2") => Some(ChatProxyRoute::Forward {
+        (_, "GET", "/v1/models-v2") => Some(ChatProxyRoute::Forward {
             method: reqwest::Method::GET,
             label: "models_v2",
             max_body: MAX_CONTROL_BODY_BYTES,
             timeout: CONTROL_BODY_TIMEOUT,
         }),
-        ("GET", "/v1/storage/limits") => Some(ChatProxyRoute::Forward {
+        (_, "GET", "/v1/storage/limits") => Some(ChatProxyRoute::Forward {
             method: reqwest::Method::GET,
             label: "storage_limits",
             max_body: MAX_CONTROL_BODY_BYTES,
@@ -1238,6 +1273,23 @@ fn classify_chat_proxy_route(method: &str, path: &str) -> Option<ChatProxyRoute>
         }),
         _ => None,
     }
+}
+
+fn synthetic_api_key_reply() -> Reply {
+    Reply::json(
+        200,
+        json!({
+            "redacted_api_key": "xai-***",
+            "user_id": gw_store::PLACEHOLDER_SUBJECT,
+            "name": "grok-local-proxy",
+            "team_id": "local",
+            "acls": ["api-key:model:*"],
+            "api_key_blocked": false,
+            "team_blocked": false,
+            "disabled": false,
+        }),
+        "synthetic_api_key_ok",
+    )
 }
 
 fn synthetic_user_reply() -> Reply {
@@ -1618,23 +1670,32 @@ async fn serve_intercepted_host(
                 let _ = write_reply(reader.get_mut(), &reply, true).await;
                 return Ok(());
             }
-            GrokIntercept::ChatProxy => {
-                // Every request to cli-chat-proxy.grok.com MUST present the
-                // active placeholder_access token (constant-time comparison).
-                if !verify_placeholder_bearer(&head.headers, &gw) {
+            GrokIntercept::ChatProxy | GrokIntercept::XaiApi => {
+                let (log_prefix, auth_ok) = match intercept {
+                    GrokIntercept::ChatProxy => {
+                        ("chat_proxy", verify_placeholder_bearer(&head.headers, &gw))
+                    }
+                    GrokIntercept::XaiApi => {
+                        ("xai_api", verify_unified_api_key_bearer(&head.headers, &gw))
+                    }
+                    GrokIntercept::Auth => unreachable!(),
+                };
+                if !auth_ok {
                     let reply = Reply::error(401, "invalid_bearer");
-                    log_event("chat_proxy status=401 reason=invalid_bearer".to_string());
+                    log_event(format!("{log_prefix} status=401 reason=invalid_bearer"));
                     let _ = write_reply(reader.get_mut(), &reply, true).await;
                     return Ok(());
                 }
-                let Some(route) = classify_chat_proxy_route(&head.method, path) else {
+                let Some(route) = classify_chat_proxy_route(intercept, &head.method, path) else {
                     let reply = Reply::error(404, "grok_route_unsupported");
-                    log_event("chat_proxy status=404 reason=grok_route_unsupported".to_string());
+                    log_event(format!(
+                        "{log_prefix} status=404 reason=grok_route_unsupported"
+                    ));
                     let _ = write_reply(reader.get_mut(), &reply, true).await;
                     return Ok(());
                 };
                 match route {
-                    ChatProxyRoute::SyntheticUser => {
+                    ChatProxyRoute::SyntheticUser | ChatProxyRoute::SyntheticApiKey => {
                         let framing = match parse_framing(&head.headers, MAX_CONTROL_BODY_BYTES) {
                             Ok(f) => f,
                             Err(err) => {
@@ -1662,10 +1723,17 @@ async fn serve_intercepted_host(
                                     .await;
                             return Ok(());
                         }
-                        let reply = synthetic_user_reply();
-                        log_event(
-                            "chat_proxy route=user status=200 reason=synthetic_user_ok".to_string(),
-                        );
+                        let (route_name, reply) = match route {
+                            ChatProxyRoute::SyntheticUser => ("user", synthetic_user_reply()),
+                            ChatProxyRoute::SyntheticApiKey => {
+                                ("api_key", synthetic_api_key_reply())
+                            }
+                            _ => unreachable!(),
+                        };
+                        log_event(format!(
+                            "{log_prefix} route={route_name} status=200 reason={}",
+                            reply.reason
+                        ));
                         if write_reply(reader.get_mut(), &reply, client_close)
                             .await
                             .is_err()
