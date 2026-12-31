@@ -6032,8 +6032,16 @@ fn codex_provider_cli_lifecycle_and_uninstall_cleanup() {
 /// `list --json`, `edit`, `use` in-place projection preserving placeholders
 /// AND client token files byte-for-byte, active-removal refusal, `rm`,
 /// `agy logout` preserving `agy-providers.json`, and `uninstall --yes` cleanup.
+/// Serializes tests that mutate the shared Windows user `PATH` registry entry
+/// (`HKCU\Environment\Path`) via `init-antigravity` / `init-grok` and
+/// `uninstall --yes`, preventing concurrent uninstall plan-confirmation races.
+static USER_PATH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn agy_provider_cli_lifecycle_logout_and_uninstall_cleanup() {
+    let _path_guard = USER_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let sandbox = Sandbox::new();
     let help = sandbox.run(&["--help"]);
     assert!(help.contains("aitp agy-provider list"), "{help}");
@@ -6201,6 +6209,9 @@ fn agy_provider_cli_lifecycle_logout_and_uninstall_cleanup() {
 /// `grok logout` preserving `grok-providers.json`, and `uninstall --yes` cleanup.
 #[test]
 fn grok_provider_cli_lifecycle_logout_and_uninstall_cleanup() {
+    let _path_guard = USER_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let sandbox = Sandbox::new();
     let help = sandbox.run(&["--help"]);
     assert!(help.contains("aitp grok-provider list"), "{help}");
