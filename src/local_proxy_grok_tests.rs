@@ -311,7 +311,7 @@ async fn e2e_grok_auth_broker_readiness_forwarding_drops_and_blocks() {
     let (_dir, proxy_addr, ca_cert, ca_key, act, proxy_handle) =
         start_grok_proxy_harness(&gw_url, gw_key).await;
 
-    // 1. Readiness probe works over TLS to auth.x.ai:443.
+    // 1. Readiness probe works over TLS to auth.x.ai:443 and advertises unified_xai_api.
     let readiness = tokio::task::spawn_blocking({
         let ca_cert = ca_cert.clone();
         let ca_key = ca_key.clone();
@@ -321,6 +321,13 @@ async fn e2e_grok_auth_broker_readiness_forwarding_drops_and_blocks() {
     .unwrap()
     .unwrap();
     assert_eq!(readiness.mode, GrokMode::Gateway);
+    assert!(readiness.unified_xai_api);
+
+    // Older readiness JSON without `unified_xai_api` defaults to false so unified
+    // launchers detect and restart/reject incompatible legacy listeners.
+    let legacy_json = br#"{"version":1,"mode":"gateway","generation":1}"#;
+    let legacy: gw_store::GrokReadiness = serde_json::from_slice(legacy_json).unwrap();
+    assert!(!legacy.unified_xai_api);
     assert_eq!(readiness.generation, act.generation);
     assert_eq!(
         readiness.config_digest.as_deref(),

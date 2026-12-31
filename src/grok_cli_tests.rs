@@ -667,6 +667,39 @@ fn unified_detection_isolated_coexistence_doctor_and_fail_closed_launch() {
     assert_eq!(orig_after, cursor_auth);
 }
 
+#[test]
+fn unified_empty_auth_file_refuses_to_overwrite_nonempty_user_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let paths = Paths {
+        root: root.clone(),
+        home: home.clone(),
+        grok_home: home.join(".grok"),
+    };
+
+    // First call creates {}\n cleanly; second call reuses it.
+    let created = paths.ensure_unified_empty_auth_file().unwrap();
+    assert_eq!(std::fs::read_to_string(&created).unwrap(), "{}\n");
+    assert_eq!(paths.ensure_unified_empty_auth_file().unwrap(), created);
+
+    // Non-empty file (e.g. containing credentials) is refused and preserved untouched.
+    let secret = r#"{"cursor::session":{"key":"keep-this-credential"}}"#;
+    std::fs::write(&created, secret).unwrap();
+    let err = paths
+        .ensure_unified_empty_auth_file()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("non-empty"), "{err}");
+    assert_eq!(std::fs::read_to_string(&created).unwrap(), secret);
+
+    // Logout on an already-logged-out root does NOT delete non-empty unified-auth.json.
+    logout(&paths).unwrap();
+    assert_eq!(std::fs::read_to_string(&created).unwrap(), secret);
+}
+
 #[cfg(unix)]
 #[test]
 fn install_managed_classic_grok_downloads_verifies_and_rejects_unified() {

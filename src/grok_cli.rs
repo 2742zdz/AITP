@@ -408,9 +408,15 @@ impl Paths {
                     path.display()
                 );
             }
-            if std::fs::read(&path).is_ok_and(|b| b == b"{}\n" || b == b"{}") {
+            let raw = std::fs::read(&path)
+                .with_context(|| format!("failed to read existing {}", path.display()))?;
+            if raw == b"{}\n" || raw == b"{}" {
                 return Ok(path);
             }
+            bail!(
+                "{} already exists with non-empty content and will not be overwritten; remove or move it before launching [unified] grok",
+                path.display()
+            );
         }
         crate::private_file::write(&path, b"{}\n")
             .with_context(|| format!("failed to write {}", path.display()))?;
@@ -2157,10 +2163,11 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
     );
     write_auth_map_atomic(&auth_path, &auth_map)?;
 
-    if matches!(
+    let is_unified_binary = matches!(
         binary_resolution,
         GrokBinaryResolution::SystemUnified { .. }
-    ) {
+    );
+    if is_unified_binary {
         paths.ensure_unified_empty_auth_file()?;
     }
 
@@ -2204,12 +2211,13 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
                     .with_context(|| format!("failed to read {}", config.ca_cert_path))?;
                 let ca_key_pem = std::fs::read_to_string(&config.ca_key_path)
                     .with_context(|| format!("failed to read {}", config.ca_key_path))?;
-                gw_store::wait_for_desired_state(
+                gw_store::wait_for_desired_state_with_unified(
                     &paths.root,
                     &ca_pem,
                     &ca_key_pem,
                     &desired,
                     Instant::now() + READY_WAIT,
+                    is_unified_binary,
                 )?;
             }
             crate::service_ops::exit_code(&report)?;
@@ -2224,12 +2232,13 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
                     .with_context(|| format!("failed to read {}", config.ca_cert_path))?;
                 let ca_key_pem = std::fs::read_to_string(&config.ca_key_path)
                     .with_context(|| format!("failed to read {}", config.ca_key_path))?;
-                gw_store::wait_for_desired_state(
+                gw_store::wait_for_desired_state_with_unified(
                     &paths.root,
                     &ca_pem,
                     &ca_key_pem,
                     &desired,
                     Instant::now() + READY_WAIT,
+                    is_unified_binary,
                 )?;
             }
         }
@@ -2441,10 +2450,6 @@ fn logout(paths: &Paths) -> Result<()> {
     // read-only auth.json directory never skips shutting down a live listener.
     let gw_after = gw_store::read_gateway_inspect(&paths.root).ok().flatten();
     let gw_ref = gw_after.as_ref().or(gw.as_ref());
-    let managed_unified_auth = paths.unified_empty_auth_path();
-    if std::fs::symlink_metadata(&managed_unified_auth).is_ok_and(|m| m.file_type().is_file()) {
-        let _ = std::fs::remove_file(&managed_unified_auth);
-    }
     let managed_cleanup = if managed_auth_path != default_auth_path
         && std::fs::symlink_metadata(&managed_auth_path).is_ok()
     {
@@ -2456,6 +2461,17 @@ fn logout(paths: &Paths) -> Result<()> {
     } else {
         None
     };
+    if (is_gateway || has_gw_creds || has_endpoint || managed_cleanup.is_some())
+        && std::fs::symlink_metadata(paths.managed_grok_home())
+            .is_ok_and(|m| m.file_type().is_dir())
+    {
+        let managed_unified_auth = paths.unified_empty_auth_path();
+        if std::fs::symlink_metadata(&managed_unified_auth).is_ok_and(|m| m.file_type().is_file())
+            && std::fs::read(&managed_unified_auth).is_ok_and(|b| b == b"{}\n" || b == b"{}")
+        {
+            let _ = std::fs::remove_file(&managed_unified_auth);
+        }
+    }
     let auth_cleanup = if managed_cleanup.is_some()
         && !matches!(
             read_auth_file(&default_auth_path),
@@ -2676,12 +2692,19 @@ fn ensure_grok_ready(
     paths: &Paths,
     config: &crate::AppConfig,
     desired: &GrokListenerConfig,
+    require_unified: bool,
 ) -> Result<SocketAddr> {
     let ca_pem = std::fs::read_to_string(&config.ca_cert_path)
         .with_context(|| format!("failed to read {}", config.ca_cert_path))?;
     let ca_key_pem = std::fs::read_to_string(&config.ca_key_path)
         .with_context(|| format!("failed to read {}", config.ca_key_path))?;
-    if let Ok(address) = gw_store::verify_readiness(&paths.root, &ca_pem, &ca_key_pem, desired) {
+    if let Ok(address) = gw_store::verify_readiness_with_unified(
+        &paths.root,
+        &ca_pem,
+        &ca_key_pem,
+        desired,
+        require_unified,
+    ) {
         return Ok(address);
     }
     match crate::policy().service_topology {
@@ -2696,12 +2719,13 @@ fn ensure_grok_ready(
             crate::start_managed_service_after_initialization(true)?;
         }
     }
-    gw_store::wait_for_desired_state(
+    gw_store::wait_for_desired_state_with_unified(
         &paths.root,
         &ca_pem,
         &ca_key_pem,
         desired,
         Instant::now() + READY_WAIT,
+        require_unified,
     )?
     .with_context(|| {
         format!(
@@ -2766,8 +2790,12 @@ fn launch(paths: &Paths, args: &[String]) -> Result<()> {
             auth_path.display()
         ),
     }
+    let is_unified = matches!(
+        resolve_grok_binary(paths, &search),
+        GrokBinaryResolution::SystemUnified { .. }
+    );
     let desired = GrokListenerConfig::gateway(creds.generation, config_digest);
-    let endpoint = ensure_grok_ready(paths, &config, &desired)?;
+    let endpoint = ensure_grok_ready(paths, &config, &desired, is_unified)?;
     let mut command = grok_command(
         paths,
         Some((
@@ -2811,7 +2839,9 @@ pub(crate) fn check_grok_with(
             return None;
         }
     };
-    match resolve_grok_binary(paths, search) {
+    let resolved_binary = resolve_grok_binary(paths, search);
+    let is_unified_binary = matches!(resolved_binary, GrokBinaryResolution::SystemUnified { .. });
+    match resolved_binary {
         GrokBinaryResolution::SystemUnified { path, version } => report.ok(
             "official grok",
             format!("{} ({version}, native xAI route)", path.display()),
@@ -2935,7 +2965,13 @@ pub(crate) fn check_grok_with(
                     std::fs::read_to_string(&app_cfg.ca_key_path),
                 ) {
                     (Ok(ca_pem), Ok(ca_key_pem)) => {
-                        match gw_store::verify_readiness(&paths.root, &ca_pem, &ca_key_pem, &lc) {
+                        match gw_store::verify_readiness_with_unified(
+                            &paths.root,
+                            &ca_pem,
+                            &ca_key_pem,
+                            &lc,
+                            is_unified_binary,
+                        ) {
                             Ok(addr) => report.ok(
                                 "grok listener",
                                 format!("ready at http://{addr} (generation {})", lc.generation),

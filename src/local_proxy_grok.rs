@@ -266,6 +266,7 @@ impl GrokRuntime {
                         mode: GrokMode::Gateway,
                         generation: active.generation,
                         config_digest: Some(active.config_digest.clone()),
+                        unified_xai_api: true,
                     });
                 }
                 crate::grok_providers::GrokResolvedRoute::Broken(_) => {
@@ -279,6 +280,7 @@ impl GrokRuntime {
             mode: GrokMode::Gateway,
             generation: self.startup.generation,
             config_digest: Some(self.startup.config_digest.clone()),
+            unified_xai_api: true,
         })
     }
 
