@@ -923,26 +923,55 @@ pub(crate) enum GrokBinaryResolution {
 
 /// Probes `<path> --version` with a bounded timeout and stdout cap to classify
 /// classic (`cli-chat-proxy.grok.com`) vs `[unified]` (`api2.cursor.sh`) builds.
+#[cfg(test)]
 pub(crate) fn probe_grok_binary(path: &Path) -> GrokBinaryKind {
-    use std::io::Read;
+    probe_grok_binary_with_env(path, None, current_depth())
+}
+
+fn probe_grok_binary_with_env(
+    path: &Path,
+    shim_free_path: Option<&OsStr>,
+    depth: u32,
+) -> GrokBinaryKind {
+    use std::io::{BufRead, BufReader, Read};
     use std::process::Stdio;
-    let Ok(mut child) = std::process::Command::new(path)
-        .arg("--version")
+    if depth >= MAX_DEPTH {
+        return GrokBinaryKind::Unknown;
+    }
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-    else {
+        .env(depth_variable(), (depth + 1).to_string());
+    if let Some(clean_path) = shim_free_path {
+        cmd.env("PATH", clean_path);
+    }
+    let Ok(mut child) = cmd.spawn() else {
         return GrokBinaryKind::Unknown;
     };
-    let reader = child.stdout.take().map(|mut stdout| {
+    let rx = child.stdout.take().map(|stdout| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = (&mut stdout)
-                .take(MAX_VERSION_PROBE_BYTES as u64)
-                .read_to_end(&mut buf);
-            buf
-        })
+            let mut reader = BufReader::new(stdout.take(MAX_VERSION_PROBE_BYTES as u64));
+            let mut line = Vec::new();
+            let mut first_line = String::new();
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = String::from_utf8_lossy(&line).trim().to_string();
+                        if !trimmed.is_empty() {
+                            first_line = trimmed;
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(first_line);
+        });
+        rx
     });
     let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
     let status = loop {
@@ -957,22 +986,22 @@ pub(crate) fn probe_grok_binary(path: &Path) -> GrokBinaryKind {
             Err(_) => break None,
         }
     };
-    let output = reader
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
     let Some(status) = status else {
         return GrokBinaryKind::Unknown;
     };
     if !status.success() {
         return GrokBinaryKind::Unknown;
     }
-    let text = String::from_utf8_lossy(&output);
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .to_string();
+    let first_line = match rx {
+        Some(rx) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(line) => line,
+                Err(_) => return GrokBinaryKind::Unknown,
+            }
+        }
+        None => String::new(),
+    };
     if first_line.to_ascii_lowercase().contains("[unified]") {
         GrokBinaryKind::Unified(first_line)
     } else {
@@ -1027,16 +1056,20 @@ fn candidate_grok_binaries(
 }
 
 /// Resolves the best classic `grok` binary, preferring our managed classic copy
-/// (`<root>/grok-cli/bin/grok[.exe]`), then any non-`[unified]` system binary,
-/// and explicitly surfacing `UnifiedOnly` when only the Cursor `[unified]`
-/// build is installed.
+/// (`<root>/grok-cli/bin/grok[.exe]`), then any verified non-`[unified]` system
+/// binary, and explicitly surfacing `UnifiedOnly` when only the Cursor `[unified]`
+/// build is installed. Failed/unknown probes are kept only as a last-resort
+/// fallback when neither a verified classic nor a unified binary exists.
 pub(crate) fn resolve_grok_binary(paths: &Paths, search: &OsStr) -> GrokBinaryResolution {
+    let clean_path = path_without(search, &paths.shims());
+    let depth = current_depth();
     let system_candidates =
         candidate_grok_binaries(search, &paths.home, &paths.grok_home, &paths.shims());
     let mut first_unified: Option<(PathBuf, String)> = None;
     let mut first_system_classic: Option<(PathBuf, String)> = None;
+    let mut first_unknown: Option<PathBuf> = None;
     for candidate in system_candidates {
-        match probe_grok_binary(&candidate) {
+        match probe_grok_binary_with_env(&candidate, Some(&clean_path), depth) {
             GrokBinaryKind::Unified(ver) => {
                 if first_unified.is_none() {
                     first_unified = Some((candidate, ver));
@@ -1048,9 +1081,8 @@ pub(crate) fn resolve_grok_binary(paths: &Paths, search: &OsStr) -> GrokBinaryRe
                 }
             }
             GrokBinaryKind::Unknown => {
-                // Keep compatibility with non-unified executable stubs.
-                if first_system_classic.is_none() {
-                    first_system_classic = Some((candidate, String::new()));
+                if first_unknown.is_none() {
+                    first_unknown = Some(candidate);
                 }
             }
         }
@@ -1059,7 +1091,8 @@ pub(crate) fn resolve_grok_binary(paths: &Paths, search: &OsStr) -> GrokBinaryRe
     let managed = paths.managed_grok_bin();
     if std::fs::symlink_metadata(&managed).is_ok_and(|m| m.file_type().is_file())
         && is_program(&managed)
-        && let GrokBinaryKind::Classic(ver) = probe_grok_binary(&managed)
+        && let GrokBinaryKind::Classic(ver) =
+            probe_grok_binary_with_env(&managed, Some(&clean_path), depth)
     {
         return GrokBinaryResolution::ManagedClassic {
             path: managed,
@@ -1073,6 +1106,12 @@ pub(crate) fn resolve_grok_binary(paths: &Paths, search: &OsStr) -> GrokBinaryRe
     }
     if let Some((path, version)) = first_unified {
         return GrokBinaryResolution::UnifiedOnly { path, version };
+    }
+    if let Some(path) = first_unknown {
+        return GrokBinaryResolution::SystemClassic {
+            path,
+            version: String::new(),
+        };
     }
     GrokBinaryResolution::Missing
 }
@@ -1156,6 +1195,71 @@ fn validate_grok_download_base(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+fn validate_grok_redirect_url(url: &url::Url, require_https: bool) -> Result<()> {
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("grok CLI download redirect URL must not contain credentials");
+    }
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if !require_https => {
+            let host = url.host_str().unwrap_or("");
+            if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+                Ok(())
+            } else {
+                bail!("plain HTTP grok CLI download redirect is only allowed on loopback");
+            }
+        }
+        "http" => bail!("refusing HTTPS-to-HTTP downgrade redirect while downloading classic grok"),
+        scheme => bail!("unsupported scheme in grok CLI download redirect: {scheme}"),
+    }
+}
+
+async fn get_with_validated_redirects(
+    start_url: &str,
+    timeout: std::time::Duration,
+    egress: &crate::Egress,
+) -> Result<reqwest::Response> {
+    const MAX_REDIRECTS: usize = 5;
+    let mut current = url::Url::parse(start_url).context("invalid grok CLI download URL")?;
+    let require_https = current.scheme() == "https";
+    validate_grok_redirect_url(&current, require_https)?;
+
+    for hop in 0..=MAX_REDIRECTS {
+        let client = egress
+            .client_builder(current.as_str())?
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("failed to build classic grok HTTP client")?;
+        let resp = client
+            .get(current.clone())
+            .send()
+            .await
+            .with_context(|| format!("failed to fetch {current}"))?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                bail!("too many redirects fetching {start_url}");
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("redirect HTTP {status} from {current} missing Location header")
+                })?;
+            let next = current
+                .join(loc)
+                .with_context(|| format!("invalid redirect Location {loc:?} from {current}"))?;
+            validate_grok_redirect_url(&next, require_https)?;
+            current = next;
+            continue;
+        }
+        return Ok(resp);
+    }
+    bail!("too many redirects fetching {start_url}")
+}
+
 fn ensure_non_symlink_dir(path: &Path) -> Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_dir() {
@@ -1177,6 +1281,9 @@ pub(crate) fn install_managed_classic_grok(
     config: &crate::AppConfig,
     custom_base_override: Option<&str>,
 ) -> Result<(PathBuf, String)> {
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let clean_path = path_without(&search, &paths.shims());
+    let depth = current_depth();
     let managed_root = paths.root.join(MANAGED_GROK_CLI_DIR);
     ensure_non_symlink_dir(&managed_root)?;
     let bin_dir = paths.managed_grok_bin_dir();
@@ -1190,7 +1297,8 @@ pub(crate) fn install_managed_classic_grok(
             );
         }
         if is_program(&dest)
-            && let GrokBinaryKind::Classic(ver) = probe_grok_binary(&dest)
+            && let GrokBinaryKind::Classic(ver) =
+                probe_grok_binary_with_env(&dest, Some(&clean_path), depth)
             && ver.to_ascii_lowercase().starts_with("grok ")
         {
             return Ok((dest, ver));
@@ -1213,7 +1321,12 @@ pub(crate) fn install_managed_classic_grok(
     let mut last_error: Option<anyhow::Error> = None;
     for base in bases {
         match runtime.block_on(download_classic_grok_from_base(
-            &base, &bin_dir, &dest, &egress,
+            &base,
+            &bin_dir,
+            &dest,
+            &egress,
+            &clean_path,
+            depth,
         )) {
             Ok(result) => return Ok(result),
             Err(err) => last_error = Some(err),
@@ -1227,31 +1340,33 @@ async fn download_classic_grok_from_base(
     bin_dir: &Path,
     dest: &Path,
     egress: &crate::Egress,
+    clean_path: &OsStr,
+    depth: u32,
 ) -> Result<(PathBuf, String)> {
     use futures_util::StreamExt;
     use std::io::Write;
 
+    const MAX_CHANNEL_BYTES: usize = 128;
     let channel_url = format!("{base}/stable");
-    let client = egress
-        .client_builder(&channel_url)?
-        .timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .context("failed to build classic grok channel client")?;
-    let resp = client
-        .get(&channel_url)
-        .send()
-        .await
-        .with_context(|| format!("failed to fetch {channel_url}"))?;
+    let resp =
+        get_with_validated_redirects(&channel_url, std::time::Duration::from_secs(15), egress)
+            .await?;
     if !resp.status().is_success() {
         bail!("GET {channel_url} returned HTTP {}", resp.status());
     }
-    let body = resp
-        .bytes()
-        .await
-        .context("failed to read stable version")?;
-    if body.len() > 128 {
+    if let Some(len) = resp.content_length()
+        && len > MAX_CHANNEL_BYTES as u64
+    {
         bail!("unexpected response size from {channel_url}");
+    }
+    let mut body = Vec::new();
+    let mut channel_stream = resp.bytes_stream();
+    while let Some(chunk) = channel_stream.next().await {
+        let chunk = chunk.context("failed to read stable version")?;
+        if body.len().saturating_add(chunk.len()) > MAX_CHANNEL_BYTES {
+            bail!("unexpected response size from {channel_url}");
+        }
+        body.extend_from_slice(&chunk);
     }
     let version = std::str::from_utf8(&body)
         .context("stable version is not UTF-8")?
@@ -1267,17 +1382,9 @@ async fn download_classic_grok_from_base(
     let asset = classic_grok_asset_name(&version)?;
     let asset_url = format!("{base}/{asset}");
     crate::say!("downloading classic grok {version}...");
-    let dl_client = egress
-        .client_builder(&asset_url)?
-        .timeout(std::time::Duration::from_secs(300))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .context("failed to build classic grok download client")?;
-    let dl_resp = dl_client
-        .get(&asset_url)
-        .send()
-        .await
-        .with_context(|| format!("failed to download {asset_url}"))?;
+    let dl_resp =
+        get_with_validated_redirects(&asset_url, std::time::Duration::from_secs(300), egress)
+            .await?;
     if !dl_resp.status().is_success() {
         bail!("GET {asset_url} returned HTTP {}", dl_resp.status());
     }
@@ -1331,7 +1438,7 @@ async fn download_classic_grok_from_base(
         }
     }
 
-    let verified_version = match probe_grok_binary(&tmp_path) {
+    let verified_version = match probe_grok_binary_with_env(&tmp_path, Some(clean_path), depth) {
         GrokBinaryKind::Classic(ver) if ver.to_ascii_lowercase().starts_with("grok ") => ver,
         GrokBinaryKind::Unified(ver) => {
             let _ = std::fs::remove_file(&tmp_path);
