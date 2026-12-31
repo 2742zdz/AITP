@@ -1,7 +1,7 @@
 //! Codex multi-provider store, runtime hot-reload, and `codex-provider` CLI.
 //!
 //! Only enabled when `product_policy::policy().cli == Cli::Multi` (AITP).
-//! In `Cli::Single` distributions (`saiai`), nothing in this module runs and
+//! In `Cli::Single` distributions, nothing in this module runs and
 //! none of `codex-providers.*` is created, read, or deleted.
 
 use crate::app_config::{

@@ -592,7 +592,7 @@ pub(crate) fn is_grok_access_placeholder(token: &str) -> bool {
 }
 
 /// Whether `token` has the placeholder shape of ANY brand built on this kernel
-/// (e.g. `aitp-grok-rt-...`, `saiai-grok-rt-...`, or synthetic JWT with
+/// (e.g. `aitp-grok-rt-...`, `<brand>-grok-rt-...`, or synthetic JWT with
 /// `<brand>-grok-at-...` jti).
 pub(crate) fn is_any_brand_grok_placeholder(token: &str) -> bool {
     let valid_brand = |brand: &str| {

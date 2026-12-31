@@ -2,7 +2,7 @@
 //!
 //! Strictly gated behind `product_policy::policy().cli == Cli::Multi` (AITP)
 //! and scoped exclusively to the default environment directory (`env.grok_root()`
-//! / default program root). In `Cli::Single` distributions (`saiai`), nothing
+//! / default program root). In `Cli::Single` distributions, nothing
 //! in this module runs and none of `grok-providers.*` is created, read, or
 //! deleted.
 //!

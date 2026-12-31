@@ -1087,7 +1087,7 @@ mod tests {
         assert!(!err.to_string().contains(&own_secret), "{err:#}");
         assert!(err.to_string().contains("local secret"), "{err:#}");
         // Foreign local secret
-        let foreign_secret = format!("saiai-local-{}", "A".repeat(43));
+        let foreign_secret = format!("other-local-{}", "A".repeat(43));
         let err = store
             .add(
                 &TEST_SPEC,

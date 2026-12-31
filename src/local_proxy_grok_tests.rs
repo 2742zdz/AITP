@@ -11,7 +11,7 @@ struct RecordedRequest {
     body: Vec<u8>,
 }
 
-/// Starts a minimal mock SAIAI gateway HTTP/1.1 server that records every
+/// Starts a minimal mock gateway HTTP/1.1 server that records every
 /// request and responds cleanly (SSE for `/grok/v1/responses`, 426 when
 /// `x-grok-model-override: trigger-426`, JSON otherwise).
 async fn start_mock_gateway() -> (
@@ -299,7 +299,7 @@ async fn e2e_grok_auth_broker_readiness_forwarding_drops_and_blocks() {
     LOG_CAPTURE.lock().unwrap().clear();
     let (gw_addr, recorded, hits, gw_handle) = start_mock_gateway().await;
     let gw_url = format!("http://{gw_addr}");
-    let gw_key = "sk-saiai-grok-secret-key-99999";
+    let gw_key = "sk-test-grok-secret-key-99999";
     let (_dir, proxy_addr, ca_cert, ca_key, act, proxy_handle) =
         start_grok_proxy_harness(&gw_url, gw_key).await;
 
@@ -440,7 +440,7 @@ async fn e2e_grok_auth_broker_readiness_forwarding_drops_and_blocks() {
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     // 9. Valid POST /v1/responses SSE streaming forwarded to /grok/v1/responses with
-    //    SAIAI Bearer key, allowlisted x-grok-* headers preserved, sensitive headers stripped.
+    //    gateway Bearer key, allowlisted x-grok-* headers preserved, sensitive headers stripped.
     let sse_req = format!(
         "POST /v1/responses HTTP/1.1\r\n\
          Host: {CHAT_PROXY_HOST}\r\n\

@@ -2,10 +2,10 @@
 //! `grok [--] <args>`, `doctor grok`), placeholder `~/.grok/auth.json`
 //! management, and the `<root>/shims/grok` transparent launcher.
 //!
-//! Works identically in both `Cli::Multi` (AITP) and `Cli::Single` (SAIAI),
-//! operating on the default environment of the program root (`SAIAI_HOME` /
-//! `AITP_HOME`) while respecting `$GROK_HOME` (and `$GROK_AUTH_PATH`) for
-//! `auth.json`.
+//! Works identically in both `Cli::Multi` (AITP) and `Cli::Single`
+//! distributions, operating on the default environment of the program root
+//! (the brand's home directory) while respecting `$GROK_HOME` (and
+//! `$GROK_AUTH_PATH`) for `auth.json`.
 //!
 //! NEVER writes or modifies `cli_chat_proxy_base_url` in `~/.grok/config.toml`.
 use crate::agy_cli::{self, EntryOwner, SHIMS_DIR, ShellState, ShimRecord};

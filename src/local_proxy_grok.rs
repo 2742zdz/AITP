@@ -20,7 +20,7 @@
 //!   - `POST /v1/responses`, `POST /v1/chat/completions`, `POST /v1/messages`,
 //!     `GET /v1/settings`, `GET /v1/models`, `GET /v1/models-v2`,
 //!     `GET /v1/storage/limits`: forwarded to `<gateway_base_url>/grok/v1/...`
-//!     with `Authorization: Bearer <gateway_api_key>`, SAIAI `ClientProof`
+//!     with `Authorization: Bearer <gateway_api_key>`, `ClientProof`
 //!     headers when enrolled, and strict allowlisted headers only.
 //!   - All other paths on `cli-chat-proxy.grok.com`: fail closed (`404`).
 //! - Telemetry & cloud side-channel domains (`api.mixpanel.com`,

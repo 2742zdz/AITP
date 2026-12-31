@@ -3,7 +3,7 @@
 //!
 //! Strictly gated behind `product_policy::policy().cli == Cli::Multi` (AITP)
 //! and scoped exclusively to the default environment directory (`env.agy_root()`
-//! / default program root). In `Cli::Single` distributions (`saiai`), nothing
+//! / default program root). In `Cli::Single` distributions, nothing
 //! in this module runs and none of `agy-providers.*` is created, read, or
 //! deleted.
 //!
@@ -3221,7 +3221,7 @@ mod tests {
         assert!(validate_agy_api_key("sk-agy-valid-1234").is_ok());
         for bad_key in [
             crate::local_secret::issue(),
-            format!("saiai-local-{}", "A".repeat(43)),
+            format!("other-local-{}", "A".repeat(43)),
             gw::new_gateway_refresh_placeholder(),
             gw::new_gateway_access_placeholder(),
             creds::new_placeholder(),
