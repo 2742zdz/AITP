@@ -1055,16 +1055,19 @@ fn codex_and_agy_environment_scope_and_hot_switch_in_single_layout() {
     assert_eq!(added_env.status, 200, "{}", added_env.text());
 
     // Pure `claude-*` environment: codex.supported=false, antigravity.supported=false,
-    // and both Codex and Antigravity POST endpoints return 409 not_applicable.
+    // grok.supported=false, and Codex / Antigravity / Grok POST endpoints return 409 not_applicable.
     let cl_snap = ui.get(&format!("/api/env/{claude_id}/snapshot"));
     assert_eq!(cl_snap.status, 200, "{}", cl_snap.text());
     assert_eq!(cl_snap.json()["codex"]["supported"], false);
     assert_eq!(cl_snap.json()["antigravity"]["supported"], false);
+    assert_eq!(cl_snap.json()["grok"]["supported"], false);
     for refused in [
         format!("/api/env/{claude_id}/codex/providers"),
         format!("/api/env/{claude_id}/codex/providers/cx_0123456789ab/use"),
         format!("/api/env/{claude_id}/agy/providers"),
         format!("/api/env/{claude_id}/agy/providers/ag_0123456789ab/use"),
+        format!("/api/env/{claude_id}/grok/providers"),
+        format!("/api/env/{claude_id}/grok/providers/gk_0123456789ab/use"),
     ] {
         let reply = ui.post(&refused, &json!({"baseline": "absent"}));
         assert_eq!(reply.status, 409, "{refused}: {}", reply.text());
@@ -1080,6 +1083,15 @@ fn codex_and_agy_environment_scope_and_hot_switch_in_single_layout() {
     assert_eq!(cx_snap["codex"]["supported"], true);
     assert_eq!(cx_snap["codex"]["configured"], true);
     assert_eq!(cx_snap["antigravity"]["supported"], false);
+    assert_eq!(cx_snap["grok"]["supported"], false);
+    for refused in [
+        format!("/api/env/{codex}/grok/providers"),
+        format!("/api/env/{codex}/grok/providers/gk_0123456789ab/use"),
+    ] {
+        let reply = ui.post(&refused, &json!({"baseline": "absent"}));
+        assert_eq!(reply.status, 409, "{refused}: {}", reply.text());
+        assert_eq!(reply.json()["error"], "not_applicable", "{refused}");
+    }
     let baseline = cx_snap["codex"]["baseline"].as_str().unwrap().to_string();
 
     // Cross-environment AAD binding: credential sealed for default is rejected on codex-*.

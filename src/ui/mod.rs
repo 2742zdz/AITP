@@ -113,6 +113,10 @@ impl Scoped {
     pub(crate) fn supports_agy(&self) -> bool {
         self.kind == EnvKind::Default
     }
+
+    pub(crate) fn supports_grok(&self) -> bool {
+        self.kind == EnvKind::Default
+    }
 }
 
 impl Ui {

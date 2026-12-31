@@ -2262,6 +2262,7 @@ fn plan_grok(discovery: &Discovery, plan: &mut Plan) -> Result<()> {
             plan.items.retain(
                 |item| !matches!(&item.action, Action::RemoveEmptyDir(dir) if dir == &shims),
             );
+            plan.planned_paths.remove(&shims);
             plan.remove_empty_dir(Area::Grok, shims.clone());
         }
         Ok(_) => plan.note(

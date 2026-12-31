@@ -711,6 +711,7 @@
     }
     if (has(data, "codex") && !validCodexSection(data.codex)) return false;
     if (has(data, "antigravity") && !validAgySection(data.antigravity)) return false;
+    if (has(data, "grok") && !validAgySection(data.grok)) return false;
     return true;
   }
 
@@ -763,6 +764,7 @@
     if (!S.snap) return null;
     if (product === "codex") return S.snap.codex || null;
     if (product === "antigravity") return S.snap.antigravity || null;
+    if (product === "grok") return S.snap.grok || null;
     return null;
   };
   /** 当前实际展示的产品（rail 与 main 共用；仅 Claude 不可用且选中 Claude 时回落到 Codex）。 */
@@ -1321,13 +1323,15 @@
     const securityLocked = snap.mode === "repair" && isSecurityRepair(snap.repair);
     const hasCodexSec = Boolean(snap.codex);
     const hasAgySec = Boolean(snap.antigravity);
+    const hasGrokSec = Boolean(snap.grok);
     const currentProd = activeProduct();
-    if (hasCodexSec || hasAgySec) {
+    if (hasCodexSec || hasAgySec || hasGrokSec) {
       const prodTabs = el("div", { class: "product-tabs", role: "tablist", "aria-label": "产品切换" });
       const items = [
         ["claude", "Claude", claudeView() ? providers().length : null, !claudeView() || securityLocked],
         ["codex", "Codex", snap.codex && snap.codex.supported ? snap.codex.providers.length : null, securityLocked],
         ["antigravity", "Antigravity", snap.antigravity && snap.antigravity.supported ? snap.antigravity.providers.length : null, securityLocked],
+        ["grok", "Grok", snap.grok && snap.grok.supported ? snap.grok.providers.length : null, securityLocked],
       ];
       for (const [prod, label, count, disabled] of items) {
         prodTabs.append(
@@ -1356,18 +1360,19 @@
       rail.append(prodTabs);
     }
 
-    if (currentProd === "codex" || currentProd === "antigravity") {
+    if (currentProd === "codex" || currentProd === "antigravity" || currentProd === "grok") {
       const prod = currentProd;
+      const meta = SIMPLE_META[prod];
       const sec = simpleSection(prod);
       const canAdd = Boolean(sec && sec.supported && !sec.repair && !securityLocked);
       rail.append(
         el(
           "div",
           { class: "rail-head" },
-          el("span", { text: prod === "codex" ? "Codex 服务商" : "Antigravity 服务商" }),
+          el("span", { text: meta.title }),
           canAdd
             ? writeButton(
-                { class: "icon-btn", "data-key": `${prod}-rail-add`, "aria-label": `新增 ${prod === "codex" ? "Codex" : "Antigravity"} 服务商`, on: { click: (event) => openSimpleProvider(prod, null, event.currentTarget) } },
+                { class: "icon-btn", "data-key": `${prod}-rail-add`, "aria-label": `新增 ${meta.short} 服务商`, on: { click: (event) => openSimpleProvider(prod, null, event.currentTarget) } },
                 icon("plus", "sm"),
               )
             : null,
@@ -1584,6 +1589,13 @@
     if (prod === "antigravity") {
       main.dataset.view = "antigravity";
       const page = renderSimpleProduct("antigravity");
+      page.prepend(...envHead().filter(Boolean));
+      main.append(page);
+      return;
+    }
+    if (prod === "grok") {
+      main.dataset.view = "grok";
+      const page = renderSimpleProduct("grok");
       page.prepend(...envHead().filter(Boolean));
       main.append(page);
       return;
@@ -3157,6 +3169,22 @@
       unsupportedTitle: "Antigravity 仅绑定默认环境",
       unsupportedBody: "Antigravity（agy）的网关与占位凭证全局绑定在默认环境（default）。切换到默认环境即可查看与热切换 Antigravity 服务商。",
       switchSuffix: "零重登热切换",
+      listenerLabel: "agy 监听器",
+      listenerId: "agy-listener-status",
+    },
+    grok: {
+      title: "Grok 服务商",
+      short: "Grok",
+      prefix: "grok/providers",
+      initCmd: "aitp init-grok --base-url <地址>",
+      subtitle: "零重登热切换：切换网关或 Key 时保持本地占位凭证不变，无需重启 grok CLI。",
+      urlPlaceholder: "https://gw.example.com",
+      urlHint: "Grok 仅支持 https:// 或本机回环 http://，且不能带路径、账号、查询参数或 #。",
+      unsupportedTitle: "Grok 仅绑定默认环境",
+      unsupportedBody: "Grok 的网关与占位凭证全局绑定在默认环境（default）。切换到默认环境即可查看与热切换 Grok 服务商。",
+      switchSuffix: "零重登热切换",
+      listenerLabel: "grok 监听器",
+      listenerId: "grok-listener-status",
     },
   };
 
@@ -3167,7 +3195,7 @@
     mismatch: ["warn", "与已提交网关配置不一致"],
     broken: ["bad", "配置无法加载"],
     not_running: ["idle", "代理未运行，启动后自动生效"],
-    not_gateway: ["warn", "Antigravity 未处于网关模式"],
+    not_gateway: ["warn", "未处于网关模式"],
     stale: ["warn", "回执属于旧代理实例"],
     missing: ["idle", "尚无代理回执"],
     corrupt: ["warn", "回执文件损坏"],
@@ -3204,15 +3232,17 @@
   }
 
   function simpleWriteProxyLine(product, data) {
-    const label = product === "antigravity" ? "agy 监听器" : "代理";
+    const meta = SIMPLE_META[product];
+    const hasSidecar = Boolean(meta && meta.listenerLabel);
+    const label = hasSidecar ? meta.listenerLabel : "代理";
     const detail = data.detail ? `（${data.detail}）` : "";
     switch (data.proxy) {
       case "applied":
-        return product === "antigravity" ? `${label}已热重载（r${data.revision}，零重登生效）` : `${label}已热重载（r${data.revision}）`;
+        return hasSidecar ? `${label}已热重载（r${data.revision}，零重登生效）` : `${label}已热重载（r${data.revision}）`;
       case "not_running":
         return `${label}未运行，启动后生效`;
       case "not_gateway":
-        return `Antigravity 尚未启用网关模式；运行 aitp init-antigravity --base-url <地址> 后生效`;
+        return `${meta.short} 尚未启用网关模式；运行 ${meta.initCmd} 后生效`;
       case "superseded":
         return `r${data.revision} 已被后续操作取代（当前 ${revText(data.observed_revision)}）`;
       case "refused":
@@ -3386,15 +3416,15 @@
         sec.receipt.applied_revision !== null ? mono(` (r${sec.receipt.applied_revision})`) : null,
       ),
     );
-    if (product === "antigravity" && sec.listener_status) {
+    if (meta.listenerLabel && sec.listener_status) {
       const ls = sec.listener_status;
       const [lDot, lText] = AGY_LISTENER_TEXT[ls.status] || ["idle", ls.status];
       statusStrip.append(
         el(
           "span",
-          { class: "kv", id: "agy-listener-status" },
+          { class: "kv", id: meta.listenerId },
           el("span", { class: `dot ${lDot}` }),
-          `agy 监听器：${lText}`,
+          `${meta.listenerLabel}：${lText}`,
           ls.listen ? mono(` ${ls.listen}`) : null,
           ls.readiness_ok ? el("span", { class: "chip ok", text: "就绪校验通过" }) : null,
         ),

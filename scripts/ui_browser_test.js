@@ -1201,12 +1201,14 @@ async function newLayoutSession(page, ws, results, gateway) {
                 assert.equal((await refused.json()).error, 'default_product_dir');
                 return `default: ${env.state}/${env.reason}`;
             });
-            await check(results, 'chrome', 'codex & antigravity UI tabs: sealed add, empty-key edit, switch, health test, delete', async () => {
+            await check(results, 'chrome', 'codex, antigravity & grok UI tabs: sealed add, empty-key edit, switch, health test, delete', async () => {
                 const codexKey1 = `sk-cx-browser-1-${Date.now()}-a1b2`;
                 const codexKey2 = `sk-cx-browser-2-${Date.now()}-c3d4`;
                 const agyKey = `sk-ag-browser-1-${Date.now()}-e5f6`;
+                const grokKey = `sk-gk-browser-1-${Date.now()}-789a`;
                 const codexStorePath = path.join(fresh.home, '.aitp', 'codex-providers.json');
                 const agyStorePath = path.join(fresh.home, '.aitp', 'agy-providers.json');
+                const grokStorePath = path.join(fresh.home, '.aitp', 'grok-providers.json');
 
                 // Switch to Codex product tab and add Codex provider 1 via sealed dialog.
                 const bodies = [];
@@ -1301,6 +1303,31 @@ async function newLayoutSession(page, ws, results, gateway) {
                 assert.equal(JSON.parse(fs.readFileSync(agyStorePath, 'utf8')).providers[0].api_key, agyKey);
                 await waitFor('Agy Main card', () => page.evaluate('document.getElementById("panel-antigravity").innerText.includes("Agy Main")'));
                 assert.ok(!(await page.evaluate('document.body.innerText')).includes(agyKey));
+
+                // Switch to Grok product tab and add a Grok provider via sealed dialog.
+                const grokBodies = [];
+                const grokCapture = await page.intercept([{urlPattern: '*/api/env/*/grok/providers', requestStage: 'Request'}], (params) => {
+                    if (params.request.method === 'POST') grokBodies.push(params.request.postData || '');
+                    return 'continue';
+                });
+                await page.evaluate(click('document.querySelector(".prod-tab[data-product=grok]")'));
+                await waitFor('grok panel', () => page.evaluate('Boolean(document.getElementById("panel-grok"))'));
+                await page.evaluate(click('document.getElementById("grok-add-btn")'));
+                await waitFor('grok dialog open', () => page.evaluate('document.getElementById("dlg-simple-provider").open'));
+                await page.evaluate(`(() => {
+                    document.getElementById('s-name').value = 'Grok Main';
+                    document.getElementById('s-url').value = ${JSON.stringify(gateway.url.replace(/\/gw$/, ''))};
+                    document.getElementById('s-key').value = ${JSON.stringify(grokKey)};
+                    document.querySelector('#dlg-simple-provider form').requestSubmit();
+                    return true;
+                })()`);
+                await waitFor('grok dialog closed', async () => !(await page.evaluate('document.getElementById("dlg-simple-provider").open')));
+                await grokCapture.stop();
+                assert.equal(grokBodies.length, 1);
+                assert.ok(!grokBodies[0].includes(grokKey), 'plaintext grok key on wire');
+                assert.equal(JSON.parse(fs.readFileSync(grokStorePath, 'utf8')).providers[0].api_key, grokKey);
+                await waitFor('Grok Main card', () => page.evaluate('document.getElementById("panel-grok").innerText.includes("Grok Main")'));
+                assert.ok(!(await page.evaluate('document.body.innerText')).includes(grokKey));
             });
         } finally {
             await fresh.stopUi(ui);

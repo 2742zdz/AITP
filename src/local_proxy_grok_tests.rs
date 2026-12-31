@@ -570,3 +570,352 @@ async fn e2e_grok_auth_broker_readiness_forwarding_drops_and_blocks() {
     proxy_handle.abort();
     gw_handle.abort();
 }
+
+/// Real loopback TLS hot-switch between two mock gateways WITHOUT restarting
+/// the proxy and WITHOUT rotating `placeholder_refresh` or
+/// `placeholder_access` (zero re-login!).
+#[tokio::test]
+async fn grok_gateway_hot_switch_updates_upstream_key_egress_and_readiness_without_restart() {
+    let (gw1_addr, gw1_rec, gw1_hits, gw1_handle) = start_mock_gateway().await;
+    let (gw2_addr, gw2_rec, gw2_hits, gw2_handle) = start_mock_gateway().await;
+    let gw1_url = format!("http://{gw1_addr}");
+    let gw2_url = format!("http://{gw2_addr}");
+    let key1 = "sk-grok-hot-key-11111";
+    let key2 = "sk-grok-hot-key-22222";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ca_cert_pem, ca_key_pem) = crate::generate_installation_ca().unwrap();
+
+    // Commit generation 1 pointing at gw1.
+    let act1 = gw_store::commit_gateway_mode(root, &gw1_url, key1).unwrap();
+    let resolved = gw_store::resolve_activation(root);
+    let (startup_creds, startup_digest) = match &resolved {
+        gw_store::ResolvedGrokActivation::Gateway {
+            creds,
+            config_digest,
+            ..
+        } => (creds.clone(), config_digest.clone()),
+        other => panic!("unexpected activation: {other:?}"),
+    };
+
+    // Build GrokRuntime with GrokRouteRuntime attached directly (mirrors Cli::Multi).
+    let grok_rt = Arc::new(crate::grok_providers::GrokRouteRuntime::for_gateway(
+        root.to_path_buf(),
+        Some("127.0.0.1:40998".parse().unwrap()),
+        startup_creds.clone(),
+        startup_digest.clone(),
+    ));
+    let runtime = Arc::new(GrokRuntime::with_runtime(
+        startup_creds,
+        startup_digest,
+        Arc::clone(&grok_rt),
+    ));
+
+    let cfg = Config {
+        listen: "127.0.0.1:40998".to_string(),
+        base_url: String::new(),
+        api_key: String::new(),
+        claude: None,
+        codex: None,
+        ca_cert_pem: ca_cert_pem.clone(),
+        ca_key_pem: ca_key_pem.clone(),
+        verbose: false,
+        chatgpt_chat_passthrough: true,
+        desktop_browser_use: false,
+        gateway_state_dir: None,
+        desktop_config_root: None,
+        upstream_proxy: Some("direct".to_string()),
+    };
+    let mut state = State::build_with_agy_grok_and_system(
+        cfg,
+        EnvContext::process(),
+        None,
+        &[],
+        None,
+        Some((root.to_path_buf(), resolved)),
+        false,
+    )
+    .unwrap();
+    state.grok = Some(Arc::clone(&runtime));
+    let state = Arc::new(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let desired1 = gw_store::GrokDesiredEndpoint {
+        mode: GrokMode::Gateway,
+        generation: act1.generation,
+        config_digest: Some(act1.config_digest.clone()),
+    };
+    let owner_id = match gw_store::publish_endpoint_owned(
+        root,
+        proxy_addr,
+        "127.0.0.1:40998",
+        &desired1,
+        None,
+    ) {
+        gw_store::PublishOutcome::Published { owner_id } => owner_id,
+        other => panic!("publish failed: {other:?}"),
+    };
+    grok_rt.set_run_id("run-hot-grok".to_string());
+    grok_rt.set_endpoint_owner(owner_id.clone(), None);
+    grok_rt.bound(&proxy_addr.to_string());
+
+    let proxy_handle = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = serve_connection(state, stream).await;
+                });
+            }
+        }
+    });
+
+    // 1. Traffic goes to gw1 with key1.
+    let req_models = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: {CHAT_PROXY_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        act1.placeholder_access.expose()
+    );
+    let (status, _, _) = tls_request(proxy_addr, &ca_cert_pem, CHAT_PROXY_HOST, &req_models).await;
+    assert_eq!(status, 200);
+    assert_eq!(gw1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(gw2_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        header_values(&gw1_rec.lock().unwrap()[0].headers, "authorization"),
+        vec![format!("Bearer {key1}").as_str()]
+    );
+
+    // 2. Add gw2 and project in place (preserving placeholder_refresh & placeholder_access!).
+    let cmd_lock = gw_store::lock_command(root).unwrap();
+    let gw_lock = gw_store::lock_gateway(root).unwrap();
+    let p_lock = crate::simple_provider_store::lock(&crate::grok_providers::SPEC, root).unwrap();
+    let mut store = match crate::simple_provider_store::load(
+        &crate::grok_providers::SPEC,
+        root,
+        None,
+        crate::private_file::Repair::Fix,
+    ) {
+        crate::simple_provider_store::SimpleLoadResult::Ok(s, _) => s,
+        other => panic!("expected migrated store, got {other:?}"),
+    };
+    let id2 = store
+        .add(
+            &crate::grok_providers::SPEC,
+            crate::simple_provider_store::SimpleProviderInput {
+                name: Some("GW2".to_string()),
+                base_url: gw2_url.clone(),
+                api_key: crate::provider_store::Secret::new(key2),
+                egress: crate::provider_store::EgressSetting::parse("direct").unwrap(),
+                source: "manual".to_string(),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    let bytes = store
+        .to_checked_bytes(&crate::grok_providers::SPEC)
+        .unwrap();
+    let ((), projected) = gw_store::commit_provider_with_gateway_projection(
+        root,
+        &cmd_lock,
+        gw_lock,
+        p_lock,
+        Some(&gw2_url),
+        Some(key2),
+        || {
+            crate::private_file::write(&crate::grok_providers::SPEC.store_path(root), &bytes)?;
+            Ok(((), crate::agy_credentials::Persist::Written))
+        },
+        || Ok(()),
+        || crate::simple_provider_store::lock(&crate::grok_providers::SPEC, root),
+    )
+    .unwrap();
+    drop(cmd_lock);
+    let projected = projected.expect("projection must advance generation");
+    assert_eq!(projected.generation, 2);
+
+    // 3. Hot-reload without restarting proxy!
+    grok_rt.poll_once();
+
+    // Live TLS readiness AND grok-endpoint.json both reflect generation 2!
+    let expected_listener = gw_store::GrokListenerConfig::gateway(
+        projected.generation,
+        projected.config_digest.clone(),
+    );
+    let verified_addr = tokio::task::spawn_blocking({
+        let root = root.to_path_buf();
+        let ca_cert = ca_cert_pem.clone();
+        let ca_key = ca_key_pem.clone();
+        let expected = expected_listener.clone();
+        move || gw_store::verify_readiness(&root, &ca_cert, &ca_key, &expected)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(verified_addr, proxy_addr);
+
+    let receipt = crate::simple_provider_store::read_receipt(&crate::grok_providers::SPEC, root)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.status, "active");
+    assert_eq!(receipt.applied_active.as_deref(), Some(id2.as_str()));
+
+    // 4. Subsequent request with the EXACT SAME placeholder_access goes to gw2 with key2!
+    let (status, _, _) = tls_request(proxy_addr, &ca_cert_pem, CHAT_PROXY_HOST, &req_models).await;
+    assert_eq!(status, 200);
+    assert_eq!(gw1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(gw2_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        header_values(&gw2_rec.lock().unwrap()[0].headers, "authorization"),
+        vec![format!("Bearer {key2}").as_str()]
+    );
+
+    // 5. OAuth2 token refresh with the EXACT SAME placeholder_refresh still succeeds (zero re-login!).
+    let form = format!(
+        "grant_type=refresh_token&refresh_token={}&client_id={}",
+        act1.placeholder_refresh.expose(),
+        gw_store::XAI_OAUTH2_CLIENT_ID
+    );
+    let tok_req = format!(
+        "POST /oauth2/token HTTP/1.1\r\nHost: {AUTH_HOST}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+        form.len()
+    );
+    let (status, _, body) = tls_request(proxy_addr, &ca_cert_pem, AUTH_HOST, &tok_req).await;
+    assert_eq!(status, 200);
+    let tok: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(tok["access_token"], act1.placeholder_access.expose());
+    assert_eq!(tok["refresh_token"], act1.placeholder_refresh.expose());
+
+    grok_rt.retire();
+    proxy_handle.abort();
+    gw1_handle.abort();
+    gw2_handle.abort();
+}
+
+/// When `GrokRouteRuntime` holds `GrokResolvedRoute::Broken`, the readiness
+/// endpoint MUST fail with HTTP 503 instead of falling back to startup
+/// generation/digest so `ensure_grok_ready` never reports ready while traffic
+/// returns 502.
+#[tokio::test]
+async fn broken_grok_provider_runtime_fails_readiness_with_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ca_cert_pem, ca_key_pem) = crate::generate_installation_ca().unwrap();
+
+    let act = gw_store::commit_gateway_mode(root, "http://127.0.0.1:9", "sk-grok-init").unwrap();
+    // Write a corrupt grok-providers.json before bound() so runtime enters Broken!
+    crate::private_file::write(
+        &crate::grok_providers::SPEC.store_path(root),
+        b"{not-valid-json",
+    )
+    .unwrap();
+
+    let resolved = gw_store::resolve_activation(root);
+    let (startup_creds, startup_digest) = match &resolved {
+        gw_store::ResolvedGrokActivation::Gateway {
+            creds,
+            config_digest,
+            ..
+        } => (creds.clone(), config_digest.clone()),
+        other => panic!("unexpected activation: {other:?}"),
+    };
+    let grok_rt = Arc::new(crate::grok_providers::GrokRouteRuntime::for_gateway(
+        root.to_path_buf(),
+        Some("127.0.0.1:40997".parse().unwrap()),
+        startup_creds.clone(),
+        startup_digest.clone(),
+    ));
+    let runtime = Arc::new(GrokRuntime::with_runtime(
+        startup_creds,
+        startup_digest,
+        Arc::clone(&grok_rt),
+    ));
+
+    let cfg = Config {
+        listen: "127.0.0.1:40997".to_string(),
+        base_url: String::new(),
+        api_key: String::new(),
+        claude: None,
+        codex: None,
+        ca_cert_pem: ca_cert_pem.clone(),
+        ca_key_pem: ca_key_pem.clone(),
+        verbose: false,
+        chatgpt_chat_passthrough: true,
+        desktop_browser_use: false,
+        gateway_state_dir: None,
+        desktop_config_root: None,
+        upstream_proxy: Some("direct".to_string()),
+    };
+    let mut state = State::build_with_agy_grok_and_system(
+        cfg,
+        EnvContext::process(),
+        None,
+        &[],
+        None,
+        Some((root.to_path_buf(), resolved)),
+        false,
+    )
+    .unwrap();
+    state.grok = Some(Arc::clone(&runtime));
+    let state = Arc::new(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    grok_rt.bound(&proxy_addr.to_string());
+    assert!(matches!(
+        grok_rt.snapshot(),
+        crate::grok_providers::GrokResolvedRoute::Broken(_)
+    ));
+    assert!(runtime.readiness().is_none());
+
+    let proxy_handle = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = serve_connection(state, stream).await;
+                });
+            }
+        }
+    });
+
+    // Direct readiness HTTP request returns 503 with grok_provider_store_broken.
+    let path = gw_store::grok_readiness_path();
+    let token = crate::local_proxy::local_path_token(&path, &ca_key_pem);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {AUTH_HOST}\r\n{}: {token}\r\nConnection: close\r\n\r\n",
+        crate::local_proxy::STATE_TOKEN_HEADER
+    );
+    let (status, _, body) = tls_request(proxy_addr, &ca_cert_pem, AUTH_HOST, &req).await;
+    assert_eq!(status, 503);
+    assert!(
+        String::from_utf8_lossy(&body).contains("grok_provider_store_broken"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // probe_readiness refuses 503 as well.
+    let probe_err = tokio::task::spawn_blocking({
+        let ca_cert = ca_cert_pem.clone();
+        let ca_key = ca_key_pem.clone();
+        move || gw_store::probe_readiness(proxy_addr, &ca_cert, &ca_key)
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(probe_err.to_string().contains("503"), "{probe_err:#}");
+
+    // Forwarding traffic also fails closed with 502.
+    let models_req = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: {CHAT_PROXY_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        act.placeholder_access.expose()
+    );
+    let (status, _, _) = tls_request(proxy_addr, &ca_cert_pem, CHAT_PROXY_HOST, &models_req).await;
+    assert_eq!(status, 502);
+
+    grok_rt.retire();
+    proxy_handle.abort();
+}

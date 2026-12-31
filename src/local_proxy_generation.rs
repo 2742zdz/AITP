@@ -508,6 +508,7 @@ struct Tasks {
     poller: Option<tokio::task::JoinHandle<std::result::Result<(), String>>>,
     codex_poller: Option<tokio::task::JoinHandle<std::result::Result<(), String>>>,
     agy_poller: Option<tokio::task::JoinHandle<std::result::Result<(), String>>>,
+    grok_poller: Option<tokio::task::JoinHandle<std::result::Result<(), String>>>,
     connections: tokio::task::JoinSet<()>,
 }
 
@@ -672,15 +673,24 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         let retire = Arc::clone(&retire);
         agy_rt.watch_retirement(move || retire.is_retired());
     }
+    if let Some(grok_rt) = state.grok_route_runtime() {
+        if let Some(profiles) = &state.profiles {
+            grok_rt.set_run_id(profiles.run_id().to_string());
+        }
+        let retire = Arc::clone(&retire);
+        grok_rt.watch_retirement(move || retire.is_retired());
+    }
     state.retire = Some(Arc::clone(&retire));
     state.desktop_guard = Some(desktop_guard);
     let state = Arc::new(state);
     let (agy_poller_stop_tx, agy_poller_stop_rx) = watch::channel(false);
+    let (grok_poller_stop_tx, grok_poller_stop_rx) = watch::channel(false);
     let mut tasks = Tasks {
         refresh: None,
         poller: None,
         codex_poller: None,
         agy_poller: None,
+        grok_poller: None,
         connections: tokio::task::JoinSet::new(),
     };
     let outcome = run(
@@ -696,12 +706,15 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         grok_publish,
         &agy_poller_stop_tx,
         agy_poller_stop_rx,
+        &grok_poller_stop_tx,
+        grok_poller_stop_rx,
     )
     .await;
     // Retirement (§2.4). 1: retired; the listeners closed with `run`, and
     // the slot no longer counts it as running.
     retire.retire();
     let _ = agy_poller_stop_tx.send(true);
+    let _ = grok_poller_stop_tx.send(true);
     update(&status, |status| status.phase = Phase::Draining);
     let deadline = tokio::time::Instant::now() + DRAIN_GRACE;
     // 3: the provider runtime never applies or writes again and releases
@@ -710,6 +723,7 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
     let profiles = state.profiles.clone();
     let codex_runtime = state.codex_runtime.clone();
     let agy_runtime = state.agy_route_runtime().cloned();
+    let grok_runtime = state.grok_route_runtime().cloned();
     let barrier = Arc::clone(&shared);
     let mut retired = Some(spawn_blocking_env(move || {
         if let Some(profiles) = profiles {
@@ -721,6 +735,9 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         if let Some(agy_rt) = agy_runtime {
             agy_rt.retire();
         }
+        if let Some(grok_rt) = grok_runtime {
+            grok_rt.retire();
+        }
         barrier.desktop_barrier();
     }));
     // 2, 3, 5 in parallel, all bounded by the same deadline: dispatched
@@ -728,13 +745,15 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
     let mut poller = tasks.poller.take();
     let mut codex_poller = tasks.codex_poller.take();
     let mut agy_poller = tasks.agy_poller.take();
+    let mut grok_poller = tasks.grok_poller.take();
     let refresh = tasks.refresh.take();
     let mut connections = std::mem::take(&mut tasks.connections);
-    let (barrier_done, poller_done, codex_poller_done, agy_poller_done, (), ()) = tokio::join!(
+    let (barrier_done, poller_done, codex_poller_done, agy_poller_done, grok_poller_done, (), ()) = tokio::join!(
         wait_by(deadline, &mut retired),
         wait_by(deadline, &mut poller),
         wait_by(deadline, &mut codex_poller),
         wait_by(deadline, &mut agy_poller),
+        wait_by(deadline, &mut grok_poller),
         finish_by(deadline, refresh),
         drain(deadline, &mut connections),
     );
@@ -743,7 +762,7 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
     // reports the generation as stuck and starts none. `wait_by` already
     // cleared every handle that finished before the deadline, so nothing is
     // ever awaited twice.
-    if !(barrier_done && poller_done && codex_poller_done && agy_poller_done) {
+    if !(barrier_done && poller_done && codex_poller_done && agy_poller_done && grok_poller_done) {
         eprintln!(
             "generation {generation} is still finishing blocking work after its grace; no new generation starts until it ends"
         );
@@ -759,6 +778,9 @@ pub(crate) async fn serve(spec: GenerationSpec) -> Result<()> {
         }
         if let Some(agy_poller) = agy_poller {
             let _ = agy_poller.await;
+        }
+        if let Some(grok_poller) = grok_poller {
+            let _ = grok_poller.await;
         }
         update(&status, |status| status.stuck = false);
     }
@@ -862,6 +884,8 @@ async fn run(
     )>,
     agy_poller_stop_tx: &watch::Sender<bool>,
     agy_poller_stop_rx: watch::Receiver<bool>,
+    grok_poller_stop_tx: &watch::Sender<bool>,
+    grok_poller_stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     eprintln!(
         "upstream proxy: {}",
@@ -1073,6 +1097,28 @@ async fn run(
             state.desktop_guard.as_ref(),
             state.grok_required,
         )? {
+            if let Some(grok_rt) = state.grok_route_runtime() {
+                grok_rt
+                    .set_endpoint_owner(lease.owner_id().to_string(), state.desktop_guard.clone());
+                let permit = Arc::clone(&shared.blocking).acquire_owned().await?;
+                let first = Arc::clone(grok_rt);
+                let retire_check = Arc::clone(retire);
+                let grok_bound = address.to_string();
+                spawn_blocking_env(move || {
+                    let _permit = permit;
+                    if !retire_check.is_retired() {
+                        first.bound(&grok_bound);
+                    }
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("the first grok store apply failed: {error}"))?;
+                if retire.is_retired() {
+                    return Ok(());
+                }
+                tasks.grok_poller = Some(
+                    grok_rt.spawn_poller_until(grok_poller_stop_rx, Arc::clone(&shared.blocking)),
+                );
+            }
             eprintln!("grok listener on http://{address}");
             grok_listener = Some(listener);
             grok_lease = Some(lease);
@@ -1203,6 +1249,15 @@ async fn run(
                     if let Some(mut lease) = grok_lease.take() {
                         lease.release();
                     }
+                    // Stop & join grok_poller and retire grok_rt so
+                    // `grok-providers.applied.lock` is released immediately.
+                    let _ = grok_poller_stop_tx.send(true);
+                    if let Some(poller) = tasks.grok_poller.take() {
+                        let _ = poller.await;
+                    }
+                    if let Some(grok_rt) = state.grok_route_runtime().cloned() {
+                        let _ = spawn_blocking_env(move || grok_rt.retire()).await;
+                    }
                     if state.grok_required {
                         return Err(anyhow::Error::new(error).context(
                             "standalone Grok listener stopped after accept error",
@@ -1247,6 +1302,19 @@ async fn run(
                     Ok(Ok(())) => anyhow::anyhow!("the agy provider store poller stopped"),
                     Ok(Err(error)) => anyhow::anyhow!(error),
                     Err(error) => anyhow::anyhow!("the agy provider store poller failed: {error}"),
+                });
+            }
+            ended = async {
+                match tasks.grok_poller.as_mut() {
+                    Some(poller) => poller.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                tasks.grok_poller = None;
+                return Err(match ended {
+                    Ok(Ok(())) => anyhow::anyhow!("the grok provider store poller stopped"),
+                    Ok(Err(error)) => anyhow::anyhow!(error),
+                    Err(error) => anyhow::anyhow!("the grok provider store poller failed: {error}"),
                 });
             }
             ended = async {

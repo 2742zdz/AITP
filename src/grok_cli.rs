@@ -1375,6 +1375,19 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
     let (mut auth_map, backup_raw) =
         check_auth_json_conflict(&auth_path, gw_before.as_ref(), args.replace)?;
 
+    // Pre-validate `grok-providers.json` BEFORE writing `grok-gateway.json` or
+    // `auth.json` (`Cli::Multi` only; `Cli::Single` leaves `init-grok` untouched).
+    let grok_provider_session = if crate::policy().cli == crate::product_policy::Cli::Multi {
+        Some(crate::grok_providers::InitGrokSession::prepare(
+            &paths.root,
+            &base_url,
+            &api_key,
+            config.listen.parse().ok(),
+        )?)
+    } else {
+        None
+    };
+
     // Back up existing real/corrupt auth.json BEFORE mutating gateway state or
     // overwriting auth.json so a backup failure aborts cleanly without data loss.
     if let Some(raw) = backup_raw.as_deref() {
@@ -1397,6 +1410,13 @@ pub(crate) fn init_grok(args: InitGrokArgs) -> Result<()> {
 
     // Commit gateway credentials + listener marker transactionally.
     let activation = gw_store::commit_gateway_mode(&paths.root, &base_url, &api_key)?;
+
+    // Commit `grok-providers.json` BEFORE writing `~/.grok/auth.json`
+    // (`Cli::Multi` only) so a provider-store write error leaves auth.json
+    // untouched and allows clean idempotent retry.
+    if let Some(session) = grok_provider_session {
+        session.commit(config.listen.parse().ok())?;
+    }
 
     auth_map.insert(
         XAI_AUTH_SCOPE.to_string(),
