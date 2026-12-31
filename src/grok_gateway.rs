@@ -84,6 +84,16 @@ pub(crate) const XAI_AUTH_SCOPE: &str = "https://auth.x.ai::b1a00492-073a-47ea-8
 /// `base64url({"alg":"ES256","typ":"JWT"})` (no padding).
 const PLACEHOLDER_JWT_HEADER_B64: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9";
 
+/// Deterministic `xai-`-prefixed local placeholder API key derived from the
+/// active generation's `placeholder_access` token for native `[unified]`
+/// `api.x.ai` interception. Preserved across zero-relogin hot-switches and
+/// never forwarded upstream.
+pub(crate) fn unified_api_key_for_placeholder(
+    placeholder_access: &str,
+) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(format!("xai-{placeholder_access}"))
+}
+
 // ------------------------------------------------------------------ Schema
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +447,11 @@ pub(crate) struct GrokReadiness {
     pub(crate) generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) config_digest: Option<String>,
+    /// True when the running listener intercepts `api.x.ai:443` for native
+    /// `[unified]` Grok CLI support. Omitted by older listeners (defaults to
+    /// `false` so launchers restart/reject incompatible listeners).
+    #[serde(default)]
+    pub(crate) unified_xai_api: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1952,6 +1967,20 @@ pub(crate) fn verify_readiness(
     ca_key_pem: &str,
     expected: &GrokListenerConfig,
 ) -> Result<SocketAddr> {
+    verify_readiness_with_unified(dir, ca_pem, ca_key_pem, expected, false)
+}
+
+/// Same as `verify_readiness`, and when `require_unified` is true also
+/// requires the running listener to advertise native `api.x.ai` interception
+/// (`unified_xai_api == true`) so a `[unified]` launch never sends its
+/// placeholder `XAI_API_KEY` through an older tunnel-only listener.
+pub(crate) fn verify_readiness_with_unified(
+    dir: &Path,
+    ca_pem: &str,
+    ca_key_pem: &str,
+    expected: &GrokListenerConfig,
+    require_unified: bool,
+) -> Result<SocketAddr> {
     let endpoint = read_endpoint(dir).context("grok endpoint is not published")?;
     if !expected.matches_endpoint(&endpoint) {
         bail!("grok endpoint does not match expected mode or generation");
@@ -1959,6 +1988,12 @@ pub(crate) fn verify_readiness(
     let readiness = probe_readiness(endpoint.listen, ca_pem, ca_key_pem)?;
     if !expected.matches_readiness(&readiness) {
         bail!("grok listener readiness does not match expected mode or generation");
+    }
+    if require_unified && !readiness.unified_xai_api {
+        bail!(
+            "running grok listener does not support native [unified] api.x.ai interception; restart the proxy with `{bin} restart`",
+            bin = BRAND.binary_name
+        );
     }
     Ok(endpoint.listen)
 }
@@ -1971,10 +2006,23 @@ pub(crate) fn wait_for_desired_state(
     desired: &GrokListenerConfig,
     deadline: Instant,
 ) -> Result<Option<SocketAddr>> {
+    wait_for_desired_state_with_unified(dir, ca_pem, ca_key_pem, desired, deadline, false)
+}
+
+pub(crate) fn wait_for_desired_state_with_unified(
+    dir: &Path,
+    ca_pem: &str,
+    ca_key_pem: &str,
+    desired: &GrokListenerConfig,
+    deadline: Instant,
+    require_unified: bool,
+) -> Result<Option<SocketAddr>> {
     loop {
         match desired.mode {
             GrokMode::Gateway => {
-                if let Ok(address) = verify_readiness(dir, ca_pem, ca_key_pem, desired) {
+                if let Ok(address) =
+                    verify_readiness_with_unified(dir, ca_pem, ca_key_pem, desired, require_unified)
+                {
                     return Ok(Some(address));
                 }
             }

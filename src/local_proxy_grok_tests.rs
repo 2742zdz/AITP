@@ -268,8 +268,13 @@ fn routing_table_enforces_intercept_deny_and_tunnel() {
         grok_route("cli-chat-proxy.grok.com", 443),
         GrokRoute::Intercept(GrokIntercept::ChatProxy)
     );
+    assert_eq!(
+        grok_route("api.x.ai", 443),
+        GrokRoute::Intercept(GrokIntercept::XaiApi)
+    );
     assert_eq!(grok_route("auth.x.ai", 80), GrokRoute::Deny);
     assert_eq!(grok_route("cli-chat-proxy.grok.com", 8443), GrokRoute::Deny);
+    assert_eq!(grok_route("api.x.ai", 80), GrokRoute::Deny);
 
     // Telemetry and cloud side-channel hosts refused at CONNECT.
     for denied in [
@@ -282,6 +287,9 @@ fn routing_table_enforces_intercept_deny_and_tunnel() {
         "o450.ingest.de.sentry.io",
         "code.grok.com",
         "grok.com",
+        "api2.cursor.sh",
+        "api2direct.cursor.sh",
+        "api3.cursor.sh",
         "localhost",
         "127.0.0.1",
         "::1",
@@ -303,7 +311,7 @@ async fn e2e_grok_auth_broker_readiness_forwarding_drops_and_blocks() {
     let (_dir, proxy_addr, ca_cert, ca_key, act, proxy_handle) =
         start_grok_proxy_harness(&gw_url, gw_key).await;
 
-    // 1. Readiness probe works over TLS to auth.x.ai:443.
+    // 1. Readiness probe works over TLS to auth.x.ai:443 and advertises unified_xai_api.
     let readiness = tokio::task::spawn_blocking({
         let ca_cert = ca_cert.clone();
         let ca_key = ca_key.clone();
@@ -313,6 +321,13 @@ async fn e2e_grok_auth_broker_readiness_forwarding_drops_and_blocks() {
     .unwrap()
     .unwrap();
     assert_eq!(readiness.mode, GrokMode::Gateway);
+    assert!(readiness.unified_xai_api);
+
+    // Older readiness JSON without `unified_xai_api` defaults to false so unified
+    // launchers detect and restart/reject incompatible legacy listeners.
+    let legacy_json = br#"{"version":1,"mode":"gateway","generation":1}"#;
+    let legacy: gw_store::GrokReadiness = serde_json::from_slice(legacy_json).unwrap();
+    assert!(!legacy.unified_xai_api);
     assert_eq!(readiness.generation, act.generation);
     assert_eq!(
         readiness.config_digest.as_deref(),
@@ -918,4 +933,97 @@ async fn broken_grok_provider_runtime_fails_readiness_with_503() {
 
     grok_rt.retire();
     proxy_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_grok_unified_xai_api_synthetic_key_forwarding_and_secret_isolation() {
+    LOG_CAPTURE.lock().unwrap().clear();
+    let (gw_addr, recorded, hits, gw_handle) = start_mock_gateway().await;
+    let gw_url = format!("http://{gw_addr}");
+    let gw_key = "sk-test-grok-unified-secret-77777";
+    let (_dir, proxy_addr, ca_cert, _ca_key, act, proxy_handle) =
+        start_grok_proxy_harness(&gw_url, gw_key).await;
+
+    let unified_key = gw_store::unified_api_key_for_placeholder(act.placeholder_access.expose());
+
+    // 1. Classic placeholder_access (without xai- prefix) is rejected on api.x.ai.
+    let bad_req = format!(
+        "GET /v1/api-key HTTP/1.1\r\nHost: {XAI_API_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        act.placeholder_access.expose()
+    );
+    let (status, _, _) = tls_request(proxy_addr, &ca_cert, XAI_API_HOST, &bad_req).await;
+    assert_eq!(status, 401);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 2. GET /v1/api-key with valid unified key returns synthetic 200 JSON (0 upstream hits).
+    let api_key_req = format!(
+        "GET /v1/api-key HTTP/1.1\r\nHost: {XAI_API_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        unified_key.as_str()
+    );
+    let (status, _, body) = tls_request(proxy_addr, &ca_cert, XAI_API_HOST, &api_key_req).await;
+    assert_eq!(status, 200);
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["api_key_blocked"], false);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 3. GET /v1/models and POST /v1/responses forward to /grok/v1/... with gateway key and 2.0.31 headers.
+    let models_req = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: {XAI_API_HOST}\r\nAuthorization: Bearer {}\r\nUser-Agent: grok-shell/2.0.31\r\nx-grok-client-version: 2.0.31\r\nConnection: close\r\n\r\n",
+        unified_key.as_str()
+    );
+    let (status, _, _) = tls_request(proxy_addr, &ca_cert, XAI_API_HOST, &models_req).await;
+    assert_eq!(status, 200);
+
+    let body_json =
+        r#"{"model":"grok-4.6","input":[{"role":"user","content":"hi"}],"stream":true}"#;
+    let resp_req = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: {XAI_API_HOST}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nUser-Agent: grok-shell/2.0.31\r\nx-grok-client-version: 2.0.31\r\nx-grok-conv-id: conv-unified-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+        unified_key.as_str(),
+        body_json.len()
+    );
+    let (status, _, raw_sse) = tls_request(proxy_addr, &ca_cert, XAI_API_HOST, &resp_req).await;
+    assert_eq!(status, 200);
+    let sse_text = String::from_utf8_lossy(&raw_sse).into_owned();
+    assert!(
+        sse_text.contains("hello ") && sse_text.contains("grok"),
+        "{sse_text}"
+    );
+
+    // 4. Unsupported path on api.x.ai fails closed with 404 (0 extra upstream hits).
+    let hits_before_404 = hits.load(Ordering::SeqCst);
+    let blocked_req = format!(
+        "POST /v1/images/generations HTTP/1.1\r\nHost: {XAI_API_HOST}\r\nAuthorization: Bearer {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        unified_key.as_str()
+    );
+    let (status, _, _) = tls_request(proxy_addr, &ca_cert, XAI_API_HOST, &blocked_req).await;
+    assert_eq!(status, 404);
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_404);
+
+    // 5. Verify forwarded headers and zero secret leakage in logs.
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].target, "/grok/v1/models");
+    assert_eq!(reqs[1].target, "/grok/v1/responses");
+    assert_eq!(
+        header_values(&reqs[1].headers, "authorization"),
+        vec![format!("Bearer {gw_key}")]
+    );
+    assert_eq!(
+        header_values(&reqs[1].headers, "x-grok-client-version"),
+        vec!["2.0.31"]
+    );
+    assert_eq!(
+        header_values(&reqs[1].headers, "x-grok-conv-id"),
+        vec!["conv-unified-1"]
+    );
+    for line in LOG_CAPTURE.lock().unwrap().iter() {
+        assert!(!line.contains(gw_key), "gateway key leaked in log: {line}");
+        assert!(
+            !line.contains(unified_key.as_str()),
+            "unified placeholder leaked in log: {line}"
+        );
+    }
+
+    proxy_handle.abort();
+    gw_handle.abort();
 }
