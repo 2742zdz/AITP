@@ -103,7 +103,9 @@ environment=claude
 command="$1"
 if [ "$1" = --environment ]; then environment="$2"; command="$3"; fi
 if [ "$1" = --instance-dir ]; then environment="${{2##*/}}"; command="$3"; fi
-[ "$command" != init-codex ] || environment=codex
+if [ "$command" = init-codex ]; then environment=codex
+elif [ "$command" = init-grok ] || [ "$command" = init-antigravity ]; then environment=default
+fi
 state="${{AITP_STUB_STATE:-}}"
 if [ "$command" = status ]; then
   if [ -n "$state" ] && [ -e "$state/active-$environment" ]; then echo "service active: yes"; else echo "service active: no"; fi
@@ -162,7 +164,7 @@ if [ -n "$state" ]; then
     stop) rm -f "$state/active-$environment"; finish "${{AITP_STUB_STOP_RESULT:-0}}" stop ;;
     start) if [ "$environment" = all ]; then printf '%s' "${{AITP_HOME-unset}}" > "$state/service-running"
            else : > "$state/active-$environment"; fi ;;
-    init|init-codex) [ "${{AITP_SKIP_START:-}}" = 1 ] || : > "$state/active-$environment" ;;
+    init|init-codex|init-grok|init-antigravity) [ "${{AITP_SKIP_START:-}}" = 1 ] || : > "$state/active-$environment" ;;
   esac
 fi
 exit 0
@@ -180,6 +182,7 @@ public static class Stub {{
         if (args.Length >= 3 && args[0] == "--instance-dir") {{ environment = Path.GetFileName(args[1]); command = args[2]; }}
         if (command == "__test-sleep") {{ System.Threading.Thread.Sleep(120000); return 0; }}
         if (command == "init-codex") environment = "codex";
+        else if (command == "init-grok" || command == "init-antigravity") environment = "default";
         string state = Environment.GetEnvironmentVariable("AITP_STUB_STATE") ?? "";
         string active = state.Length > 0 ? Path.Combine(state, "active-" + environment) : "";
         if (command == "status") {{
@@ -261,7 +264,7 @@ public static class Stub {{
             }}
             else if (command == "start" && environment == "all") File.WriteAllText(Path.Combine(state, "service-running"), Environment.GetEnvironmentVariable("AITP_HOME") ?? "unset");
             else if (command == "start") File.WriteAllText(active, "");
-            else if ((command == "init" || command == "init-codex") && Environment.GetEnvironmentVariable("AITP_SKIP_START") != "1") File.WriteAllText(active, "");
+            else if ((command == "init" || command == "init-codex" || command == "init-grok" || command == "init-antigravity") && Environment.GetEnvironmentVariable("AITP_SKIP_START") != "1") File.WriteAllText(active, "");
         }}
         return 0; // {variant}
     }}
@@ -877,7 +880,8 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         cls.asset = f"aitp-{system}-{architecture}"
 
     def run_setup(self, base=BASE_URL, key=KEY, download_base=None, no_start=False,
-                  codex=False, install_only=False, environment=None, verbose=False, proxy=None,
+                  codex=False, codex_only=False, grok_only=False, grok_replace=False,
+                  install_only=False, environment=None, verbose=False, proxy=None,
                   antigravity=False, antigravity_only=False, antigravity_key=None,
                   antigravity_replace=False):
         arguments = [self.bash, str(HERE / "setup.sh"), "--install-dir", str(self.install)]
@@ -892,11 +896,180 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         if antigravity_key is not None:
             arguments += ["--antigravity-api-key", antigravity_key]
         arguments += ["--no-start"] * no_start + ["--codex"] * codex + ["--install-only"] * install_only
+        arguments += ["--codex-only"] * codex_only + ["--grok-only"] * grok_only + ["--grok-replace"] * grok_replace
         arguments += ["--antigravity"] * antigravity + ["--antigravity-only"] * antigravity_only
         arguments += ["--antigravity-replace"] * antigravity_replace
         arguments += ["--verbose"] * verbose
         return subprocess.run(arguments, env=environment or self.environment(), capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=120)
+
+    def test_codex_and_grok_only_validation_matrix_rejects_before_download(self):
+        cases = [
+            dict(codex_only=True, install_only=True),
+            dict(codex_only=True, codex=True),
+            dict(codex_only=True, antigravity=True, antigravity_key="sk-agy"),
+            dict(codex_only=True, antigravity_only=True, antigravity_key="sk-agy"),
+            dict(codex_only=True, grok_only=True),
+            dict(codex_only=True, antigravity_key="sk-agy"),
+            dict(codex_only=True, antigravity_replace=True),
+            dict(codex_only=True, grok_replace=True),
+            dict(grok_only=True, install_only=True),
+            dict(grok_only=True, codex=True),
+            dict(grok_only=True, antigravity=True, antigravity_key="sk-agy"),
+            dict(grok_only=True, antigravity_only=True, antigravity_key="sk-agy"),
+            dict(grok_only=True, antigravity_key="sk-agy"),
+            dict(grok_only=True, antigravity_replace=True),
+            dict(grok_replace=True),
+            dict(grok_replace=True, install_only=True),
+            dict(grok_replace=True, codex=True),
+            dict(grok_replace=True, antigravity_only=True, antigravity_key="sk-agy"),
+        ]
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs):
+                before = len(self.mirror.requests)
+                result = self.run_setup(**kwargs)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(self.mirror.requests), before)
+                self.assertFalse(self.installed().exists(), "nothing may be installed")
+                self.assertEqual(self.calls(), [])
+
+    def test_codex_only_setup(self):
+        result = self.run_setup(codex_only=True)
+        self.assert_ok(result)
+        codex_call = ["AITP_BINARY_UPDATED=1", "AITP_SKIP_START=", "arg=init-codex",
+                      "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}", "arg=--brief"]
+        self.assertEqual(self.calls(), [codex_call, self.MIGRATE_CALL])
+        self.assertIn(DONE_SERVICE, result.stderr)
+        self.assertRegex(result.stderr, r"(?m)^Next: run codex \(or .*aitp codex\)$")
+        self.assertNotIn("run claude", result.stderr)
+        self.assertNotIn("run grok", result.stderr)
+        self.assertNotIn("run agy", result.stderr)
+        # Re-run up-to-date with --verbose: no --brief, AITP_BINARY_UPDATED=0.
+        self.log.unlink()
+        result_verbose = self.run_setup(codex_only=True, verbose=True)
+        self.assert_ok(result_verbose)
+        codex_verbose = ["AITP_BINARY_UPDATED=0", "AITP_SKIP_START=", "arg=init-codex",
+                         "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}"]
+        self.assertEqual(self.calls(), [codex_verbose, self.MIGRATE_CALL])
+        self.assertIn("configuring Codex (aitp init-codex)", result_verbose.stderr)
+
+    def test_codex_only_no_start_and_skip_start(self):
+        skip_env = self.environment()
+        skip_env["AITP_SKIP_START"] = "1"
+        for label, kwargs in (("--no-start", dict(no_start=True)),
+                              ("AITP_SKIP_START=1", dict(environment=skip_env))):
+            with self.subTest(mode=label):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                result = self.run_setup(codex_only=True, **kwargs)
+                self.assert_ok(result)
+                codex_call = ["AITP_BINARY_UPDATED=1", "AITP_SKIP_START=1", "arg=init-codex",
+                              "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}", "arg=--brief"]
+                self.assertEqual(self.calls(), [codex_call])
+                self.assertIn("Done: Codex is set up for the AITP local proxy; setup did not start it.", result.stderr)
+                self.assertRegex(result.stderr, r"(?m)^Next: .*aitp migrate$")
+                self.assertRegex(result.stderr, r"(?m)^Next: .*aitp --environment codex start, then run .*aitp codex$")
+                self.assertNotIn("run claude", result.stderr)
+
+    def test_codex_only_proxy_hint(self):
+        proxy, environment = self.proxied()
+        result = self.run_setup(codex_only=True, environment=environment, proxy=proxy.url)
+        self.assert_ok(result)
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+        self.assertIn("--environment codex upstream-proxy http://host:port", result.stderr)
+
+    def test_grok_only_setup(self):
+        result = self.run_setup(grok_only=True)
+        self.assert_ok(result)
+        grok_call = ["AITP_BINARY_UPDATED=1", "AITP_SKIP_START=", "arg=init-grok",
+                     "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}", "arg=--brief"]
+        self.assertEqual(self.calls(), [grok_call, self.MIGRATE_CALL])
+        self.assertIn(DONE_SERVICE, result.stderr)
+        self.assertRegex(result.stderr, r"(?m)^Next: run grok \(new terminals\) or .*aitp grok$")
+        self.assertNotIn("run claude", result.stderr)
+        self.assertNotIn("run codex", result.stderr)
+        self.assertNotIn("run agy", result.stderr)
+        # Re-run up-to-date with --grok-replace and --verbose.
+        self.log.unlink()
+        result_replace = self.run_setup(grok_only=True, grok_replace=True, verbose=True)
+        self.assert_ok(result_replace)
+        grok_replace_call = ["AITP_BINARY_UPDATED=0", "AITP_SKIP_START=", "arg=init-grok",
+                             "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}", "arg=--replace"]
+        self.assertEqual(self.calls(), [grok_replace_call, self.MIGRATE_CALL])
+        self.assertIn("configuring Grok (aitp init-grok)", result_replace.stderr)
+
+    def test_grok_only_no_start_and_skip_start(self):
+        skip_env = self.environment()
+        skip_env["AITP_SKIP_START"] = "1"
+        for label, kwargs in (("--no-start", dict(no_start=True, grok_replace=True)),
+                              ("AITP_SKIP_START=1", dict(environment=skip_env, grok_replace=False))):
+            with self.subTest(mode=label):
+                if self.log.exists():
+                    self.log.unlink()
+                if self.install.exists():
+                    shutil.rmtree(self.install)
+                result = self.run_setup(grok_only=True, **kwargs)
+                self.assert_ok(result)
+                expected = ["AITP_BINARY_UPDATED=1", "AITP_SKIP_START=1", "arg=init-grok",
+                            "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}"]
+                if kwargs.get("grok_replace"):
+                    expected.append("arg=--replace")
+                expected.append("arg=--brief")
+                self.assertEqual(self.calls(), [expected])
+                self.assertIn("Done: Grok is set up for the AITP local proxy; setup did not start it.", result.stderr)
+                self.assertRegex(result.stderr, r"(?m)^Next: .*aitp migrate$")
+                self.assertRegex(result.stderr,
+                                 r"(?m)^Next: .*aitp --environment default start, then run grok \(new terminals\) or .*aitp grok$")
+                self.assertNotIn("run claude", result.stderr)
+
+    def test_grok_only_proxy_hint(self):
+        proxy, environment = self.proxied()
+        result = self.run_setup(grok_only=True, environment=environment, proxy=proxy.url)
+        self.assert_ok(result)
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+        self.assertIn("--environment default upstream-proxy http://host:port", result.stderr)
+
+    def test_antigravity_combined_proxy_hint_keeps_explicit_scopes(self):
+        proxy, environment = self.proxied()
+        agy_key = "TEST_ONLY_AGY_PROXY_HINT_KEY"
+        result = self.run_setup(antigravity=True, antigravity_key=agy_key,
+                                environment=environment, proxy=proxy.url)
+        self.assert_ok(result)
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+        self.assertRegex(
+            result.stderr,
+            r"--environment claude upstream-proxy http://host:port and .*--environment default upstream-proxy http://host:port",
+        )
+        # Combined --codex --antigravity keeps bare upstream-proxy plus --environment default.
+        self.log.unlink()
+        result_combo = self.run_setup(codex=True, antigravity=True, antigravity_key=agy_key,
+                                      environment=environment, proxy=proxy.url)
+        self.assert_ok(result_combo)
+        self.assert_no_proxy_secret(result_combo.stdout + result_combo.stderr)
+        self.assertRegex(
+            result_combo.stderr,
+            r"aitp upstream-proxy http://host:port and .*--environment default upstream-proxy http://host:port",
+        )
+
+    def test_codex_and_grok_only_bash_xtrace_never_leaks_key(self):
+        for label, flags in (("codex-only", ["--codex-only"]),
+                             ("grok-only", ["--grok-only", "--grok-replace"])):
+            with self.subTest(mode=label):
+                canary = f"TEST_ONLY_{label.upper().replace('-', '_')}_XTRACE_999"
+                result = subprocess.run(
+                    [self.bash, "-x", str(HERE / "setup.sh"),
+                     "--install-dir", str(self.install),
+                     "--base-url", BASE_URL,
+                     "--api-key", canary,
+                     *flags],
+                    env=self.environment(),
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120,
+                )
+                self.assert_ok(result)
+                self.assertNotIn(canary, result.stdout + result.stderr)
 
     def test_antigravity_validation_matrix_rejects_before_download(self):
         cases = [
@@ -1110,7 +1283,8 @@ class PowerShellSetupTests(SetupTests):
         return "'" + value.replace("'", "''") + "'"
 
     def run_setup(self, base=BASE_URL, key=KEY, download_base=None, no_start=False,
-                  codex=False, install_only=False, environment=None, verbose=False, proxy=None,
+                  codex=False, codex_only=False, grok_only=False, grok_replace=False,
+                  install_only=False, environment=None, verbose=False, proxy=None,
                   to_files=False, timeout=180, antigravity=False, antigravity_only=False,
                   antigravity_key=None, antigravity_replace=False):
         # Through -Command with every value quoted, so the key arrives intact
@@ -1134,10 +1308,137 @@ class PowerShellSetupTests(SetupTests):
             parts += ["-AntigravityApiKey", "$testAgyKey"]
             environment = dict(environment or self.environment(), TEST_AGY_KEY=antigravity_key)
         parts += ["-NoStart"] * no_start + ["-Codex"] * codex + ["-InstallOnly"] * install_only
+        parts += ["-CodexOnly"] * codex_only + ["-GrokOnly"] * grok_only + ["-GrokReplace"] * grok_replace
         parts += ["-Antigravity"] * antigravity + ["-AntigravityOnly"] * antigravity_only
         parts += ["-AntigravityReplace"] * antigravity_replace
         parts += ["-Verbose"] * verbose
         return self.powershell(prefix + " ".join(parts), environment, to_files=to_files, timeout=timeout)
+
+    def test_codex_and_grok_only_validation_matrix_rejects_before_download(self):
+        cases = [
+            dict(codex_only=True, install_only=True),
+            dict(codex_only=True, codex=True),
+            dict(codex_only=True, antigravity=True, antigravity_key="sk-agy"),
+            dict(codex_only=True, antigravity_only=True, antigravity_key="sk-agy"),
+            dict(codex_only=True, grok_only=True),
+            dict(codex_only=True, antigravity_key="sk-agy"),
+            dict(codex_only=True, antigravity_replace=True),
+            dict(codex_only=True, grok_replace=True),
+            dict(grok_only=True, install_only=True),
+            dict(grok_only=True, codex=True),
+            dict(grok_only=True, antigravity=True, antigravity_key="sk-agy"),
+            dict(grok_only=True, antigravity_only=True, antigravity_key="sk-agy"),
+            dict(grok_only=True, antigravity_key="sk-agy"),
+            dict(grok_only=True, antigravity_replace=True),
+            dict(grok_replace=True),
+            dict(grok_replace=True, install_only=True),
+            dict(grok_replace=True, codex=True),
+            dict(grok_replace=True, antigravity_only=True, antigravity_key="sk-agy"),
+        ]
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs):
+                before = len(self.mirror.requests)
+                result = self.run_setup(**kwargs)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(self.mirror.requests), before)
+                self.assertFalse(self.installed().exists(), "nothing may be installed")
+                self.assertEqual(self.calls(), [])
+
+    def test_codex_only_setup(self):
+        result = self.run_setup(codex_only=True)
+        self.assert_ok(result)
+        codex_call = ["AITP_BINARY_UPDATED=1", "AITP_SKIP_START=", "arg=init-codex",
+                      "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}", "arg=--brief"]
+        self.assertEqual(self.calls(), [codex_call, self.MIGRATE_CALL])
+        self.assertIn(DONE_SERVICE, result.stderr)
+        self.assertIn("Next: run codex", result.stderr)
+        self.assertNotIn("run claude", result.stderr)
+        # Clear stub active state so the -NoStart rerun genuinely exercises the stopped-proxy branch.
+        self.log.unlink()
+        (self.state / "active-codex").unlink(missing_ok=True)
+        result_no_start = self.run_setup(codex_only=True, no_start=True, verbose=True)
+        self.assert_ok(result_no_start)
+        codex_ns = ["AITP_BINARY_UPDATED=0", "AITP_SKIP_START=1", "arg=init-codex",
+                    "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}"]
+        self.assertEqual(self.calls(), [codex_ns])
+        self.assertIn("Done: Codex is set up for the AITP local proxy; setup did not start it.", result_no_start.stderr)
+        self.assertIn("--environment codex start, then run aitp codex", result_no_start.stderr)
+
+    def test_grok_only_setup(self):
+        result = self.run_setup(grok_only=True)
+        self.assert_ok(result)
+        grok_call = ["AITP_BINARY_UPDATED=1", "AITP_SKIP_START=", "arg=init-grok",
+                     "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}", "arg=--brief"]
+        self.assertEqual(self.calls(), [grok_call, self.MIGRATE_CALL])
+        self.assertIn(DONE_SERVICE, result.stderr)
+        self.assertIn("Next: run grok (new terminals) or aitp grok", result.stderr)
+        self.assertNotIn("run claude", result.stderr)
+        # Clear stub active state so the -NoStart rerun genuinely exercises the stopped-proxy branch.
+        self.log.unlink()
+        (self.state / "active-default").unlink(missing_ok=True)
+        result_replace = self.run_setup(grok_only=True, grok_replace=True, no_start=True)
+        self.assert_ok(result_replace)
+        grok_ns = ["AITP_BINARY_UPDATED=0", "AITP_SKIP_START=1", "arg=init-grok",
+                   "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}", "arg=--replace", "arg=--brief"]
+        self.assertEqual(self.calls(), [grok_ns])
+        self.assertIn("Done: Grok is set up for the AITP local proxy; setup did not start it.", result_replace.stderr)
+        self.assertIn("--environment default start, then run grok (new terminals) or aitp grok", result_replace.stderr)
+
+    def test_antigravity_combined_proxy_hint_keeps_explicit_scopes(self):
+        proxy, environment = self.proxied()
+        agy_key = "TEST_ONLY_AGY_PS_PROXY_HINT_KEY"
+        result = self.run_setup(antigravity=True, antigravity_key=agy_key,
+                                environment=environment, proxy=proxy.url)
+        self.assert_ok(result)
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+        self.assertIn(
+            "aitp --environment claude upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port",
+            result.stderr,
+        )
+        self.log.unlink()
+        result_combo = self.run_setup(codex=True, antigravity=True, antigravity_key=agy_key,
+                                      environment=environment, proxy=proxy.url)
+        self.assert_ok(result_combo)
+        self.assert_no_proxy_secret(result_combo.stdout + result_combo.stderr)
+        self.assertIn(
+            "aitp upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port",
+            result_combo.stderr,
+        )
+
+    def test_codex_only_no_start_restores_codex_and_checks_codex_status(self):
+        self.install_old_with_running_proxies()
+        result = self.run_setup(codex_only=True, no_start=True)
+        self.assert_ok(result)
+        actions = self.actions(program=True)
+        self.assertIn("1.2.2: --environment codex stop", actions)
+        self.assertIn("1.2.3: --environment codex start", actions)
+        self.assertIn("Done: Codex now goes through the AITP local proxy.", result.stderr)
+        self.assertNotIn("setup did not start it", result.stderr)
+
+    def test_grok_only_no_start_restores_default_and_handles_init_failure(self):
+        self.install_old_with_running_proxies()
+        (self.state / "active-default").touch()
+        result = self.run_setup(grok_only=True, no_start=True)
+        self.assert_ok(result)
+        actions = self.actions(program=True)
+        self.assertIn("1.2.2: --environment default stop", actions)
+        self.assertIn("1.2.3: --environment default start", actions)
+        self.assertIn("Done: Grok is ready.", result.stderr)
+        self.assertNotIn("setup did not start it", result.stderr)
+        # Failure during init-grok after replacement still restores default.
+        self.log.unlink()
+        shutil.rmtree(self.install)
+        self.install_old_with_running_proxies()
+        (self.state / "active-default").touch()
+        env_fail = self.environment()
+        env_fail["AITP_STUB_FAIL"] = "init-grok"
+        res_fail = self.run_setup(grok_only=True, no_start=True, environment=env_fail)
+        self.assertNotEqual(res_fail.returncode, 0, res_fail.stdout + res_fail.stderr)
+        actions_fail = self.actions(program=True)
+        self.assertIn("1.2.2: --environment default stop", actions_fail)
+        self.assertIn("1.2.3: --environment default start", actions_fail)
+        self.assertNotIn(KEY, res_fail.stdout + res_fail.stderr)
 
     def test_antigravity_validation_matrix_rejects_before_download(self):
         cases = [
@@ -1872,6 +2173,56 @@ class ScriptFormatTests(unittest.TestCase):
             self.assertTrue(data.isascii(), name)
             self.assertNotIn(b"\r", data, name)
             self.assertTrue(data.endswith(b"\n"), name)
+
+    def test_setup_ps1_codex_and_grok_only_contract(self):
+        text = (HERE / "setup.ps1").read_text(encoding="utf-8")
+        # Piped `irm ... | iex` contract: no top-level script param() before Install-Aitp.
+        before_install = text.split("function Install-Aitp", 1)[0]
+        self.assertNotRegex(before_install, r"(?im)^\s*param\s*\(")
+        # Switch declarations in Install-Aitp param().
+        for switch in ("[switch]$CodexOnly", "[switch]$GrokOnly", "[switch]$GrokReplace"):
+            self.assertIn(switch, text)
+        # Pre-download validation matrix mirrors setup.sh.
+        for message in (
+            "-CodexOnly cannot be used with -InstallOnly.",
+            "-GrokOnly cannot be used with -InstallOnly.",
+            "-GrokReplace cannot be used with -InstallOnly.",
+            "-CodexOnly cannot be used with -Codex.",
+            "-CodexOnly cannot be used with -GrokOnly.",
+            "-CodexOnly cannot be used with -GrokReplace.",
+            "-CodexOnly cannot be used with -Antigravity.",
+            "-CodexOnly cannot be used with -AntigravityOnly.",
+            "-CodexOnly cannot be used with -AntigravityApiKey.",
+            "-CodexOnly cannot be used with -AntigravityReplace.",
+            "-GrokOnly cannot be used with -Codex.",
+            "-GrokOnly cannot be used with -Antigravity.",
+            "-GrokOnly cannot be used with -AntigravityOnly.",
+            "-GrokOnly cannot be used with -AntigravityApiKey.",
+            "-GrokOnly cannot be used with -AntigravityReplace.",
+            "-GrokReplace requires -GrokOnly.",
+        ):
+            self.assertIn(message, text)
+        # Stop-for-update includes default for GrokOnly and checkEnv covers codex/default.
+        self.assertIn("$Antigravity -or $AntigravityOnly -or $GrokOnly", text)
+        self.assertIn('$checkEnv = if ($CodexOnly) { "codex" } elseif ($GrokOnly -or $AntigravityOnly) { "default" } else { "claude" }', text)
+        # Init execution and guidance.
+        self.assertIn('@("init-codex", "--base-url", $BaseUrl, "--api-key", $key)', text)
+        self.assertIn('@("init-grok", "--base-url", $BaseUrl, "--api-key", $key) + $replaceArg + $brief', text)
+        self.assertIn("aitp --environment codex upstream-proxy http://host:port", text)
+        self.assertIn("aitp --environment default upstream-proxy http://host:port", text)
+        self.assertIn(
+            "aitp --environment claude upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port",
+            text,
+        )
+        self.assertIn(
+            "aitp upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port",
+            text,
+        )
+        self.assertIn("Next: aitp --environment codex start, then run aitp codex", text)
+        self.assertIn("Next: aitp --environment default start, then run grok (new terminals) or aitp grok", text)
+        self.assertIn("Next: run grok (new terminals) or aitp grok", text)
+        # API key prompt guard must remain `if (-not $AntigravityOnly)` (not altered by codex/grok init).
+        self.assertIn('Read-Host -AsSecureString "API key for $BaseUrl"', text)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,9 @@ function Install-Aitp {
         [string]$InstallDir = "",
         [switch]$NoStart,
         [switch]$Codex,
+        [switch]$CodexOnly,
+        [switch]$GrokOnly,
+        [switch]$GrokReplace,
         [switch]$Antigravity,
         [switch]$AntigravityOnly,
         [string]$AntigravityApiKey = "",
@@ -123,9 +126,15 @@ Usage: Install-Aitp -BaseUrl URL -ApiKey KEY [options]
                         stopped to replace the program is started again) and
                         do not run `aitp migrate` (run it later).
   -Codex                Also configure Codex (`aitp init-codex`).
+  -CodexOnly            Only configure Codex (`aitp init-codex`); do not
+                        configure Claude Code, Antigravity or Grok.
+  -GrokOnly             Only configure Grok (`aitp init-grok`); do not
+                        configure Claude Code, Codex or Antigravity.
+  -GrokReplace          Pass --replace to `aitp init-grok` (requires
+                        -GrokOnly).
   -AntigravityOnly      Only configure Antigravity Gateway mode
-                        (`aitp init-antigravity`); do not configure Claude Code
-                        or Codex.
+                        (`aitp init-antigravity`); do not configure Claude Code,
+                        Codex or Grok.
   -Antigravity          Also configure Antigravity Gateway mode
                         (`aitp init-antigravity`). Requires -AntigravityApiKey.
   -AntigravityApiKey KEY
@@ -656,12 +665,34 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         $hasKey = $ApiKeyGiven
         $hasAgyKey = $AntigravityApiKeyGiven
 
-        # Pre-download validation matrix for Antigravity flags (`B14`).
+        # Pre-download validation matrix for platform-selection flags (`B14`).
         if ($InstallOnly) {
+            if ($CodexOnly) { throw "-CodexOnly cannot be used with -InstallOnly." }
+            if ($GrokOnly) { throw "-GrokOnly cannot be used with -InstallOnly." }
+            if ($GrokReplace) { throw "-GrokReplace cannot be used with -InstallOnly." }
             if ($Antigravity) { throw "-Antigravity cannot be used with -InstallOnly." }
             if ($AntigravityOnly) { throw "-AntigravityOnly cannot be used with -InstallOnly." }
             if ($hasAgyKey) { throw "-AntigravityApiKey cannot be used with -InstallOnly." }
             if ($AntigravityReplace) { throw "-AntigravityReplace cannot be used with -InstallOnly." }
+        }
+        if ($CodexOnly) {
+            if ($Codex) { throw "-CodexOnly cannot be used with -Codex." }
+            if ($GrokOnly) { throw "-CodexOnly cannot be used with -GrokOnly." }
+            if ($GrokReplace) { throw "-CodexOnly cannot be used with -GrokReplace." }
+            if ($Antigravity) { throw "-CodexOnly cannot be used with -Antigravity." }
+            if ($AntigravityOnly) { throw "-CodexOnly cannot be used with -AntigravityOnly." }
+            if ($hasAgyKey) { throw "-CodexOnly cannot be used with -AntigravityApiKey." }
+            if ($AntigravityReplace) { throw "-CodexOnly cannot be used with -AntigravityReplace." }
+        }
+        if ($GrokOnly) {
+            if ($Codex) { throw "-GrokOnly cannot be used with -Codex." }
+            if ($Antigravity) { throw "-GrokOnly cannot be used with -Antigravity." }
+            if ($AntigravityOnly) { throw "-GrokOnly cannot be used with -AntigravityOnly." }
+            if ($hasAgyKey) { throw "-GrokOnly cannot be used with -AntigravityApiKey." }
+            if ($AntigravityReplace) { throw "-GrokOnly cannot be used with -AntigravityReplace." }
+        }
+        if (-not $GrokOnly -and $GrokReplace) {
+            throw "-GrokReplace requires -GrokOnly."
         }
         if ($AntigravityOnly) {
             if ($Codex) { throw "-AntigravityOnly cannot be used with -Codex." }
@@ -842,7 +873,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
                             $State.ByDirectory = $false
                             $productsToStop = New-Object Collections.ArrayList
                             foreach ($p in @("claude", "codex")) { $null = $productsToStop.Add($p) }
-                            if (($Antigravity -or $AntigravityOnly) -and -not $productsToStop.Contains("default")) {
+                            if (($Antigravity -or $AntigravityOnly -or $GrokOnly) -and -not $productsToStop.Contains("default")) {
                                 $null = $productsToStop.Add("default")
                             }
                             foreach ($product in $productsToStop) {
@@ -908,7 +939,12 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
 
         # The current console does not see a user PATH added just now.
         $newTerminal = if ($defaultDirectory -and -not $onPath) { "  (in a new terminal)" } else { "" }
-        $upstream = if ($Codex) { "aitp upstream-proxy http://host:port" } else { "aitp --environment claude upstream-proxy http://host:port" }
+        $upstream = if ($CodexOnly) { "aitp --environment codex upstream-proxy http://host:port" }
+        elseif ($GrokOnly -or $AntigravityOnly) { "aitp --environment default upstream-proxy http://host:port" }
+        elseif ($Codex -and $Antigravity) { "aitp upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port" }
+        elseif ($Codex) { "aitp upstream-proxy http://host:port" }
+        elseif ($Antigravity) { "aitp --environment claude upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port" }
+        else { "aitp --environment claude upstream-proxy http://host:port" }
         $after = if ($InstallOnly) { " after aitp init" } else { "" }
         $proxyHint = "Proxy: -Proxy was used for the download only; to send AITP's own traffic through a proxy${after}: $upstream$newTerminal"
         if ($InstallOnly) {
@@ -925,7 +961,26 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         $brief = if ($Verbose) { @() } else { @("--brief") }
         $firstInit = $true
         $environment = @{ AITP_BINARY_UPDATED = "0"; AITP_SKIP_START = $skipStart }
-        if (-not $AntigravityOnly) {
+        if ($CodexOnly) {
+            Write-Detail "configuring Codex (aitp init-codex)"
+            $environment.AITP_BINARY_UPDATED = if ($firstInit -and $updated) { "1" } else { "0" }
+            $firstInit = $false
+            $State.InitArgs = @("init-codex", "--base-url", $BaseUrl, "--api-key", $key) + $brief
+            $code = Invoke-Program $installPath $State.InitArgs $environment
+            $State.InitArgs = $null
+            if ($code -ne 0) { throw "aitp init-codex failed (exit $code)." }
+        }
+        elseif ($GrokOnly) {
+            Write-Detail "configuring Grok (aitp init-grok)"
+            $environment.AITP_BINARY_UPDATED = if ($firstInit -and $updated) { "1" } else { "0" }
+            $firstInit = $false
+            $replaceArg = if ($GrokReplace) { @("--replace") } else { @() }
+            $State.InitArgs = @("init-grok", "--base-url", $BaseUrl, "--api-key", $key) + $replaceArg + $brief
+            $code = Invoke-Program $installPath $State.InitArgs $environment
+            $State.InitArgs = $null
+            if ($code -ne 0) { throw "aitp init-grok failed (exit $code)." }
+        }
+        elseif (-not $AntigravityOnly) {
             Write-Detail "configuring Claude Code (aitp init)"
             $environment.AITP_BINARY_UPDATED = if ($firstInit -and $updated) { "1" } else { "0" }
             $firstInit = $false
@@ -981,9 +1036,13 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             # (a failure fails the setup), so the summary describes what really
             # runs.
             Assert-ProxiesRestored
-            $checkEnv = if ($AntigravityOnly) { "default" } else { "claude" }
+            $checkEnv = if ($CodexOnly) { "codex" } elseif ($GrokOnly -or $AntigravityOnly) { "default" } else { "claude" }
             $started = ($skipStart -ne "1") -or (Test-ProxyActive $installPath $checkEnv)
-            if ($AntigravityOnly -and -not $started) { Write-Note "Done: Antigravity Gateway mode is set up; setup did not start it." }
+            if ($CodexOnly -and -not $started) { Write-Note "Done: Codex is set up for the AITP local proxy; setup did not start it." }
+            elseif ($CodexOnly) { Write-Note "Done: Codex now goes through the AITP local proxy." }
+            elseif ($GrokOnly -and -not $started) { Write-Note "Done: Grok is set up for the AITP local proxy; setup did not start it." }
+            elseif ($GrokOnly) { Write-Note "Done: Grok is ready." }
+            elseif ($AntigravityOnly -and -not $started) { Write-Note "Done: Antigravity Gateway mode is set up; setup did not start it." }
             elseif ($AntigravityOnly) { Write-Note "Done: Antigravity Gateway mode is ready." }
             elseif ($started) { Write-Note "Done: Claude Code now goes through the AITP local proxy." }
             else { Write-Note "Done: Claude Code is set up for the AITP local proxy; setup did not start it." }
@@ -994,7 +1053,15 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         if (-not $migrate) { Write-Note "Next: aitp migrate$newTerminal" }
         # Only what was configured: a bare `start` also refreshes a separately
         # selected Codex environment's running proxy.
-        if ($AntigravityOnly) {
+        if ($CodexOnly) {
+            if (-not $started) { Write-Note "Next: aitp --environment codex start, then run aitp codex$newTerminal" }
+            else { Write-Note "Next: run codex$newTerminal (or aitp codex)" }
+        }
+        elseif ($GrokOnly) {
+            if (-not $started) { Write-Note "Next: aitp --environment default start, then run grok (new terminals) or aitp grok$newTerminal" }
+            else { Write-Note "Next: run grok (new terminals) or aitp grok$newTerminal" }
+        }
+        elseif ($AntigravityOnly) {
             if (-not $started) { Write-Note "Next: aitp --environment default start, then run agy$newTerminal" }
             else { Write-Note "Next: run agy$newTerminal (or aitp agy)" }
         }
