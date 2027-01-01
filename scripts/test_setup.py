@@ -970,7 +970,7 @@ class BashSetupTests(SetupTests, unittest.TestCase):
                 self.assertEqual(self.calls(), [codex_call])
                 self.assertIn("Done: Codex is set up for the AITP local proxy; setup did not start it.", result.stderr)
                 self.assertRegex(result.stderr, r"(?m)^Next: .*aitp migrate$")
-                self.assertRegex(result.stderr, r"(?m)^Next: .*aitp --environment codex start, then run codex$")
+                self.assertRegex(result.stderr, r"(?m)^Next: .*aitp --environment codex start, then run .*aitp codex$")
                 self.assertNotIn("run claude", result.stderr)
 
     def test_codex_only_proxy_hint(self):
@@ -1362,7 +1362,7 @@ class PowerShellSetupTests(SetupTests):
                     "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}"]
         self.assertEqual(self.calls(), [codex_ns])
         self.assertIn("Done: Codex is set up for the AITP local proxy; setup did not start it.", result_no_start.stderr)
-        self.assertIn("--environment codex start, then run codex", result_no_start.stderr)
+        self.assertIn("--environment codex start, then run aitp codex", result_no_start.stderr)
 
     def test_grok_only_setup(self):
         result = self.run_setup(grok_only=True)
@@ -2218,7 +2218,7 @@ class ScriptFormatTests(unittest.TestCase):
             "aitp upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port",
             text,
         )
-        self.assertIn("Next: aitp --environment codex start, then run codex", text)
+        self.assertIn("Next: aitp --environment codex start, then run aitp codex", text)
         self.assertIn("Next: aitp --environment default start, then run grok (new terminals) or aitp grok", text)
         self.assertIn("Next: run grok (new terminals) or aitp grok", text)
         # API key prompt guard must remain `if (-not $AntigravityOnly)` (not altered by codex/grok init).

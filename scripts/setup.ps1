@@ -1054,7 +1054,7 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         # Only what was configured: a bare `start` also refreshes a separately
         # selected Codex environment's running proxy.
         if ($CodexOnly) {
-            if (-not $started) { Write-Note "Next: aitp --environment codex start, then run codex$newTerminal" }
+            if (-not $started) { Write-Note "Next: aitp --environment codex start, then run aitp codex$newTerminal" }
             else { Write-Note "Next: run codex$newTerminal (or aitp codex)" }
         }
         elseif ($GrokOnly) {

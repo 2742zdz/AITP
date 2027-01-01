@@ -662,7 +662,7 @@ main() {
   if [ "${install_only}" = 0 ]; then
     if [ "${codex_only}" = 1 ]; then
       if [ "${started}" = 0 ]; then
-        note "Next: ${aitp_command} --environment codex start, then run codex"
+        note "Next: ${aitp_command} --environment codex start, then run ${aitp_command} codex"
       else
         note "Next: run codex (or ${aitp_command} codex)"
       fi
