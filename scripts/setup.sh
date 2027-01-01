@@ -668,7 +668,7 @@ main() {
       fi
     elif [ "${grok_only}" = 1 ]; then
       if [ "${started}" = 0 ]; then
-        note "Next: ${aitp_command} --environment default start, then run grok"
+        note "Next: ${aitp_command} --environment default start, then run grok (new terminals) or ${aitp_command} grok"
       else
         note "Next: run grok (new terminals) or ${aitp_command} grok"
       fi
@@ -704,8 +704,12 @@ main() {
       upstream="${aitp_command} --environment codex upstream-proxy http://host:port"
     elif [ "${grok_only}" = 1 ] || [ "${antigravity_only}" = 1 ]; then
       upstream="${aitp_command} --environment default upstream-proxy http://host:port"
-    elif [ "${codex}" = 1 ] || [ "${antigravity}" = 1 ]; then
+    elif [ "${codex}" = 1 ] && [ "${antigravity}" = 1 ]; then
+      upstream="${aitp_command} upstream-proxy http://host:port and ${aitp_command} --environment default upstream-proxy http://host:port"
+    elif [ "${codex}" = 1 ]; then
       upstream="${aitp_command} upstream-proxy http://host:port"
+    elif [ "${antigravity}" = 1 ]; then
+      upstream="${aitp_command} --environment claude upstream-proxy http://host:port and ${aitp_command} --environment default upstream-proxy http://host:port"
     fi
     [ "${install_only}" = 0 ] || after=" after aitp init"
     note "Proxy: --proxy was used for the download only; to send AITP's own traffic through a proxy${after}: ${upstream}"

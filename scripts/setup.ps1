@@ -941,7 +941,9 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
         $newTerminal = if ($defaultDirectory -and -not $onPath) { "  (in a new terminal)" } else { "" }
         $upstream = if ($CodexOnly) { "aitp --environment codex upstream-proxy http://host:port" }
         elseif ($GrokOnly -or $AntigravityOnly) { "aitp --environment default upstream-proxy http://host:port" }
-        elseif ($Codex -or $Antigravity) { "aitp upstream-proxy http://host:port" }
+        elseif ($Codex -and $Antigravity) { "aitp upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port" }
+        elseif ($Codex) { "aitp upstream-proxy http://host:port" }
+        elseif ($Antigravity) { "aitp --environment claude upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port" }
         else { "aitp --environment claude upstream-proxy http://host:port" }
         $after = if ($InstallOnly) { " after aitp init" } else { "" }
         $proxyHint = "Proxy: -Proxy was used for the download only; to send AITP's own traffic through a proxy${after}: $upstream$newTerminal"
@@ -1056,8 +1058,8 @@ Environment (lower precedence than the parameters): AITP_INSTALL_DIR.
             else { Write-Note "Next: run codex$newTerminal (or aitp codex)" }
         }
         elseif ($GrokOnly) {
-            if (-not $started) { Write-Note "Next: aitp --environment default start, then run grok$newTerminal" }
-            else { Write-Note "Next: run grok$newTerminal (or aitp grok)" }
+            if (-not $started) { Write-Note "Next: aitp --environment default start, then run grok (new terminals) or aitp grok$newTerminal" }
+            else { Write-Note "Next: run grok (new terminals) or aitp grok$newTerminal" }
         }
         elseif ($AntigravityOnly) {
             if (-not $started) { Write-Note "Next: aitp --environment default start, then run agy$newTerminal" }

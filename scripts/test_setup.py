@@ -1020,7 +1020,8 @@ class BashSetupTests(SetupTests, unittest.TestCase):
                 self.assertEqual(self.calls(), [expected])
                 self.assertIn("Done: Grok is set up for the AITP local proxy; setup did not start it.", result.stderr)
                 self.assertRegex(result.stderr, r"(?m)^Next: .*aitp migrate$")
-                self.assertRegex(result.stderr, r"(?m)^Next: .*aitp --environment default start, then run grok$")
+                self.assertRegex(result.stderr,
+                                 r"(?m)^Next: .*aitp --environment default start, then run grok \(new terminals\) or .*aitp grok$")
                 self.assertNotIn("run claude", result.stderr)
 
     def test_grok_only_proxy_hint(self):
@@ -1029,6 +1030,29 @@ class BashSetupTests(SetupTests, unittest.TestCase):
         self.assert_ok(result)
         self.assert_no_proxy_secret(result.stdout + result.stderr)
         self.assertIn("--environment default upstream-proxy http://host:port", result.stderr)
+
+    def test_antigravity_combined_proxy_hint_keeps_explicit_scopes(self):
+        proxy, environment = self.proxied()
+        agy_key = "TEST_ONLY_AGY_PROXY_HINT_KEY"
+        result = self.run_setup(antigravity=True, antigravity_key=agy_key,
+                                environment=environment, proxy=proxy.url)
+        self.assert_ok(result)
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+        self.assertRegex(
+            result.stderr,
+            r"--environment claude upstream-proxy http://host:port and .*--environment default upstream-proxy http://host:port",
+        )
+        # Combined --codex --antigravity keeps bare upstream-proxy plus --environment default.
+        self.log.unlink()
+        result_combo = self.run_setup(codex=True, antigravity=True, antigravity_key=agy_key,
+                                      environment=environment, proxy=proxy.url)
+        self.assert_ok(result_combo)
+        self.assert_no_proxy_secret(result_combo.stdout + result_combo.stderr)
+        self.assertRegex(
+            result_combo.stderr,
+            r"aitp upstream-proxy http://host:port and .*--environment default upstream-proxy http://host:port",
+        )
 
     def test_codex_and_grok_only_bash_xtrace_never_leaks_key(self):
         for label, flags in (("codex-only", ["--codex-only"]),
@@ -1329,12 +1353,15 @@ class PowerShellSetupTests(SetupTests):
         self.assertIn(DONE_SERVICE, result.stderr)
         self.assertIn("Next: run codex", result.stderr)
         self.assertNotIn("run claude", result.stderr)
+        # Clear stub active state so the -NoStart rerun genuinely exercises the stopped-proxy branch.
         self.log.unlink()
+        (self.state / "active-codex").unlink(missing_ok=True)
         result_no_start = self.run_setup(codex_only=True, no_start=True, verbose=True)
         self.assert_ok(result_no_start)
         codex_ns = ["AITP_BINARY_UPDATED=0", "AITP_SKIP_START=1", "arg=init-codex",
                     "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}"]
         self.assertEqual(self.calls(), [codex_ns])
+        self.assertIn("Done: Codex is set up for the AITP local proxy; setup did not start it.", result_no_start.stderr)
         self.assertIn("--environment codex start, then run codex", result_no_start.stderr)
 
     def test_grok_only_setup(self):
@@ -1344,15 +1371,40 @@ class PowerShellSetupTests(SetupTests):
                      "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}", "arg=--brief"]
         self.assertEqual(self.calls(), [grok_call, self.MIGRATE_CALL])
         self.assertIn(DONE_SERVICE, result.stderr)
-        self.assertIn("Next: run grok", result.stderr)
+        self.assertIn("Next: run grok (new terminals) or aitp grok", result.stderr)
         self.assertNotIn("run claude", result.stderr)
+        # Clear stub active state so the -NoStart rerun genuinely exercises the stopped-proxy branch.
         self.log.unlink()
+        (self.state / "active-default").unlink(missing_ok=True)
         result_replace = self.run_setup(grok_only=True, grok_replace=True, no_start=True)
         self.assert_ok(result_replace)
         grok_ns = ["AITP_BINARY_UPDATED=0", "AITP_SKIP_START=1", "arg=init-grok",
                    "arg=--base-url", f"arg={BASE_URL}", "arg=--api-key", f"arg={KEY}", "arg=--replace", "arg=--brief"]
         self.assertEqual(self.calls(), [grok_ns])
-        self.assertIn("--environment default start, then run grok", result_replace.stderr)
+        self.assertIn("Done: Grok is set up for the AITP local proxy; setup did not start it.", result_replace.stderr)
+        self.assertIn("--environment default start, then run grok (new terminals) or aitp grok", result_replace.stderr)
+
+    def test_antigravity_combined_proxy_hint_keeps_explicit_scopes(self):
+        proxy, environment = self.proxied()
+        agy_key = "TEST_ONLY_AGY_PS_PROXY_HINT_KEY"
+        result = self.run_setup(antigravity=True, antigravity_key=agy_key,
+                                environment=environment, proxy=proxy.url)
+        self.assert_ok(result)
+        self.assert_no_proxy_secret(result.stdout + result.stderr)
+        self.assertNotIn(agy_key, result.stdout + result.stderr)
+        self.assertIn(
+            "aitp --environment claude upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port",
+            result.stderr,
+        )
+        self.log.unlink()
+        result_combo = self.run_setup(codex=True, antigravity=True, antigravity_key=agy_key,
+                                      environment=environment, proxy=proxy.url)
+        self.assert_ok(result_combo)
+        self.assert_no_proxy_secret(result_combo.stdout + result_combo.stderr)
+        self.assertIn(
+            "aitp upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port",
+            result_combo.stderr,
+        )
 
     def test_codex_only_no_start_restores_codex_and_checks_codex_status(self):
         self.install_old_with_running_proxies()
@@ -2158,8 +2210,17 @@ class ScriptFormatTests(unittest.TestCase):
         self.assertIn('@("init-grok", "--base-url", $BaseUrl, "--api-key", $key) + $replaceArg + $brief', text)
         self.assertIn("aitp --environment codex upstream-proxy http://host:port", text)
         self.assertIn("aitp --environment default upstream-proxy http://host:port", text)
+        self.assertIn(
+            "aitp --environment claude upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port",
+            text,
+        )
+        self.assertIn(
+            "aitp upstream-proxy http://host:port and aitp --environment default upstream-proxy http://host:port",
+            text,
+        )
         self.assertIn("Next: aitp --environment codex start, then run codex", text)
-        self.assertIn("Next: aitp --environment default start, then run grok", text)
+        self.assertIn("Next: aitp --environment default start, then run grok (new terminals) or aitp grok", text)
+        self.assertIn("Next: run grok (new terminals) or aitp grok", text)
         # API key prompt guard must remain `if (-not $AntigravityOnly)` (not altered by codex/grok init).
         self.assertIn('Read-Host -AsSecureString "API key for $BaseUrl"', text)
 
