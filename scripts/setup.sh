@@ -49,9 +49,15 @@ Usage: setup.sh --base-url URL --api-key KEY [options]
   --no-start           Configure, but do not start the local proxy service
                        and do not run `aitp migrate` (run it later).
   --codex              Also configure Codex (`aitp init-codex`).
+  --codex-only         Only configure Codex (`aitp init-codex`); do not
+                       configure Claude Code, Antigravity or Grok.
+  --grok-only          Only configure Grok (`aitp init-grok`); do not
+                       configure Claude Code, Codex or Antigravity.
+  --grok-replace       Pass --replace to `aitp init-grok` (requires
+                       --grok-only).
   --antigravity-only   Only configure Antigravity Gateway mode
-                       (`aitp init-antigravity`); do not configure Claude Code
-                       or Codex.
+                       (`aitp init-antigravity`); do not configure Claude Code,
+                       Codex or Grok.
   --antigravity        Also configure Antigravity Gateway mode
                        (`aitp init-antigravity`). Requires
                        --antigravity-api-key.
@@ -274,12 +280,14 @@ staged=""
 # Key-bearing variables cleared on exit even on error (`N1`).
 _cleanup_init_args=()
 _cleanup_codex_args=()
+_cleanup_grok_args=()
 _cleanup_agy_args=()
 cleanup() {
   api_key=""
   agy_api_key=""
   _cleanup_init_args=()
   _cleanup_codex_args=()
+  _cleanup_grok_args=()
   _cleanup_agy_args=()
   [ -z "${cleanup_work}" ] || rm -rf -- "${cleanup_work}"
   [ -z "${staged}" ] || rm -f -- "${staged}"
@@ -292,7 +300,8 @@ main() {
   local +x api_key="" agy_api_key=""
   local download_base="${AITP_SETUP_DOWNLOAD_BASE:-}" install_dir="${AITP_INSTALL_DIR:-}"
   local releases="${AITP_SETUP_RELEASES_URL:-${GITHUB_RELEASES}}"
-  local no_start=0 codex=0 antigravity=0 antigravity_only=0 antigravity_replace=0
+  local no_start=0 codex=0 codex_only=0 grok_only=0 grok_replace=0
+  local antigravity=0 antigravity_only=0 antigravity_replace=0
   local install_only=0 verbose=0 proxy_given=0
   # Not exported, whatever the caller's environment holds under that name:
   # the proxy must not reach `aitp init` through the environment.
@@ -320,6 +329,9 @@ main() {
       --proxy=*) download_proxy="${1#*=}"; proxy_given=1; shift ;;
       --no-start) no_start=1; shift ;;
       --codex) codex=1; shift ;;
+      --codex-only) codex_only=1; shift ;;
+      --grok-only) grok_only=1; shift ;;
+      --grok-replace) grok_replace=1; shift ;;
       --antigravity) antigravity=1; shift ;;
       --antigravity-only) antigravity_only=1; shift ;;
       --antigravity-replace) antigravity_replace=1; shift ;;
@@ -337,12 +349,34 @@ main() {
     esac
   done
 
-  # Pre-download validation matrix for Antigravity flags (`B14`).
+  # Pre-download validation matrix for platform-selection flags (`B14`).
   if [ "${install_only}" = 1 ]; then
+    [ "${codex_only}" = 0 ] || die "--codex-only cannot be used with --install-only"
+    [ "${grok_only}" = 0 ] || die "--grok-only cannot be used with --install-only"
+    [ "${grok_replace}" = 0 ] || die "--grok-replace cannot be used with --install-only"
     [ "${antigravity}" = 0 ] || die "--antigravity cannot be used with --install-only"
     [ "${antigravity_only}" = 0 ] || die "--antigravity-only cannot be used with --install-only"
     [ "${have_agy_key}" = 0 ] || die "--antigravity-api-key cannot be used with --install-only"
     [ "${antigravity_replace}" = 0 ] || die "--antigravity-replace cannot be used with --install-only"
+  fi
+  if [ "${codex_only}" = 1 ]; then
+    [ "${codex}" = 0 ] || die "--codex-only cannot be used with --codex"
+    [ "${grok_only}" = 0 ] || die "--codex-only cannot be used with --grok-only"
+    [ "${grok_replace}" = 0 ] || die "--codex-only cannot be used with --grok-replace"
+    [ "${antigravity}" = 0 ] || die "--codex-only cannot be used with --antigravity"
+    [ "${antigravity_only}" = 0 ] || die "--codex-only cannot be used with --antigravity-only"
+    [ "${have_agy_key}" = 0 ] || die "--codex-only cannot be used with --antigravity-api-key"
+    [ "${antigravity_replace}" = 0 ] || die "--codex-only cannot be used with --antigravity-replace"
+  fi
+  if [ "${grok_only}" = 1 ]; then
+    [ "${codex}" = 0 ] || die "--grok-only cannot be used with --codex"
+    [ "${antigravity}" = 0 ] || die "--grok-only cannot be used with --antigravity"
+    [ "${antigravity_only}" = 0 ] || die "--grok-only cannot be used with --antigravity-only"
+    [ "${have_agy_key}" = 0 ] || die "--grok-only cannot be used with --antigravity-api-key"
+    [ "${antigravity_replace}" = 0 ] || die "--grok-only cannot be used with --antigravity-replace"
+  fi
+  if [ "${grok_only}" = 0 ] && [ "${grok_replace}" = 1 ]; then
+    die "--grok-replace requires --grok-only"
   fi
   if [ "${antigravity_only}" = 1 ]; then
     [ "${codex}" = 0 ] || die "--antigravity-only cannot be used with --codex"
@@ -527,7 +561,28 @@ main() {
     local first_init=1
     local init_updated
     [ "${no_start}" = 0 ] || skip_start=1
-    if [ "${antigravity_only}" = 0 ]; then
+    if [ "${codex_only}" = 1 ]; then
+      init_updated=0
+      if [ "${first_init}" = 1 ]; then init_updated="${updated}"; first_init=0; fi
+      _cleanup_codex_args=(init-codex --base-url "${base_url}" --api-key "${api_key}")
+      if [ "${verbose}" = 0 ]; then _cleanup_codex_args+=(--brief); fi
+      detail "configuring Codex (aitp init-codex)"
+      AITP_BINARY_UPDATED="${init_updated}" AITP_SKIP_START="${skip_start}" \
+        "${install_path}" "${_cleanup_codex_args[@]}" </dev/null ||
+        die "aitp init-codex failed"
+      _cleanup_codex_args=()
+    elif [ "${grok_only}" = 1 ]; then
+      init_updated=0
+      if [ "${first_init}" = 1 ]; then init_updated="${updated}"; first_init=0; fi
+      _cleanup_grok_args=(init-grok --base-url "${base_url}" --api-key "${api_key}")
+      if [ "${grok_replace}" = 1 ]; then _cleanup_grok_args+=(--replace); fi
+      if [ "${verbose}" = 0 ]; then _cleanup_grok_args+=(--brief); fi
+      detail "configuring Grok (aitp init-grok)"
+      AITP_BINARY_UPDATED="${init_updated}" AITP_SKIP_START="${skip_start}" \
+        "${install_path}" "${_cleanup_grok_args[@]}" </dev/null ||
+        die "aitp init-grok failed"
+      _cleanup_grok_args=()
+    elif [ "${antigravity_only}" = 0 ]; then
       init_updated=0
       if [ "${first_init}" = 1 ]; then init_updated="${updated}"; first_init=0; fi
       _cleanup_init_args=(init --base-url "${base_url}" --api-key "${api_key}")
@@ -585,6 +640,10 @@ main() {
 
   if [ "${install_only}" = 1 ]; then
     note "Done: AITP ${final_version} is installed (nothing configured)."
+  elif [ "${codex_only}" = 1 ] && [ "${started}" = 0 ]; then
+    note "Done: Codex is set up for the AITP local proxy; setup did not start it."
+  elif [ "${grok_only}" = 1 ] && [ "${started}" = 0 ]; then
+    note "Done: Grok is set up for the AITP local proxy; setup did not start it."
   elif [ "${antigravity_only}" = 1 ] && [ "${started}" = 0 ]; then
     note "Done: Antigravity Gateway mode is set up; setup did not start the local proxy."
   elif [ "${started}" = 0 ]; then
@@ -601,7 +660,19 @@ main() {
     note "Next: ${aitp_command} migrate"
   fi
   if [ "${install_only}" = 0 ]; then
-    if [ "${antigravity_only}" = 1 ]; then
+    if [ "${codex_only}" = 1 ]; then
+      if [ "${started}" = 0 ]; then
+        note "Next: ${aitp_command} --environment codex start, then run codex"
+      else
+        note "Next: run codex (or ${aitp_command} codex)"
+      fi
+    elif [ "${grok_only}" = 1 ]; then
+      if [ "${started}" = 0 ]; then
+        note "Next: ${aitp_command} --environment default start, then run grok"
+      else
+        note "Next: run grok (new terminals) or ${aitp_command} grok"
+      fi
+    elif [ "${antigravity_only}" = 1 ]; then
       if [ "${started}" = 0 ]; then
         note "Next: ${aitp_command} --environment default start, then run agy"
       else
@@ -628,8 +699,14 @@ main() {
     note "Manage providers: ${aitp_command} ui"
   fi
   if [ "${proxy_given}" = 1 ]; then
-    local upstream="${aitp_command} upstream-proxy http://host:port" after=""
-    [ "${codex}" = 1 ] || upstream="${aitp_command} --environment claude upstream-proxy http://host:port"
+    local upstream="${aitp_command} --environment claude upstream-proxy http://host:port" after=""
+    if [ "${codex_only}" = 1 ]; then
+      upstream="${aitp_command} --environment codex upstream-proxy http://host:port"
+    elif [ "${grok_only}" = 1 ] || [ "${antigravity_only}" = 1 ]; then
+      upstream="${aitp_command} --environment default upstream-proxy http://host:port"
+    elif [ "${codex}" = 1 ] || [ "${antigravity}" = 1 ]; then
+      upstream="${aitp_command} upstream-proxy http://host:port"
+    fi
     [ "${install_only}" = 0 ] || after=" after aitp init"
     note "Proxy: --proxy was used for the download only; to send AITP's own traffic through a proxy${after}: ${upstream}"
   fi
