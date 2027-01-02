@@ -217,7 +217,7 @@ impl EnvIdentity {
     }
 
     fn verify_default(&mut self, root: &Path) -> Verified {
-        match owned_dir(root) {
+        match owned_state_dir(root) {
             Ok(()) => {}
             Err(DirProblem::Missing) => return Verified::Missing,
             Err(DirProblem::Unusable(reason)) => return Verified::Unusable(reason),
@@ -262,7 +262,7 @@ impl EnvIdentity {
             root.join("environments"),
             self.dir.clone(),
         ] {
-            match owned_dir(&directory) {
+            match owned_state_dir(&directory) {
                 Ok(()) => {}
                 Err(DirProblem::Missing) => return Verified::Missing,
                 Err(DirProblem::Unusable(reason)) => return Verified::Unusable(reason),
@@ -319,6 +319,14 @@ enum DirProblem {
 /// Administrators ([`crate::private_file::trusted_writer`]); anything
 /// unreadable is unusable.
 fn owned_dir(path: &Path) -> Result<(), DirProblem> {
+    owned_dir_mode(path, false)
+}
+
+fn owned_state_dir(path: &Path) -> Result<(), DirProblem> {
+    owned_dir_mode(path, true)
+}
+
+fn owned_dir_mode(path: &Path, suggest_reset: bool) -> Result<(), DirProblem> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -382,16 +390,26 @@ fn owned_dir(path: &Path) -> Result<(), DirProblem> {
     // checked them: an install from an elevated terminal leaves its
     // directories owned by Administrators.
     #[cfg(windows)]
-    if let Err(error) = crate::private_file::windows::verify_directory_writers(path) {
-        return Err(DirProblem::Unusable(format!("{error:#}")));
+    {
+        let check = if suggest_reset {
+            crate::private_file::windows::verify_state_directory_writers(path)
+        } else {
+            crate::private_file::windows::verify_directory_writers(path)
+        };
+        if let Err(error) = check {
+            return Err(DirProblem::Unusable(format!("{error:#}")));
+        }
     }
+    #[cfg(not(windows))]
+    let _ = suggest_reset;
     Ok(())
 }
 
-/// `Ok(true)`: `path` is a directory of this user that others cannot
-/// write (not a link); `Ok(false)`: it does not exist; otherwise why not.
+/// `Ok(true)`: `path` is a dedicated application state directory of this user
+/// that others cannot write (not a link); `Ok(false)`: it does not exist;
+/// otherwise why not.
 pub(crate) fn owned_if_present(path: &Path) -> Result<bool, String> {
-    match owned_dir(path) {
+    match owned_state_dir(path) {
         Ok(()) => Ok(true),
         Err(DirProblem::Missing) => Ok(false),
         Err(DirProblem::Unusable(reason)) => Err(reason),

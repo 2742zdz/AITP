@@ -331,6 +331,49 @@ fn foreign_codex_block(lines: &[&str], assignments: &[(String, Option<String>)])
     foreign_block
 }
 
+/// Strip complete foreign `# BEGIN <NAME> CODEX IDE (managed)` …
+/// `# END <NAME> CODEX IDE (managed)` blocks, keeping this brand's own block
+/// and unrelated lines byte-for-byte. Nested, crossed or unterminated blocks
+/// are left untouched so no unrelated lines are ever deleted.
+pub(crate) fn strip_foreign_codex_ide_env_blocks(raw: &str) -> String {
+    let lines: Vec<&str> = raw.split_inclusive('\n').collect();
+    let mut open: Option<(String, usize)> = None;
+    let mut spans = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(name) = codex_marker(trimmed, "BEGIN") {
+            if open.is_some() {
+                return raw.to_string();
+            }
+            open = Some((name, index));
+        } else if let Some(name) = codex_marker(trimmed, "END") {
+            let Some((begin, start)) = open.take() else {
+                return raw.to_string();
+            };
+            if begin != name {
+                return raw.to_string();
+            }
+            if format!("# BEGIN {begin} CODEX IDE (managed)") != BRAND.markers.codex_ide_env_begin {
+                spans.push((start, index));
+            }
+        }
+    }
+    if open.is_some() || spans.is_empty() {
+        return raw.to_string();
+    }
+    let mut keep = vec![true; lines.len()];
+    for (start, end) in spans {
+        for slot in &mut keep[start..=end] {
+            *slot = false;
+        }
+    }
+    lines
+        .iter()
+        .zip(keep)
+        .filter_map(|(line, keep)| keep.then_some(*line))
+        .collect()
+}
+
 /// The `<x>` of a kernel-shaped placeholder login token, if `token` is one.
 fn placeholder_name(token: &str) -> Option<String> {
     let parts: Vec<&str> = token.split('.').collect();
@@ -362,35 +405,90 @@ fn placeholder_name(token: &str) -> Option<String> {
         .then(|| from_email.to_string())
 }
 
+/// The `<x>` of a legacy kernel placeholder login token
+/// (`<x>-local-proxy-placeholder-...`), if `token` is one.
+fn legacy_placeholder_name(token: &str) -> Option<String> {
+    let (prefix, rest) = token.split_once("-local-proxy-placeholder-")?;
+    (!prefix.is_empty()
+        && !rest.is_empty()
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+    .then(|| prefix.to_string())
+}
+
+/// Whether `token` is a Codex placeholder login written by *another* local
+/// proxy program built on this kernel (not this brand's own placeholder).
+pub(crate) fn is_foreign_codex_placeholder_token(token: &str) -> bool {
+    if token == BRAND.placeholders.codex_token
+        || token.starts_with(BRAND.placeholders.legacy_codex_token_prefix)
+    {
+        return false;
+    }
+    placeholder_name(token).is_some() || legacy_placeholder_name(token).is_some()
+}
+
 /// E4: a Codex `auth.json` signed in with another installation's placeholder
 /// (the access token decides; an id token alone never does, so a real login
 /// with a stale placeholder id token is not blocked).
 pub(crate) fn codex_auth_evidence(auth: &Value) -> Option<String> {
     let access = auth.get("tokens")?.get("access_token")?.as_str()?;
-    if access == BRAND.placeholders.codex_token {
+    if access == BRAND.placeholders.codex_token
+        || access.starts_with(BRAND.placeholders.legacy_codex_token_prefix)
+    {
         return None;
     }
-    let name = placeholder_name(access)?;
+    let name = placeholder_name(access).or_else(|| legacy_placeholder_name(access))?;
     Some(format!(
         "it is signed in with the placeholder login \"{name}-local-proxy\" of another local proxy program"
     ))
 }
 
-/// Codex profile evidence (E2/E3 from `.env`, E4 from `auth.json`).
-pub(crate) fn codex_profile_evidence(codex_dir: &Path) -> Option<(std::path::PathBuf, String)> {
-    let env = codex_dir.join(".env");
-    if let Some(reason) = std::fs::read_to_string(&env)
-        .ok()
-        .and_then(|raw| codex_env_evidence(&raw))
-    {
-        return Some((env, reason));
+/// Evidence found across both `.env` (E2/E3) and `auth.json` (E4) when taking
+/// over a Codex profile from another local proxy program.
+pub(crate) struct CodexProfileTakeover {
+    pub(crate) env_reason: Option<String>,
+    pub(crate) auth_reason: Option<String>,
+}
+
+impl CodexProfileTakeover {
+    pub(crate) fn primary_reason(&self) -> &str {
+        self.env_reason
+            .as_deref()
+            .or(self.auth_reason.as_deref())
+            .unwrap_or("another local proxy program")
     }
+}
+
+/// Collects foreign Codex profile evidence from both `.env` and `auth.json`.
+pub(crate) fn codex_profile_takeover_evidence(codex_dir: &Path) -> Option<CodexProfileTakeover> {
+    let env = codex_dir.join(".env");
+    let env_reason = std::fs::read_to_string(&env)
+        .ok()
+        .and_then(|raw| codex_env_evidence(&raw));
     let auth = codex_dir.join("auth.json");
-    std::fs::read(&auth)
+    let auth_reason = std::fs::read(&auth)
         .ok()
         .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-        .and_then(|value| codex_auth_evidence(&value))
-        .map(|reason| (auth, reason))
+        .and_then(|value| codex_auth_evidence(&value));
+    if env_reason.is_none() && auth_reason.is_none() {
+        return None;
+    }
+    Some(CodexProfileTakeover {
+        env_reason,
+        auth_reason,
+    })
+}
+
+/// Codex profile evidence (E2/E3 from `.env`, E4 from `auth.json`).
+pub(crate) fn codex_profile_evidence(codex_dir: &Path) -> Option<(std::path::PathBuf, String)> {
+    let takeover = codex_profile_takeover_evidence(codex_dir)?;
+    if let Some(reason) = takeover.env_reason {
+        return Some((codex_dir.join(".env"), reason));
+    }
+    takeover
+        .auth_reason
+        .map(|reason| (codex_dir.join("auth.json"), reason))
 }
 
 /// Claude profile evidence (E1 from `settings.json`).
@@ -856,5 +954,43 @@ mod tests {
             );
         }
         assert!(codex_auth_evidence(&json!({"OPENAI_API_KEY": "sk"})).is_none());
+        // A legacy placeholder token of another brand is recognized too.
+        assert!(
+            codex_auth_evidence(&auth(
+                "other-local-proxy-placeholder-123",
+                "other-local-proxy-placeholder-123"
+            ))
+            .unwrap()
+            .contains("other-local-proxy")
+        );
+        assert!(is_foreign_codex_placeholder_token(&other));
+        assert!(is_foreign_codex_placeholder_token(
+            "other-local-proxy-placeholder-123"
+        ));
+        assert!(!is_foreign_codex_placeholder_token(ours));
+        assert!(!is_foreign_codex_placeholder_token(
+            "ktest-local-proxy-placeholder-old"
+        ));
+        assert!(!is_foreign_codex_placeholder_token(&real));
+    }
+
+    #[test]
+    fn strip_foreign_codex_ide_env_blocks_removes_only_complete_foreign_blocks() {
+        let foreign = foreign_block("http://127.0.0.1:4000");
+        let ours = foreign.replace("OTHER", "KTEST");
+        let combined = format!("USER_VAR=1\n\n{foreign}\n{ours}AFTER=2\n");
+        let stripped = strip_foreign_codex_ide_env_blocks(&combined);
+        assert!(!stripped.contains("OTHER CODEX IDE"), "{stripped}");
+        assert!(stripped.contains("KTEST CODEX IDE"), "{stripped}");
+        assert!(stripped.contains("USER_VAR=1"), "{stripped}");
+        assert!(stripped.contains("AFTER=2"), "{stripped}");
+        // Unterminated or mismatched blocks are left untouched.
+        let unterminated = "USER_VAR=1\n# BEGIN OTHER CODEX IDE (managed)\nKEEP_ME=1\n";
+        assert_eq!(
+            strip_foreign_codex_ide_env_blocks(unterminated),
+            unterminated
+        );
+        let mismatched = "USER_VAR=1\n# BEGIN OTHER CODEX IDE (managed)\nKEEP_ME=1\n# END THIRD CODEX IDE (managed)\n";
+        assert_eq!(strip_foreign_codex_ide_env_blocks(mismatched), mismatched);
     }
 }

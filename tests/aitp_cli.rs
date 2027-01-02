@@ -998,74 +998,174 @@ fn aitp_takes_over_claude_settings_of_another_program() {
     assert!(!again.contains("Took over"), "{again}");
 }
 
-/// aitp refuses to take over a Codex or editor configuration another local
-/// proxy program manages, before it writes anything, and says how to
-/// proceed.
+/// `aitp init-codex` takes over a Codex configuration managed by another
+/// local proxy program (`.env` block and/or placeholder login), backs up the
+/// replaced files, strips the foreign managed block while preserving user
+/// variables and real ChatGPT logins, leaves the other program's CA intact,
+/// and reports the takeover on stdout.
 #[test]
-fn aitp_does_not_take_over_another_programs_codex_or_editor_configuration() {
+fn aitp_takes_over_codex_configuration_of_another_program() {
     let gateway = "http://127.0.0.1:9";
-    let refused = |sandbox: &Sandbox, args: &[&str]| {
-        let (success, text) = sandbox.output(&mut sandbox.command(args));
-        assert!(!success, "aitp {args:?} succeeded:\n{text}");
-        assert!(
-            text.contains("is managed by another local proxy program")
-                || text.contains("another local proxy program; AITP does not use it"),
-            "{text}"
-        );
-        assert!(
-            text.contains("CLAUDE_CONFIG_DIR or CODEX_HOME") || text.contains("separate AITP home"),
-            "{text}"
-        );
-        assert!(!sandbox.home.join(".aitp").join("config.json").exists());
-        text
-    };
 
-    // Codex: another program's managed block.
+    // Case 1: foreign `.env` managed block + foreign placeholder `auth.json` + user env var.
     let sandbox = Sandbox::new();
-    let env = sandbox.home.join(".codex").join(".env");
-    std::fs::create_dir_all(env.parent().unwrap()).unwrap();
+    let ca = sandbox.home.join("other/other-ca.crt");
+    other_installation_ca(&ca);
+    let ca_before = snapshot(&ca);
+    let codex_dir = sandbox.home.join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let env_path = codex_dir.join(".env");
+    let auth_path = codex_dir.join("auth.json");
     std::fs::write(
-        &env,
+        &env_path,
+        format!(
+            "CUSTOM_USER_VAR=keep_me\n\n# BEGIN OTHER CODEX IDE (managed)\nSSL_CERT_FILE=\"{}\"\nHTTPS_PROXY=\"http://127.0.0.1:4000\"\nhttps_proxy=\"http://127.0.0.1:4000\"\n# END OTHER CODEX IDE (managed)\n",
+            ca.display()
+        ),
+    )
+    .unwrap();
+    let foreign_token = other_placeholder_login();
+    std::fs::write(
+        &auth_path,
+        serde_json::to_vec(&serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": foreign_token, "id_token": foreign_token}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let env_before = snapshot(&env_path);
+    let auth_before = snapshot(&auth_path);
+
+    let (success, text, errors) = sandbox.output_split(&mut sandbox.command(&[
+        "init-codex",
+        "--base-url",
+        gateway,
+        "--api-key",
+        "TEST_ONLY_AITP",
+    ]));
+    assert!(success, "{text}{errors}");
+    assert!(
+        text.contains("Took over Codex from another local proxy program"),
+        "{text}"
+    );
+    assert!(!errors.contains("Took over"), "{errors}");
+    assert!(
+        text.contains("To switch back, run that program's setup again"),
+        "{text}"
+    );
+    assert!(text.contains("CODEX_HOME"), "{text}");
+
+    let env_after = std::fs::read_to_string(&env_path).unwrap();
+    assert!(env_after.contains("CUSTOM_USER_VAR=keep_me"), "{env_after}");
+    assert!(!env_after.contains("OTHER CODEX IDE"), "{env_after}");
+    assert!(
+        env_after.contains("# BEGIN AITP CODEX IDE (managed)"),
+        "{env_after}"
+    );
+    assert_eq!(snapshot(&ca), ca_before);
+
+    let auth_after = read_json(&auth_path);
+    assert_eq!(auth_after["auth_mode"], "chatgptAuthTokens");
+    assert_ne!(
+        auth_after["tokens"]["access_token"].as_str().unwrap(),
+        foreign_token
+    );
+
+    let env_backups: Vec<_> = std::fs::read_dir(&codex_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".env.bak-")
+        })
+        .collect();
+    assert_eq!(env_backups.len(), 1, "{env_backups:?}");
+    assert_eq!(snapshot(&env_backups[0]), env_before);
+    assert!(
+        text.contains(&env_backups[0].display().to_string()),
+        "{text}"
+    );
+
+    let auth_backups: Vec<_> = std::fs::read_dir(&codex_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("auth.json.bak-")
+        })
+        .collect();
+    let reported_auth_backup = auth_backups
+        .iter()
+        .find(|path| text.contains(&path.display().to_string()))
+        .unwrap_or_else(|| panic!("expected one of {auth_backups:?} to be reported in:\n{text}"));
+    assert_eq!(snapshot(reported_auth_backup), auth_before);
+
+    // Repeat init-codex finds AITP's own settings: nothing to take over.
+    let again = sandbox.run(&[
+        "init-codex",
+        "--base-url",
+        gateway,
+        "--api-key",
+        "TEST_ONLY_AITP",
+    ]);
+    assert!(!again.contains("Took over"), "{again}");
+
+    // Case 2: foreign `.env` block + REAL non-expired ChatGPT login in `auth.json`.
+    let sandbox = Sandbox::new();
+    let codex_dir = sandbox.home.join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let env_path = codex_dir.join(".env");
+    let auth_path = codex_dir.join("auth.json");
+    std::fs::write(
+        &env_path,
         "# BEGIN OTHER CODEX IDE (managed)\nHTTPS_PROXY=\"http://127.0.0.1:4000\"\nhttps_proxy=\"http://127.0.0.1:4000\"\n# END OTHER CODEX IDE (managed)\n",
     )
     .unwrap();
-    let before = snapshot(&env);
-    refused(
-        &sandbox,
-        &[
-            "init-codex",
-            "--base-url",
-            gateway,
-            "--api-key",
-            "TEST_ONLY_AITP",
-        ],
-    );
-    assert_eq!(snapshot(&env), before);
-    assert!(!sandbox.home.join(".codex/auth.json").exists());
-
-    // Codex: signed in with another program's placeholder.
-    let sandbox = Sandbox::new();
-    let auth = sandbox.home.join(".codex").join("auth.json");
-    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
-    let token = other_placeholder_login();
+    let real_access = {
+        use base64::Engine;
+        let encode = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+        format!(
+            "{}.{}.real-sig",
+            encode(r#"{"alg":"RS256","typ":"JWT"}"#),
+            encode(r#"{"email":"real@example.com","exp":4102444800}"#)
+        )
+    };
     std::fs::write(
-        &auth,
-        serde_json::to_vec(&serde_json::json!({"auth_mode": "chatgpt", "tokens": {"access_token": token, "id_token": token}}))
-            .unwrap(),
+        &auth_path,
+        serde_json::to_vec(&serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": real_access, "id_token": "real-id"}
+        }))
+        .unwrap(),
     )
     .unwrap();
-    let before = snapshot(&auth);
-    refused(
-        &sandbox,
-        &[
-            "init-codex",
-            "--base-url",
-            gateway,
-            "--api-key",
-            "TEST_ONLY_AITP",
-        ],
+    let (success, text, errors) = sandbox.output_split(&mut sandbox.command(&[
+        "init-codex",
+        "--base-url",
+        gateway,
+        "--api-key",
+        "TEST_ONLY_AITP",
+    ]));
+    assert!(success, "{text}{errors}");
+    assert!(
+        text.contains("Took over Codex from another local proxy program"),
+        "{text}"
     );
-    assert_eq!(snapshot(&auth), before);
+    let auth_after = read_json(&auth_path);
+    assert_eq!(auth_after["tokens"]["access_token"], real_access);
+}
+
+/// aitp still refuses to take over editor-wide settings (or a foreign Codex
+/// profile on `aitp vscode` / `init-codex --configure-vscode-editor`), before
+/// it writes anything, and says how to proceed.
+#[test]
+fn aitp_does_not_take_over_another_programs_editor_or_vscode_codex_configuration() {
+    let gateway = "http://127.0.0.1:9";
 
     // The editor: another program's live proxy marker.
     let sandbox = Sandbox::new();
@@ -1088,6 +1188,64 @@ fn aitp_does_not_take_over_another_programs_codex_or_editor_configuration() {
         "{text}"
     );
     assert_eq!(snapshot(&editor), before);
+
+    // `aitp vscode` also refuses a foreign Codex profile before touching it.
+    let sandbox = Sandbox::new();
+    let env = sandbox.home.join(".codex").join(".env");
+    std::fs::create_dir_all(env.parent().unwrap()).unwrap();
+    std::fs::write(
+        &env,
+        "# BEGIN OTHER CODEX IDE (managed)\nHTTPS_PROXY=\"http://127.0.0.1:4000\"\nhttps_proxy=\"http://127.0.0.1:4000\"\n# END OTHER CODEX IDE (managed)\n",
+    )
+    .unwrap();
+    let env_before = snapshot(&env);
+    let (success, text) = sandbox.output(&mut sandbox.command(&["vscode"]));
+    assert!(!success, "{text}");
+    assert!(
+        text.contains("is managed by another local proxy program"),
+        "{text}"
+    );
+    assert_eq!(snapshot(&env), env_before);
+
+    // `init-codex` that also asks for editor setup: a foreign editor refuses
+    // the whole command before the (otherwise taken over) Codex settings move.
+    let sandbox = Sandbox::new();
+    let env = sandbox.home.join(".codex").join(".env");
+    std::fs::create_dir_all(env.parent().unwrap()).unwrap();
+    std::fs::write(
+        &env,
+        "# BEGIN OTHER CODEX IDE (managed)\nHTTPS_PROXY=\"http://127.0.0.1:4000\"\nhttps_proxy=\"http://127.0.0.1:4000\"\n# END OTHER CODEX IDE (managed)\n",
+    )
+    .unwrap();
+    let editor = sandbox.root.join("vscode/user-data/User/settings.json");
+    std::fs::create_dir_all(editor.parent().unwrap()).unwrap();
+    std::fs::write(
+        &editor,
+        "{\n // OTHER managed VSCode proxy: http://127.0.0.1:4000\n \"http.proxy\": \"http://127.0.0.1:4000\"\n}\n",
+    )
+    .unwrap();
+    let (env_before, editor_before) = (snapshot(&env), snapshot(&editor));
+    let (success, text) = sandbox.output(
+        sandbox
+            .command(&[
+                "init-codex",
+                "--base-url",
+                gateway,
+                "--api-key",
+                "TEST_ONLY_AITP",
+                "--configure-vscode-editor",
+            ])
+            .env("VSCODE_PORTABLE", sandbox.root.join("vscode")),
+    );
+    assert!(!success, "{text}");
+    assert!(
+        text.contains("is managed by another local proxy program"),
+        "{text}"
+    );
+    assert!(!text.contains("Took over"), "{text}");
+    assert_eq!(snapshot(&env), env_before);
+    assert_eq!(snapshot(&editor), editor_before);
+    assert!(!sandbox.home.join(".aitp").join("config.json").exists());
 
     // `init` that also asks for editor setup: a foreign editor refuses the
     // whole command before the (otherwise taken over) Claude settings move.
