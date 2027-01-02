@@ -397,7 +397,7 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 /// nobody else may delete, rename or re-permission it or its entries.
 #[cfg(windows)]
 fn verify_not_replaceable(dir: &Path, parent: &Path) -> Result<()> {
-    crate::private_file::windows::verify_directory_writers(dir)?;
+    crate::private_file::windows::verify_state_directory_writers(dir)?;
     crate::private_file::windows::verify_directory_writers(parent)?;
     for ancestor in parent.ancestors().skip(1) {
         crate::private_file::windows::verify_directory_not_replaceable(ancestor)?;

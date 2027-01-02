@@ -112,11 +112,13 @@ too and starts the proxy first if it is not running. Codex goes through the
 proxy with `aitp codex`.
 
 If another local proxy program built on the same kernel set up Claude Code
-before, the last setup you run wins: `aitp init` takes those settings over,
-keeps a copy next to them (`settings.json.bak-<time>`) and says so. That
-program and its CA are left installed; to switch back, run its setup again.
-Codex and editor settings of another program are still refused: give Codex
-a separate `CODEX_HOME`, and leave out the editor-wide setup options.
+or Codex before, the last setup you run wins: `aitp init` and
+`aitp init-codex` take those settings over, keep a backup next to them
+(`settings.json.bak-<time>`, `.env.bak-<time>` / `auth.json.bak-<time>`)
+and say so. That program and its CA are left installed; to switch back, run
+its setup again, or use a separate `CLAUDE_CONFIG_DIR` / `CODEX_HOME` to
+keep both. Editor-wide settings (`--configure-vscode-editor`) and another
+program's installation CA are still refused.
 
 The installer never prints the API key. It hands it to `aitp init` as a
 command-line argument, the only way `aitp init` takes it, so it is visible

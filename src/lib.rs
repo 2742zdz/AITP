@@ -2128,12 +2128,14 @@ fn refuse_macos_root(command: &Command, euid: u32) -> Result<()> {
     )
 }
 
-/// Brands with `refuse_foreign_profiles` do not take over a Codex or editor
-/// configuration that another local proxy program built on this kernel
-/// manages, nor use its CA (see `coexistence`): checked before the command
-/// writes anything. Claude Code settings are taken over instead (the last
-/// setup run wins; `init_claude` backs them up and says so). Other brands
-/// keep their behavior; nothing is read for this.
+/// Brands with `refuse_foreign_profiles` do not take over editor-wide
+/// settings that another local proxy program built on this kernel manages,
+/// nor use its CA (see `coexistence`): checked before the command writes
+/// anything. Claude Code (`init`) and Codex (`init-codex`) settings are taken
+/// over instead (the last setup run wins; each backs them up and says so),
+/// while non-setup Codex launchers (`codex`, `vscode`, `desktop codex`) still
+/// refuse a foreign Codex profile. Other brands keep their behavior; nothing
+/// is read for this.
 fn refuse_foreign_targets(command: &Command) -> Result<()> {
     if !BRAND.refuse_foreign_profiles {
         return Ok(());
@@ -2147,7 +2149,7 @@ fn refuse_foreign_targets(command: &Command) -> Result<()> {
         ),
         Command::InitCodex(args) => (
             false,
-            true,
+            false,
             args.configure_vscode_editor || args.trust_vscode_ca,
         ),
         Command::InitAntigravity(_) | Command::InitGrok(_) => (false, false, false),
@@ -2232,8 +2234,14 @@ fn init_codex(args: InitArgs) -> Result<()> {
     let config_path = codex_dir.join("config.toml");
     let auth_path = codex_dir.join("auth.json");
 
-    let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let timestamp = Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
+    // Another local proxy program's Codex settings are taken over (the last
+    // setup run wins); read before anything is written, reported once done.
+    let previous_owner = coexistence::codex_profile_takeover_evidence(&codex_dir);
     backup_if_exists(&config_path, &timestamp)?;
+    let auth_backup = auth_path
+        .exists()
+        .then(|| PathBuf::from(format!("{}.bak-{timestamp}", auth_path.display())));
     backup_if_exists(&auth_path, &timestamp)?;
 
     // Provider profiles: config.json is written under the providers lock,
@@ -2310,6 +2318,33 @@ fn init_codex(args: InitArgs) -> Result<()> {
         brand_binary = BRAND.binary_name,
         brand_product = BRAND.product_name
     );
+    if let Some(previous) = previous_owner {
+        // Standard output: Windows PowerShell 5.1 turns redirected standard
+        // error into a terminating error.
+        let mut backups = Vec::new();
+        if previous.env_reason.is_some()
+            && let Some(backup) = &oauth_init.env_backup
+        {
+            backups.push(backup.display().to_string());
+        }
+        if previous.auth_reason.is_some()
+            && let Some(backup) = &auth_backup
+        {
+            backups.push(backup.display().to_string());
+        }
+        if backups.is_empty() {
+            println!(
+                "Took over Codex from another local proxy program ({}).\n  To switch back, run that program's setup again, or use a separate CODEX_HOME to keep both.",
+                previous.primary_reason()
+            );
+        } else {
+            println!(
+                "Took over Codex from another local proxy program ({}).\n  Its settings were saved to {}\n  To switch back, run that program's setup again, or use a separate CODEX_HOME to keep both.",
+                previous.primary_reason(),
+                backups.join(", ")
+            );
+        }
+    }
     match single {
         Some(single) => {
             let binary_changed = binary_changed_during_initialization(
@@ -2350,6 +2385,7 @@ struct CodexLocalProxyInit {
 struct CodexOAuthInitialization {
     auth_path: PathBuf,
     env_path: PathBuf,
+    env_backup: Option<PathBuf>,
     files: Vec<PathBuf>,
 }
 
@@ -2363,10 +2399,11 @@ fn configure_codex_oauth_local_proxy(
     let files = prepare_codex_oauth_files(codex_dir, true)?;
     let env_path = codex_dir.join(".env");
     let ca_cert_path = proxy_init.ca_cert_path.to_string_lossy();
-    write_codex_ide_env(&env_path, &proxy_init.listen, &ca_cert_path)?;
+    let env_backup = write_codex_ide_env(&env_path, &proxy_init.listen, &ca_cert_path)?;
     Ok(CodexOAuthInitialization {
         auth_path,
         env_path,
+        env_backup,
         files,
     })
 }
@@ -2548,6 +2585,7 @@ fn run_codex(args: &[String]) -> Result<()> {
             brand_product = BRAND.product_name
         )
     })?;
+    refuse_foreign_codex_profile(&codex_dir)?;
     let files = prepare_codex_oauth_files(&codex_dir, false)?;
     ensure_codex_local_proxy_auth(&auth_path)?;
     validate_codex_oauth_auth(&auth_path)?;
@@ -2736,11 +2774,12 @@ fn configure_vscode() -> Result<()> {
         )
     })?;
 
+    refuse_foreign_codex_profile(&codex_dir)?;
     let files = prepare_codex_oauth_files(&codex_dir, true)?;
     ensure_codex_local_proxy_auth(&auth_path)?;
     validate_codex_oauth_auth(&auth_path)?;
     let env_path = codex_dir.join(".env");
-    write_codex_ide_env(&env_path, &cfg.listen, &cfg.ca_cert_path)?;
+    let _ = write_codex_ide_env(&env_path, &cfg.listen, &cfg.ca_cert_path)?;
     configure_vscode_editor_proxy(&cfg.listen, Path::new(&cfg.ca_cert_path))?;
     ensure_local_proxy_running(&cfg.listen)?;
 
@@ -2828,16 +2867,19 @@ fn configure_vscode_editor_proxy_with_consent(
     Ok(())
 }
 
-fn write_codex_ide_env(path: &Path, listen: &str, ca_cert_path: &str) -> Result<()> {
-    let raw = if path.exists() {
+fn write_codex_ide_env(path: &Path, listen: &str, ca_cert_path: &str) -> Result<Option<PathBuf>> {
+    let existed = path.exists();
+    let raw = if existed {
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?
     } else {
         String::new()
     };
     let merged = merge_codex_ide_env(&raw, listen, ca_cert_path);
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S%.9f").to_string();
+    let backup = existed.then(|| PathBuf::from(format!("{}.bak-{timestamp}", path.display())));
     backup_if_exists(path, &timestamp)?;
-    write_bytes_atomic(path, merged.as_bytes(), 0o600)
+    write_bytes_atomic(path, merged.as_bytes(), 0o600)?;
+    Ok(backup)
 }
 
 struct StrippedCodexIdeEnv {
@@ -2893,7 +2935,10 @@ fn strip_codex_ide_env_block(raw: &str) -> StrippedCodexIdeEnv {
 }
 
 fn merge_codex_ide_env(raw: &str, listen: &str, ca_cert_path: &str) -> String {
-    let stripped = strip_codex_ide_env_block(raw).content;
+    // Validate full marker nesting against the original text BEFORE stripping
+    // this brand's block so malformed nested foreign blocks never lose user lines.
+    let without_foreign = coexistence::strip_foreign_codex_ide_env_blocks(raw);
+    let stripped = strip_codex_ide_env_block(&without_foreign).content;
     let mut kept = Vec::new();
     for line in stripped.lines() {
         if dotenv_assignment_key(line).is_some_and(is_managed_codex_env) {
@@ -3211,6 +3256,7 @@ fn real_codex_oauth_expiry(auth: &Map<String, Value>) -> Option<Option<i64>> {
     if !matches!(auth_mode, "chatgpt" | "chatgptAuthTokens")
         || access_token.trim().is_empty()
         || is_codex_placeholder_access_token(access_token)
+        || coexistence::is_foreign_codex_placeholder_token(access_token)
     {
         return None;
     }
@@ -5026,6 +5072,7 @@ fn copy_real_codex_oauth_auth(source: &Path, target: &Path) -> Result<bool> {
     // local placeholder instead of requiring the `codex` command first.
     if access_token.trim().is_empty()
         || is_codex_placeholder_access_token(access_token)
+        || coexistence::is_foreign_codex_placeholder_token(access_token)
         || codex_access_token_is_expired(access_token, Utc::now().timestamp())
     {
         return Ok(false);
@@ -5124,7 +5171,6 @@ fn validate_codex_oauth_auth(path: &Path) -> Result<()> {
 }
 
 fn prepare_codex_oauth_files(codex_dir: &Path, persist_system_proxy: bool) -> Result<Vec<PathBuf>> {
-    refuse_foreign_codex_profile(codex_dir)?;
     let config_path = codex_dir.join("config.toml");
     let auth_path = codex_dir.join("auth.json");
     let mut documents = Vec::new();
@@ -12529,6 +12575,17 @@ HTTPS_PROXY="http://127.0.0.1:1111"
         assert_eq!(
             merge_codex_ide_env(&merged, "127.0.0.1:19908", "/tmp/KTEST CA/ktest-ca.crt",),
             merged
+        );
+    }
+
+    #[test]
+    fn codex_ide_env_nested_foreign_and_own_markers_preserve_user_variables() {
+        let raw = "# BEGIN OTHER CODEX IDE (managed)\n# BEGIN KTEST CODEX IDE (managed)\nHTTPS_PROXY=\"http://127.0.0.1:1111\"\n# END KTEST CODEX IDE (managed)\nKEEP_ME=1\n# END OTHER CODEX IDE (managed)\n";
+        let merged = merge_codex_ide_env(raw, "127.0.0.1:19908", "/tmp/KTEST CA/ktest-ca.crt");
+        assert!(merged.contains("KEEP_ME=1"), "{merged}");
+        assert!(
+            merged.contains("HTTP_PROXY=\"http://127.0.0.1:19908\""),
+            "{merged}"
         );
     }
 

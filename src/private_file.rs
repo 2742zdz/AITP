@@ -360,10 +360,19 @@ pub(crate) fn trusted_writer(sid: &str, user: &str) -> bool {
 
 /// Windows: a SID as a refusal shows it, with the account's name when it
 /// is a well-known one (`S-1-5-32-545 Users`); other SIDs are not looked up
-/// (that may wait on a domain controller).
-#[cfg_attr(not(windows), allow(dead_code))]
+/// here (use [`account_shown_for_user`] when a local-machine SAM lookup is
+/// safe).
+#[cfg(test)]
 pub(crate) fn account_shown(sid: &str) -> String {
-    let name = match sid {
+    match well_known_sid_name(sid) {
+        Some(name) => format!("{sid} {name}"),
+        None => sid.to_string(),
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn well_known_sid_name(sid: &str) -> Option<&'static str> {
+    Some(match sid {
         "S-1-1-0" => "Everyone",
         "S-1-3-0" => "CREATOR OWNER",
         "S-1-3-4" => "OWNER RIGHTS",
@@ -376,9 +385,92 @@ pub(crate) fn account_shown(sid: &str) -> String {
         "S-1-5-32-545" => "Users",
         "S-1-5-32-546" => "Guests",
         "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" => "TrustedInstaller",
-        _ => return sid.to_string(),
+        _ => return None,
+    })
+}
+
+/// Whether `sid` belongs to the local machine's account authority
+/// (`<machine_sid>-<rid>`), never a domain or synthetic authority.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sid_in_local_machine_authority(sid: &str, machine_sid: &str) -> bool {
+    if !machine_sid.starts_with("S-1-5-21-") {
+        return false;
+    }
+    let Some(rid) = sid
+        .strip_prefix(machine_sid)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
     };
-    format!("{sid} {name}")
+    !rid.is_empty() && rid.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Windows: a SID with its well-known name, or — when `sid` belongs to this
+/// local machine's SAM authority — its local account name via
+/// `LookupAccountSidW` (never contacting a domain controller).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn account_shown_local(sid: &str) -> String {
+    if let Some(name) = well_known_sid_name(sid) {
+        return format!("{sid} {name}");
+    }
+    #[cfg(windows)]
+    if let Some(machine_sid) = windows::local_machine_sid()
+        && sid_in_local_machine_authority(sid, machine_sid)
+        && let Some(name) = windows::lookup_account_name(sid)
+    {
+        return format!("{sid} {name}");
+    }
+    sid.to_string()
+}
+
+/// Whether `sid` consists solely of standard SID syntax characters (`S-` plus
+/// ASCII digits and hyphens), safe to embed in a generated shell command.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_plain_sid(sid: &str) -> bool {
+    sid.starts_with("S-")
+        && sid.len() > 2
+        && sid
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'S' || byte == b'-')
+}
+
+/// Characters PowerShell interprets as alternate quotation delimiters in
+/// addition to ASCII `'` and `"`.
+#[cfg(any(windows, test))]
+fn is_powershell_quote_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\u{2018}'
+            | '\u{2019}'
+            | '\u{201a}'
+            | '\u{201b}'
+            | '\u{201c}'
+            | '\u{201d}'
+            | '\u{201e}'
+            | '\u{201f}'
+    )
+}
+
+/// Windows: copy-pasteable `cmd.exe` command that resets the DACL of a
+/// dedicated application state directory `dir` (owned by a trusted account)
+/// to only `user`, `SYSTEM` and `Administrators`, removing inherited entries
+/// as well as explicit normal and synthetic SIDs (including unmapped sandbox
+/// SIDs that `icacls /remove` skips). Never takes ownership (`takeown`) and
+/// must NEVER be suggested for user homes or ancestor directories. Returns
+/// `None` if `dir` or `user` cannot be safely embedded in the command.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_directory_fix_command(dir: &Path, user: &str) -> Option<String> {
+    if !is_plain_sid(user) {
+        return None;
+    }
+    let text = exact_text(dir)?;
+    if text.is_empty() || text.contains('%') || text.chars().any(is_powershell_quote_char) {
+        return None;
+    }
+    let ps_dir = text.replace('\'', "''");
+    Some(format!(
+        "powershell -NoProfile -Command \"$i=Get-Item -LiteralPath '{ps_dir}' -Force;$a=$i.GetAccessControl('Access');$a.SetAccessRuleProtection($true,$false);foreach($r in @($a.GetAccessRules($true,$false,[System.Security.Principal.SecurityIdentifier]))){{$a.PurgeAccessRules($r.IdentityReference)}};foreach($s in @('{user}','S-1-5-18','S-1-5-32-544')){{$a.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]$s,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))}};$i.SetAccessControl($a)\""
+    ))
 }
 
 /// A path that can be written into a copyable command exactly: Unicode,
@@ -1962,13 +2054,27 @@ pub(crate) mod windows {
 
     /// Only this user, SYSTEM and Administrators may write, rename or
     /// delete in `dir` (its owner too: an owner can change the DACL).
-    /// Anything that cannot be read or recognized is a refusal.
+    /// Anything that cannot be read or recognized is a refusal. Does not
+    /// suggest a destructive ACL reset (callers may pass user homes or
+    /// ancestor directories).
     pub(crate) fn verify_directory_writers(dir: &Path) -> Result<()> {
+        verify_directory_writers_mode(dir, false)
+    }
+
+    /// Like [`verify_directory_writers`], for a dedicated application state
+    /// directory (such as `~/.aitp` or `~/.aitp/environments/<id>`): when
+    /// owned by a trusted account with extra writers, includes a copyable
+    /// DACL reset command.
+    pub(crate) fn verify_state_directory_writers(dir: &Path) -> Result<()> {
+        verify_directory_writers_mode(dir, true)
+    }
+
+    fn verify_directory_writers_mode(dir: &Path, suggest_reset: bool) -> Result<()> {
         let handle = open_directory(dir)?;
         if !handle.metadata()?.is_dir() {
             bail!("{} is not a directory", dir.display());
         }
-        verify_handle_writers(&handle, dir)
+        verify_handle_writers(&handle, dir, suggest_reset)
     }
 
     /// Who besides this user, SYSTEM and Administrators may change a
@@ -2051,27 +2157,157 @@ pub(crate) mod windows {
             .open(path)
     }
 
-    fn verify_handle_writers(handle: &fs::File, dir: &Path) -> Result<()> {
+    fn verify_handle_writers(handle: &fs::File, dir: &Path, suggest_reset: bool) -> Result<()> {
         let security = Security::of(handle)?;
         let user = process_user_sid()?;
-        check_writers(&security, &user, dir)
+        check_writers_with_fix(&security, &user, dir, suggest_reset)
+    }
+
+    /// Local machine SAM account domain SID (`S-1-5-21-<a>-<b>-<c>`),
+    /// resolved once from the local computer name with no domain controller
+    /// traffic.
+    pub(crate) fn local_machine_sid() -> Option<&'static str> {
+        static MACHINE_SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        MACHINE_SID
+            .get_or_init(|| {
+                use windows_sys::Win32::Security::{
+                    LookupAccountNameW, SID_NAME_USE, SidTypeDomain,
+                };
+                use windows_sys::Win32::System::SystemInformation::{
+                    ComputerNameNetBIOS, GetComputerNameExW,
+                };
+                let mut name = [0u16; 256];
+                let mut len = name.len() as u32;
+                if unsafe { GetComputerNameExW(ComputerNameNetBIOS, name.as_mut_ptr(), &mut len) }
+                    == 0
+                    || len == 0
+                {
+                    return None;
+                }
+                let mut sid_len: u32 = 0;
+                let mut domain_len: u32 = 0;
+                let mut use_kind: SID_NAME_USE = 0;
+                unsafe {
+                    LookupAccountNameW(
+                        std::ptr::null(),
+                        name.as_ptr(),
+                        std::ptr::null_mut(),
+                        &mut sid_len,
+                        std::ptr::null_mut(),
+                        &mut domain_len,
+                        &mut use_kind,
+                    );
+                }
+                if sid_len == 0 || sid_len > 256 || domain_len > 512 {
+                    return None;
+                }
+                let mut sid_buf = vec![0u8; sid_len as usize];
+                let mut domain_buf = vec![0u16; domain_len.max(1) as usize];
+                let mut domain_cap = domain_buf.len() as u32;
+                let ok = unsafe {
+                    LookupAccountNameW(
+                        std::ptr::null(),
+                        name.as_ptr(),
+                        sid_buf.as_mut_ptr().cast(),
+                        &mut sid_len,
+                        domain_buf.as_mut_ptr(),
+                        &mut domain_cap,
+                        &mut use_kind,
+                    )
+                };
+                if ok == 0 || use_kind != SidTypeDomain {
+                    return None;
+                }
+                sid_string(sid_buf.as_mut_ptr().cast()).ok()
+            })
+            .as_deref()
+    }
+
+    /// Best-effort local account name lookup for a SID string; returns `None`
+    /// on any error or unmapped SID.
+    pub(crate) fn lookup_account_name(sid: &str) -> Option<String> {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+        use windows_sys::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
+        let wide: Vec<u16> = sid.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut psid: PSID = std::ptr::null_mut();
+        if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) } == 0 || psid.is_null() {
+            return None;
+        }
+        struct SidGuard(PSID);
+        impl Drop for SidGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    LocalFree(self.0 as HLOCAL);
+                }
+            }
+        }
+        let _guard = SidGuard(psid);
+        let mut name_len: u32 = 0;
+        let mut domain_len: u32 = 0;
+        let mut use_kind: SID_NAME_USE = 0;
+        unsafe {
+            LookupAccountSidW(
+                std::ptr::null(),
+                psid,
+                std::ptr::null_mut(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                &mut domain_len,
+                &mut use_kind,
+            );
+        }
+        if name_len == 0 || name_len > 512 || domain_len > 512 {
+            return None;
+        }
+        let mut name = vec![0u16; name_len as usize];
+        let mut domain = vec![0u16; domain_len.max(1) as usize];
+        let mut domain_cap = domain.len() as u32;
+        let ok = unsafe {
+            LookupAccountSidW(
+                std::ptr::null(),
+                psid,
+                name.as_mut_ptr(),
+                &mut name_len,
+                domain.as_mut_ptr(),
+                &mut domain_cap,
+                &mut use_kind,
+            )
+        };
+        if ok == 0 || name_len == 0 {
+            return None;
+        }
+        let raw = String::from_utf16_lossy(&name[..name_len as usize]);
+        let trimmed = raw.trim_end_matches('\0');
+        (!trimmed.is_empty()).then(|| super::printable(trimmed))
     }
 
     /// [`verify_directory_writers`] of an owner and DACL, for the process
     /// user `user`.
+    #[cfg(test)]
     pub(crate) fn check_writers(security: &Security, user: &str, dir: &Path) -> Result<()> {
+        check_writers_with_fix(security, user, dir, false)
+    }
+
+    pub(crate) fn check_writers_with_fix(
+        security: &Security,
+        user: &str,
+        dir: &Path,
+        suggest_reset: bool,
+    ) -> Result<()> {
         let trusted = |sid: &str| super::trusted_writer(sid, user);
         let owner = security.owner_sid()?;
         if !trusted(&owner) {
             bail!(
                 "{} is owned by another account ({})",
                 dir.display(),
-                super::account_shown(&owner)
+                super::account_shown_local(&owner)
             );
         }
         let entries = security
             .ace_entries()
             .with_context(|| format!("{} has no access list", dir.display()))?;
+        let mut writers = Vec::new();
+        let mut unchecked = false;
         for (kind, flags, mask, sid) in entries {
             match kind {
                 ACCESS_DENIED_ACE_TYPE => {}
@@ -2079,16 +2315,39 @@ pub(crate) mod windows {
                     if flags & INHERIT_ONLY_ACE == 0
                         && mask & WRITE_RIGHTS != 0
                         && !trusted(grantee(&sid, &owner))
+                        && !writers.contains(&sid)
                     {
-                        bail!(
-                            "another account ({}) may change {}",
-                            super::account_shown(&sid),
-                            dir.display()
-                        );
+                        writers.push(sid);
                     }
                 }
-                _ => bail!("{} has an access entry that is not checked", dir.display()),
+                _ => unchecked = true,
             }
+        }
+        if !writers.is_empty() {
+            let shown: Vec<String> = writers
+                .iter()
+                .map(|sid| super::account_shown_local(sid))
+                .collect();
+            let base = if shown.len() == 1 {
+                format!(
+                    "another account ({}) may change {}",
+                    shown[0],
+                    dir.display()
+                )
+            } else {
+                format!(
+                    "other accounts ({}) may change {}",
+                    shown.join(", "),
+                    dir.display()
+                )
+            };
+            if suggest_reset && let Some(fix) = super::windows_directory_fix_command(dir, user) {
+                bail!("{base}; to fix (in cmd.exe), run: {fix}");
+            }
+            bail!("{base}");
+        }
+        if unchecked {
+            bail!("{} has an access entry that is not checked", dir.display());
         }
         Ok(())
     }
@@ -2128,7 +2387,7 @@ pub(crate) mod windows {
             bail!(
                 "{} is owned by another account ({})",
                 dir.display(),
-                super::account_shown(&owner)
+                super::account_shown_local(&owner)
             );
         }
         let entries = security
@@ -2144,7 +2403,7 @@ pub(crate) mod windows {
                     {
                         bail!(
                             "another account ({}) may replace {}",
-                            super::account_shown(&sid),
+                            super::account_shown_local(&sid),
                             dir.display()
                         );
                     }
@@ -2322,6 +2581,64 @@ mod gate_tests {
         assert_eq!(account_shown("S-1-1-0"), "S-1-1-0 Everyone");
         assert_eq!(account_shown("S-1-5-11"), "S-1-5-11 Authenticated Users");
         assert_eq!(account_shown("S-1-5-21-1-2-3-1001"), "S-1-5-21-1-2-3-1001");
+    }
+
+    #[test]
+    fn sid_in_local_machine_authority_matches_only_local_rids() {
+        let machine = "S-1-5-21-3199846150-2332124317-1837830054";
+        assert!(sid_in_local_machine_authority(
+            "S-1-5-21-3199846150-2332124317-1837830054-1006",
+            machine
+        ));
+        assert!(!sid_in_local_machine_authority(
+            "S-1-5-21-562259608-3021853876-1099231182-2676971411",
+            machine
+        ));
+        assert!(!sid_in_local_machine_authority(machine, machine));
+        assert!(!sid_in_local_machine_authority(
+            "S-1-5-21-3199846150-2332124317-1837830054-1006-1",
+            machine
+        ));
+        assert!(!sid_in_local_machine_authority("S-1-5-32-545", machine));
+    }
+
+    #[test]
+    fn windows_directory_fix_command_quotes_safely_and_never_takes_ownership() {
+        let user = "S-1-5-21-1-2-3-1001";
+        let cmd = windows_directory_fix_command(Path::new(r"C:\Users\u\.aitp"), user).unwrap();
+        assert!(
+            cmd.starts_with("powershell -NoProfile -Command \""),
+            "{cmd}"
+        );
+        assert!(cmd.contains(r"C:\Users\u\.aitp"), "{cmd}");
+        assert!(cmd.contains(user), "{cmd}");
+        assert!(cmd.contains("S-1-5-18"), "{cmd}");
+        assert!(cmd.contains("S-1-5-32-544"), "{cmd}");
+        assert!(!cmd.contains("takeown"), "{cmd}");
+        assert!(!cmd.contains("%USERNAME%"), "{cmd}");
+        // Single quotes in paths are doubled for PowerShell single-quoted strings.
+        let quoted =
+            windows_directory_fix_command(Path::new(r"C:\Users\o'neil\.aitp"), user).unwrap();
+        assert!(quoted.contains(r"C:\Users\o''neil\.aitp"), "{quoted}");
+        // PowerShell Unicode smart quotes, `%`, `"`, control chars and invalid SIDs return None.
+        assert!(
+            windows_directory_fix_command(Path::new("C:\\Users\\O\u{2019}Neil\\.aitp"), user)
+                .is_none()
+        );
+        assert!(
+            windows_directory_fix_command(Path::new("C:\\Users\\O\u{2018}Neil\\.aitp"), user)
+                .is_none()
+        );
+        assert!(
+            windows_directory_fix_command(Path::new("C:\\Users\\O\u{201c}Neil\\.aitp"), user)
+                .is_none()
+        );
+        assert!(windows_directory_fix_command(Path::new(r"C:\Users\%TEMP%\.aitp"), user).is_none());
+        assert!(windows_directory_fix_command(Path::new("C:\\Users\\a\"b\\.aitp"), user).is_none());
+        assert!(windows_directory_fix_command(Path::new("C:\\Users\\a\nb\\.aitp"), user).is_none());
+        assert!(
+            windows_directory_fix_command(Path::new(r"C:\Users\u\.aitp"), "S-1-5'; calc").is_none()
+        );
     }
 
     /// Windows owners and writers of a state directory: this user, SYSTEM
@@ -3300,5 +3617,52 @@ pub(crate) mod windows_tests {
         } else {
             assert_eq!(looked_up.owner, format!("SID {real}"));
         }
+    }
+
+    #[test]
+    fn windows_directory_fix_command_fixes_multiple_and_synthetic_sids() {
+        use std::os::windows::process::CommandExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".aitp");
+        let user = process_user_sid().unwrap();
+        let synthetic = "S-1-5-21-562259608-3021853876-1099231182-2676971411";
+        windows::create_directory_with_sddl(
+            &dir,
+            &format!(
+                "O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;WD)(A;OICI;0x1301bf;;;{synthetic})"
+            ),
+        );
+        // General (ancestor/non-state) check must NOT suggest a destructive ACL reset.
+        let general_error = windows::verify_directory_writers(&dir)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            general_error.contains("other accounts ("),
+            "{general_error}"
+        );
+        assert!(
+            !general_error.contains("to fix (in cmd.exe)"),
+            "{general_error}"
+        );
+        // Dedicated state directory check includes the copyable reset command.
+        let error = windows::verify_state_directory_writers(&dir)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("other accounts ("), "{error}");
+        assert!(error.contains("S-1-1-0 Everyone"), "{error}");
+        assert!(error.contains(synthetic), "{error}");
+        assert!(
+            error.contains("to fix (in cmd.exe), run: powershell "),
+            "{error}"
+        );
+        let cmd = windows_directory_fix_command(&dir, &user).unwrap();
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(&cmd)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{cmd}");
+        windows::verify_state_directory_writers(&dir).unwrap();
     }
 }
